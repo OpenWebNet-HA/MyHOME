@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import copy
 import json
 import logging
@@ -118,10 +119,11 @@ RECLOSE_RISE_SECONDS = 2.0
 RECLOSE_MARGIN_SECONDS = 4.0
 RECLOSE_MARGIN_SHARE = 0.25
 # In the basic calibration a full run ends at whichever comes first, the operator's press or the actuator's own stop:
-# on that stop the session confirms the run by itself, timed to it. Not on a stop at an actuator's relay timer (60 s,
-# or 120 s with configurator M=1, #837): there the motor ran on past the end stop, and the operator's press is the end.
-# The same tolerance as `_actuator_cutoff`: up to CALIBRATION_CUTOFF_EARLY before the timer, CALIBRATION_CUTOFF_LATE_PER_MIN
-# per minute after it (59-65 s, 119-130 s; M=1 actuators were traced stopping at 125.5-127.1 s).
+# on that stop the session confirms the run by itself, timed to it. Not on a stop at an actuator's relay timer
+# (60..600 s across configurator M=0..9, #837): there the motor ran on past the end stop, and the operator's press is
+# the end. The same tolerance as `_actuator_cutoff`: up to CALIBRATION_CUTOFF_EARLY before the timer,
+# CALIBRATION_CUTOFF_LATE_PER_MIN per minute after it (59-65 s, 119-130 s, ..., 599-650 s; M=1 actuators were traced
+# stopping at 125.5-127.1 s).
 TIMER_STOP_WINDOWS = tuple(
     (limit - CALIBRATION_CUTOFF_EARLY, limit + limit / 60.0 * CALIBRATION_CUTOFF_LATE_PER_MIN)
     for limit in CALIBRATION_CUTOFFS
@@ -775,6 +777,17 @@ class CalibrationSession:
         stop_written = self._last_stop_written
         self.reservation.completed()
         return stop_written
+
+    async def async_cancel_for_unload(
+        self, reason: str = "cover_unavailable"
+    ) -> asyncio.Future[float] | None:
+        """Wait for any in-flight save write before closing and releasing for unload."""
+        writing = self.writing
+        if writing is not None:
+            self.close(reason)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(writing.wait(), SAVE_CLOSE_SECONDS)
+        return self.cancel_for_unload(reason)
 
     def write_over(self) -> tuple[str, bool] | None:
         """The save's write is over (written, failed, or given up on): whoever waits for it goes on. Returns the close

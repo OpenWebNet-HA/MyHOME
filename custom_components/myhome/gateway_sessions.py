@@ -2195,11 +2195,10 @@ class CommandWorkerPool:
                             )
                             continue
                     async with task.get("command_lock", asyncio.Lock()):
-                        if (
-                            self._terminate_sender
-                            or self._auth_refused
-                            or not session_is_open(_command_session)
-                        ):
+                        if self._terminated_meanwhile() or self._refused_meanwhile():
+                            _cancel_written(task, not_written=True)
+                            return
+                        if not session_is_open(_command_session):
                             _cancel_written(task, not_written=True)
                             continue
                         if isinstance(written, asyncio.Future) and written.cancelled():

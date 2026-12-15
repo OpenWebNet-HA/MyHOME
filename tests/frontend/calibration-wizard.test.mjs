@@ -7,8 +7,8 @@ import { sampleOverview } from "./fake-calibration.mjs";
 import { dom, holdVerbs, mount, move, refineCover, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
 import { panelCss } from "./panel-css.mjs";
 
-const { parseReading } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-wizard.js");
-const { buildScreen, pathAdvice, phasesFor, slug } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-screens.js");
+const { CalibrationWizard, parseReading } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-wizard.js");
+const { buildScreen, pathAdvice, phasesFor, slug, stopVerdict, TIMER_STOP_WINDOWS } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-screens.js");
 const { inline, rich } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-text.js");
 
 afterEach(reset);
@@ -2530,6 +2530,22 @@ test("full runs and the return to the top: once the motor stopped the stopwatch 
     assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 127.1 }).notices[0].text, /actuator's timer/, "127.1 s: the timer's notice");
     assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 130.5 }).notices[0].text, /stopped before you pressed ②/, "past 130 s: no timer");
     assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 90 }).notices[0].text, /stopped before you pressed ②/, "90 s: no timer");
+    // Higher configurator timers (M=2..9, 180..600 s) mirror the backend's 10 TIMER_STOP_WINDOWS cutoffs too.
+    assert.equal(TIMER_STOP_WINDOWS.length, 10);
+    for (const cutoff of [185, 245, 305, 605]) {
+      assert.equal(stopVerdict(cutoff), "timer", `${cutoff} s: stopVerdict timer`);
+      assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: cutoff }).notices[0].text, /actuator's timer/, `${cutoff} s: the timer's notice`);
+    }
+    for (const mid of [200, 330, 651]) {
+      assert.equal(stopVerdict(mid), "late", `${mid} s: stopVerdict late`);
+      assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: mid }).notices[0].text, /stopped before you pressed ②/, `${mid} s: no timer`);
+    }
+    // Even if ② was pressed around an M>=2 actuator timer, _judgeFullRun rejects the run as "timer" (never "valid").
+    const wizard = new CalibrationWizard();
+    wizard._local = { fullRun: { step: "opening", pressed: true, decided: false } };
+    assert.equal(wizard._judgeFullRun({ motor_stopped: true, stopped_elapsed: 185 }), "timer");
+    assert.equal(wizard._judgeFullRun({ motor_stopped: true, stopped_elapsed: 305 }), "timer");
+    assert.equal(wizard._judgeFullRun({ motor_stopped: true, stopped_elapsed: 200 }), "valid");
   }
   // The return to the top (A-19 first leg): the bar is complete once the motor stopped, before the expected time.
   const top = screen({ step: "top", phase: "opening", motor_stopped: false, stopped_elapsed: null }, { ackReadings: true }, 5);

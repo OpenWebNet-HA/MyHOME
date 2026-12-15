@@ -680,7 +680,7 @@ async def unload_entry(hass: Any, entry_id: str, *, flush_stop: bool = True) -> 
     if store is None or store.calibration is None:
         return
     session = store.calibration
-    stop_written = session.cancel_for_unload("cover_unavailable")
+    stop_written = await session.async_cancel_for_unload("cover_unavailable")
     if flush_stop and isinstance(stop_written, asyncio.Future) and not stop_written.done():
         handler = getattr(getattr(session, "cover", None), "_gateway_handler", None)
         if getattr(handler, "is_connected", False) is True:

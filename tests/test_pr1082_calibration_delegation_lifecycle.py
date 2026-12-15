@@ -353,7 +353,6 @@ async def test_primary_connect_does_not_block_standby_emergency_stop_on_shared_l
     standby.send_buffer.put_nowait(None)
 
     primary_session = MagicMock()
-    primary_session.connect = AsyncMock(side_effect=[{"Success": True}, hanging_connect])
     primary_session.close = AsyncMock()
     primary_session.send = AsyncMock()
 
@@ -394,6 +393,54 @@ async def test_primary_connect_does_not_block_standby_emergency_stop_on_shared_l
         await asyncio.wait_for(primary_worker, 2)
         assert move_written.cancelled()
         primary_session.send.assert_not_awaited()
+
+
+async def test_h9_auth_refused_while_awaiting_command_lock_exits_worker_without_arming(hass) -> None:
+    """If _auth_refused flips True while waiting on command_lock, the worker cancels and exits cleanly (H9)."""
+    gw = _make_gateway_handler(hass, "00:03:50:aa:00:55", "192.168.1.55")
+    gw.command_queue_delay = 0.0
+    gw._is_connected = True
+    gw.is_connected = True
+
+    shared_lock = asyncio.Lock()
+    guard_calls: list[bool] = []
+    cmd = MagicMock(spec=OWNCommand)
+    pre_checked = asyncio.Event()
+
+    def commit_guard() -> bool:
+        guard_calls.append(True)
+        return True
+
+    def pre_check() -> bool:
+        pre_checked.set()
+        return True
+
+    commit_guard.pre_check = pre_check  # type: ignore[attr-defined]
+    written = gw.async_queue_calibration(cmd, commit_guard, shared_lock)
+    gw.send_buffer.put_nowait(None)
+
+    session = MagicMock()
+    session.connect = AsyncMock(return_value={"Success": True})
+    session.close = AsyncMock()
+    session.send = AsyncMock()
+
+    with (
+        patch("custom_components.myhome.gateway.OWNCommandSession", return_value=session),
+        patch("custom_components.myhome.gateway._session_is_open", return_value=True),
+    ):
+        async with shared_lock:
+            worker = asyncio.create_task(gw.sending_loop(0))
+            await asyncio.wait_for(pre_checked.wait(), 2)
+            await asyncio.sleep(0)
+            # Auth refusal arrives while the worker is blocked awaiting shared_lock.
+            gw._auth_refused = True
+            gw._command_pool._auth_refused = True
+        await asyncio.wait_for(worker, 2)
+
+    assert written.cancelled()
+    assert getattr(written, "_not_written", False) is True
+    assert guard_calls == []
+    session.send.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -447,21 +494,158 @@ async def test_unload_entry_clears_reservation_timer_and_keeps_stop_authorised(h
     await unload_entry(hass, "nonexistent-entry-id")
 
 
-async def test_unload_entry_cancels_in_flight_save_close_limit_timer(hass, calibration) -> None:
-    """Entry unload during an in-flight profile save cancels close_limit and releases store.calibration (H8)."""
+async def test_unload_entry_waits_for_in_flight_save_success_and_releases_reservation(
+    hass, calibration
+) -> None:
+    """Unloading during an in-flight save lets the save finish as 'saved' and still cancels the 600 s reservation (H8/#1101)."""
     cal, session = calibration, calibration.session
     await act(cal, "open")
     assert cal.queue[-1][1]()
-    session.writing = asyncio.Event()
-    session.close("cover_unavailable")
-    close_limit = session.close_limit
-    assert close_limit is not None and not session.closed
+    bus(cal, "*2*1*11##")
+    cal.clock[0] += 12.0
+    await act(cal, "endpoint")
+    bus(cal, "*2*0*11##")
+    await act(cal, "close")
+    assert cal.queue[-1][1]()
+    bus(cal, "*2*2*11##")
+    cal.clock[0] += 13.0
+    await act(cal, "endpoint")
+    # Closing endpoint queued Stop without a bus Stop yet, so the 600 s reservation is still pending.
+    assert session.phase == "review"
+    timer = session.reservation.timer
+    assert timer is not None and session.reservation.pending
 
-    await unload_entry(hass, session.entry_id)
-    assert close_limit.cancelled()
-    assert session.closed
+    save_entered = asyncio.Event()
+    release_save = asyncio.Event()
+    real_async_save = session.store.store.async_save
+
+    async def delayed_save(data):
+        save_entered.set()
+        await release_save.wait()
+        return await real_async_save(data)
+
+    before_events = len(cal.connection.send_event.call_args_list)
+
+    with patch.object(session.store.store, "async_save", side_effect=delayed_save):
+        save_task = asyncio.create_task(act(cal, "save", name="Kitchen"))
+        await asyncio.wait_for(save_entered.wait(), 2)
+        assert session.writing is not None
+
+        unload_task = asyncio.create_task(unload_entry(hass, session.entry_id))
+        await asyncio.sleep(0)
+        assert not unload_task.done(), "unload_entry must wait for in-flight save"
+
+        release_save.set()
+        save_view = await asyncio.wait_for(save_task, 2)
+        await asyncio.wait_for(unload_task, 2)
+
+    seen_phases = [
+        call.args[1]["phase"]
+        for call in cal.connection.send_event.call_args_list[before_events:]
+    ]
+    assert save_view["phase"] == "saved"
+    assert session.phase == "saved"
+    assert seen_phases[0] == "saving"
+    assert seen_phases[-1] == "saved"
+    assert "cancelled" not in seen_phases
+    assert len(session.store.data["profiles"]) == 1
+    assert timer.cancelled()
     assert not session.reservation.pending
     assert session.store.calibration is None
+
+
+async def test_unload_entry_waits_for_in_flight_save_failure_and_closes_cancelled(
+    hass, calibration
+) -> None:
+    """When an in-flight save fails during entry unload, session closes as cancelled and frees store.calibration (H8/#1101)."""
+    cal, session = calibration, calibration.session
+    await act(cal, "open")
+    assert cal.queue[-1][1]()
+    bus(cal, "*2*1*11##")
+    cal.clock[0] += 12.0
+    await act(cal, "endpoint")
+    bus(cal, "*2*0*11##")
+    await act(cal, "close")
+    assert cal.queue[-1][1]()
+    bus(cal, "*2*2*11##")
+    cal.clock[0] += 13.0
+    await act(cal, "endpoint")
+    assert session.phase == "review"
+
+    save_entered = asyncio.Event()
+    release_save = asyncio.Event()
+
+    async def failing_save(_data):
+        save_entered.set()
+        await release_save.wait()
+        raise OSError("disk full")
+
+    with patch.object(session.store.store, "async_save", side_effect=failing_save):
+        save_task = asyncio.create_task(act(cal, "save", name="Broken"))
+        await asyncio.wait_for(save_entered.wait(), 2)
+        unload_task = asyncio.create_task(unload_entry(hass, session.entry_id))
+        await asyncio.sleep(0)
+        assert not unload_task.done()
+
+        release_save.set()
+        with pytest.raises(OSError, match="disk full"):
+            await asyncio.wait_for(save_task, 2)
+        await asyncio.wait_for(unload_task, 2)
+
+    assert session.closed
+    assert session.phase == "cancelled"
+    assert session.reason == "cover_unavailable"
+    assert not session.reservation.pending
+    assert session.store.calibration is None
+
+
+async def test_unload_entry_cancels_in_flight_save_close_limit_timer(hass, calibration) -> None:
+    """When an in-flight save hangs past SAVE_CLOSE_SECONDS, unload cancels close_limit and frees store.calibration (H8)."""
+    cal, session = calibration, calibration.session
+    await act(cal, "open")
+    assert cal.queue[-1][1]()
+    bus(cal, "*2*1*11##")
+    cal.clock[0] += 12.0
+    await act(cal, "endpoint")
+    bus(cal, "*2*0*11##")
+    await act(cal, "close")
+    assert cal.queue[-1][1]()
+    bus(cal, "*2*2*11##")
+    cal.clock[0] += 13.0
+    await act(cal, "endpoint")
+    assert session.phase == "review"
+
+    save_entered = asyncio.Event()
+    release_save = asyncio.Event()
+    real_async_save = session.store.store.async_save
+
+    async def stalled_save(data):
+        save_entered.set()
+        await release_save.wait()
+        return await real_async_save(data)
+
+    with patch.object(session.store.store, "async_save", side_effect=stalled_save):
+        save_task = asyncio.create_task(act(cal, "save", name="Stalled"))
+        await asyncio.wait_for(save_entered.wait(), 2)
+        # Simulate MyHOMECover.async_will_remove_from_hass() arming the 10 s close_limit timer first.
+        session.close("cover_unavailable")
+        close_limit = session.close_limit
+        assert close_limit is not None and not session.closed
+
+        with patch("custom_components.myhome.cover_calibration.SAVE_CLOSE_SECONDS", 0.02):
+            await unload_entry(hass, session.entry_id)
+
+        assert close_limit.cancelled()
+        assert session.closed
+        assert session.phase == "cancelled"
+        assert session.reason == "cover_unavailable"
+        assert session.close_limit is None
+        assert not session.reservation.pending
+        assert session.store.calibration is None
+
+        release_save.set()
+        late_view = await asyncio.wait_for(save_task, 2)
+        assert late_view["phase"] == "cancelled"
 
 
 async def test_remove_entry_cancels_reservation_timer_and_releases_calibration(hass, calibration) -> None:

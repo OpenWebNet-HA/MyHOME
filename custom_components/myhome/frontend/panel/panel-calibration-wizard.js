@@ -2104,7 +2104,7 @@ export class CalibrationWizard {
   /**
    * How a full run ended by the bus is judged: ② exists only while the motor runs. A press before the stop
    * reached this tab gives the run's time (the backend takes the frame's time for a press that crossed it); a stop
-   * before any press (a wall switch, any stop) or at an actuator's timer (`TIMER_STOP_WINDOWS`: 59-65 s, 119-130 s) makes the result not valid at once.
+   * before any press (a wall switch, any stop) or at an actuator's timer (`TIMER_STOP_WINDOWS`: 60..600 s cutoffs) makes the result not valid at once.
    * Only the view decides, so a tab that opened, resumed or claimed the session after the stop judges it the same way.
    */
   _judgeFullRun(view) {
