@@ -8,9 +8,10 @@ from __future__ import annotations
 import asyncio
 import time
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
@@ -42,6 +43,7 @@ from custom_components.myhome.const import (
     CONF_DEVICE_CLASS,
     CONF_DEVICE_MODEL,
     CONF_ENTITIES,
+    CONF_FILE_PATH,
     CONF_FIRMWARE,
     CONF_MANUFACTURER,
     CONF_WHERE,
@@ -56,9 +58,17 @@ from custom_components.myhome.gateway import (
     DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST,
     MyHOMEGatewayHandler,
 )
-from custom_components.myhome.legacy_yaml import canonicalise_imported_platforms
+from custom_components.myhome.legacy_yaml import (
+    CONF_MIGRATED_YAML_PLATFORMS,
+    canonicalise_imported_platforms,
+)
 from custom_components.myhome.typing_compat import device_info_to_dict
-from custom_components.myhome.validate import climate_schema, light_schema, sensor_schema
+from custom_components.myhome.validate import (
+    climate_schema,
+    light_schema,
+    media_player_schema,
+    sensor_schema,
+)
 from tests.conftest import attach_runtime
 
 
@@ -266,6 +276,113 @@ async def test_f16_2_missing_and_none_models_across_all_platforms(hass: HomeAssi
     ]
     assert len(lock_buttons) == 2
     assert {device_info_to_dict(e.device_info)["model"] for e in lock_buttons} == {"Actuator"}
+
+
+@pytest.mark.parametrize(
+    ("who", "where", "key"), [("16", "21", "16-21"), ("22", "3#7#5", "22-75")]
+)
+@pytest.mark.parametrize(
+    ("metadata", "model", "manufacturer"),
+    [
+        ({}, None, "BTicino"),
+        ({CONF_DEVICE_MODEL: None, CONF_MANUFACTURER: None}, None, None),
+        ({CONF_DEVICE_MODEL: "None", CONF_MANUFACTURER: "None"}, None, None),
+        ({CONF_DEVICE_MODEL: 1234, CONF_MANUFACTURER: "Legrand"}, "1234", "Legrand"),
+    ],
+    ids=["missing", "null", "stringified", "explicit"],
+)
+def test_f16_2_media_player_schema_leaves_nulls_to_the_platform(
+    who: str,
+    where: str,
+    key: str,
+    metadata: dict[str, Any],
+    model: str | None,
+    manufacturer: str | None,
+) -> None:
+    """A blank ``manufacturer:`` is no longer invalid, a blank ``model:`` no longer the text None (#1081)."""
+    validated = media_player_schema(
+        {"zone": {CONF_WHO: who, CONF_WHERE: where, CONF_NAME: "Audio", **metadata}}
+    )
+    assert validated[key][CONF_DEVICE_MODEL] == model
+    assert validated[key][CONF_MANUFACTURER] == manufacturer
+
+
+@pytest.mark.parametrize("source", ["myhome.yaml", "imported copy"])
+@pytest.mark.parametrize(
+    ("gateway_model", "who", "wheres"),
+    [("F454", "16", ("21", "22", "23", "24")), ("F461", "22", ("75", "76", "77", "78"))],
+)
+async def test_f16_2_media_player_metadata_on_the_device_page(
+    hass: HomeAssistant,
+    tmp_path: Path,
+    fast_bus_pacing: None,
+    source: str,
+    gateway_model: str,
+    who: str,
+    wheres: tuple[str, ...],
+) -> None:
+    """An audio zone shows its defaults, never None, from the file and from a copy a beta stored."""
+    defaults = ("BTicino", "Audio System")
+    expected = {"Omitted": defaults, "Blank": defaults, "Literal": defaults, "Explicit": ("Legrand", "Amplifier")}
+    mac = "00:03:50:5a:00:0c"
+    entry = _make_entry(hass, mac, gateway_model)
+    omitted, blank, literal, explicit = wheres
+    if source == "myhome.yaml":
+        path = tmp_path / "myhome.yaml"
+        path.write_text(
+            f"""
+"{mac}":
+  media_player:
+    omitted: {{who: "{who}", where: "{omitted}", name: Omitted}}
+    blank:
+      who: "{who}"
+      where: "{blank}"
+      name: Blank
+      manufacturer:
+      model:
+    literal: {{who: "{who}", where: "{literal}", name: Literal, manufacturer: None, model: None}}
+    explicit: {{who: "{who}", where: "{explicit}", name: Explicit, manufacturer: Legrand, model: Amplifier}}
+""",
+            encoding="utf-8",
+        )
+        options: dict[str, Any] = {CONF_FILE_PATH: str(path)}
+    else:
+        stored: dict[str, dict[str, Any]] = {
+            "Omitted": {CONF_MANUFACTURER: "BTicino", CONF_DEVICE_MODEL: None},
+            "Blank": {CONF_MANUFACTURER: None, CONF_DEVICE_MODEL: "None"},
+            "Literal": {CONF_MANUFACTURER: "None", CONF_DEVICE_MODEL: "None"},
+            "Explicit": {CONF_MANUFACTURER: "Legrand", CONF_DEVICE_MODEL: "Amplifier"},
+        }
+        options = {
+            CONF_FILE_PATH: str(tmp_path / "removed.yaml"),
+            CONF_MIGRATED_YAML_PLATFORMS: {
+                "media_player": {
+                    f"{who}-{where}": {CONF_WHO: who, CONF_WHERE: where, CONF_NAME: name, **metadata}
+                    for where, (name, metadata) in zip(wheres, stored.items(), strict=True)
+                }
+            },
+        }
+    hass.config_entries.async_update_entry(entry, options=options)
+    with (
+        patch(
+            "custom_components.myhome.gateway.OWNSession.test_connection",
+            return_value={"Success": True, "Message": None},
+        ),
+        patch.object(MyHOMEGatewayHandler, "listening_loop", new=AsyncMock()),
+        patch.object(MyHOMEGatewayHandler, "sending_loop", new=AsyncMock()),
+        patch.object(MyHOMEGatewayHandler, "initial_discovery", new=AsyncMock()),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    shown = {
+        device.name: (device.manufacturer, device.model)
+        for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+        if device.name in expected
+    }
+    assert shown == expected
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
 
 
 # ───────────────────────────────────────────────────────────────────────────

@@ -1312,8 +1312,8 @@ media_player_schema = MyHomeDeviceSchema(
                 Required(CONF_WHERE): Coerce(str),
                 Required(CONF_NAME): str,
                 Optional(CONF_OUTPUT_AREA): All(_non_bool_int, Range(min=1, max=9)),
-                Optional(CONF_MANUFACTURER, default="BTicino"): str,
-                Optional(CONF_DEVICE_MODEL): Coerce(str),
+                Optional(CONF_MANUFACTURER, default="BTicino"): _manufacturer,
+                Optional(CONF_DEVICE_MODEL): _device_metadata,
             },
             _validate_media_player_entry,
         )
