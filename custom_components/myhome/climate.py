@@ -3,6 +3,7 @@ import inspect
 import math
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass
 from typing import Any, cast
 
 from homeassistant.components.climate import (
@@ -26,6 +27,8 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dis
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.restore_state import ExtraStoredData
+from homeassistant.util.unit_conversion import TemperatureConverter
 from OWNd.message import (
     CLIMATE_MODE_AUTO,
     CLIMATE_MODE_COOL,
@@ -443,6 +446,33 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
         del runtime.platforms[PLATFORM][_climate_device]
     runtime.entities.pop(PLATFORM, None)
     return True
+
+
+@dataclass(frozen=True, slots=True)
+class _ClimateExtraStoredData(ExtraStoredData):
+    """Native readings and setpoints, independent of HA's display units."""
+
+    current_temperature: float | None
+    target_temperature: float | None
+    local_target_temperature: float | None
+    nominal_temperature: float | None
+    local_offset: float
+    version: int = 1
+    unit: UnitOfTemperature = UnitOfTemperature.CELSIUS
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _finite_temperature(value: object) -> float | None:
+    """Accept finite numbers and numeric strings from storage."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
@@ -1051,7 +1081,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             ),
         }
         if include_temperature:
-            # Never pass restored climate current_temperature (stored in HA display units, e.g. °F):
+            # Never pass a restored climate reading as a live measurement:
             # MyHOMEClimateTemperatureSensor restores its own native °C via RestoreSensor (#907).
             payload["temperature"] = (
                 None
@@ -1098,6 +1128,24 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             payload,
         )
 
+    def _nominal_to_store(self) -> float | None:
+        """Keep the commanded setpoint separate from the setpoint in force or protection (#383)."""
+        if self._central and not self._has_four_zone_manual_nominal():
+            return None
+        restored = self._saved_nominal_in_force()
+        return restored if restored is not None else self._target_temperature
+
+    @property
+    def extra_restore_state_data(self) -> _ClimateExtraStoredData:
+        """Store the setpoint in force before HA converts it to the display unit."""
+        return _ClimateExtraStoredData(
+            current_temperature=self._attr_native_current_temperature,
+            target_temperature=self.native_target_temperature,
+            local_target_temperature=self._local_target_temperature,
+            nominal_temperature=self._nominal_to_store(),
+            local_offset=self._local_offset,
+        )
+
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return device specific attributes."""
@@ -1106,19 +1154,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             "local_target_temperature": self._local_target_temperature,
             "knob_pos": self._knob_pos,
         }
-        if (
-            not self._central or self._has_four_zone_manual_nominal()
-        ) and self._target_temperature is not None:
-            # The commanded setpoint (dimension 14 for a zone, or manual *4*110#TTTT*#0#N##
-            # / *4*210#TTTT*#0#N## on a 4-zone central unit), without the knob offset.
-            # ``temperature`` is the setpoint in force (dimension 12) and, while off or in
-            # antifreeze / thermal protection, the protection setpoint (#383): this is what
-            # the entity goes back to, and what a restart must not lose (see
-            # ``async_restore_last_state``).
-            restored_nominal = self._saved_nominal_in_force()
-            attrs["nominal_temperature"] = (
-                restored_nominal if restored_nominal is not None else self._target_temperature
-            )
+        if (nominal := self._nominal_to_store()) is not None:
+            attrs["nominal_temperature"] = nominal
         if self._season is not None:
             attrs["season"] = self._season
         if self._program is not None:
@@ -1174,8 +1211,52 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             attrs.update(self._poll_health.attributes())
         return attrs
 
+    async def _async_restore_temperatures(self, last_state: State) -> _ClimateExtraStoredData:
+        """Prefer a native snapshot even if HA's display unit changed between runs."""
+        try:
+            extra = await self.async_get_last_extra_data()
+            data = extra.as_dict() if extra is not None else None
+        except Exception:
+            data = None
+        if (
+            isinstance(data, dict)
+            and type(data.get("version")) is int
+            and data["version"] == 1
+            and data.get("unit") == UnitOfTemperature.CELSIUS
+        ):
+            attrs = data
+            current = _finite_temperature(attrs.get("current_temperature"))
+            target = _finite_temperature(attrs.get("target_temperature"))
+        else:
+            # Only HA's two standard attributes were stored in display units.
+            attrs = last_state.attributes
+            display_unit = self.hass.config.units.temperature_unit if self.hass is not None else None
+            if display_unit not in TemperatureConverter.VALID_UNITS:
+                display_unit = UnitOfTemperature.CELSIUS
+
+            def from_display(key: str) -> float | None:
+                value = _finite_temperature(attrs.get(key))
+                if value is None:
+                    return None
+                return round(TemperatureConverter.convert(value, display_unit, UnitOfTemperature.CELSIUS), 1)
+
+            current = from_display("current_temperature")
+            target = from_display("temperature")
+
+        raw_offset = _finite_temperature(attrs.get("local_offset"))
+        return _ClimateExtraStoredData(
+            current_temperature=current,
+            target_temperature=target,
+            local_target_temperature=_finite_temperature(attrs.get("local_target_temperature")),
+            nominal_temperature=_finite_temperature(attrs.get("nominal_temperature")),
+            local_offset=int(raw_offset) if raw_offset is not None else 0,
+        )
+
     async def async_restore_last_state(self, last_state: State | None) -> None:
         """Restore climate state from HA storage."""
+        if last_state is not None:
+            # Read storage before checking which frames have already arrived on the bus.
+            temperatures = await self._async_restore_temperatures(last_state)
         if (
             last_state is not None
             and (
@@ -1295,26 +1376,19 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 and self._season is not None
                 and self._season_side(saved_season) != self._season_side(self._season)
             )
-            target_temp = last_state.attributes.get("temperature")
+            shown = temperatures.target_temperature
+            if shown is None:
+                shown = temperatures.local_target_temperature
             try:
                 saved_running = HVACMode(last_state.state) != HVACMode.OFF
             except (ValueError, TypeError):
                 saved_running = False  # ``unknown`` / ``unavailable``: the zone had said no mode
-            if target_temp is not None and not four_zone_season_mismatch:
-                try:
-                    shown = float(target_temp)
-                except (ValueError, TypeError):
-                    shown = None
-                saved_nominal: float | None = None
-                if shown is not None and (not self._central or self._is_four_zone_central):
-                    try:
-                        raw_nominal = last_state.attributes.get("nominal_temperature")
-                        saved_nominal = float(raw_nominal) if raw_nominal is not None else None
-                    except (ValueError, TypeError):
-                        saved_nominal = None
-                if shown is not None and setpoint_live:
+            if shown is not None and not four_zone_season_mismatch:
+                saved_offset = temperatures.local_offset
+                saved_nominal = temperatures.nominal_temperature
+                if setpoint_live:
                     if not self._central:
-                        self._restore_knob_beside_live_setpoint(last_state)
+                        self._restore_knob_beside_live_setpoint(saved_offset)
                     if (
                         (
                             not self._central
@@ -1331,16 +1405,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._target_temperature = round(saved_nominal, 1)
                         self._restored_nominal = (self._target_temperature, self._target_temperature)
                         self._nominal_from_dim12 = False
-                if shown is not None and not setpoint_live:
+                else:
                     # The saved ``nominal_temperature`` is the commanded setpoint (dimension 14,
                     # or central manual setpoint on #0#N); the value shown can be the setpoint
                     # in force or a protection setpoint (#383). A state saved before the
                     # attribute existed keeps the old rules. A knob position the zone reported
                     # before the restore is live.
-                    try:
-                        saved_offset = int(float(last_state.attributes.get("local_offset") or 0))
-                    except (ValueError, TypeError):
-                        saved_offset = 0
                     if not self._local_offset_reported:
                         self._local_offset = saved_offset
                     self._restored_nominal = None
@@ -1453,15 +1523,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._central_schedule_what = saved_schedule_what
                     elif last_state.state == HVACMode.AUTO.value:
                         self._central_schedule_what = "3100"
-            restored_current = last_state.attributes.get("current_temperature")
+            restored_current = temperatures.current_temperature
             if restored_current is not None and self._attr_native_current_temperature is None:
                 # Shown until the zone reports again, flagged so it is not taken for a reading:
                 # SCS-only gateways may not hear from a standalone thermostat for a long time (#185).
-                try:
-                    self._attr_native_current_temperature = float(restored_current)
-                    self._current_temperature_restored = True
-                except (ValueError, TypeError):
-                    pass
+                self._attr_native_current_temperature = restored_current
+                self._current_temperature_restored = True
             saved_actuators = last_state.attributes.get("actuators")
             if isinstance(saved_actuators, dict):
                 self._remembered_actuators = tuple(
@@ -1523,7 +1590,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # ``async_added_to_hass`` polls the zone, or the poll asks ``*#4*Z*11##`` blindly.
                 self._ask_fan_coil_sides()
 
-    def _restore_knob_beside_live_setpoint(self, last_state: State) -> None:
+    def _restore_knob_beside_live_setpoint(self, saved_offset: float) -> None:
         """The saved knob offset of a zone whose setpoint was reported before the saved state was read.
 
         The setpoint the zone reported stands; its knob was not reported yet, and ``knob_pos`` is
@@ -1533,10 +1600,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         derived from a dimension 12 / 14 pair (``_derive_local_offset``).
         """
         if self._local_offset_reported or self._local_target_base is not None:
-            return
-        try:
-            saved_offset = int(float(last_state.attributes.get("local_offset") or 0))
-        except (ValueError, TypeError):
             return
         if saved_offset == self._local_offset:
             return
