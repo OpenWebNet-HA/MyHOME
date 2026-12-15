@@ -61,11 +61,11 @@ from OWNd.message import (
 from .climate_discovery import (
     ZoneDiscovery,
     _two_digit_interface,
-    _zone_address,
     _zone_route_keys,
     is_local_offset_release,
     is_pump_call,
 )
+from .command_delivery import _consume_future_exception
 from .const import (
     BUS_ROUTING,
     CONF_CENTRAL,
@@ -97,6 +97,7 @@ from .gateway import (
     KNOB_READ_IN_SILENT_ZONE_POLL,
     SILENT_ZONE_GRACE,
     MyHOMEGatewayHandler,
+    four_zone_topology,
 )
 from .gateway_events import note_central_unit_report
 from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
@@ -109,6 +110,8 @@ from .where_grammar import (
     canonical_thermo_zone,
     central_report_zone,
     central_unit_where,
+    controlled_zone_address,
+    controlled_zone_parts,
     four_zone_central_where,
     four_zone_central_zone,
     four_zone_controlled_zone,
@@ -405,8 +408,14 @@ async def async_setup_entry(
         for ent in entity_list:
             if not isinstance(ent, MyHOMEClimate) or is_actuator_where(ent._where):
                 continue
+            # A compound entry may have followed its physical zone in YAML.
+            if ent._slave_controller is not None:
+                ent._set_standalone_detected(True)
+                ent._refresh_hvac_modes()
             zkey: str | None = None
             if not ent._central and (c_zone := canonical_thermo_zone(ent._where)) is not None:
+                if controlled_zone_parts(ent._where):
+                    c_zone = ent._where.removeprefix("4-")
                 zkey = f"{c_zone}{BUS_ROUTING}{ent._interface}" if ent._interface else c_zone
             elif ent._central and (master := four_zone_central_zone(ent._where)) is not None:
                 zkey = f"#0#{master}{BUS_ROUTING}{ent._interface}" if ent._interface else f"#0#{master}"
@@ -433,13 +442,15 @@ async def async_setup_entry(
 
     zones = ZoneDiscovery(hass, config_entry, runtime, build)
     zones.correct_saved_central_address()
-    PlatformDiscovery(
+    discovery = PlatformDiscovery(
         hass, config_entry, _add_and_track_climates,
         platform=PLATFORM, who="4", event_type=OWNHeatingEvent, build=zones.build,
         accept=zones.accept, reject_registry_entry=zones.duplicate, known_keys=zones.known_keys,
-        address=_zone_address, route_keys=_zone_route_keys,
+        address=zones.address, route_keys=_zone_route_keys,
         general_is_device=True,  # WHERE=0 frames name their zone in a parameter; _zone_address decides
-    ).start()
+    )
+    zones.replay = discovery.handle_message
+    discovery.start()
     zones.start_reads()
     return True
 
@@ -546,13 +557,23 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._unified_master = unified_master and is_four_zone_central_where(self._where)
         # None: not configured. A zone then follows the plant, see the standalone property.
         self._standalone_config = False if self._central else standalone
+        self._four_zone = four_zone_topology(gateway)
+        self._zone_number = None if self._central or is_actuator_where(where) else canonical_thermo_zone(where)
+        self._compound = controlled_zone_parts(where)
+        if (master := four_zone_central_zone(where)) is not None:
+            self._four_zone.masters.add((self._interface, master))
+        if self._compound and self._standalone_config is not True:
+            self._four_zone.confirm(self._interface, *self._compound)
         # A zone nobody configured, on a plant with a central unit: how it is written comes from
         # the bus. ``_standalone_detected`` once a setpoint the zone did not take through the
         # central unit was taken in the direct form (``_confirm_setpoint_write``), until the
         # central unit reports the zone in the ``#Z`` form again (``_note_central_zone_report``,
         # which sets ``_central_zone_seen``).
-        self._central_zone_seen = False
-        self._standalone_detected = False
+        self._central_zone_seen = (
+            self._interface is None and self._zone_number is not None
+            and self._zone_number in self._four_zone.reported_by_3550
+        )
+        self._standalone_detected = self._slave_controller is not None
         # Whether the zone's own (plain ``Z``) frames last said it is off or in protection; None
         # until one came. Not the mode shown: an F455 turns that to AUTO for a moment with its
         # made-up ``*4*311*#Z##`` (``_asleep``).
@@ -854,7 +875,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return "#0"
         if (master := four_zone_central_zone(where)) is not None:
             return f"#0#{master}"
-        return where
+        # Stock OWNd preserves #Z#C even with standalone=True. A 4695 drops
+        # that write, so only the physical probe number goes on the wire.
+        return self._compound[0] if self._compound else where
 
     @property
     def _is_unpollable_non_central_where(self) -> bool:
@@ -868,18 +891,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     @staticmethod
     def _zone_request_number(where: str) -> str:
         """Plain zone number for status/dimension polls (``#Z`` / ``#Z#C`` / ``4-Z`` -> ``Z``)."""
-        clean = where.removeprefix("4-")
-        if clean.startswith("#") and clean.count("#") == 2:
-            z_part, c_part = clean[1:].split("#", 1)
-            if (
-                z_part.isascii()
-                and z_part.isdigit()
-                and 1 <= int(z_part) <= 99
-                and c_part.isascii()
-                and c_part.isdigit()
-                and 1 <= int(c_part) <= 99
-            ):
-                return str(int(z_part))
+        if parts := controlled_zone_parts(where):
+            return parts[0]
         return zone_number(where)
 
     @property
@@ -1575,6 +1588,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 last_state.attributes.get("standalone_detected") is True
                 and not self._central
                 and self._standalone_config is None
+                and not self._central_zone_seen
             ):
                 # What a setpoint write found before the restart; a report of the central unit
                 # for this zone still overrides it (``_note_central_zone_report``).
@@ -2282,6 +2296,45 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._request_zone_dimension(20, again=True)
 
     @property
+    def _slave_controller(self) -> str | None:
+        """A confirmed 4695 slot, independent of the learned standalone write form."""
+        if self._standalone_config is True or self._zone_number is None:
+            return None
+        if self._compound:
+            return self._compound[1]
+        return self._four_zone.owner(self._interface, self._zone_number)
+
+    def _validate_zone_write(self, mode: HVACMode | None = None) -> None:
+        """Block ignored master writes and avoid turning AUTO into a manual override."""
+        zone = self._zone_number
+        if zone is None or self._standalone_config is True:
+            return
+        if (self._interface, zone) in self._four_zone.masters:
+            raise ServiceValidationError(
+                f"{self._display_name} is the integrated master of #0#{zone}. Use the central unit instead.",
+                translation_domain=DOMAIN,
+                translation_key="four_zone_master_write",
+                translation_placeholders={"name": self._display_name, "controller": f"#0#{zone}"},
+            )
+        if mode != HVACMode.AUTO:
+            return
+        if (owner := self._slave_controller) is not None:
+            raise ServiceValidationError(
+                f"{self._display_name} follows #0#{owner}. Select AUTO on the central unit.",
+                translation_domain=DOMAIN,
+                translation_key="four_zone_slave_auto",
+                translation_placeholders={"name": self._display_name, "controller": f"#0#{owner}"},
+            )
+        if not self._central_zone_seen and (candidate := self._four_zone.candidate(self._interface, zone)):
+            raise ServiceValidationError(
+                f"{self._display_name} may belong to #0#{candidate}. Wait for a #Z#C report or configure "
+                "the zone in YAML (#Z#C or standalone: true).",
+                translation_domain=DOMAIN,
+                translation_key="four_zone_candidate_auto",
+                translation_placeholders={"name": self._display_name, "controller": f"#0#{candidate}"},
+            )
+
+    @property
     def _standalone(self) -> bool:
         """Whether setpoints and modes are addressed as ``Z`` (thermostat alone) or ``#Z``.
 
@@ -2300,6 +2353,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         through the central unit and took it directly is written directly
         (``_confirm_setpoint_write``) until the central unit reports it again.
         """
+        if self._slave_controller is not None:
+            return True
         if self._standalone_config is not None:
             return self._standalone_config
         if (
@@ -2357,6 +2412,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         current = getattr(self, "_attr_hvac_mode", None)
         if current is not None and current not in modes:
             modes.append(current)
+        if self._slave_controller is not None and HVACMode.AUTO in modes:
+            modes.remove(HVACMode.AUTO)
         return modes
 
     def _refresh_hvac_modes(self) -> bool:
@@ -2366,6 +2423,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._attr_supported_features & ClimateEntityFeature.TARGET_TEMPERATURE
         ):
             self._attr_supported_features |= ClimateEntityFeature.TARGET_TEMPERATURE
+            changed = True
+        if self._slave_controller is not None and self._attr_hvac_mode == HVACMode.AUTO:
+            self._attr_hvac_mode = None
+            self._zone_operation = None
             changed = True
         modes = self._advertised_hvac_modes()
         if modes != self._attr_hvac_modes:
@@ -2832,19 +2893,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         if self._central:
             return
-        if (
-            (controlled_zone := four_zone_controlled_zone(message)) is not None
-            and self._standalone_config is None
-            and not self._central_zone_seen
-            and controlled_zone == canonical_thermo_zone(self._where)
-            and _two_digit_interface(thermo_event_interface(message)) == self._interface
-        ):
+        if self._is_own_four_zone_controlled_report(message):
             if not self._standalone_detected:
                 self._set_standalone_detected(True)
-                self._refresh_hvac_modes()
+            self._refresh_hvac_modes()
             return
         zone = central_report_zone(message)
-        if zone is None or zone != canonical_thermo_zone(self._where):
+        if zone is None or zone != canonical_thermo_zone(self._where) or self._slave_controller is not None:
             return  # #0 / #0#N (the central unit itself), or another zone's frame
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
             return  # the same zone number on another bus
@@ -2922,8 +2977,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         )
 
     def _is_own_four_zone_controlled_report(self, message: OWNHeatingEvent) -> bool:
-        """Whether ``message`` is a 4-zone central unit's ``#Z#C`` report for this unconfigured zone."""
-        if self._central or self._standalone_config is not None:
+        """Match a controlled-zone report on this bus, respecting the standalone override."""
+        if self._central or self._standalone_config is True:
             return False
         zone = canonical_thermo_zone(self._where)
         return (
@@ -2976,23 +3031,62 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         return self._is_off() and self._standalone_config is None and not self._setpoint_check_by_central
 
+    def _zone_refused(self, command: Any, *, setpoint: bool = False) -> HomeAssistantError:
+        """Translate an explicit refusal of a zone command."""
+        return HomeAssistantError(
+            f"{self._display_name}: the gateway refused the setpoint write ({command})"
+            if setpoint else f"{self._display_name}: the gateway refused {command}",
+            translation_domain=DOMAIN,
+            translation_key="setpoint_refused" if setpoint else "zone_command_refused",
+            translation_placeholders={"name": self._display_name, "frame": str(command)},
+        )
+
+    async def _wait_zone_delivery(self, command: Any, written: object) -> bool:
+        """Wait for an ACK without confusing a cancelled delivery with caller cancellation.
+
+        A NACK is the only refusal. A timeout can withdraw a queued write, but a
+        worker already sending it must finish, even if the service call goes away.
+        """
+        if not isinstance(written, asyncio.Future):
+            return True
+        in_flight = getattr(self._gateway_handler, "command_in_flight", None)
+        written.add_done_callback(_consume_future_exception)
+        try:
+            await asyncio.wait((written,), timeout=SETPOINT_DELIVERY_TIMEOUT)
+        except asyncio.CancelledError:
+            if not written.done() and not (callable(in_flight) and in_flight(command) is True):
+                written.cancel()
+            raise
+        if not written.done():
+            if callable(in_flight) and in_flight(command) is True:
+                reason = "in transit, delivery uncertain"
+            else:
+                written.cancel()
+                reason = "queue timeout, write withdrawn"
+        elif getattr(written, "_gateway_nack", False) is True:
+            return False
+        elif getattr(written, "_no_answer", False) is True:
+            reason = "sent without a reply, delivery uncertain"
+        elif written.cancelled():
+            reason = "delivery cancelled before send" if getattr(written, "_not_written", False) else (
+                "delivery cancelled, connection lost or write unconfirmed"
+            )
+        elif _delivered(written):
+            return True
+        else:
+            reason = f"transport error: {written.exception()}"
+        LOGGER.warning(
+            "%s %s: `%s` was not acknowledged by the gateway (%s)",
+            self._gateway_handler.log_id, self._display_name, command, reason,
+        )
+        return False
+
     async def _wait_for_setpoint(
         self,
-        written: object,
+        _written: object,
         check: tuple[float, float, asyncio.Event],
     ) -> bool:
-        """Whether the plant confirmed the write behind ``written`` within ``SETPOINT_CONFIRM_TIMEOUT``.
-
-        The time runs from the gateway's ACK (the delivery future), not from the queueing. A
-        frame the gateway refused or that was never written (the future is cancelled: an F454
-        NACKs the direct form for a zone of its central unit, #697) is not confirmed.
-        """
-        if isinstance(written, asyncio.Future):
-            await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)
-            if not written.done():
-                written.cancel()  # withdrawn: it must not go out after the check has given up
-            if not _delivered(written):
-                return False
+        """Wait for the zone report after delivery, counting from the ACK."""
         if self._setpoint_check is check:
             self._refresh_pending_dim12_echo_ts(self._write_op_seq)
         deadline = time.monotonic() + SETPOINT_CONFIRM_TIMEOUT
@@ -3186,140 +3280,129 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         taken through the central unit.
         """
         handler = self._gateway_handler
-        direct: Any = None
-        try:
-            if await self._wait_for_setpoint(written, check) or self._setpoint_check is not check:
-                return  # confirmed, or a newer write took over and its own check decides
-            if not _delivered(written):
-                # Not known to have reached the plant: nothing says the central unit ignored it,
-                # so no read-back and no direct write follow.
-                self._clear_pending_dim12_echo(echo_op_id)
-                self._setpoint_not_delivered(written, frame)
+        if await self._wait_for_setpoint(written, check) or self._setpoint_check is not check:
+            return  # confirmed, or a newer write took over and its own check decides
+        reported = await self._read_back_setpoint(check)
+        if self._setpoint_check is not check:
+            return
+        if check[2].is_set():
+            return
+        holds_it = reported is not None and abs(reported - nominal) < 0.05
+        if holds_it and not (allow_direct and self._asleep()):
+            # A zone that is running, answered for by the central unit or configured; or
+            # one whose direct form the gateway has just refused: it holds the setpoint
+            # and there is no other form to try.
+            return
+        if reported is None:
+            self._clear_pending_dim12_echo(echo_op_id)
+            LOGGER.warning(
+                "%s %s did not confirm `%s` and did not answer a read of its setpoint",
+                handler.log_id,
+                self._display_name,
+                frame,
+            )
+            return
+        if self._standalone_config is not None or self._setpoint_check_by_central or not allow_direct:
+            # Configured as a zone of the central unit, or the central unit answered for it:
+            # the direct form would leave it on a setpoint the central unit does not know.
+            # Or the gateway has just refused that form for this zone.
+            self._clear_pending_dim12_echo(echo_op_id)
+            raise self._not_taken_via_central(frame, nominal, reported)
+        direct_command = OWNHeatingCommand.set_temperature(
+            where=self._bus_where, temperature=nominal, mode=SETPOINT_WRITE_MODE, standalone=True
+        )
+        LOGGER.debug(
+            "%s %s still reports %.1f °C after `%s`; writing the thermostat directly (`%s`)",
+            handler.log_id,
+            self._display_name,
+            reported,
+            frame,
+            direct_command,
+        )
+        check[2].clear()  # only a report that follows the direct write counts
+        # A zone that is off holds its setpoint, so its report of the requested value proves
+        # nothing while that is what it held (``_asleep``). After a read that gave another
+        # value it does: only the write that follows can have changed it, also on a zone
+        # whose mode is not known yet or that sends no mode frame with its setpoint.
+        self._setpoint_check_before = None if holds_it else reported
+        direct_op_id = self._arm_pending_dim12_echo(nominal, direct=True)
+        direct = await handler.send(direct_command)
+        delivered = await self._wait_zone_delivery(direct_command, direct)
+        taken = delivered and await self._wait_for_setpoint(direct, check)
+        if self._setpoint_check is not check:
+            return
+        if not delivered:
+            self._clear_pending_dim12_echo(direct_op_id)
+            if holds_it:
+                # The zone holds the requested setpoint after the write through the central
+                # unit, and the direct form did not get through (an F454 refuses it for a
+                # zone of its central unit, #697). Nothing is left undone, and nothing
+                # shows a standalone thermostat: no error for a write that arrived.
+                LOGGER.debug(
+                    "%s %s holds %.1f °C after `%s`; `%s` was not taken by the gateway and is not needed",
+                    handler.log_id,
+                    self._display_name,
+                    nominal,
+                    frame,
+                    direct_command,
+                )
                 return
+            if getattr(direct, "_gateway_nack", False) is True:
+                # The zone still reports another setpoint after the write through the
+                # central unit, and the gateway refuses the direct form for it: the write
+                # that failed is the one that was asked for, as when the direct form was
+                # refused first (``allow_direct``). Not "the gateway refused" a frame
+                # nobody asked for.
+                LOGGER.debug(
+                    "%s %s: the gateway refused `%s` after `%s` was not taken",
+                    handler.log_id,
+                    self._display_name,
+                    direct_command,
+                    frame,
+                )
+                raise self._not_taken_via_central(frame, nominal, reported)
+            return
+        if not taken:
             reported = await self._read_back_setpoint(check)
             if self._setpoint_check is not check:
                 return
-            if check[2].is_set():
-                return
-            holds_it = reported is not None and abs(reported - nominal) < 0.05
-            if holds_it and not (allow_direct and self._asleep()):
-                # A zone that is running, answered for by the central unit or configured; or
-                # one whose direct form the gateway has just refused: it holds the setpoint
-                # and there is no other form to try.
-                return
-            if reported is None:
-                self._clear_pending_dim12_echo(echo_op_id)
-                LOGGER.warning(
-                    "%s %s did not confirm `%s` and did not answer a read of its setpoint",
-                    handler.log_id,
-                    self._display_name,
-                    frame,
-                )
-                return
-            if self._standalone_config is not None or self._setpoint_check_by_central or not allow_direct:
-                # Configured as a zone of the central unit, or the central unit answered for it:
-                # the direct form would leave it on a setpoint the central unit does not know.
-                # Or the gateway has just refused that form for this zone.
-                self._clear_pending_dim12_echo(echo_op_id)
-                raise self._not_taken_via_central(frame, nominal, reported)
-            direct_command = OWNHeatingCommand.set_temperature(
-                where=self._bus_where, temperature=nominal, mode=SETPOINT_WRITE_MODE, standalone=True
+            taken = check[2].is_set()
+        if taken:
+            if not self._setpoint_check_by_central:  # the thermostat's own report, not the central unit's
+                self._mark_standalone_detected()
+            return
+        self._clear_pending_dim12_echo(direct_op_id)
+        if reported is None:
+            LOGGER.warning(
+                "%s %s did not confirm `%s` and did not answer a read of its setpoint",
+                handler.log_id,
+                self._display_name,
+                direct_command,
             )
+            return
+        if abs(reported - nominal) < 0.05:
+            # Off, and holding the requested setpoint before and after both writes: there
+            # is nothing to report as refused, and nothing that tells which form it takes.
             LOGGER.debug(
-                "%s %s still reports %.1f °C after `%s`; writing the thermostat directly (`%s`)",
+                "%s %s is off and holds %.1f °C; neither `%s` nor `%s` changed what it reports",
                 handler.log_id,
                 self._display_name,
                 reported,
                 frame,
                 direct_command,
             )
-            check[2].clear()  # only a report that follows the direct write counts
-            # A zone that is off holds its setpoint, so its report of the requested value proves
-            # nothing while that is what it held (``_asleep``). After a read that gave another
-            # value it does: only the write that follows can have changed it, also on a zone
-            # whose mode is not known yet or that sends no mode frame with its setpoint.
-            self._setpoint_check_before = None if holds_it else reported
-            direct_op_id = self._arm_pending_dim12_echo(nominal, direct=True)
-            direct = await handler.send(direct_command)
-            taken = await self._wait_for_setpoint(direct, check)
-            if self._setpoint_check is not check:
-                return
-            if not _delivered(direct):
-                self._clear_pending_dim12_echo(direct_op_id)
-                if holds_it:
-                    # The zone holds the requested setpoint after the write through the central
-                    # unit, and the direct form did not get through (an F454 refuses it for a
-                    # zone of its central unit, #697). Nothing is left undone, and nothing
-                    # shows a standalone thermostat: no error for a write that arrived.
-                    LOGGER.debug(
-                        "%s %s holds %.1f °C after `%s`; `%s` was not taken by the gateway and is not needed",
-                        handler.log_id,
-                        self._display_name,
-                        nominal,
-                        frame,
-                        direct_command,
-                    )
-                    return
-                if getattr(direct, "_gateway_nack", False) is True:
-                    # The zone still reports another setpoint after the write through the
-                    # central unit, and the gateway refuses the direct form for it: the write
-                    # that failed is the one that was asked for, as when the direct form was
-                    # refused first (``allow_direct``). Not "the gateway refused" a frame
-                    # nobody asked for.
-                    LOGGER.debug(
-                        "%s %s: the gateway refused `%s` after `%s` was not taken",
-                        handler.log_id,
-                        self._display_name,
-                        direct_command,
-                        frame,
-                    )
-                    raise self._not_taken_via_central(frame, nominal, reported)
-                self._setpoint_not_delivered(direct, str(direct_command))
-                return
-            if not taken:
-                reported = await self._read_back_setpoint(check)
-                if self._setpoint_check is not check:
-                    return
-                taken = check[2].is_set()
-            if taken:
-                if not self._setpoint_check_by_central:  # the thermostat's own report, not the central unit's
-                    self._mark_standalone_detected()
-                return
-            self._clear_pending_dim12_echo(direct_op_id)
-            if reported is None:
-                LOGGER.warning(
-                    "%s %s did not confirm `%s` and did not answer a read of its setpoint",
-                    handler.log_id,
-                    self._display_name,
-                    direct_command,
-                )
-                return
-            if abs(reported - nominal) < 0.05:
-                # Off, and holding the requested setpoint before and after both writes: there
-                # is nothing to report as refused, and nothing that tells which form it takes.
-                LOGGER.debug(
-                    "%s %s is off and holds %.1f °C; neither `%s` nor `%s` changed what it reports",
-                    handler.log_id,
-                    self._display_name,
-                    reported,
-                    frame,
-                    direct_command,
-                )
-                return
-            raise HomeAssistantError(
-                f"{self._display_name} did not take the setpoint {nominal:.1f} °C ({frame}, {direct_command}): "
-                f"it still reports {reported:.1f} °C",
-                translation_domain=DOMAIN,
-                translation_key="setpoint_not_taken",
-                translation_placeholders={
-                    "name": self._display_name,
-                    "temperature": f"{nominal:.1f}",
-                    "reported": f"{reported:.1f}",
-                },
-            )
-        finally:
-            if isinstance(direct, asyncio.Future) and not direct.done():
-                direct.cancel()
+            return
+        raise HomeAssistantError(
+            f"{self._display_name} did not take the setpoint {nominal:.1f} °C ({frame}, {direct_command}): "
+            f"it still reports {reported:.1f} °C",
+            translation_domain=DOMAIN,
+            translation_key="setpoint_not_taken",
+            translation_placeholders={
+                "name": self._display_name,
+                "temperature": f"{nominal:.1f}",
+                "reported": f"{reported:.1f}",
+            },
+        )
 
     def _not_taken_via_central(self, frame: str, nominal: float, reported: float) -> HomeAssistantError:
         """The error for a zone that still reports ``reported`` after ``frame`` (the ``#Z`` form)."""
@@ -3336,26 +3419,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             },
         )
 
-    def _setpoint_not_delivered(self, written: object, frame: str) -> None:
-        """A setpoint write that is not known to have reached the plant.
-
-        Refused by the gateway (a NACK): an error. Anything else (no reply in time, a reply
-        out of step, a transport error): a warning, since the frame may still have arrived.
-        """
-        if getattr(written, "_gateway_nack", False) is True:
-            raise HomeAssistantError(
-                f"{self._display_name}: the gateway refused the setpoint write ({frame})",
-                translation_domain=DOMAIN,
-                translation_key="setpoint_refused",
-                translation_placeholders={"name": self._display_name, "frame": frame},
-            )
-        LOGGER.warning(
-            "%s %s: `%s` was not acknowledged by the gateway; the setpoint is not known to have arrived",
-            self._gateway_handler.log_id,
-            self._display_name,
-            frame,
-        )
-
     def _drop_refused_standalone_finding(self, written: object, frame: str) -> bool:
         """Whether the gateway refused the direct form for a zone that was only found standalone.
 
@@ -3370,6 +3433,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         if (
             not self._standalone_detected
+            or self._slave_controller is not None
             or self._standalone_config is not None
             or self._interface is not None
             or getattr(self._gateway_handler, "has_central_unit", False) is not True
@@ -3843,9 +3907,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     translation_placeholders={"name": self._display_name},
                 )
             written: Any = await self._gateway_handler.send(command)
-            if isinstance(written, asyncio.Future):
-                await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)
-                self._raise_if_zone_command_refused(written, str(command))
+            if not await self._wait_zone_delivery(command, written):
+                if getattr(written, "_gateway_nack", False) is True:
+                    raise self._zone_refused(command)
+                return
             self._attr_fan_mode = fan_mode
             if self.hass is not None:
                 self.async_write_ha_state()
@@ -3855,7 +3920,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """Minimum displayable target temperature in native °C, widening for negative 4692 dial offsets."""
         if self._central:
             return 5.0
-        return min(5.0, round(5.0 + self._applied_local_offset, 1))
+        return min(5, round(5.0 + self._applied_local_offset, 1))
 
     @property
     def max_temp(self) -> float:
@@ -3863,7 +3928,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if self._central:
             # BTicino 4695 ROM 0x0EA350..0x0EA3AB enforces B6 in 0x0A..0x46 (5.0..35.0 °C) on C1 02/12/22.
             return 35.0 if self._is_four_zone_central else 40.0
-        return max(40.0, round(40.0 + self._applied_local_offset, 1))
+        return max(40, round(40.0 + self._applied_local_offset, 1))
 
     @property
     def native_target_temperature(self) -> float | None:
@@ -4272,6 +4337,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new target hvac mode."""
+        self._validate_zone_write(hvac_mode)
         if self._refuse_interface_write():
             return
         if self._central:
@@ -4421,8 +4487,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 written = await self._gateway_handler.send(command)
                 if self._write_op_seq != op_id:
                     return
-                if direct and check is None and self._standalone_config is True:
-                    return  # configured standalone OFF has no setpoint or fallback to check
                 if not isinstance(written, asyncio.Future):
                     # Legacy handlers provide no ACK. Preserve initial knob learning from
                     # their first 12, but never re-arm after an early report in send().
@@ -4431,34 +4495,28 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                             self._written_target_temperature = (check[0], time.monotonic())
                         self._refresh_pending_dim12_echo_ts(op_id)
                     return
-                if (
-                    confirm_temperature and check is not None and not direct
-                    and not is_actuator_where(self._where) and self._interface is None
-                ):
-                    await self._confirm_setpoint_write(
-                        written, str(command), check[0], allow_direct=allow_direct, check=check, echo_op_id=op_id
-                    )
-                    return
-                await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)
-                if not written.done():
-                    written.cancel()
+                delivered = await self._wait_zone_delivery(command, written)
                 if self._write_op_seq != op_id:
                     return
-                if _delivered(written):
-                    self._refresh_pending_dim12_echo_ts(op_id)
+                if delivered:
+                    if (
+                        confirm_temperature and check is not None and not direct
+                        and not is_actuator_where(self._where) and self._interface is None
+                    ):
+                        await self._confirm_setpoint_write(
+                            written, str(command), check[0], allow_direct=allow_direct, check=check, echo_op_id=op_id
+                        )
+                    else:
+                        self._refresh_pending_dim12_echo_ts(op_id)
                     return
                 self._clear_pending_dim12_echo(op_id)
+                if getattr(written, "_gateway_nack", False) is not True:
+                    return
                 if direct and self._drop_refused_standalone_finding(written, str(command)):
                     direct = False
                     continue
-                if confirm_temperature:
-                    self._setpoint_not_delivered(written, str(command))
-                else:
-                    self._raise_if_zone_command_refused(written, str(command))
-                return
+                raise self._zone_refused(command, setpoint=confirm_temperature)
             except BaseException:
-                if isinstance(written, asyncio.Future) and not written.done():
-                    written.cancel()
                 if self._setpoint_check is check and check is not None:
                     self._clear_pending_dim12_echo(self._write_op_seq)
                 raise
@@ -4466,21 +4524,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 if self._setpoint_check is check:
                     self._setpoint_check = None
                     self._setpoint_check_before = None
-
-    def _raise_if_zone_command_refused(self, written: object, frame: str) -> None:
-        """Raise when the gateway refused ``frame`` (a NACK); a lost socket or a timeout is not raised."""
-        if (
-            isinstance(written, asyncio.Future)
-            and written.done()
-            and written.cancelled()
-            and getattr(written, "_gateway_nack", False) is True
-        ):
-            raise HomeAssistantError(
-                f"{self._display_name}: the gateway refused {frame}",
-                translation_domain=DOMAIN,
-                translation_key="zone_command_refused",
-                translation_placeholders={"name": self._display_name, "frame": frame},
-            )
 
     async def _write_four_zone_central_season(self, hvac_mode: HVACMode, cmd_mode: str) -> None:
         """Write `heat` / `cool` of a 4-zone central unit (``#0#N``).
@@ -4604,13 +4647,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature."""
+        self._validate_zone_write()
         if self._refuse_interface_write():
             return
         raw_temperature = kwargs.get("temperature", self._local_target_temperature)
         if raw_temperature is None:
             return
         parsed_temperature = _finite_temperature(raw_temperature)
-        if parsed_temperature is None:
+        if parsed_temperature is None or not math.isfinite(parsed_temperature * 2):
             raise ServiceValidationError(
                 f"{self._display_name}: target temperature must be a finite number",
                 translation_domain=DOMAIN,
@@ -5418,6 +5462,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
         ):
             return
+        if self._compound and (compound := controlled_zone_address(message)) is not None:
+            if controlled_zone_parts(compound) != self._compound:
+                return
         self._note_conditioning_report(message)  # first: the frame is then read as a cooling zone's
         try:
             self._handle_event(message)

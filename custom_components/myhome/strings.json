@@ -1096,6 +1096,15 @@
     "fan_speed_no_fancoil_in_cooling_season": {
       "message": "{name} has no fan coil in the cooling season"
     },
+    "four_zone_master_write": {
+      "message": "{name} is the integrated master zone of the 4-zone central unit {controller}. Set the temperature or mode on the central unit."
+    },
+    "four_zone_slave_auto": {
+      "message": "{name} follows the 4-zone central unit {controller}. Select AUTO on the central unit to avoid a manual override."
+    },
+    "four_zone_candidate_auto": {
+      "message": "{name} may belong to the 4-zone central unit {controller}. Before selecting AUTO, wait for a #Z#C report or specify the topology in YAML with zone: \"#Z#C\" or standalone: true."
+    },
     "auto_standalone_zone": {
       "message": "{name} is a standalone thermostat: the central unit has no program for it"
     },

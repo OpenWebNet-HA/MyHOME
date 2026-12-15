@@ -122,6 +122,7 @@ __all__ = [
     "EVENT_STALL_TIMEOUT",
     "EventSessionRunner",
     "FrameScheduler",
+    "FourZoneTopology",
     "GatewayEventDispatcher",
     "GatewayIdentityEvidence",
     "GatewayIdentityMixin",
@@ -155,6 +156,7 @@ __all__ = [
     "command_session_limit",
     "dr",
     "er",
+    "four_zone_topology",
     "gateway_emits_cover_pre_move_stop",
     "gateway_remote_blocked_whos",
     "get_gateway_profile",
@@ -799,6 +801,40 @@ def _is_pump_actuator_where(where: str) -> bool:
     return sep == "#" and zone in ("0", "00") and len(actuator) == 1 and "1" <= actuator <= "9"
 
 
+class FourZoneTopology:
+    """Evidence per F422 bus and 4695 controller. Adjacent slots can be disabled."""
+
+    def __init__(self) -> None:
+        self.masters: set[tuple[str | None, str]] = set()
+        # A local 3550's #Z report resolves a candidate even before discovery.
+        self.reported_by_3550: set[str] = set()
+        self.slaves: dict[tuple[str | None, str], set[str]] = {}
+
+    def confirm(self, interface: str | None, zone: str, controller: str) -> None:
+        """Only explicit compound addresses identify an enabled slot."""
+        self.slaves.setdefault((interface, controller), set()).add(zone)
+
+    def owner(self, interface: str | None, zone: str) -> str | None:
+        """Return the controller reporting this zone, independent of any 3550."""
+        return next((cu for (bus, cu), zones in self.slaves.items() if bus == interface and zone in zones), None)
+
+    def candidate(self, interface: str | None, zone: str) -> str | None:
+        """The nearest observed master whose optional slots could include this zone."""
+        for offset in range(1, 4):
+            controller = str(int(zone) - offset)
+            if (interface, controller) in self.masters:
+                return controller
+        return None
+
+
+def four_zone_topology(gateway: Any) -> FourZoneTopology:
+    """Share the topology across entities, also for handlers created before climate setup."""
+    topology = getattr(gateway, "four_zone_topology", None)
+    if not isinstance(topology, FourZoneTopology):
+        gateway.four_zone_topology = topology = FourZoneTopology()
+    return topology
+
+
 class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     """Manages a single MyHOME Gateway."""
 
@@ -901,6 +937,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._startup_sweep_disconnected: bool = False
         self._failover_locks_resynced: bool = False
         self.has_central_unit = False
+        self.four_zone_topology = FourZoneTopology()
         # The season the central unit last reported about itself (``*4*102*#0##`` heating,
         # ``*4*202*#0##`` conditioning); None until it reports one. A thermostat that keeps
         # reporting the other season is not following it (climate ``_check_season_against_central``).

@@ -42,6 +42,7 @@ from .const import (
     CONF_CENTRAL,
     CONF_DEVICE_MODEL,
     CONF_MANUFACTURER,
+    CONF_STANDALONE,
     CONF_STANDALONE_ZONES,
     CONF_WHERE,
     CONF_WHO,
@@ -64,6 +65,8 @@ from .myhome_device import MyHOMEEntity
 from .where_grammar import (
     canonical_central_zone,
     canonical_thermo_zone,
+    controlled_zone_address,
+    controlled_zone_parts,
     four_zone_central_where,
     four_zone_central_zone,
     is_central_thermo_where,
@@ -116,6 +119,8 @@ ACTUATOR_ONLY_ZONE_MISSES = 2
 # Suppress identical raw repeats from gateways like MyHomeServer1 within this window unless
 # an active confirmation read is currently in flight for that zone (#966).
 CANDIDATE_ECHO_WINDOW = 5.0
+# Let a cold-start actuator burst reveal its integrated master before adding zone N.
+MASTER_DISCOVERY_GRACE = 0.35
 # Maximum lifetime of an unconfirmed candidate zone before its held frame expires (#966).
 CANDIDATE_MAX_AGE = 3600.0
 # The states of a climate entity that only a thermostat's own frames produce.
@@ -155,8 +160,8 @@ def _zone_config(configured: dict[str, Any], address: Address, key: str) -> dict
     A routed zone only matches interface-qualified spellings: zone 1 exists
     on every bus, so the bare ones name the local bus's zone (#408).
     """
-    where, clean = address.where, address.clean_where
-    zone = zone_number(where) if "#" not in clean.removeprefix("#") else clean
+    where = address.where
+    zone = zone_number(where)
     if address.interface:
         routing = f"{BUS_ROUTING}{address.interface}"
         return _own_entry(
@@ -293,6 +298,8 @@ def _zone_route_keys(message: Any, address: Address | None) -> list[str]:
     Under both, the temperature, the mode and the valve status of the zone behind the
     interface were written into the local zone with the same number.
     """
+    if address is not None and controlled_zone_parts(address.clean_where):
+        return [address.clean_key]
     zones, interface = _calling_zones(message)
     zone = _bus_zone(message)
     keys: list[str] = []
@@ -474,6 +481,39 @@ class ZoneDiscovery:
         # the zone): not read again; they wait for a second frame or CANDIDATE_MAX_AGE.
         self._candidates_unanswered: set[ZonePair] = set()
 
+        # Compound YAML/registry identities stay distinct from both Z and C. A
+        # bare telemetry frame can be assigned only when there is a single owner.
+        self._compound: dict[ZonePair, dict[str, Address]] = {}
+        self._plain: set[ZonePair] = set()
+        self.replay: Callable[[Any], None] | None = None
+        self._deferred: dict[ZonePair, asyncio.Task[None]] = {}
+
+    def _cancel_deferred(self) -> None:
+        """Withdraw outstanding discovery callbacks on unload."""
+        for task in self._deferred.values():
+            task.cancel()
+
+    def address(self, message: Any) -> Address | None:
+        """Route #Z#C to its exact configured identity, or learn it on plain Z."""
+        address = _zone_address(message)
+        if address is None or (pair := _zone_pair(address)) not in self._compound:
+            return address
+        choices = self._compound[pair]
+        if (compound := controlled_zone_address(message)) is not None:
+            return choices.get(compound, address)
+        if pair not in self._plain and len(choices) == 1:
+            return next(iter(choices.values()))
+        return address
+
+    async def _release_zone(self, pair: ZonePair, slot: str) -> None:
+        """Replay the latest confirmation once, unless #0#N already consumed it."""
+        try:
+            await asyncio.sleep(MASTER_DISCOVERY_GRACE)
+            if self.replay is not None and pair in self._held:
+                self.replay(self._held[pair].pop(slot))
+        finally:
+            self._deferred.pop(pair, None)
+
     def start_reads(self) -> None:
         """Ask the zones known only from their actuators, once the start-up sweep is over.
 
@@ -481,6 +521,7 @@ class ZoneDiscovery:
         as the sweep's own frames are: the model may be corrected in band after the entities
         were set up.
         """
+        self._config_entry.async_on_unload(self._cancel_deferred)
         if inspect.iscoroutinefunction(getattr(self._gateway, "read_zone_temperature", None)):
             run = self._ask_actuator_only_zones()
             task: object = self._config_entry.async_create_background_task(
@@ -548,8 +589,23 @@ class ZoneDiscovery:
             ctx, _zone_config(self._configured, ctx.address, ctx.key) or _own_entry(ctx.address, ctx.cfg or {})
         )
         pair = _zone_pair(ctx.address)
+        if pair is not None:
+            if parts := controlled_zone_parts(ctx.address.clean_where):
+                self._compound.setdefault(pair, {})[f"#{parts[0]}#{parts[1]}"] = ctx.address
+            else:
+                self._plain.add(pair)
         if pair is None and (master := four_zone_central_zone(ctx.address.clean_where)) is not None:
-            if not self._has_separate_master_zone(master, ctx.address.interface):
+            if self._has_separate_master_zone(master, ctx.address.interface):
+                address = Address(master, ctx.address.interface)
+                if (address.interface or master not in self._standalone_zones) and not _zone_config(
+                    self._configured, address, address.key
+                ).get(CONF_STANDALONE):
+                    LOGGER.warning(
+                        "Zone %s is the integrated master of %s. Its separate climate entity is read-only "
+                        "for temperature and mode. Use the central unit for these writes.",
+                        master, ctx.address.key,
+                    )
+            else:
                 pair = (master, _two_digit_interface(ctx.address.interface))
         if pair is not None:
             self._candidates.pop(pair, None)
@@ -933,19 +989,25 @@ class ZoneDiscovery:
             self._candidates_unanswered.discard(expired)
             self._drop_candidate_held(expired)
         raw = "" if ctx.message is None else str(ctx.message)
+        held = self._held.get(pair, {})
+        if pair in self._deferred:
+            if self._deferred[pair] is asyncio.current_task():
+                return True  # the grace period elapsed after an independent confirmation
+            held[_thermo_hold_slot(ctx.message)] = ctx.message
+            return False
         if pair in self._candidates:
             first_at, first_raw = self._candidates[pair]
             if (
-                self._confirming_pair == pair
-                or raw != first_raw
-                or (now - first_at) >= CANDIDATE_ECHO_WINDOW
+                self._confirming_pair != pair
+                and raw == first_raw
+                and (now - first_at) < CANDIDATE_ECHO_WINDOW
             ):
-                self._candidates.pop(pair, None)
-                self._candidates_unanswered.discard(pair)
-                return True
-            return False
-        if any(s.startswith(("act:", "dim19")) for s in self._held.get(pair, ())):
-            return True
+                return False
+            self._candidates.pop(pair, None)
+            self._candidates_unanswered.discard(pair)
+            return self._accept_confirmed(pair, ctx.message)
+        if any(s.startswith(("act:", "dim19")) for s in held):
+            return self._accept_confirmed(pair, ctx.message)
         self._held.setdefault(pair, {})[_thermo_hold_slot(ctx.message)] = ctx.message
         self._candidates_unanswered.discard(pair)
         self._candidates[pair] = (now, raw)
@@ -956,7 +1018,20 @@ class ZoneDiscovery:
         )
         return False
 
-
+    def _accept_confirmed(self, pair: ZonePair, message: OWNHeatingEvent) -> bool:
+        """Briefly defer an actuator-first zone, only after it passes the echo guard."""
+        held = self._held[pair]
+        if (
+            self.replay is None
+            or pair in self._switch_actuator_zones
+            or getattr(self._gateway, "initial_discovery_pending", None) is False
+            or not any(s.startswith(("act:", "fancoil:")) for s in held)
+        ):
+            return True
+        slot = _thermo_hold_slot(message)
+        held[slot] = message
+        self._deferred[pair] = self._hass.async_create_task(self._release_zone(pair, slot))
+        return False
 
     def correct_saved_central_address(self) -> None:
         """Give a central unit that 2.0.0 saved as ``#0#0`` its address ``#0`` back.

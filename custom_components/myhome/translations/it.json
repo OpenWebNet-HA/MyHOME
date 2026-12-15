@@ -1099,6 +1099,15 @@
     "fan_speed_no_fancoil_in_cooling_season": {
       "message": "{name} non ha un ventilconvettore nella stagione di condizionamento"
     },
+    "four_zone_master_write": {
+      "message": "{name} è la zona principale integrata della centrale a 4 zone {controller}. Imposta la temperatura o la modalità sulla centrale."
+    },
+    "four_zone_slave_auto": {
+      "message": "{name} segue la centrale a 4 zone {controller}. Seleziona AUTO sulla centrale per evitare una forzatura manuale."
+    },
+    "four_zone_candidate_auto": {
+      "message": "{name} potrebbe appartenere alla centrale a 4 zone {controller}. Prima di selezionare AUTO, attendi un messaggio #Z#C o specifica la topologia in YAML con zone: \"#Z#C\" o standalone: true."
+    },
     "auto_standalone_zone": {
       "message": "{name} è un termostato autonomo: la centrale non ha un programma per esso"
     },

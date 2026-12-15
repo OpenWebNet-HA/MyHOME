@@ -1099,6 +1099,15 @@
     "fan_speed_no_fancoil_in_cooling_season": {
       "message": "{name} heeft geen ventilatorconvector in het koelseizoen"
     },
+    "four_zone_master_write": {
+      "message": "{name} is de geïntegreerde hoofdzone van de 4-zonecentrale {controller}. Stel de temperatuur of modus in op de centrale."
+    },
+    "four_zone_slave_auto": {
+      "message": "{name} volgt de 4-zonecentrale {controller}. Kies AUTO op de centrale om een handmatige wijziging te voorkomen."
+    },
+    "four_zone_candidate_auto": {
+      "message": "{name} hoort mogelijk bij de 4-zonecentrale {controller}. Wacht vóór het kiezen van AUTO op een #Z#C-melding of geef de topologie in YAML op met zone: \"#Z#C\" of standalone: true."
+    },
     "auto_standalone_zone": {
       "message": "{name} is een zelfstandige thermostaat: de centrale heeft er geen programma voor"
     },

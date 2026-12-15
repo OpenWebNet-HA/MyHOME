@@ -54,10 +54,12 @@ from .topology import peer_handles_who
 from .where_grammar import (
     central_report_zone,
     central_unit_season,
+    controlled_zone_address,
+    controlled_zone_parts,
     effective_message_where,
     four_zone_central_where,
+    four_zone_central_zone,
     is_central_unit_report,
-    is_four_zone_controlled_zone_where,
     is_probe,
     thermo_event_interface,
     where_param,
@@ -92,14 +94,26 @@ def note_central_unit_report(handler: Any, message: Any) -> tuple[bool, bool]:
     (``GatewayEventDispatcher.note_central_unit``), and by the entity for a frame handed to
     it directly (``climate._handle_event``).
     """
-    if (
-        thermo_event_interface(message) is not None
-        or four_zone_central_where(message) is not None
-        or is_four_zone_controlled_zone_where(message)
-    ):
+    # Both sessions can deliver evidence before climate discovery has created
+    # the zone. Keep it on the gateway, separate from the local 3550 flag.
+    from .gateway import four_zone_topology
+
+    interface = thermo_event_interface(message)
+    if (central := four_zone_central_where(message)) is not None:
+        if getattr(message, "dimension", None) is None and (master := four_zone_central_zone(central)):
+            four_zone_topology(handler).masters.add((interface, master))
+        return False, False
+    if (compound := controlled_zone_address(message)) is not None:
+        if getattr(message, "is_dimension_writing", False) is not True and (parts := controlled_zone_parts(compound)):
+            four_zone_topology(handler).confirm(interface, *parts)
+        return False, False
+    if interface is not None:
         return False, False
     news = getattr(handler, "has_central_unit", False) is not True
-    found_by_zone = news and central_report_zone(message) is not None
+    zone = central_report_zone(message)
+    if zone is not None and getattr(message, "is_dimension_writing", False) is not True:
+        four_zone_topology(handler).reported_by_3550.add(zone)
+    found_by_zone = news and zone is not None
     handler.has_central_unit = True
     season = central_unit_season(message)
     if season is not None:

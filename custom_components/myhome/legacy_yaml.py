@@ -35,8 +35,10 @@ from .where_grammar import (
     canonical_central_zone,
     canonical_point_address,
     canonical_thermo_zone,
+    controlled_zone_parts,
     is_four_zone_central_where,
     split_zone_routing,
+    zone_number,
 )
 
 
@@ -107,7 +109,7 @@ def _apply_yaml_platforms(
                     if CONF_ZONE in runtime_cfg or "zone" in runtime_cfg:
                         z_val = str(runtime_cfg.get(CONF_ZONE) or runtime_cfg.get("zone"))
                         base_z, eff_routing = split_zone_routing(z_val, routing)
-                        clean_z = base_z.split("#")[-1]
+                        clean_z = base_z.removeprefix("#0#") if base_z.startswith("#0#") else zone_number(base_z)
                         aliases = [f"{clean_z}{eff_routing}"] if eff_routing else [clean_z, f"zone_{clean_z}"]
                         if base_z.startswith("#0#"):
                             central_keys = {*aliases, f"4-{clean_z}{eff_routing}"}
@@ -254,6 +256,16 @@ def canonicalise_imported_platforms(
                 elif (target_key, rewrite_note) not in central_zone_rewrites:
                     central_zone_rewrites.append((target_key, rewrite_note))
                 continue
+            if plat == "climate" and isinstance(cfg, dict) and isinstance(cfg.get(CONF_ZONE), str):
+                base, route = split_zone_routing(cfg[CONF_ZONE], "")
+                if (parts := controlled_zone_parts(base)) is not None:
+                    # Older snapshots also filed #Z#C under C. Never replay that alias
+                    # over the actual zone C, even if it is the first key in the copy.
+                    if cfg.get(CONF_BUS_INTERFACE) is not None:
+                        route = f"{BUS_ROUTING}{str(cfg[CONF_BUS_INTERFACE]).zfill(2)}"
+                    if d_id == f"{parts[1]}{route}" or (not route and d_id == f"zone_{parts[1]}"):
+                        rewritten.append(f"{plat}: dropped obsolete alias {d_id} for {base}")
+                        continue
             if is_central_cfg and not cfg.get(CONF_CENTRAL):
                 new_devices[d_id] = {**cfg, CONF_CENTRAL: True}
                 central_moved.append(f"{plat}: {d_id} central -> True")

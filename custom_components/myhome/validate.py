@@ -181,6 +181,7 @@ from .where_grammar import (
     parse_zigbee_where,
     split_zone_routing,
     validate_thermo_trigger_command,
+    zone_number,
 )
 
 
@@ -482,7 +483,7 @@ class MyHomeDeviceSchema(Schema):
                     data[device][CONF_NAME] if CONF_NAME in data[device] else "Central unit" if data[device][CONF_ZONE].startswith("#0") else f"Zone {data[device][CONF_ZONE]}"
                 )
                 _rekeyed_data[str(device)] = data[device]
-                clean_zone = base_zone.split("#")[-1]
+                clean_zone = base_zone.removeprefix("#0#") if base_zone.startswith("#0#") else zone_number(base_zone)
                 _rekeyed_data[full_zone] = data[device]
                 _zone_aliases = [_new_key, f"{clean_zone}{eff_routing}"]
                 if not eff_routing:
