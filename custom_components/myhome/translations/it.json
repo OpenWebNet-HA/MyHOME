@@ -1383,15 +1383,6 @@
       "unlock": {
         "name": "Sblocca"
       },
-      "calibrate_travel_time": {
-        "name": "Calibra il tempo di corsa"
-      },
-      "calibrate_travel_time_unit": {
-        "name": "Calibra il tempo di corsa (Unità {unit})"
-      },
-      "calibrate_all_covers": {
-        "name": "Calibra tutte le tapparelle"
-      },
       "tuner_seek_up": {
         "name": "Ricerca avanti"
       },

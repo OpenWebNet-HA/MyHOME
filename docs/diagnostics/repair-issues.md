@@ -428,13 +428,13 @@ This notice is informational. Once you have verified your entities in Home Assis
 **Fixable via UI**: Yes (Guided Start → Stop Repair Flow)
 
 ### What it means
-During automated on-bus travel-time calibration (`button.<cover>_calibrate_travel_time`, `button.<gateway>_calibrate_all_covers`, or `myhome.calibrate_cover`), the cover actuator did not report a stop frame at the physical end stop and instead ran until its hardware run-time cutoff timer expired (for example `~60 s` at factory default `M=0`, `~120 s` at `M=1`, or another whole-minute configurator step).
+During automated on-bus travel-time calibration (`myhome.calibrate_cover`), the cover actuator did not report a stop frame at the physical end stop and instead ran until its hardware run-time cutoff timer expired (for example `~60 s` at factory default `M=0`, `~120 s` at `M=1`, or another whole-minute configurator step).
 
 Because saving the actuator's relay cutoff as the cover's travel time would produce inaccurate position estimates, MyHOME rejects the measurement, logs a clean warning, posts a persistent notification, and creates this fixable Repair Issue.
 
 ### How to resolve
 1. **MyHOME Panel (Covers · WHO 2 → Calibration) (Recommended)**:
-   - Open the [**MyHOME** administration panel](../sidepanel.md) (directly via the link in the Repair dialog, from the **MyHOME** sidebar, or **Settings → Devices & Services → MyHOME → Configure → MyHOME panel**) and go to **Covers · WHO 2 → Calibration** for guided basic calibration, optional tape-measure refinement, and reusable shared cover profiles across identical covers (see the [Calibration UI overview](../panel-calibration-screens.md#current-behaviour)).
+   - Open the [**MyHOME** administration panel](../sidepanel.md) (the link in the Repair dialog deep-links straight to that cover's **Covers · WHO 2 → Calibration** view, or open it from the cover device's configuration link, the **MyHOME** sidebar, or **Settings → Devices & Services → MyHOME → Configure → MyHOME panel**) for guided basic calibration, optional tape-measure refinement, and reusable shared cover profiles across identical covers (see the [Calibration UI overview](../panel-calibration-screens.md#current-behaviour)).
 2. **Guided Start → Stop Repair Flow (Native Fallback)**:
    - Open **Settings → System → Repairs** and click **Fix** on the issue card.
    - Choose one of the available options:
@@ -462,7 +462,7 @@ At startup or entry reload, MyHOME inspects persisted `cover_travel_times` entri
 Entries governed by an assigned **MyHOME** panel profile or complete directional (opening and closing) panel overrides, entries saved with `source: "manual"` or `source: "copied"`, native `Dimension 10` position-reporting covers, explicit `strategy: simple` covers, disabled or deleted entities, ignored addresses, and `slat_time`- or `min_motor_pulse`-only records are never flagged.
 
 ### How to resolve
-1. **MyHOME Panel (Covers · WHO 2 → Calibration) (Recommended)**: Open the [**MyHOME** administration panel](../sidepanel.md) (directly via the link in the Repair dialog, or **Covers · WHO 2 → Calibration**, see [Calibration UI overview](../panel-calibration-screens.md#current-behaviour)) for guided basic calibration, optional tape-measure refinement, and reusable shared cover profiles across identical covers.
+1. **MyHOME Panel (Covers · WHO 2 → Calibration) (Recommended)**: Open the [**MyHOME** administration panel](../sidepanel.md) (the link in the Repair dialog deep-links straight to that cover's **Covers · WHO 2 → Calibration** view, see [Calibration UI overview](../panel-calibration-screens.md#current-behaviour)) for guided basic calibration, optional tape-measure refinement, and reusable shared cover profiles across identical covers.
 2. **Guided Start → Stop Repair Flow (Native Fallback)**: Open **Settings → System → Repairs** and click **Fix** on the issue card to launch the built-in **Guided Start → Stop** Repair Flow (times closing and opening separately using dedicated **Start closing** / **Start opening** and **Stop** buttons under a `330 s` failsafe with pre-Stop cutoff/interruption rejection, post-run end-stop confirmation, `WHO = 14` actuator lock and active/queued calibration checks, and `100 %` open anchoring on **Save** — or lets you enter exact manual travel times or click **Reset** to return to default).
 3. Alternatively, call `myhome.set_cover_travel_time` with the cover's measured travel times or `myhome.reset_cover_travel_time`.
 

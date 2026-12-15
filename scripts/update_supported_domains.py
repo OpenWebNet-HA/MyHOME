@@ -114,7 +114,6 @@ DOMAIN_METADATA: dict[str, dict[str, str]] = {
         "capabilities": (
             "Hardware actuator lock/unlock for lights, switches & covers (WHO=14), "
             "F522/F523 load-control Enable / Force / End-force buttons (WHO=18, `71#0`..`763#0`), "
-            "cover travel time calibration buttons (per cover & gateway-wide, WHO=2), "
             "F500/F500N FM tuner Seek up / Seek down buttons (WHO=16 / 22)"
         ),
     },

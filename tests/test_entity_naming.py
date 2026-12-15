@@ -82,8 +82,6 @@ EXPECTED = {
     "sensor.probe_100_temperature": "Probe 100 Temperature",
     "button.kitchen_light_lock": "Kitchen Light Lock",
     "button.kitchen_light_unlock": "Kitchen Light Unlock",
-    "button.bedroom_shutter_calibrate_travel_time": "Bedroom Shutter Calibrate travel time",
-    "button.f454_gateway_calibrate_all_covers": "F454 Gateway Calibrate all covers",
 }
 DISABLED_BY_DEFAULT = {
     "sensor.house_energy_today": "Energy (today)",

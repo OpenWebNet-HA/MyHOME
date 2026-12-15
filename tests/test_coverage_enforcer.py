@@ -153,7 +153,8 @@ def test_component_notes_cover_every_integration_module():
     assert "pulse sensors" not in COMPONENT_NOTES["custom_components/myhome/sensor.py"].lower()
     assert "tilt" not in COMPONENT_NOTES["custom_components/myhome/cover_strategies/native.py"].lower()
     assert "WHO=14" in COMPONENT_NOTES["custom_components/myhome/button.py"]
-    assert "WHO=2" in COMPONENT_NOTES["custom_components/myhome/button.py"]
+    assert "WHO=18" in COMPONENT_NOTES["custom_components/myhome/button.py"]
+    assert "WHO=2" not in COMPONENT_NOTES["custom_components/myhome/button.py"]
     assert "16/22" in COMPONENT_NOTES["custom_components/myhome/button.py"]
 
 

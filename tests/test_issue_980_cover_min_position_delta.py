@@ -548,15 +548,22 @@ async def test_auto_detected_dim10_creates_min_position_delta_number_and_cleans_
                 )
                 is None
             )
-            cal_btn_id = ent_reg.async_get_entity_id(
-                "button", DOMAIN, f"{MAC}-2-0110-calibrate"
+            assert (
+                ent_reg.async_get_entity_id(
+                    "button", DOMAIN, f"{MAC}-2-0110-calibrate"
+                )
+                is None
             )
-            assert cal_btn_id is not None
-            assert hass.states.get(cal_btn_id).state != "unavailable"
+            dev_reg = dr.async_get(hass)
+            cov_0110_reg = ent_reg.async_get("cover.cover_0110")
+            assert cov_0110_reg is not None and cov_0110_reg.device_id is not None
+            assert dev_reg.async_get(cov_0110_reg.device_id).configuration_url == (
+                f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.cover_0110"
+            )
 
-            # Calibrated Dim 10 promotes 0110 -> calibrate button turns unavailable AND delta number appears!
+            # Calibrated Dim 10 promotes 0110 -> calibration configuration_url clears AND delta number appears!
             await _feed(hass, "*#2*0110*10*10*75*001*0##")
-            assert hass.states.get(cal_btn_id).state == "unavailable"
+            assert dev_reg.async_get(cov_0110_reg.device_id).configuration_url is None
             num_110_id = ent_reg.async_get_entity_id(
                 "number", DOMAIN, f"{MAC}-2-0110-min_position_delta"
             )

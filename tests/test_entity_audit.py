@@ -23,8 +23,6 @@ from custom_components.myhome.binary_sensor import (
     MyHOMEMotionSensor,
 )
 from custom_components.myhome.button import (
-    CalibrateAllCoversButtonEntity,
-    CalibrateCoverButtonEntity,
     DisableCommandButtonEntity,
     EnableCommandButtonEntity,
     LoadControlEnableButtonEntity,
@@ -194,10 +192,6 @@ AUDIT = [
     ("load control end force button",
      lambda h, g: LoadControlEndForceButtonEntity(hass=h, name="LC", device_id="72", where="72", gateway=g, **COMMON),
      None, None, True),
-    ("calibrate cover button",
-     lambda h, g: CalibrateCoverButtonEntity(h, platform="button", device_id="21", where="21", interface=None, name="C", gateway=g),
-     None, EntityCategory.CONFIG, True),
-    ("calibrate all button", lambda h, g: CalibrateAllCoversButtonEntity(h, g.config_entry, g), None, EntityCategory.CONFIG, True),
     ("cover min position step",
      lambda h, g: MyHOMECoverMinPositionDeltaNumber(hass=h, config_entry=g.config_entry, device_id="21", where="21", interface=None, name="C", gateway=g),
      None, EntityCategory.CONFIG, True),

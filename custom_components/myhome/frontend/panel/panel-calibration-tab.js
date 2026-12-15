@@ -2235,8 +2235,25 @@ export class CalibrationTab {
    * opened from it (Cambia profilo, a flow), closes back to the list. Refused (false) while a wizard, a
    * session, a card or Cambia profilo is open: never queued behind it to open by surprise. Nothing else changes.
    */
-  requestCover(entryId, entityId, { returnTo = null } = {}) {
-    if (this._mode.kind !== "list" || this._page || this._assign) return false;
+  requestCover(entryId, entityId, { returnTo = null, replace = false } = {}) {
+    if (this._mode.kind !== "list") return false;
+    if (this._page || this._assign) {
+      if (!replace) return false;
+      const inCurrentGateways = Boolean(this._context?.gateways?.some((entry) => entry.entry_id === entryId));
+      if (!inCurrentGateways) {
+        this._pendingCover = { entryId, entityId, returnTo: typeof returnTo === "function" ? returnTo : null };
+        return true;
+      }
+      if (this._assign) return false;
+      const key = JSON.stringify([entryId, entityId]);
+      if (this._page === key) return true;
+      if (this._item(key)) {
+        this._coverReturn = typeof returnTo === "function" ? returnTo : null;
+        this._switchPage(key);
+        return true;
+      }
+      return false;
+    }
     this._pendingCover = { entryId, entityId, returnTo: typeof returnTo === "function" ? returnTo : null };
     if (this._context) this._render();
     return true;

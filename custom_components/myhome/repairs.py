@@ -8,7 +8,6 @@ import re
 import time
 from collections.abc import Iterable, Mapping
 from typing import Any
-from urllib.parse import urlencode
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
@@ -1454,12 +1453,19 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> RepairsFlowResult:
         """Show the repair menu: guided timing, manual entry, or reset to default."""
-        from .panel import PANEL_URL  # noqa: PLC0415
+        from .panel import (  # noqa: PLC0415
+            panel_cover_calibration_path,
+            panel_gateway_path,
+        )
 
-        cover, _entity_id, abort_res = self._preflight_cover()
+        cover, entity_id, abort_res = self._preflight_cover()
         if abort_res is not None or cover is None:
             return abort_res or self.async_abort(reason="cover_missing")
-        panel_url = f"/{PANEL_URL}?{urlencode({'entry_id': self._entry_id})}"
+        panel_url = (
+            panel_cover_calibration_path(self._entry_id, entity_id)
+            if entity_id
+            else panel_gateway_path(self._entry_id)
+        )
         if self._reason == "legacy":
             placeholders = {
                 "name": self._cover_name,

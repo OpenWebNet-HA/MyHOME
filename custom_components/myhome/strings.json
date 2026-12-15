@@ -1383,15 +1383,6 @@
       "unlock": {
         "name": "Unlock"
       },
-      "calibrate_travel_time": {
-        "name": "Calibrate travel time"
-      },
-      "calibrate_travel_time_unit": {
-        "name": "Calibrate travel time (Unit {unit})"
-      },
-      "calibrate_all_covers": {
-        "name": "Calibrate all covers"
-      },
       "tuner_seek_up": {
         "name": "Seek up"
       },
