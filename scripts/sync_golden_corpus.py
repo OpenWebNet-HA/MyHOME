@@ -138,6 +138,13 @@ def _schema_type_set(schema_obj: dict[str, Any]) -> set[str] | None:
     return None
 
 
+def _expand_schema_types(types: set[str]) -> set[str]:
+    """Expand Draft-07 numeric type inclusion (`integer` is a subset of `number`)."""
+    if "number" in types:
+        return types | {"integer"}
+    return set(types)
+
+
 def _is_property_superset(
     prop_name: str,
     mh_prop: Any,
@@ -163,13 +170,15 @@ def _is_property_superset(
         mh_types = _schema_type_set(mh_prop)
         if ow_types is None or mh_types is None:
             return False, False, f"property '{prop_name}' has invalid type declaration"
-        if not (ow_types <= mh_types):
+        ow_effective = _expand_schema_types(ow_types)
+        mh_effective = _expand_schema_types(mh_types)
+        if not (ow_effective <= mh_effective):
             return (
                 False,
                 False,
                 f"property '{prop_name}' narrowed type from {sorted(ow_types)} to {sorted(mh_types)}",
             )
-        if ow_types < mh_types:
+        if ow_effective < mh_effective:
             widened = True
 
     if "enum" in ow_prop:
@@ -213,7 +222,24 @@ def _is_property_superset(
         missing_nested = sorted(set(ow_nested) - set(mh_nested))
         if missing_nested:
             return False, False, f"property '{prop_name}' dropped nested key(s): {missing_nested}"
-        if set(mh_nested) - set(ow_nested):
+        added_nested = sorted(set(mh_nested) - set(ow_nested))
+        if added_nested:
+            if ow_prop.get("additionalProperties") is not False:
+                return (
+                    False,
+                    False,
+                    f"property '{prop_name}' added nested key(s) {added_nested} "
+                    "without 'additionalProperties: false'",
+                )
+            bad_added_nested = [
+                name for name in added_nested if not isinstance(mh_nested[name], dict)
+            ]
+            if bad_added_nested:
+                return (
+                    False,
+                    False,
+                    f"property '{prop_name}' added non-mapping nested key(s): {bad_added_nested}",
+                )
             widened = True
         for nested_name in sorted(ow_nested):
             compat, nested_widened, reason = _is_property_superset(
@@ -235,7 +261,11 @@ def _is_prop_cond_disjoint_from_ownd(prop_cond: dict[str, Any], ow_prop: dict[st
     if "type" in prop_cond:
         cond_types = _schema_type_set(prop_cond)
         ow_types = _schema_type_set(ow_prop)
-        if cond_types is not None and ow_types is not None and cond_types.isdisjoint(ow_types):
+        if (
+            cond_types is not None
+            and ow_types is not None
+            and _expand_schema_types(cond_types).isdisjoint(_expand_schema_types(ow_types))
+        ):
             return True
 
     if "const" in prop_cond:
@@ -352,8 +382,21 @@ def _check_schema_superset(
         missing_props = sorted(set(ow_props) - set(mh_props))
         if missing_props:
             reasons.append(f"dropped schema property(ies): {missing_props}")
-        if set(mh_props) - set(ow_props):
-            any_widened = True
+        added_props = sorted(set(mh_props) - set(ow_props))
+        if added_props:
+            if ow_schema.get("additionalProperties") is not False:
+                reasons.append(
+                    f"added schema property(ies) {added_props} "
+                    "without 'additionalProperties: false'"
+                )
+            else:
+                bad_added_props = [
+                    name for name in added_props if not isinstance(mh_props[name], dict)
+                ]
+                if bad_added_props:
+                    reasons.append(f"added non-mapping schema property(ies): {bad_added_props}")
+                else:
+                    any_widened = True
         for prop_name in sorted(set(ow_props) & set(mh_props)):
             compat, widened, prop_reason = _is_property_superset(
                 prop_name, mh_props[prop_name], ow_props[prop_name]
