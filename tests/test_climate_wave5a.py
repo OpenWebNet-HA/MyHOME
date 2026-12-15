@@ -17,6 +17,7 @@ from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from OWNd.message import OWNHeatingEvent
@@ -322,6 +323,9 @@ async def test_f16_3_registry_migration_bare_zero_preserves_settings_handles_col
         }
     }
 
+    areas = ar.async_get(hass)
+    living_room = areas.async_create("Living Room").id
+    boiler = areas.async_create("Boiler").id
     reg = er.async_get(hass)
     dev_reg = dr.async_get(hass)
 
@@ -331,7 +335,7 @@ async def test_f16_3_registry_migration_bare_zero_preserves_settings_handles_col
         identifiers={(DOMAIN, f"{mac}-4-0")},
         name="Old Central",
     )
-    dev_reg.async_update_device(dev_old.id, name_by_user="Main Plant", area_id="living_room")
+    dev_reg.async_update_device(dev_old.id, name_by_user="Main Plant", area_id=living_room)
     ent_old = reg.async_get_or_create(
         domain=Platform.CLIMATE,
         platform=DOMAIN,
@@ -404,7 +408,7 @@ async def test_f16_3_registry_migration_bare_zero_preserves_settings_handles_col
         identifiers={(DOMAIN, f"{mac2}-4-0")},
         name="Zone 0",
     )
-    dev_reg.async_update_device(dev_dup.id, name_by_user="Boiler Room CU", area_id="boiler")
+    dev_reg.async_update_device(dev_dup.id, name_by_user="Boiler Room CU", area_id=boiler)
     ent_dup = reg.async_get_or_create(
         domain=Platform.CLIMATE,
         platform=DOMAIN,
@@ -414,7 +418,7 @@ async def test_f16_3_registry_migration_bare_zero_preserves_settings_handles_col
         suggested_object_id="zone_0_dup",
     )
     reg.async_update_entity(
-        ent_dup.entity_id, name="My Central", icon="mdi:thermometer", area_id="boiler",
+        ent_dup.entity_id, name="My Central", icon="mdi:thermometer", area_id=boiler,
         aliases=["Plant"], disabled_by=er.RegistryEntryDisabler.USER, hidden_by=er.RegistryEntryHider.USER,
     )
 
@@ -427,14 +431,14 @@ async def test_f16_3_registry_migration_bare_zero_preserves_settings_handles_col
     assert kept_after is not None
     assert kept_after.name == "My Central"
     assert kept_after.icon == "mdi:thermometer"
-    assert kept_after.area_id == "boiler"
+    assert kept_after.area_id == boiler
     assert kept_after.aliases == ["Plant"]
     assert kept_after.disabled_by == er.RegistryEntryDisabler.USER
     assert kept_after.hidden_by == er.RegistryEntryHider.USER
     kept_dev_after = dev_reg.async_get(dev_keep.id)
     assert kept_dev_after is not None
     assert kept_dev_after.name_by_user == "Boiler Room CU"
-    assert kept_dev_after.area_id == "boiler"
+    assert kept_dev_after.area_id == boiler
 
     # 3. Direct climate setup from unmigrated zone: "0" snapshot still builds canonical #0 / Central Unit (3550)
     mac3 = "00:03:50:5a:00:32"
@@ -680,13 +684,14 @@ async def test_mixed_mac_routed_registry_collision_and_broadcast_pruning(hass: H
     entry = _make_entry(hass, mac)
     runtime = attach_runtime(hass, entry, mac, _mock_gateway(entry, mac))
     runtime.platforms = {"climate": {}}
+    hall = ar.async_get(hass).async_create("Hall").id
     devices, registry = dr.async_get(hass), er.async_get(hass)
     old_mac = mac.upper().replace(":", "-")
     compact = mac.upper().replace(":", "")
     old_device = devices.async_get_or_create(
         config_entry_id=entry.entry_id, identifiers={(DOMAIN, f"{mac}-4-0#4#1")}
     )
-    devices.async_update_device(old_device.id, name_by_user="Plant", area_id="hall")
+    devices.async_update_device(old_device.id, name_by_user="Plant", area_id=hall)
     old = registry.async_get_or_create(
         Platform.CLIMATE, DOMAIN, f"{old_mac}-4-0#4#1", config_entry=entry, device_id=old_device.id
     )
@@ -707,7 +712,7 @@ async def test_mixed_mac_routed_registry_collision_and_broadcast_pruning(hass: H
     assert (survivor.name, survivor.icon, survivor.aliases) == ("Keep", "mdi:home", ["Kept"])
     assert survivor.device_id == old_device.id
     device = devices.async_get(old_device.id)
-    assert (device.name_by_user, device.area_id) == ("Plant", "hall")
+    assert (device.name_by_user, device.area_id) == ("Plant", hall)
     assert device.identifiers == {(DOMAIN, survivor.unique_id)}
     for phantom in phantoms:
         assert registry.async_get(phantom.entity_id).unique_id == phantom.unique_id
@@ -722,12 +727,13 @@ async def test_device_only_collision_and_unrelated_entries(hass: HomeAssistant) 
     entry = _make_entry(hass, mac)
     runtime = attach_runtime(hass, entry, mac, _mock_gateway(entry, mac))
     runtime.platforms = {"climate": {}}
+    hall = ar.async_get(hass).async_create("Hall").id
     devices, registry = dr.async_get(hass), er.async_get(hass)
     old, kept, unrelated = [
         devices.async_get_or_create(config_entry_id=entry.entry_id, identifiers={(DOMAIN, f"{mac}-4-{addr}")})
         for addr in ("0", "#0", "5")
     ]
-    devices.async_update_device(old.id, name_by_user="Old", area_id="hall")
+    devices.async_update_device(old.id, name_by_user="Old", area_id=hall)
     devices.async_update_device(kept.id, name_by_user="Keep")
     saved = registry.async_get_or_create(Platform.CLIMATE, DOMAIN, f"{mac}-4-0", config_entry=entry, device_id=old.id)
     registry.async_get_or_create(
@@ -743,7 +749,7 @@ async def test_device_only_collision_and_unrelated_entries(hass: HomeAssistant) 
     assert registry.async_get(saved.entity_id).device_id == kept.id
     assert devices.async_get(old.id) is None
     assert devices.async_get(kept.id).name_by_user == "Keep"
-    assert devices.async_get(kept.id).area_id == "hall"
+    assert devices.async_get(kept.id).area_id == hall
     assert devices.async_get(unrelated.id).identifiers == unrelated.identifiers
     for untouched in (foreign, reserved, conflict):
         assert registry.async_get(untouched.entity_id).unique_id == untouched.unique_id
