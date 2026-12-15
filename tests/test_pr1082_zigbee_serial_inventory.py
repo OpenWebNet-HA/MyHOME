@@ -235,6 +235,19 @@ async def test_h1_unknown_dev_id_not_classified_or_pruned_as_non_actuator(
         for e in added_covers
     )
 
+    # Live non-toggle WHO 1 event & empty reconfigure entry for confirmed non-actuator
+    # dev_id=266 (700088801#9) are rejected by both route_foreign() and accept()
+    non_act_on = OWNMessage.parse("*1*1*700088801#9##", gateway=Legrand3578Profile())
+    assert isinstance(non_act_on, OWNLightingEvent)
+    async_dispatcher_send(hass, f"myhome_light_event_{EUI64_MAC}", non_act_on)
+    entry.runtime_data.platforms["light"]["700088801#9"] = {}
+    async_dispatcher_send(hass, f"myhome_reconfigure_{EUI64_MAC}")
+    await hass.async_block_till_done()
+    assert not any(
+        isinstance(e, MyHOMELight) and e.unique_id == f"{EUI64_MAC}-1-700088801#9"
+        for e in added_lights
+    )
+
 
 # ---------------------------------------------------------------------------
 # H2: Combo switch+motion actuators (DEV_ID 259/269) & cold-start protection

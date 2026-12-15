@@ -374,14 +374,13 @@ async def async_setup_entry(
         return True
 
     def accept(ctx: DeviceContext) -> bool:
-        if _is_zigbee_non_actuator(gateway, ctx.address.where, ctx.cfg):
-            return False
-        if not foreign.blocks_light(ctx.address, ctx.key):
-            return True
-        return (
-            ctx.source == "registry"
-            and foreign.is_sensor_only(ctx.address, ctx.key)
-            and _is_zigbee_inventory_unenriched(gateway, ctx.address.where)
+        return not _is_zigbee_non_actuator(gateway, ctx.address.where, ctx.cfg) and (
+            not foreign.blocks_light(ctx.address, ctx.key)
+            or (
+                ctx.source == "registry"
+                and foreign.is_sensor_only(ctx.address, ctx.key)
+                and _is_zigbee_inventory_unenriched(gateway, ctx.address.where)
+            )
         )
 
     hinted: set[str] = set()
