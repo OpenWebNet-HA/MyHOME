@@ -450,6 +450,7 @@ export class CalibrationTab {
     this._guard = null;
     // One teardown for what the tab hung on the window and on a docked view.
     this._windowOff?.(); this._windowOff = null;
+    this._keyboardOff?.(); this._keyboardOff = null; this._keyboardHost = null;
     // A wizard asked for before the tab was cleared never opens later by surprise.
     this._pendingWizard = null;
     // Nor a card asked for by another tab; its way back is dropped, never called.
@@ -553,9 +554,6 @@ export class CalibrationTab {
       context.host.addEventListener("toggle", (event) => this._folded(event), true);
       // A filter's or an order's native drop-down never leaves the page scrolled (iOS's picker).
       keepScrollOnPick(context.host);
-      // A field in the tab's overlays (the details, the wizard's readings and names, A-35's search) stays above
-      // the phone's keyboard.
-      followKeyboard(context.host);
       // A profile chip cut short shows the rest: its text runs on a pointer's passage, scrolls under a finger.
       followCutChips(context.host);
       // A new width may change the list's band.
@@ -574,6 +572,13 @@ export class CalibrationTab {
     // The window's listeners once per showing, removed by `clear()` (not once per host: a rebuilt shell gave a new
     // host, and every one added them again).
     if (!this._windowOff) this._windowOff = this._watchWindow(context);
+    // A field in the tab's overlays (the details, the wizard's readings and names, A-35's search) stays above
+    // the phone's keyboard; rebound when the host changes and removed by `clear()`.
+    if (this._keyboardHost !== context.host) {
+      this._keyboardOff?.();
+      this._keyboardHost = context.host;
+      this._keyboardOff = followKeyboard(context.host);
+    }
     if (changed) {
       const generation = this._generation;
       for (const entry of context.gateways) this._rows.set(entry.entry_id, { loading: false, data: null, session: null, error: false, again: false });

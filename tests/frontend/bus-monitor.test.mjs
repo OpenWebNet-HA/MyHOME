@@ -170,7 +170,7 @@ test("legacy card adapter uses the same view, forwards version search query, and
   const source = await readFile(new URL("../../custom_components/myhome/frontend/myhome-bus-card.js", import.meta.url), "utf8");
   assert.match(source, /const viewPath = "\/myhome_static\/panel\/panel-bus-monitor-view\.js";/);
   assert.match(source, /if \(cardUrl\.search\) viewUrl\.search = cardUrl\.search;/);
-  assert.match(source, /const \{ BusMonitorView \} = await import\(viewUrl\.href\);/);
+  assert.match(source, /const \{ BusMonitorView, CARD_VERSION \} = await import\(viewUrl\.href\);/);
   // Verify query-string forwarding against a real HTTP/HTTPS origin (HA Companion WebView cache-busting).
   const resolved = new URL("/myhome_static/panel/panel-bus-monitor-view.js", new URL("https://ha.local:8123/myhome_static/myhome-bus-card.js?v=deadbeef"));
   resolved.search = new URL("https://ha.local:8123/myhome_static/myhome-bus-card.js?v=deadbeef").search;
