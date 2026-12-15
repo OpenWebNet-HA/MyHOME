@@ -8,7 +8,7 @@ This guide covers installing and updating the **MyHOME** integration in Home Ass
 
 - **Home Assistant**: Home Assistant Core 2026.8 or newer.
 - **Python Runtime**: Python 3.14+ (or official Home Assistant OS / Container).
-- **Physical Gateway**: An OpenWebNet IP gateway (F454, F455, F459, F461, MyHomeServer1, 3488, MH200, MH200N, MH201, MH202, H4890/AM4890, H/L4684, F452/F453/F453AV) connected via local Ethernet.
+- **Physical Gateway**: An OpenWebNet IP gateway (F454, F455, F459, F461, MyHomeServer1, 3488, MH200, MH200N, MH201, MH202, H4890/AM4890, H/L4684, F452/F453/F453AV) connected via local Ethernet, or a USB/serial OpenZigBee coordinator dongle (`BTicino 3578` / `Legrand 088328`) connected locally or via a serial-to-IP bridge.
 
 > [!WARNING]
 > **BTicino F460 is NOT supported over LAN**: The **F460** is exclusively for the Legrand/BTicino **Home + Control** app and blocks remote LAN OpenWebNet subsystems (`BlockWho`, confirmed live on firmware `2.0.18`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). Use a **BTicino F461** (third-party OpenWebNet server — note that F460 and F461 cannot coexist on the same installation per BTicino `ST-00002702`) or another supported gateway listed in [Hardware Compatibility](hardware-compatibility.md).
@@ -33,8 +33,8 @@ From **Home Assistant 2026.11** on, HACS is integrated directly into Home Assist
     4. Restart Home Assistant when prompted.
 
 > [!NOTE]
-> **Installing `2.0.0bX` Pre-Releases Prior to Stable `v2.0.0`:**
-> Pre-release `2.0.0bX` builds published ahead of the `v2.0.0` merge on `master` should be installed via **Option 2 (Terminal & SSH or Manual Archive)** below, as Marketplace and HACS track the default branch by default.
+> **Installing `2.1.0bX` Pre-Releases Prior to Stable `v2.1.0`:**
+> Pre-release `2.1.0bX` builds published ahead of stable `v2.1.0` on `master` can be installed by selecting the pre-release tag in Marketplace (`⋮ → Install another version`) / HACS (with **Show beta versions** enabled), or directly via **Option 2 (Terminal & SSH or Manual Archive)** below.
 
 ---
 

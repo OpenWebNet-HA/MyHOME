@@ -1025,7 +1025,7 @@ def check_markdown_link_health() -> tuple[bool, list[str]]:
                     target_text = resolved_md.read_text(encoding="utf-8")
                     gh_slugs = _github_heading_slugs(target_text)
                     mkdocs_slugs = {re.sub(r"-+", "-", s).strip("-") for s in gh_slugs}
-                    explicit_ids = set(re.findall(r"\{\s*#([\w-]+)\s*\}", target_text))
+                    explicit_ids = _extract_explicit_anchor_ids(target_text)
                     if frag_str not in (gh_slugs | mkdocs_slugs | explicit_ids):
                         messages.append(
                             f"Broken heading anchor '#{frag_str}' in {rel_path(md_file)}: [{text}]({url_clean})"
@@ -1041,6 +1041,16 @@ def check_markdown_link_health() -> tuple[bool, list[str]]:
 # ─────────────────────────────────────────────────────────────────────────────
 # 9. Starting README, License & Versioned Site Standards
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _extract_explicit_anchor_ids(markdown_text: str) -> set[str]:
+    """Extract explicit ``{ #id }`` and HTML ``<a id="...">`` anchors outside code fences."""
+    stripped = re.sub(r"```.*?```", "", markdown_text, flags=re.DOTALL)
+    attr_ids = set(re.findall(r"\{\s*#([\w-]+)\s*\}", stripped))
+    html_ids = set(
+        re.findall(r"""<a\s+[^>]*\bid=["']([\w-]+)["']""", stripped, flags=re.IGNORECASE)
+    )
+    return attr_ids | html_ids
+
 
 def _github_heading_slugs(markdown_text: str) -> set[str]:
     """Compute GitHub-flavored Markdown anchor slugs for all headings outside code fences."""
@@ -1108,7 +1118,7 @@ def _validate_canonical_site_urls(text: str, source_label: str) -> list[str]:
             target_text = md_target.read_text(encoding="utf-8")
             gh_slugs = _github_heading_slugs(target_text)
             mkdocs_slugs = {re.sub(r"-+", "-", s) for s in gh_slugs}
-            explicit_ids = set(re.findall(r"\{\s*#([\w-]+)\s*\}", target_text))
+            explicit_ids = _extract_explicit_anchor_ids(target_text)
             if frag not in (gh_slugs | mkdocs_slugs | explicit_ids):
                 errs.append(
                     f"{source_label} links to missing anchor '#{frag}' in {rel_path(md_target)} ('{full_url}')"
@@ -2395,36 +2405,41 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
             )
             all_ok = False
 
-    # 3. hardware-coupled-sensors.md blueprint import URL branch check
-    hw_sensors_doc = DOCS_DIR / "guides" / "hardware-coupled-sensors.md"
-    if hw_sensors_doc.exists():
-        hw_text = hw_sensors_doc.read_text(encoding="utf-8")
-        exp_enc = f"blob%2F{expected_branch_enc}%2Fblueprints%2F"
-        exp_plain = f"blob/{expected_branch}/blueprints/"
-        enc_re = re.compile(rf"blob%2F{_KNOWN_BRANCH_ENC_RE}%2Fblueprints%2F")
-        plain_re = re.compile(rf"blob/{_KNOWN_BRANCH_PLAIN_RE}/blueprints/")
-        stale_enc_matches = [m for m in enc_re.findall(hw_text) if m != exp_enc]
-        stale_plain_matches = [m for m in plain_re.findall(hw_text) if m != exp_plain]
+    # 3. Blueprint import URL branch checks in docs (hardware-coupled-sensors.md & intercom.md)
+    blueprint_doc_targets = (
+        DOCS_DIR / "guides" / "hardware-coupled-sensors.md",
+        DOCS_DIR / "configuration" / "intercom.md",
+    )
+    exp_enc = f"blob%2F{expected_branch_enc}%2Fblueprints%2F"
+    exp_plain = f"blob/{expected_branch}/blueprints/"
+    enc_re = re.compile(rf"blob%2F{_KNOWN_BRANCH_ENC_RE}%2Fblueprints%2F")
+    plain_re = re.compile(rf"blob/{_KNOWN_BRANCH_PLAIN_RE}/blueprints/")
+    for bp_doc in blueprint_doc_targets:
+        if not bp_doc.exists():
+            continue
+        doc_text = bp_doc.read_text(encoding="utf-8")
+        stale_enc_matches = [m for m in enc_re.findall(doc_text) if m != exp_enc]
+        stale_plain_matches = [m for m in plain_re.findall(doc_text) if m != exp_plain]
         if stale_enc_matches or stale_plain_matches:
             if update:
-                hw_text = enc_re.sub(lambda _: exp_enc, hw_text)
-                hw_text = plain_re.sub(lambda _: exp_plain, hw_text)
-                hw_sensors_doc.write_text(hw_text, encoding="utf-8")
+                doc_text = enc_re.sub(lambda _: exp_enc, doc_text)
+                doc_text = plain_re.sub(lambda _: exp_plain, doc_text)
+                bp_doc.write_text(doc_text, encoding="utf-8")
                 messages.append(
-                    f"Updated blueprint import URL branch to '{expected_branch}' in {rel_path(hw_sensors_doc)}"
+                    f"Updated blueprint import URL branch to '{expected_branch}' in {rel_path(bp_doc)}"
                 )
             else:
                 stale_sample = (stale_enc_matches or stale_plain_matches)[0]
                 messages.append(
-                    f"Outdated blueprint import URL {stale_sample!r} in {rel_path(hw_sensors_doc)} "
+                    f"Outdated blueprint import URL {stale_sample!r} in {rel_path(bp_doc)} "
                     f"(expected '{expected_branch}' for version {manifest_version})"
                 )
                 all_ok = False
         if (not (stale_enc_matches or stale_plain_matches) or update) and (
-            exp_enc not in hw_text and exp_plain not in hw_text
+            exp_enc not in doc_text and exp_plain not in doc_text
         ):
             messages.append(
-                f"{rel_path(hw_sensors_doc)} missing blueprint URL targeting branch '{expected_branch}'"
+                f"{rel_path(bp_doc)} missing blueprint URL targeting branch '{expected_branch}'"
             )
             all_ok = False
 

@@ -1,12 +1,12 @@
 # Gateways & Connection Architecture (`WHO = 13`)
 
-This guide details the network connection, authentication, and resilience architecture for Legrand / BTicino OpenWebNet gateways in Home Assistant.
+This guide details the connection, authentication, and resilience architecture for Legrand / BTicino OpenWebNet TCP/IP SCS gateways and USB/serial OpenZigBee gateways (`BTicino 3578` / `Legrand 088328`) in Home Assistant.
 
 ---
 
 ## 🏛️ Supported Gateway Hardware
 
-The MyHOME integration communicates with SCS bus gateways over TCP/IP:
+The MyHOME integration communicates with SCS bus gateways over TCP/IP and OpenZigBee USB coordinators over serial (`19200 8N1`):
 
 <!-- GATEWAY_PROFILES_START -->
 | Gateway Model | Protocol Support | Max Command Workers | Inter-Frame Delay | UPnP Discovery | Notes |
@@ -34,6 +34,9 @@ The MyHOME integration communicates with SCS bus gateways over TCP/IP:
 
 > [!NOTE]
 > **MH201 Configuration & Firmware Updates**: Because the **MH201** belongs to Legrand / BTicino's hotel product line (*MH201 hotel room scenario manager*), updating its firmware (for example to `3.6.44`) requires **MyHotelSuite** — plain **MyHOME_Suite** fails with a null-reference error when attempting to update an MH201.
+
+> [!TIP]
+> **OpenZigBee USB / Serial Coordinators (`BTicino 3578` / `Legrand 088328`)**: For dedicated setup, `/dev/serial/by-id/...` and `socket://` / `rfc2217://` transport configuration, the single `*13*66*##` Supervisor rule, zero-RF `.storage` boot, `#9` addressing, and wireless toggle events, see the [OpenZigBee USB / Serial Gateways Guide](openzigbee.md).
 
 ---
 

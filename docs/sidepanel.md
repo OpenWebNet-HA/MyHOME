@@ -1,20 +1,176 @@
-# MyHOME sidepanel
+# MyHOME Administration Panel
 
-## Current development status — 22 November 2026
+The built-in **MyHOME** administration panel (merged into the `v2.1.0` integration line via [#374](https://github.com/OpenWebNet-HA/MyHOME/pull/374) and follow-up PRs [#1077](https://github.com/OpenWebNet-HA/MyHOME/pull/1077), [#1085](https://github.com/OpenWebNet-HA/MyHOME/pull/1085), [#1091](https://github.com/OpenWebNet-HA/MyHOME/pull/1091), [#1101](https://github.com/OpenWebNet-HA/MyHOME/pull/1101), [#1109](https://github.com/OpenWebNet-HA/MyHOME/pull/1109), [#1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114), [#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116), and [#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118)) brings gateway status, WHO-grouped entity and device management, live OpenWebNet bus monitoring, and guided WHO 2 cover calibration together in one native Home Assistant view.
 
-The development branch includes the new Calibration tab, basic calibration,
-tape refinement, Change profile and the shared-save fixes through fork PR #23.
-Upstream PR #374 remains draft while the combined workflow is validated on real
-installations. See the [implementation and validation status](panel-status.md)
-for the merged work, evidence and remaining scope.
+For the detailed calibration screen workflow, see the [Calibration UI overview](panel-calibration-screens.md#current-behaviour). For merged PR history, test status, and open follow-ups, see the [implementation and validation status](panel-status.md).
 
-The sections below are versioned implementation history. In particular, older
-save destinations, layouts and references to pending geometry work do not
-describe the current wizard. Use the
-[current Calibration UI overview](panel-calibration-screens.md#current-behaviour)
-for that workflow.
+## Opening the Panel
 
-## Compact panel navigation (0.34.0)
+Administrators can reach the MyHOME panel in three ways:
+
+- **Sidebar shortcut**: Shown as **MyHOME** in the Home Assistant sidebar by default. To hide or show it globally across all gateways and administrators, go to **Settings → Devices & Services → MyHOME → Configure → MyHOME panel**. Hiding the sidebar shortcut leaves the panel URL and Configure links active and never unloads a gateway.
+- **Integration Configure menu**: Open **Settings → Devices & Services → MyHOME → Configure → MyHOME panel → Open the MyHOME panel**, which opens `/myhome?entry_id=<config_entry_id>` directly on that gateway. **Gateway settings** in the same menu retains the connection and decoder Options Flow.
+- **1-Click Device & Repair Deep-Links (`#1109`)**:
+  - **Gateway devices** expose `homeassistant://myhome?entry_id=<config_entry_id>` as their Home Assistant `configuration_url` (**Visit** / **Configure** on the device page), opening straight into that gateway's overview.
+  - **Timed WHO 2 cover devices** and **cutoff Repair dialogs** ([`cover_calibration_cutoff`](diagnostics/repair-issues.md#cover-actuator-run-time-cutoff) and [`cover_legacy_calibration_cutoff`](diagnostics/repair-issues.md#legacy-cover-cutoff-travel-time-detected)) deep-link directly to `homeassistant://myhome?entry_id=<config_entry_id>&tab=calibration&cover=<entity_id>` (or `/myhome?entry_id=...&tab=calibration&cover=...`), opening straight into that cover's **Calibration** view.
+  - **Multi-unit OpenZigBee shutter devices** with multiple enabled timed units link to `homeassistant://myhome?entry_id=<config_entry_id>&tab=calibration`. (Native `Dimension 10` covers, scope covers, impulse covers, and explicit `strategy: simple` covers omit this link.)
+  - Legacy cover calibration buttons (`button.<cover>_calibrate_travel_time` and `button.<gateway>_calibrate_all_covers`) were retired in `#1109` and are pruned automatically on startup/reload; automations continue using the `myhome.calibrate_cover` and `myhome.stop_cover_calibration` service actions.
+
+## Core Features at a Glance
+
+- **Gateway Cards & Selection**: Each configured gateway appears as an overview card showing name, model, and live connection state (with an active green border and checkmark, plus a dedicated **Details** drawer for connection address, firmware, and inventory counts). Offline, unloaded, and disabled entries remain visible. Selecting a card scopes the inventory, cover profiles, and Bus Monitor to that gateway; gateway hub utility entities are grouped cleanly under **Gateway & hub** (`#1085`).
+- **WHO-Grouped Entity & Device Inventory**: Devices and entities (including disabled entities and trigger-only CEN/CEN+ devices without entities) are grouped into numbered WHO categories — such as **Lights · WHO 1**, **Covers · WHO 2**, **Climate · WHO 4**, **Sound · WHO 16**, and **Energy · WHO 18**. Switch between **All** and individual WHO category pills, filter by area or entity type, and search by name, entity ID, or OpenWebNet address (`15`, `0015`, `A:00 PL:15`, `#4#02`, or OpenZigBee `#9`). Matching devices and secondary entity sections auto-expand during search (`#1085`). Live states use Home Assistant formatting with consistent status tones across light and dark themes.
+- **Inline Name & Area Editing**: Edit native device and entity names and area overrides in place via Home Assistant's device and entity registries (clearing a name restores the original name; clearing an entity area inherits its device area), with direct links to native device pages, entity details, and advanced entity settings.
+- **Native Per-Gateway Bus Monitor**: Open the integrated [OpenWebNet Bus Monitor](configuration/bus_monitor.md) scoped to the selected loaded gateway, with live WebSocket streaming (500-frame UI buffer), WHO/WHERE/WHAT/DIM/RX/TX/ACK/NACK filtering, pause/resume, **Sweep Bus**, armed raw frame send, **Export Trace** (JSON, credentials omitted), and **Copy Trace** (diagnostic Markdown). The active bus trace is preserved across **Entities ↔ Bus Monitor** tab switches and panel refreshes (`#1085`) and tears down cleanly when switching gateways, unloading, or disconnecting.
+- **Covers · WHO 2 → Calibration**: Primary interactive calibration workflow for timed covers (see [Calibration UI overview](panel-calibration-screens.md#current-behaviour) and [Covers guide](configuration/covers.md)):
+  - **Basic guided calibration**: Step-by-step opening and closing runs (plus slat lift-off when applicable) with no tape measure required.
+  - **Optional tape-measure nonlinear refinement**: Measure intermediate positions to fit roller-drum geometry (`slat_roll`) and run a positioning check, or refine saved timings (`keep_times`).
+  - **Reusable shared profiles**: Create, edit, duplicate, assign (up to 200 covers atomically), and delete unused gateway-scoped profiles, with optional cover travel / reference travel scaling and multi-tab live revision synchronization.
+  - **Unified wizard exit flow & session recovery (`#1101`)**: Every exit door (header **✕**, Escape, Back, tab/gateway switch, or leaving to another Home Assistant page) goes through one guarded exit table that prioritizes immediate motor **Stop**, caps exit waits at 10 seconds, guards against stale cancels via a control epoch, coordinates closes with in-flight saves, and retains suspended sessions for **at most 10 minutes** (`ABSENT_LEASE_SECONDS = 600`) when left to resume later.
+  - **Accessibility & Localization**: Keyboard navigation, responsive phone/tablet/desktop layouts, WCAG 2.1 AA (`>= 4.5:1`) contrast across light and dark themes (`#1085`), and English / Italian UI catalogs with normalized locale handling and English fallback.
+
+## Permissions & Requirements
+
+- **Administrator-only**: The `/myhome` panel route and all backend panel, cover profile, calibration, and Bus Monitor WebSocket commands (`myhome/panel/inventory`, `myhome/cover_profiles/*`, `myhome/cover_calibration/*`, `myhome/bus_monitor/*`) require a Home Assistant **administrator** account. Non-admin users receive `unauthorized` (normal Home Assistant entity controls are unaffected).
+- **Bundled automatically**: Shipped directly with the `myhome` integration — no Lovelace dashboard resource, separate HACS frontend card, or `panel_custom` YAML configuration is required. Frontend-less installations skip sidebar registration automatically.
+- **Non-invasive configuration**: Discovery and manual `myhome.yaml` continue to provide devices; the panel never rewrites `myhome.yaml` or duplicates gateway credentials. Gateway setup remains in Home Assistant's native Config Entries and Options Flow.
+
+## Configuration ownership
+
+| Information | Source / write API |
+| --- | --- |
+| Sidebar shortcut visibility | HA storage `myhome_panel`, native Options Flow |
+| Gateway connection configuration | Existing MyHOME Config Entry and Options Flow |
+| Device names and areas | Home Assistant device registry, `config/device_registry/update` |
+| Entity names and area overrides | Home Assistant entity registry, `config/entity_registry/update` |
+| WHO and recorded address / A / PL / interface | MyHOME identifiers in the native device registry; read only |
+| Entity values and availability | Home Assistant frontend state updates |
+| Cover travel profiles and calibration sessions | HA storage `myhome.cover_profiles.<entry_id>`, `myhome/cover_profiles/*` & `myhome/cover_calibration/*` |
+| Bus traffic | Existing `myhome/bus_monitor/*` APIs |
+
+The inventory command, `myhome/panel/inventory`, is an admin-only read
+operation. It returns an explicit allowlist of gateway, device, entity, and area
+fields, including IP/MAC information needed by administrators. It does not return
+gateway passwords, full Config Entry data/options, or runtime objects.
+
+Gateway and device configuration is not duplicated and needs no migration. The
+HA-managed store `myhome_panel` (version 1) contains the global
+`show_sidebar` presentation preference. It is saved by the native Options Flow
+and retained across restarts and gateway deletion/recreation. WHO view preferences
+remain browser-local. Edits submit
+only changed fields through native registry APIs. Changes made elsewhere are
+reflected through registry events; gateway status also refreshes every 15 seconds
+while the browser tab is visible. Background tabs suspend inventory polling and
+debounced registry refreshes, then reconcile immediately when visible again.
+An active bus stream remains connected while the browser tab is hidden or while
+switching between **Entities** and **Bus Monitor** on the same gateway (`#1085`),
+so its trace is preserved across view switches and panel refreshes. Switching
+gateways, unloading the gateway, or disconnecting the panel closes that stream.
+The panel remains accessible while a gateway is unloaded or offline, and is
+removed when the last gateway is deleted. Static routes are registered once and
+can be reused after reload or reconfiguration. Frontend-less installations skip
+sidebar registration.
+
+On its first load, the panel also handles HA properties assigned before its
+custom element is defined. Once the JavaScript finishes loading, those values
+are replayed through the component setters so the inventory starts immediately.
+This avoids a blank first visit that previously required navigating away and back.
+
+All five bus monitor WebSocket commands (`history`, `stream`, `send`, `clear`,
+`info`) require an administrator, enforced by Home Assistant before gateway
+lookup or any bus/buffer access. This also applies to the standalone Lovelace
+monitor card: non-admin accounts receive `unauthorized`. Normal Home Assistant
+entity controls are unaffected.
+
+The bus API returns "not found" when an explicitly requested gateway does
+not exist, rather than silently selecting another bus. Requests with no gateway
+selection retain their existing default behavior.
+
+WHO classification comes from each device's canonical `MAC-WHO-device` registry
+identifier, including when the gateway is offline. It is not inferred from the
+Home Assistant entity type or from legacy sensor entity IDs, which may omit WHO.
+Unclassified/ambiguous items remain visible in **No WHO category**; newly seen WHO
+numbers remain visible even if no translated label has been added yet.
+
+Address metadata uses the same native device identifiers, so it also works for
+disabled entities, offline gateways and auxiliary lock/unlock buttons. A repeated
+WHO in YAML-generated device keys is removed once; the WHO 16 media-player `#16`
+registry suffix is not part of its zone address. Ambiguous, missing and unsupported
+identifiers display **Address: Not available**, without guessing from entity IDs.
+Entities use the identifiers matching their own gateway MAC. Shared devices with
+different addresses across gateways show an unknown device address; their entities
+retain the address for their respective gateway.
+
+A/PL splitting is limited to WHO 1, 2, 14, 15 and 1001. For display, the panel
+accepts `01`–`09` in addition to the existing `is_apl_address` formats, matching
+addresses already accepted by the integration. It preserves the raw address and
+does not change discovery, validation or commands. `00` remains an area address;
+WHO 4 zones, WHO 25 objects, and OpenZigBee `#9` node/unit addresses remain unsplit.
+Other categories, general/area/group commands, and unrecognized address formats
+retain their recorded address without invented A/PL fields. The canonical
+protocol formats are documented in the Legrand
+[lighting/actuator addressing](https://static.developer.legrand.com/files/2024/05/WHO_1.pdf)
+and [CEN/CEN+ specifications](https://developer.legrand.com/uploads/2019/12/WHO_15-25.pdf).
+Recorded CEN+ object IDs are displayed as addresses, not expanded into wire frames.
+
+## Panel versioning
+
+The panel has an independent version, currently **0.43.0**, defined by
+`PANEL_VERSION` in `custom_components/myhome/panel.py`. Its version appears under
+the MyHOME header; the integration version is shown separately at the bottom.
+The label uses the version of the JavaScript module actually loaded by the tab.
+
+Every panel change should increment this version (patch for fixes, minor for new
+features during the preview). The module URL includes both `v=<panel version>`
+and `build=<bundle content hash>`; imported JavaScript and CSS retain both query
+parameters. This refreshes assets independently from integration releases.
+
+## Developer contracts
+
+- [Implemented panel/profile API (0.11.0)](panel-websocket-api.md): current commands,
+  snapshots, validation, revisions, errors and revision subscriptions.
+- [Shared panel contract proposal](panel-shared-contract.md): pinned comparison with
+  the calibration fork, proposed gateway/texts/refresh/error contracts, review
+  decisions and the sequence before porting guided calibration. Draft only.
+- [Calibration UI overview](panel-calibration-screens.md#current-behaviour): current
+  Calibration tab behaviour, deep-links, unified exit flow, and historical mockup mapping.
+- [Open a cover's Calibration view from another tab](panel-calibration-open-cover.md):
+  shell/tab contract for opening a cover's Calibration card.
+- [Calibration session guide](cover-calibration.md): backend session model and
+  historical protocol notes.
+- [Implementation and validation status](panel-status.md): merged upstream PRs,
+  fork history, validation evidence, and remaining follow-ups.
+
+## Development checks
+
+Use the repository's Python test environment with the OWNd version required by
+the manifest. The existing test bootstrap may install OWNd; if the exact engine
+is already installed, `OWND_SMOKE_TEST=1` skips that installation bootstrap.
+
+```sh
+pytest tests/test_panel.py tests/test_websocket.py tests/test_init.py
+npm ci
+npm run test:panel
+python scripts/verify_ha_standards.py
+```
+
+The frontend suite uses Node.js 24 and jsdom and runs in `panel-tests.yml`. It
+covers gateway/area/type/WHO filtering, WHO grouping/navigation, layout
+preferences, panel version display, address rendering/search, native writes,
+WCAG 2.1 AA contrast, Bus Monitor trace persistence, deep-link routing,
+calibration wizard exit matrices, escaping, live states, and subscription
+cleanup.
+
+## Versioned Implementation History
+
+The sections below preserve the milestone history from the panel's iterative
+development (`0.34.0` down to `0.4.0`). Older save destinations, layouts, and
+references to pending geometry or pre-merge work describe their stated
+historical baselines; refer to the sections above and the
+[Calibration UI overview](panel-calibration-screens.md#current-behaviour) for
+current behaviour.
+
+### Compact panel navigation (0.34.0)
 
 The header now contains refresh and integration settings, with quieter version
 labels. Gateway cards show name, model and connection; the selected gateway keeps
@@ -32,7 +188,7 @@ accent for active, high contrast for unavailable, and an alert tone for triggere
 alarms. Labels remain visible and use HA formatting; colors use raw domain states,
 not translated text. Climate modes with explicit idle/off activity remain neutral.
 
-## Compact entity cards (0.33.0)
+### Compact entity cards (0.33.0)
 
 Device groups still start collapsed. Expanded cards align each entity name and
 state on the same row at desktop and mobile widths. Technical entity IDs remain
@@ -46,7 +202,7 @@ Climate cards show current temperature and setpoint (or target range) in separat
 fields when available; collapsed device summaries retain both values. Missing,
 unknown, unavailable or disabled states do not display stale temperatures.
 
-## Gateway navigation (0.32.0)
+### Gateway navigation (0.32.0)
 
 Choose the gateway by clicking its overview card. All gateway cards remain visible;
 the active card has a green border and exposes its selected state to assistive
@@ -69,29 +225,7 @@ Panel **0.29.0** adds optional cover travel and profile reference travel within 
 existing sections. Both dimensions enable linear timing adaptation; personal
 values retain priority. See [setup, migration and installation checks](cover-travel-scaling.md).
 
-Home Assistant administrators can open **Configure → MyHOME panel** from a
-gateway integration entry, then follow **Open the MyHOME panel**. The link selects
-that gateway using `/myhome?entry_id=<config entry ID>`. Gateway devices also
-expose `homeassistant://myhome?entry_id=<config entry ID>` as their Home Assistant
-`configuration_url` (opening the gateway overview), while timed WHO 2 cover
-devices and cutoff Repair dialogs deep-link directly to
-`homeassistant://myhome?entry_id=<config entry ID>&tab=calibration&cover=<entity_id>`
-(or `/myhome?entry_id=...&tab=calibration&cover=...`), opening straight into that
-cover's **Calibration** view (multi-unit OpenZigBee shutter devices with multiple
-timed units link to `homeassistant://myhome?entry_id=<config entry ID>&tab=calibration`). **Gateway settings** in
-the same Configure menu retains the existing connection and decoder Options Flow.
-
-The **MyHOME** sidebar shortcut is shown by default for compatibility. The panel
-options page can hide or show it for the whole installation, across all gateways
-and administrators. Hiding it leaves the panel URL and Configure link available;
-it does not unload a gateway. The panel is installed with the integration;
-no Lovelace dashboard resource or `panel_custom` YAML entry is needed for it.
-
-The layout takes inspiration from ha-s7plc: a gateway overview, responsive card
-grid, category filters, and editing dialogs. It uses Home Assistant theme colors
-and provides English and Italian labels, with English fallback for other languages.
-
-## Cover flow review (0.27.1)
+### Cover flow review (0.27.1)
 
 This maintenance update preserves the current WHO 2 layout and calibration steps.
 It fixes four issues found while reviewing the device editor and profile catalogue:
@@ -109,7 +243,7 @@ It fixes four issues found while reviewing the device editor and profile catalog
 No storage migration, API or timing changes are required. See the
 [review record](cover-flow-review.md) for scope, findings and validation.
 
-## Assign a profile to multiple covers (0.27.0)
+### Assign a profile to multiple covers (0.27.0)
 
 Expanded WHO 2 profile cards offer **Assign to covers** in the existing profile
 management dialog. Select covers from that profile's gateway, search by name or
@@ -133,7 +267,7 @@ are saved in one atomic transaction and publish one revision; a failed save
 publishes none. Moving covers apply pending timing only after stopping. No bus
 movement commands are sent. Storage remains v6 and export v3.
 
-## Profile management (0.26.0)
+### Profile management (0.26.0)
 
 Expanded WHO 2 profile cards now offer **Edit**, **Duplicate** and **Delete**.
 They open a gateway-scoped dialog, independent of any selected or available cover.
@@ -157,7 +291,7 @@ keeps the editor draft. Concurrent changes invalidate preview/confirmation and
 require an explicit reload; closing a dialog does not roll back an accepted write.
 No operation sends movement commands.
 
-### Storage v6 and rollback
+#### Storage v6 and rollback
 
 Version 6 permits a manual profile value with `origin_unique_id: null`. Guided and
 automatic evidence still require an origin. This avoids fabricating a cover or
@@ -176,7 +310,7 @@ Assistant, restore the pre-update backup (including its v5 version metadata) as
 restart. That backup is the pre-upgrade snapshot: later edits are not included.
 Keep an independent installation backup when switching versions.
 
-## Shared profile view (0.25.0)
+### Shared profile view (0.25.0)
 
 WHO 2 now has a local **Devices | Profiles** selector. Devices remains the default
 view and still opens each cover's existing editor/calibration directly. Profiles
@@ -207,7 +341,7 @@ release subscriptions; failures are shown per gateway and can be retried. Only
 expansion/navigation state is held in the browser; saved values remain in HA.
 Storage v5, export v3 and the websocket schemas are unchanged.
 
-## Session recovery (0.24.0)
+### Session recovery (0.24.0)
 
 The existing calibration section now offers **Resume session** when a detached
 session exists for the selected gateway. It shows an occupied-session notice while
@@ -238,7 +372,7 @@ a storage failure leaves its review recoverable. Only one session owns a gateway
 other gateways remain independent. Existing save destinations and WHO layout are
 unchanged. Older API clients without `client_id` retain cancellation on disconnect.
 
-## Measurement save destinations (0.23.0)
+### Measurement save destinations (0.23.0)
 
 Single-cover guided and automatic review offers three explicit destinations:
 
@@ -267,7 +401,7 @@ Validation: 1,982 Python tests passed (one existing skip, five snapshots),
 Strict typing reports zero errors; Ruff and HA architecture checks pass. Physical
 installation verification of the new destinations remains separate.
 
-## Current v2 alignment (2026-09-17)
+### Current v2 alignment (2026-09-17)
 
 The branch integrates official `v2-phase1-architecture` through `1dc4b3e`
 (integration 2.0.0b12, OWNd 2.0.0b7). This includes FrameRouter event delivery,
@@ -287,7 +421,7 @@ Validation: 101 frontend tests pass; backend line coverage is 100% (7,473
 statements across 41 modules). Strict mypy reports zero errors without raising
 the upstream zero-error baseline; Ruff and HA architectural checks pass.
 
-## Partial measurement without an assigned profile (0.22.2)
+### Partial measurement without an assigned profile (0.22.2)
 
 Opening-only and closing-only no longer require a saved profile assignment.
 The previous fix left this second restriction in both the options and the start
@@ -308,7 +442,7 @@ Validation: 1,853 Python tests passed (one skip, five snapshots), 101 frontend
 tests passed, 100% line coverage (7,083 statements across 39 modules). The new
 regressions reproduce both the disabled options and backend refusal in 0.22.1.
 
-## Partial measurement selector (0.22.1)
+### Partial measurement selector (0.22.1)
 
 The direction selector remains available after selecting automatic measurement.
 Choosing opening only or closing only switches the visible mode to guided, as
@@ -319,7 +453,7 @@ the selector. Backend measurement, override and persistence semantics are unchan
 Validated with 100 frontend tests and 35 targeted panel/partial-calibration Python
 tests. The two selector regressions fail before this fix and pass afterwards.
 
-## Previous v2 alignment (0.22.0)
+### Previous v2 alignment (0.22.0)
 
 The branch integrates official v2 through `c2e6424`, including the public OWNd
 `send(message, is_status_request)` contract, callback-safe tests and ambiguous
@@ -327,7 +461,7 @@ WHO=13 device-type 200 handling for F454/MyHomeServer1. The worker retains panel
 calibration command locks and cancellation guards while leaving retry policy to
 OWNd. This supersedes the signature-probing compatibility described for 0.20.1.
 
-## Personal cover values and shared profiles (0.22.0)
+### Personal cover values and shared profiles (0.22.0)
 
 The existing Advanced section lets you customize opening and closing independently.
 Uncheck a direction and save to inherit from the assigned profile or native/default
@@ -341,7 +475,7 @@ Single-direction measurement retains the other direction's configured value and
 provenance. WHO navigation, device grouping and the three collapsible sections stay
 in place. See the [backend/API contract](cover-settings-backend.md) for details.
 
-## Shared cover backend (0.21.0)
+### Shared cover backend (0.21.0)
 
 The first backend slice from discussion #270 is implemented. See the
 [shared cover settings contract](cover-settings-backend.md) for the version-5
@@ -351,7 +485,7 @@ unscaled, and the assignment section explicitly explains that limitation.
 WHO navigation, device grouping and collapsible sections retain their layout.
 The following version sections describe earlier releases.
 
-## Current v2 alignment (0.20.1)
+### Current v2 alignment (0.20.1)
 
 The panel integrates the official `v2-phase1-architecture` through `3f5e791`
 (2026-09-16), retaining the compact, collapsible profile editor from `8edd201`.
@@ -375,7 +509,7 @@ The shared native/legacy monitor includes upstream Start/Stop Trace, fresh Sweep
 captures, capture-specific exports, local timestamps and explicit arming before
 raw frame transmission. Exported diagnostics retain upstream privacy filtering.
 
-## Measure one direction (0.20.0)
+### Measure one direction (0.20.0)
 
 In **Travel profile**, select **Guided measurement**, then **Opening only** or
 **Closing only** under **Directions to measure**. A saved profile must already be
@@ -407,7 +541,7 @@ is identical, and that another cover using the old profile is unchanged. Repeat
 with closing only starting fully open; also cancel an attempt before saving.
 Single-direction physical validation is pending.
 
-## Automatic calibration of a selection (0.19.0)
+### Automatic calibration of a selection (0.19.0)
 
 In a standard cover's **Travel profile**, choose **Calibrate a selection**
 (**Calibra una selezione** in Italian). The list contains only native covers of
@@ -435,7 +569,7 @@ The user has confirmed both single-cover and selected-cover automatic measuremen
 on their installation.
 The standalone card remains supported.
 
-## Optional automatic calibration (0.18.0)
+### Optional automatic calibration (0.18.0)
 
 In **Travel profile**, choose Guided or Automatic measurement, then open calibration.
 Automatic mode waits for explicit confirmation before running open/close/open, with
@@ -456,7 +590,7 @@ assignments, to support the new automatic source. Older integration versions
 cannot read this version; a downgrade needs a compatible backup. The export now
 uses format version 2 to advertise the additional source; its structure is unchanged.
 
-## Calibration export (0.17.0)
+### Calibration export (0.17.0)
 
 Open a cover's **Travel profile** dialog and choose **Export calibration** in the
 footer. The JSON file contains all saved profiles and assignments for that cover's
@@ -477,7 +611,7 @@ settings, or internal MAC-bearing cover unique IDs. It is a calibration record;
 there is no import/restore action yet and it does not replace a Home Assistant
 backup. See [the export contract](panel-websocket-api.md#calibration-export-0170).
 
-## Origin and date of saved travel times (0.16.0)
+### Origin and date of saved travel times (0.16.0)
 
 The profile editor shows opening and closing evidence separately: guided wizard
 measurement, manually entered value, or unknown origin for older profiles.
@@ -498,7 +632,7 @@ version 3; panel 0.18.0 now migrates it to version 4. Older integration versions
 cannot read that store. Back up before
 upgrading if a downgrade may be needed. The standalone card remains supported.
 
-## Live state in device headers (0.15.0)
+### Live state in device headers (0.15.0)
 
 Device headers show the current state of their primary entities even while
 collapsed, using the same Home Assistant state formatting as the expanded rows.
@@ -508,7 +642,7 @@ secondary section and are not promoted to the header. Trigger-only devices and
 entities without a registered device have no device-state summary. Updates keep
 the card's open/closed state and keyboard focus intact.
 
-## Compact secondary entities (0.14.0)
+### Compact secondary entities (0.14.0)
 
 Within each device and gateway, main entities appear first. Buttons and entities
 marked `config` or `diagnostic` in the Home Assistant entity registry follow in a
@@ -518,7 +652,7 @@ rendered or updated. Other entities keep their live state, including diagnostic
 sensors. Names wrap on narrow screens; search, filters and disabled/hidden flags
 continue to include secondary entities even when no main entity matches.
 
-## Monitor language (0.13.0)
+### Monitor language (0.13.0)
 
 The native monitor and existing card follow `hass.language`, with Italian and
 English UI catalogs and English fallback for unsupported languages or missing
@@ -541,7 +675,7 @@ The standalone card remains supported. Its removal is explicitly deferred to a
 separate future PR, as requested; this PR does not remove its registrations or
 existing dashboard support.
 
-## Native bus monitor (0.12.0)
+### Native bus monitor (0.12.0)
 
 The panel now imports `panel-bus-monitor-view.js` directly through its versioned
 bundle. It no longer imports `myhome-bus-card.js`, creates a Lovelace card, or
@@ -589,7 +723,7 @@ imports without Lovelace registration, capture/filters/actions/export, stale
 responses, retries, missing gateway identity, late module loads and both legacy
 card names. No real gateway/browser layout test is claimed by these DOM tests.
 
-## Calibration cleanup fix (0.11.1)
+### Calibration cleanup fix (0.11.1)
 
 A calibration session now releases its shutdown listener only once. Home Assistant
 removes a one-shot listener before invoking it; the session no longer attempts to
@@ -597,7 +731,7 @@ remove it again from inside the shutdown callback. Repeated socket/entity cleanu
 is also idempotent, avoiding duplicate events and preserving the original close
 reason. This fixes the `Unable to remove unknown job listener` log during shutdown.
 
-## Profile synchronization (0.11.0)
+### Profile synchronization (0.11.0)
 
 Open profile editors now follow saves, assignments and unused-profile deletions
 made in other tabs on the same gateway. An untouched editor refreshes automatically.
@@ -615,7 +749,7 @@ save another change in the first: the second must retain its draft, show the
 warning and block writes until explicit reload. Repeat with another gateway to
 verify isolation, and close/reopen the dialog to check subscription cleanup.
 
-## Guided travel measurement (0.10.0)
+### Guided travel measurement (0.10.0)
 
 The WHO 2 **Travel profile** dialog now opens **Guided travel measurement** for one
 standard cover. It measures separate opening/closing times from bus movement
@@ -625,336 +759,7 @@ measurements. A queued Stop is shown as a request, not a confirmed motor stop.
 See the [wizard and session API guide](cover-calibration.md) for the workflow,
 requirements, limits and real-gateway validation steps.
 
-## Developer contracts
-
-- [Implemented panel/profile API (0.11.0)](panel-websocket-api.md): current commands,
-  snapshots, validation, revisions, errors and revision subscriptions.
-- [Shared panel contract proposal](panel-shared-contract.md): pinned comparison with
-  the calibration fork, proposed gateway/texts/refresh/error contracts, review
-  decisions and the sequence before porting guided calibration. Draft only.
-
-## Panel versioning
-
-The panel has an independent version, currently **0.43.0**, defined by
-`PANEL_VERSION` in `custom_components/myhome/panel.py`. Its version appears under
-the MyHOME header; the integration version is shown separately at the bottom.
-The label uses the version of the JavaScript module actually loaded by the tab.
-
-Every panel change should increment this version (patch for fixes, minor for new
-features during the preview). The module URL includes both `v=<panel version>`
-and `build=<bundle content hash>`; imported JavaScript and CSS retain both query
-parameters. This refreshes assets independently from integration releases.
-
-## Available now
-
-- Select one gateway or view the whole installation. Gateway setup errors,
-  retries, disabled entries, and lost connections remain visible.
-- Browse devices and entities, including disabled entities and CEN/CEN+ devices
-  which have device triggers but no entities.
-- The initial **Entities** view groups cards into numbered WHO sections, for
-  example WHO 1 Lighting, WHO 2 Automation, WHO 4 Thermoregulation, WHO 16 Sound
-  system, and WHO 18 Energy management. Devices without entities appear in their
-  WHO category in this same view.
-  Each section shows its item count.
-- WHO buttons above the lists open the selected category directly. **Show all**
-  restores all WHO sections; **Show selected category** returns to the last
-  selection. The initial layout shows all categories, and the browser remembers
-  the chosen layout and WHO. These preferences do not change HA configuration.
-  Buttons wrap on wide screens and scroll horizontally on narrow windows (up to
-  900 px), including by touch swipe. The entity-type, area and search filters
-  remain active in both layouts. A category with no filter matches stays selected
-  and shows the empty state; if it disappears from the gateway/view inventory,
-  the panel selects the first available WHO. Category controls are hidden in the
-  bus monitor and when no categories are available.
-- Search names, entity IDs, and the integration's OpenWebNet identifiers. Filter
-  by entity type and area; entity area filtering respects device inheritance.
-- Every device/entity card includes its recorded address. Point-to-point lighting,
-  automation and CEN addresses also show **A** and **PL**, plus the bus interface
-  when present. Leading zeros remain significant: `15` is A `1` / PL `5`, whereas
-  `0015` is A `00` / PL `15`. Search accepts full addresses and `A:00 PL:15`.
-  Short area-zero addresses already accepted by the integration also show their
-  parts: `01` → A `0` / PL `1`, `02` → A `0` / PL `2`, through `09`.
-- Edit device/entity names and areas. An empty name restores the original name;
-  an empty entity area inherits its device's area.
-- Within each WHO category, entities are grouped by native device and gateway.
-  The device header shows its name, area and shared address once, followed by
-  compact entity rows with individual states and actions. Distinct addresses
-  and entity area overrides remain visible. Entities without a device are kept
-  in a separate group. Search also matches device names; group counts reflect
-  the entities matching the active filters.
-- Devices start collapsed. Click a device header to expand or collapse its entity list. The selection
-  survives inventory refreshes, filtering and switching to the bus monitor
-  during the current panel visit. Device editing and the native device link
-  remain in the header. This unified view also includes devices without entities
-  (for example CEN triggers), so there is no separate Devices tab.
-- Open the native device page, entity details, advanced entity settings, and
-  the MyHOME integration settings page.
-- Open the native bus monitor for one selected, loaded gateway. Switching
-  gateways creates a separate monitor view and closes the previous stream.
-  **Sweep Bus** queries only that gateway; **Export Trace** downloads the trace
-  displayed in its monitor as JSON.
-
-Discovery and manual `myhome.yaml` configuration continue to provide the devices.
-This first version does not implement an OpenWebNet device/address editor,
-configuration import/export, or a replacement gateway Options Flow. The native
-integration settings remain the place to add and configure gateways.
-
-## Configuration ownership
-
-| Information | Source / write API |
-| --- | --- |
-| Sidebar shortcut visibility | HA storage `myhome_panel`, native Options Flow |
-| Gateway connection configuration | Existing MyHOME Config Entry and Options Flow |
-| Device names and areas | Home Assistant device registry, `config/device_registry/update` |
-| Entity names and area overrides | Home Assistant entity registry, `config/entity_registry/update` |
-| WHO and recorded address / A / PL / interface | MyHOME identifiers in the native device registry; read only |
-| Entity values and availability | Home Assistant frontend state updates |
-| Bus traffic | Existing `myhome/bus_monitor/*` APIs |
-
-The inventory command, `myhome/panel/inventory`, is an admin-only read
-operation. It returns an explicit allowlist of gateway, device, entity, and area
-fields, including IP/MAC information needed by administrators. It does not return
-gateway passwords, full Config Entry data/options, or runtime objects.
-
-Gateway and device configuration is not duplicated and needs no migration. The
-HA-managed store `myhome_panel` (version 1) contains the global
-`show_sidebar` presentation preference. It is saved by the native Options Flow
-and retained across restarts and gateway deletion/recreation. WHO view preferences
-remain browser-local. Edits submit
-only changed fields through native registry APIs. Changes made elsewhere are
-reflected through registry events; gateway status also refreshes every 15 seconds
-while the browser tab is visible. Background tabs suspend inventory polling and
-debounced registry refreshes, then reconcile immediately when visible again.
-An active bus stream remains connected while the tab is hidden so its capture
-continues. Leaving the bus section or disconnecting the panel closes that stream.
-The panel remains accessible while a gateway is unloaded or offline, and is
-removed when the last gateway is deleted. Static routes are registered once and
-can be reused after reload or reconfiguration. Frontend-less installations skip
-sidebar registration.
-
-On its first load, the panel also handles HA properties assigned before its
-custom element is defined. Once the JavaScript finishes loading, those values
-are replayed through the component setters so the inventory starts immediately.
-This avoids a blank first visit that previously required navigating away and back.
-
-All five bus monitor WebSocket commands (`history`, `stream`, `send`, `clear`,
-`info`) now require an administrator, enforced by Home Assistant before gateway
-lookup or any bus/buffer access. This also applies to the standalone Lovelace
-monitor card: non-admin accounts receive `unauthorized`. Normal Home Assistant
-entity controls are unaffected.
-
-The bus API now returns “not found” when an explicitly requested gateway does
-not exist, rather than silently selecting another bus. Requests with no gateway
-selection retain their existing default behavior.
-
-WHO classification comes from each device's canonical `MAC-WHO-device` registry
-identifier, including when the gateway is offline. It is not inferred from the
-Home Assistant entity type or from legacy sensor entity IDs, which may omit WHO.
-Unclassified/ambiguous items remain visible in **No WHO category**; newly seen WHO
-numbers remain visible even if no translated label has been added yet.
-
-Address metadata uses the same native device identifiers, so it also works for
-disabled entities, offline gateways and auxiliary lock/unlock buttons. A repeated
-WHO in YAML-generated device keys is removed once; the WHO 16 media-player `#16`
-registry suffix is not part of its zone address. Ambiguous, missing and unsupported
-identifiers display **Address: Not available**, without guessing from entity IDs.
-Entities use the identifiers matching their own gateway MAC. Shared devices with
-different addresses across gateways show an unknown device address; their entities
-retain the address for their respective gateway.
-
-A/PL splitting is limited to WHO 1, 2, 14, 15 and 1001. For display, the panel
-accepts `01`–`09` in addition to the existing `is_apl_address` formats, matching
-addresses already accepted by the integration. It preserves the raw address and
-does not change discovery, validation or commands. `00` remains an area address;
-WHO 4 zones and WHO 25 objects remain unsplit even when they contain `01`–`09`.
-Other categories, general/area/group commands, and unrecognized address formats
-retain their recorded address without invented A/PL fields. The canonical
-protocol formats are documented in the Legrand
-[lighting/actuator addressing](https://static.developer.legrand.com/files/2024/05/WHO_1.pdf)
-and [CEN/CEN+ specifications](https://developer.legrand.com/uploads/2019/12/WHO_15-25.pdf).
-Recorded CEN+ object IDs are displayed as addresses, not expanded into wire frames.
-
-## Try this branch
-
-1. Install `custom_components/myhome` from `feat/myhome-sidepanel` over the
-   integration files in a test Home Assistant instance.
-2. Restart Home Assistant and refresh the browser page.
-3. Sign in as an administrator and open **Configure → MyHOME panel** on a gateway,
-   then follow its panel link. Verify that this gateway is selected. Hide the
-   sidebar shortcut, reopen through Configure, and restart HA to confirm the
-   choice persists. Re-enable it from either gateway’s panel options.
-   On the first visit after a browser reload, check that the inventory appears
-   without navigating away and back.
-4. Check the panel version in the header, then compare the gateway/device/entity
-   lists with Home Assistant's native settings. Verify WHO grouping, especially
-   temperature sensors (WHO 4), energy sensors (WHO 18), and CEN devices (WHO 15/25).
-   Select a WHO button, switch between **Show all** and **Show selected category**,
-   and reopen the panel to verify the saved preference. Check the category row
-   on a wide desktop and a narrow touch screen.
-5. Change a device name and area; verify them on its native device page. Change an
-   entity name and area override, then clear the override to check inheritance.
-6. Check an offline gateway and a disabled entity. Their configuration should
-   remain visible and editable. Compare address/A/PL/interface values on a device
-   and its entities, including `0015`, `15`, and an address routed through `#4#02`.
-7. With two gateways, switch the bus monitor between them and confirm the title
-   and traffic always match the selected gateway. Reload a gateway while the
-   panel is open, then return to the monitor.
-8. Check the dialog Save/Cancel buttons on desktop, a narrow viewport, and Safari.
-   A wide touch desktop should keep the multi-column layout.
-
-This branch is a first implementation for on-site testing, not a published release.
-Visual validation within a real Home Assistant frontend and testing on a physical
-gateway are still required.
-
-## Development checks
-
-Use the repository's Python test environment with the OWNd version required by
-the manifest. The existing test bootstrap may install OWNd; if the exact engine
-is already installed, `OWND_SMOKE_TEST=1` skips that installation bootstrap.
-
-```sh
-pytest tests/test_panel.py tests/test_websocket.py tests/test_init.py
-npm ci
-npm run test:panel
-python scripts/verify_ha_standards.py
-```
-
-The frontend suite uses Node.js 24 and jsdom. It covers gateway/area/type/WHO
-filtering, WHO grouping/navigation, layout preferences, panel version display,
-address rendering/search, native writes, concurrent area changes, errors,
-escaping, live states, and cleanup of delayed subscriptions.
-It runs separately in `panel-tests.yml`.
-Browser layout and real hardware checks remain manual.
-
-Panel 0.4.2: all 29 panel/WebSocket tests and 13 frontend tests passed. The address
-regression covers `01`–`09`, routed addresses and extended `0001`, while retaining
-unsplit area/group addresses, WHO 4 zones and WHO 25 objects.
-
-Panel 0.4.1: all 13 frontend tests passed. The isolated startup regression first
-reproduced the empty first mount on 0.4.0, then passed with the fix. It covers
-properties set before definition, detached elements, delayed HA data, subsequent
-state/menu updates, and disconnect/reconnect without duplicate subscriptions.
-
-Panel 0.4.0 validation on Home Assistant 2026.9.1: all 29 panel/WebSocket tests
-passed, including WHO/address metadata for legacy sensor IDs, offline gateways,
-bus interfaces and ambiguous identifiers. All twelve frontend tests passed,
-including address rendering/search, category navigation, layout and selection
-persistence, changing inventories, and blocked browser storage.
-The changed Python files pass Ruff.
-
-Initial implementation validation on Home Assistant 2026.9.1: 47 Python checks passed
-and four existing `test_init.py` checks failed on deprecated device-registry
-access in the tests. Running `test_init.py` on the unchanged starting commit
-`195b6acf9a4699ad35993d0d3fd9b320dfd47344` reproduced the same four failures.
-All eight frontend tests available at that point passed.
-
-For the initial implementation on Home Assistant 2025.1.4 / Python 3.12, the 25
-panel/bus API checks not requiring an HTTP client also passed. The WebSocket
-round-trip itself succeeded, but HTTP fixture teardown reported a lingering
-`_run_safe_shutdown_loop` thread. A plain WebSocket ping test on the unchanged
-starting commit reproduced this environment issue; it is not suppressed by the
-new tests.
-
-Panel 0.7.0 adds the Configure menu, gateway-specific links and the shared sidebar
-preference. A link to a removed gateway shows an error and an empty inventory;
-it never silently switches to another gateway. Selecting a gateway updates the
-URL, and browser navigation or another Configure link updates the existing panel.
-
-Validation for 0.7.0 on Home Assistant 2025.1.4 / Python 3.12 with OWNd 2.0.0b6:
-1,312 Python tests passed, 1 skipped, five snapshots passed, and all 26 integration
-modules reached 100% line coverage (5,273 statements). All 18 frontend tests passed,
-including native-property upgrade, gateway links and navigation. Ruff and the HA
-architectural checks passed. The Configure link and sidebar visibility still need
-a visual check in a real Home Assistant frontend.
-
-## CI alignment with the current architecture branch
-
-The sidepanel branch includes `v2-phase1-architecture` through `fea3764` (PR #316).
-The gateway-model options regression now enters the native Configure menu before
-opening Gateway settings, while retaining model, title and reload assertions.
-The new panel labels are also included in upstream's `strings.json`.
-
-PR #316 supplies anonymized plant fixtures, their sanitizer and privacy checks.
-The architecture and replay tests now use those upstream fixtures, including all
-four capture-specific replay cases. The temporary small synthetic fixture and
-its conditional skips have been removed. The Configure-menu regression still
-checks the panel's native navigation before testing gateway settings.
-
-Validation after merging PR #316 on HA 2025.1.4 / Python 3.12.14 / OWNd 2.0.0b6:
-**1,359 backend tests passed, one existing skip**, five snapshots passed and
-**100% line coverage** across all 28 integration modules (5,477 statements).
-All **22 frontend tests** and Ruff on the resolved tests pass. The panel remains
-at 0.7.1: this merge changes test fixtures and documentation, not its runtime code.
-
-
-## Panel 0.7.1: foundation for advanced sections
-
-- Preserve keyboard focus on the same inventory action across registry refreshes,
-  including devices shared across gateways or WHO sections. Removed actions do
-  not transfer focus to another device. Open editor drafts keep their focus.
-- Pause background inventory refreshes and reconcile on return. Connection changes
-  invalidate outstanding requests and callbacks; remounting starts one set of
-  subscriptions.
-- Enforce administrator access on all bus monitor WebSocket endpoints.
-- Move bus rendering and stream lifecycle into `panel-bus-monitor.js`, with shared
-  escaping/focus helpers in `panel-dom.js`. All assets retain the panel's version
-  and content hash. The shell still owns navigation, gateway selection and HA
-  connection changes; the bus adapter owns only the selected monitor instance.
-
-Validation for 0.7.1 before the PR #316 merge: Home Assistant 2025.1.4, Python 3.12.14, OWNd 2.0.0b6,
-pytest-asyncio 0.24.0. The full backend suite passes **1,344 tests**, with the same
-five skips (four unavailable capture fixtures and one existing skip), five
-snapshots and **100% line coverage** across all 28 modules (5,477 statements).
-All **22 frontend tests**, Ruff and the architectural validator pass. The new
-WebSocket tests authenticate real admin/read-only clients over loopback and
-verify that denied commands have no bus or buffer side effects. Frontend tests
-cover focus, hidden-tab refreshes, reconnects and delayed bus-module loading.
-Real HA browser behavior and physical gateways still need manual validation.
-
-### Contract for the next sections (design, not implemented APIs)
-
-The target is one MyHOME panel with inventory, bus diagnostics and cover
-profiles/calibration sections. The 0.7.1 foundation did not add profile endpoints;
-0.8.0 below introduces timed profiles. Hardware probes and guided calibration
-remain future work.
-
-Each advanced section should follow the bus adapter's ownership boundaries:
-
-1. Receive the selected gateway explicitly from the shell. A write needs exactly
-   one config entry and must fail if it is unavailable or no longer exists; it
-   must never fall back to another gateway. The legacy bus API still uses a MAC,
-   translated from the selected entry by its adapter.
-2. Use the current HA connection. A gateway/connection change or unmount must
-   invalidate pending reads, subscriptions and previews. Closing a section only
-   cancels its UI work; it must not imply that an already accepted backend write
-   or physical movement was undone.
-3. Keep gateway configuration in the existing Config Entry/Options Flow and
-   names/areas in native registries. The backend owns profile validation,
-   persistence, application and revision numbers. The frontend owns selection,
-   draft values and preview presentation.
-4. Add administrator checks and gateway/device validation to each backend command,
-   independently of the panel route. Return structured results/errors and expose
-   only fields needed by that section.
-5. For batch profile changes, preview and validate the entire proposed mutation
-   before saving. Send assignments and ordering together with an expected
-   revision, and commit them atomically. Reject stale revisions. An undo request
-   must also check the current revision before restoring previous values.
-6. Distinguish stored profile changes from physical calibration. A preview must
-   not move covers. The calibration fork has a guided Options Flow; our 0.9.0
-   branch does not. Port its behavior only through an agreed backend session API;
-   avoid private frontend dialog internals.
-   Show per-device outcomes for physical operations, which cannot be described
-   as an atomic storage transaction.
-
-Reuse and adapt the cover-profile backend after checking these guarantees, then
-add its UI inside this shell. WHO 1004/1018 hardware diagnostics need validated
-captures and supported OWNd decoding before exposing probe controls. Retire the
-standalone bus card only once its current inspection, filtering, sending, sweep
-and export functions are available and verified inside the panel; the adapter
-allows that migration without coupling the other sections to card internals.
-
-
-## Panel 0.9.0: directional travel profiles and deletion in WHO 2
+### Panel 0.9.0: directional travel profiles and deletion in WHO 2
 
 Expand a WHO 2 device and choose **Travel profile** on its cover row. The dialog
 shows the assigned profile and current full opening and closing times. Each time
@@ -1005,7 +810,7 @@ never published to the running cover. A stale editor keeps its draft and asks fo
 explicit reload before saving again. The frontend module owns its dialog lifetime
 and ignores late responses after navigation, disconnects or connection replacement.
 
-### WebSocket contract
+#### WebSocket contract
 
 Both commands require an administrator and explicit `entry_id` / `entity_id`.
 The entity must be a native MyHOME cover belonging to exactly that entry.
@@ -1067,3 +872,131 @@ suite verifies failed disk writes, concurrent edits, disabled/offline covers,
 rename/restart persistence, shared-profile isolation, and an already scheduled
 position stop retaining its original duration. Ruff and architecture checks pass.
 Physical-gateway behavior and layout in a real HA browser still need manual testing.
+
+### Panel 0.7.1: foundation for advanced sections
+
+- Preserve keyboard focus on the same inventory action across registry refreshes,
+  including devices shared across gateways or WHO sections. Removed actions do
+  not transfer focus to another device. Open editor drafts keep their focus.
+- Pause background inventory refreshes and reconcile on return. Connection changes
+  invalidate outstanding requests and callbacks; remounting starts one set of
+  subscriptions.
+- Enforce administrator access on all bus monitor WebSocket endpoints.
+- Move bus rendering and stream lifecycle into `panel-bus-monitor.js`, with shared
+  escaping/focus helpers in `panel-dom.js`. All assets retain the panel's version
+  and content hash. The shell still owns navigation, gateway selection and HA
+  connection changes; the bus adapter owns only the selected monitor instance.
+
+Validation for 0.7.1 before the PR #316 merge: Home Assistant 2025.1.4, Python 3.12.14, OWNd 2.0.0b6,
+pytest-asyncio 0.24.0. The full backend suite passes **1,344 tests**, with the same
+five skips (four unavailable capture fixtures and one existing skip), five
+snapshots and **100% line coverage** across all 28 modules (5,477 statements).
+All **22 frontend tests**, Ruff and the architectural validator pass. The new
+WebSocket tests authenticate real admin/read-only clients over loopback and
+verify that denied commands have no bus or buffer side effects. Frontend tests
+cover focus, hidden-tab refreshes, reconnects and delayed bus-module loading.
+Real HA browser behavior and physical gateways still need manual validation.
+
+#### Contract for the next sections (design, not implemented APIs)
+
+The target is one MyHOME panel with inventory, bus diagnostics and cover
+profiles/calibration sections. The 0.7.1 foundation did not add profile endpoints;
+0.8.0 below introduces timed profiles. Hardware probes and guided calibration
+remain future work.
+
+Each advanced section should follow the bus adapter's ownership boundaries:
+
+1. Receive the selected gateway explicitly from the shell. A write needs exactly
+   one config entry and must fail if it is unavailable or no longer exists; it
+   must never fall back to another gateway. The legacy bus API still uses a MAC,
+   translated from the selected entry by its adapter.
+2. Use the current HA connection. A gateway/connection change or unmount must
+   invalidate pending reads, subscriptions and previews. Closing a section only
+   cancels its UI work; it must not imply that an already accepted backend write
+   or physical movement was undone.
+3. Keep gateway configuration in the existing Config Entry/Options Flow and
+   names/areas in native registries. The backend owns profile validation,
+   persistence, application and revision numbers. The frontend owns selection,
+   draft values and preview presentation.
+4. Add administrator checks and gateway/device validation to each backend command,
+   independently of the panel route. Return structured results/errors and expose
+   only fields needed by that section.
+5. For batch profile changes, preview and validate the entire proposed mutation
+   before saving. Send assignments and ordering together with an expected
+   revision, and commit them atomically. Reject stale revisions. An undo request
+   must also check the current revision before restoring previous values.
+6. Distinguish stored profile changes from physical calibration. A preview must
+   not move covers. The calibration fork has a guided Options Flow; our 0.9.0
+   branch does not. Port its behavior only through an agreed backend session API;
+   avoid private frontend dialog internals.
+   Show per-device outcomes for physical operations, which cannot be described
+   as an atomic storage transaction.
+
+Reuse and adapt the cover-profile backend after checking these guarantees, then
+add its UI inside this shell. WHO 1004/1018 hardware diagnostics need validated
+captures and supported OWNd decoding before exposing probe controls. Retire the
+standalone bus card only once its current inspection, filtering, sending, sweep
+and export functions are available and verified inside the panel; the adapter
+allows that migration without coupling the other sections to card internals.
+
+### CI alignment with the current architecture branch
+
+The sidepanel branch includes `v2-phase1-architecture` through `fea3764` (PR #316).
+The gateway-model options regression now enters the native Configure menu before
+opening Gateway settings, while retaining model, title and reload assertions.
+The new panel labels are also included in upstream's `strings.json`.
+
+PR #316 supplies anonymized plant fixtures, their sanitizer and privacy checks.
+The architecture and replay tests now use those upstream fixtures, including all
+four capture-specific replay cases. The temporary small synthetic fixture and
+its conditional skips have been removed. The Configure-menu regression still
+checks the panel's native navigation before testing gateway settings.
+
+Validation after merging PR #316 on HA 2025.1.4 / Python 3.12.14 / OWNd 2.0.0b6:
+**1,359 backend tests passed, one existing skip**, five snapshots passed and
+**100% line coverage** across all 28 integration modules (5,477 statements).
+All **22 frontend tests** and Ruff on the resolved tests pass. The panel remains
+at 0.7.1: this merge changes test fixtures and documentation, not its runtime code.
+
+### Early panel validation history (0.4.0–0.7.0)
+
+Panel 0.4.2: all 29 panel/WebSocket tests and 13 frontend tests passed. The address
+regression covers `01`–`09`, routed addresses and extended `0001`, while retaining
+unsplit area/group addresses, WHO 4 zones and WHO 25 objects.
+
+Panel 0.4.1: all 13 frontend tests passed. The isolated startup regression first
+reproduced the empty first mount on 0.4.0, then passed with the fix. It covers
+properties set before definition, detached elements, delayed HA data, subsequent
+state/menu updates, and disconnect/reconnect without duplicate subscriptions.
+
+Panel 0.4.0 validation on Home Assistant 2026.9.1: all 29 panel/WebSocket tests
+passed, including WHO/address metadata for legacy sensor IDs, offline gateways,
+bus interfaces and ambiguous identifiers. All twelve frontend tests passed,
+including address rendering/search, category navigation, layout and selection
+persistence, changing inventories, and blocked browser storage.
+The changed Python files pass Ruff.
+
+Initial implementation validation on Home Assistant 2026.9.1: 47 Python checks passed
+and four existing `test_init.py` checks failed on deprecated device-registry
+access in the tests. Running `test_init.py` on the unchanged starting commit
+`195b6acf9a4699ad35993d0d3fd9b320dfd47344` reproduced the same four failures.
+All eight frontend tests available at that point passed.
+
+For the initial implementation on Home Assistant 2025.1.4 / Python 3.12, the 25
+panel/bus API checks not requiring an HTTP client also passed. The WebSocket
+round-trip itself succeeded, but HTTP fixture teardown reported a lingering
+`_run_safe_shutdown_loop` thread. A plain WebSocket ping test on the unchanged
+starting commit reproduced this environment issue; it is not suppressed by the
+new tests.
+
+Panel 0.7.0 adds the Configure menu, gateway-specific links and the shared sidebar
+preference. A link to a removed gateway shows an error and an empty inventory;
+it never silently switches to another gateway. Selecting a gateway updates the
+URL, and browser navigation or another Configure link updates the existing panel.
+
+Validation for 0.7.0 on Home Assistant 2025.1.4 / Python 3.12 with OWNd 2.0.0b6:
+1,312 Python tests passed, 1 skipped, five snapshots passed, and all 26 integration
+modules reached 100% line coverage (5,273 statements). All 18 frontend tests passed,
+including native-property upgrade, gateway links and navigation. Ruff and the HA
+architectural checks passed. The Configure link and sidebar visibility still need
+a visual check in a real Home Assistant frontend.

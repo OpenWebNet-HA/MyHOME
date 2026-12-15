@@ -2,13 +2,33 @@
 
 ## Current behaviour
 
-Updated **22 November 2026**, after fork PR #23 (`c08484e1`). See
+Merged on **`chore/release-2.1.0`** (`v2.1.0` integration line:
+[PR #374](https://github.com/OpenWebNet-HA/MyHOME/pull/374) and follow-ups
+[#1077](https://github.com/OpenWebNet-HA/MyHOME/pull/1077),
+[#1085](https://github.com/OpenWebNet-HA/MyHOME/pull/1085),
+[#1091](https://github.com/OpenWebNet-HA/MyHOME/pull/1091),
+[#1101](https://github.com/OpenWebNet-HA/MyHOME/pull/1101),
+[#1109](https://github.com/OpenWebNet-HA/MyHOME/pull/1109),
+[#1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114),
+[#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116), and
+[#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118)). See
 [panel status](panel-status.md) for integration history, validation and remaining work.
 
+- **Direct deep-links (`#1109`)**: Timed WHO 2 cover devices and cutoff Repair
+  dialogs deep-link to
+  `homeassistant://myhome?entry_id=<config_entry_id>&tab=calibration&cover=<entity_id>`
+  (or `/myhome?entry_id=...&tab=calibration&cover=...`), opening straight into
+  that cover's Overview/Details frame (multi-unit OpenZigBee shutter devices
+  with multiple enabled timed units link to
+  `homeassistant://myhome?entry_id=<config_entry_id>&tab=calibration`). Closing
+  or replacing a deep-linked overlay cleans up the `?cover=` parameter and its
+  synthetic history layer cleanly.
 - The Calibration list offers one suggested action per cover and secondary
   actions in its menu. A cover opens in an Overview/Details frame, with travel,
   slats, effective values, history and its profile. Change profile assigns or
   unlinks from this frame; transient failures can be retried without reopening it.
+  Filter chips refit on resize/late fonts, stale revisions refresh cleanly, and
+  the phone **Sort by** bar uses 44 px touch targets (`#1091`).
 - Basic calibration measures both directions and, for covers with slats, a
   separate lift-off step. Tape refinement is live, including the `keep_times`
   path on saved times. The full tape path performs the half ascent before the
@@ -17,23 +37,37 @@ Updated **22 November 2026**, after fork PR #23 (`c08484e1`). See
   the cover is its source. Shared review loads the impact preview automatically.
   Save stays disabled while the preview is absent/stale; a refused preview offers
   Retry, which never saves. After a valid preview is displayed, one fresh Save
-  tap commits. The notice explicitly distinguishes changed and unchanged followers.
+  tap commits (saving on the session's revision under the backend lock even
+  past unrelated edits, `#1091`). The notice explicitly distinguishes changed
+  and unchanged followers.
 - On phones the wizard opens as a bottom sheet (below 512 px); medium windows
   use a 480 px dialog, and desktop windows from 1024 px use an 880 px dialog
   with the steps beside the content. If the bar truncates a cover name, the
   steps sheet shows it in full, measured again each time the sheet opens.
 - The Calibration tab's old sequence-selection UI is removed. Batch sessions
   started from the existing profile dialog remain supported separately.
-- Session ownership, read-only observers, Stop, cancellation and reconnection
-  use the live session engine. Start refused because the cover is moving returns
-  to the briefing with its error, allowing a retry.
+- **Unified wizard exit flow & session recovery (`#1091`, `#1101`)**: Session
+  ownership, read-only observers, Stop, cancellation and reconnection use the
+  live session engine. Every way out of the wizard (header **✕**, Escape, Back,
+  tab/gateway switch, or leaving to another Home Assistant page) routes through
+  one guarded exit table (`leave(door)`): a running motor receives **Stop**
+  before leaving, the user's red Stop always takes priority, exits wait at most
+  10 seconds for Home Assistant's response, cancel requests carry a control
+  epoch so stale exits never cancel a resumed session, and closes requested
+  during an in-flight save wait for the write to settle (`SAVE_CLOSE_SECONDS = 10`).
+  A suspended session left to resume later is held for **at most 10 minutes**
+  (`ABSENT_LEASE_SECONDS = 600`, never past its idle lease). Start refused
+  because the cover is moving returns to the briefing with its error, allowing
+  a retry.
 - Development-only profile-check/points-only previews are disabled by default.
   They are distinct from the implemented Change profile flow and the positioning
   check within geometry calibration. A standalone check-only flow remains follow-up work.
 
 Current regression coverage includes `calibration-wizard-base.test.mjs`,
 `calibration-wizard-refine.test.mjs`, `calibration-profile-sheet.test.mjs`,
-`calibration-wizard-screens.test.mjs` and `calibration-texts.test.mjs`.
+`calibration-wizard-screens.test.mjs`, `calibration-texts.test.mjs`,
+`calibration-exits.test.mjs`, `calibration-closing.test.mjs`, and
+`panel-deep-links.test.mjs`.
 
 ## Historical mockup mapping
 

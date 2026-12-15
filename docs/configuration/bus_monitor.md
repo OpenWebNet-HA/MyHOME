@@ -170,6 +170,50 @@ Every export starts with a `capture` block describing what the file is, so it st
 
 ---
 
+## 💾 Lossless Background Bus Trace Recorder (`myhome_traces/`)
+
+While the Lovelace Bus Monitor card is ideal for interactive debugging and quick captures, its in-memory ring buffer holds the latest **500 frames** (and deduplicates rapid identical frames within 200 ms). For multi-hour or multi-day troubleshooting — such as intermittent climate drops, overnight power/energy polling, rapid dimmer steps, scene bursts, or diagnosing command latency and `ACK`/`NACK` outcomes — use the built-in **lossless background bus trace recorder** (`myhome_bus_trace_v1`):
+
+| Capability | Live Bus Monitor Card (UI Ring Buffer) | Background Bus Trace Recorder (`myhome_traces/`) |
+| :--- | :--- | :--- |
+| **Capacity & Retention** | Latest `500` frames in RAM | Daily-rotated `.jsonl.gz` files under `<config>/myhome_traces/` (`1`–`500` MB cap, default `50` MB; `0.1`–`720` h, default `168` h = 7 days) |
+| **Gateway Socket Usage** | Zero extra sockets (in-band tap) | Zero extra sockets (taps existing event & command sessions in-band) |
+| **Rapid Repeats & Command Outcomes** | 200 ms UI dedup window | Tapped **before** deduplication — preserves rapid bursts, dimmer steps, cross-session echoes, and `cmd_done` latency / `ACK` / `NACK` outcomes |
+| **Across Home Assistant Restarts** | Backfills up to 500 frames in the open browser card | Persists state in `.active_recording_<entry_id>.json` and **resumes automatically** after restarts until duration or size cap is reached |
+| **Disk Flushing** | Manual export from browser | Buffered in RAM and flushed asynchronously off the event loop every `30 s` (or `64 KiB`) in compressed gzip blocks |
+
+### Managing Background Recordings
+
+All three recorder actions are **administrator-only** and documented in full under [Integration Services Reference](services.md):
+
+1. **Start recording** with [`myhome.start_bus_recording`](services.md#18-myhomestart_bus_recording) (`redact: true` by default hashes the gateway MAC tag and scrubs credentials, IP/MAC/hostname network frames, RDS text, and hardware serials while keeping timestamped household bus activity):
+
+```yaml
+action: myhome.start_bus_recording
+data:
+  duration_hours: 168
+  max_megabytes: 50
+  redact: true
+```
+
+2. **Check progress and active segment filenames** with [`myhome.bus_recording_status`](services.md#20-myhomebus_recording_status):
+
+```yaml
+action: myhome.bus_recording_status
+response_variable: trace_status
+```
+
+3. **Stop recording and flush buffered frames cleanly** with [`myhome.stop_bus_recording`](services.md#19-myhomestop_bus_recording):
+
+```yaml
+action: myhome.stop_bus_recording
+```
+
+> [!NOTE]
+> Trace archives in `<config>/myhome_traces/` are included in Home Assistant backups until deleted (or until the gateway config entry is removed, which cleans up its trace segments automatically). Starting a new recording automatically prunes the oldest completed segments when needed to stay within the `500` MB directory quota. Review captures before sharing them publicly because timestamped bus activity (alarm states, locks, motion, power) is preserved.
+
+---
+
 ## 🩺 Home Assistant Diagnostics Integration
 
 In addition to the real-time Lovelace card, MyHOME fully supports Home Assistant's native **Download Diagnostics** feature:

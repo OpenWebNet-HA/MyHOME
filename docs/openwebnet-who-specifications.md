@@ -117,11 +117,11 @@ A common source of confusion in the OpenWebNet ecosystem stems from the shared `
     - Mapped in Home Assistant to zone `media_player` entities (plus dynamic streaming proxy) and tuner `media_player` / `number` / `button` entities.
 
 2. **WHO = 22 (Sound Diffusion / Multimedia — Structured Later Dialect)**:
-    - Later multimedia dialect (`WHO_22.pdf` v1.1.0, `bt_multi` gateway daemon) using tagged addresses for sources (`2#<S>` / `5#2#<S>`), speakers (`3#<A>#<P>`), and speaker areas (`4#<A>`). Dual-stack gateways (`MH200N`, `MH202`, `F454`, `H4890`, `H/L4684` FW ≥ `6.0.0`) emit both dialects; newer gateways (`MyHomeServer1`, `F459`, `F460`, `F461`) ship `bt_multi` (`WHO = 22`) only.
+    - Later multimedia dialect (`WHO_22.pdf` v1.1.0, `bt_multi` gateway daemon) using tagged addresses for sources (`2#<S>` / `5#2#<S>`), speakers (`3#<A>#<P>`), and speaker areas (`4#<A>`). Dual-stack gateways (`MH200N`, `MH202`, `F454`, `F459`, `H4890`, `H/L4684` FW ≥ `6.0.0`) emit both dialects; `bt_multi`-only gateways (`MyHomeServer1`, `F461`, `3488`; stock `F460` blocks `WHO = 22` over remote LAN via `BlockWho`) ship `WHO = 22` without `WHO = 16`.
     - Functions include:
         - FM tuner frequency search/tune (`WHAT = 5` / `WHAT = 6`), station preset navigation (`WHAT = 9` / `WHAT = 10`), preset storage (`WHAT = 33`), frequency/station telemetry (`Dimension 5 / 6 / 11`), and RDS text (`WHAT = 31` / `32`, `Dimension 10`).
         - Active-source area notifications (`WHAT = 1/2/21/23#4#<area>`) and speaker volume/tone controls (`WHAT = 3` / `4`, `Dimension 1–4`).
-    - In Home Assistant, declared F500 / F500N FM tuners (`media_player`, `number`, `button`) are controlled and decoded across **both** `WHO = 16` and `WHO = 22` (including `WHO = 22`-only gateways), and dual-stack gateways also track `WHO = 22` active-source area routing (`4#<area>`) alongside `WHO = 16` room amplifier zones.
+    - In Home Assistant, declared F500 / F500N FM tuners (`media_player`, `number`, `button`) and room amplifier zones (`media_player`, including Dynamic Proxy streaming and native `MEDIA_ANNOUNCE` / `myhome.announce` announcements) operate across **both** `WHO = 16` / dual-stack gateways and `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`), while dual-stack gateways also track `WHO = 22` active-source area routing (`4#<area>`) alongside `WHO = 16` room amplifier zones.
 
 ---
 

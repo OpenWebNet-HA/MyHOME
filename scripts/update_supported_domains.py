@@ -129,9 +129,10 @@ DOMAIN_METADATA: dict[str, dict[str, str]] = {
     "media_player": {
         "label": "**`media_player`**",
         "capabilities": (
-            "F441/F441M audio zones, F500/F500N FM radio tuners (presets, RDS, Media Browser, "
-            "manual frequency & preset storage on WHO=16 & WHO=22), volume normalization, "
-            "software mute, streaming dynamic proxy (Music Assistant / Spotify Connect)"
+            "F441/F441M (`WHO=16`) and `WHO=22`-only (`MyHomeServer1`, `F461`, `3488`) room audio zones, "
+            "native `MEDIA_ANNOUNCE` & `myhome.announce` intercom announcements with chime merging and atomic restore, "
+            "F500/F500N FM radio tuners (presets, RDS, Media Browser, manual frequency & preset storage on WHO=16 & WHO=22), "
+            "volume normalization, software mute, streaming dynamic proxy (Music Assistant / Spotify Connect)"
         ),
     },
     "device_trigger": {

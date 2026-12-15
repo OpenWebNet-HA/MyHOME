@@ -1,6 +1,6 @@
 # Hardware Compatibility Matrix
 
-The MyHOME integration supports official BTicino and Legrand OpenWebNet gateways communicating via TCP/IP sockets.
+The MyHOME integration supports official BTicino and Legrand OpenWebNet SCS bus gateways communicating via TCP/IP sockets, as well as USB/serial OpenZigBee coordinators (`BTicino 3578` / `Legrand 088328` — see the [OpenZigBee Guide](../configuration/openzigbee.md)).
 
 ---
 
@@ -48,8 +48,8 @@ The MyHOME integration supports official BTicino and Legrand OpenWebNet gateways
 | **Gateway Diagnostics** | `13` | `diagnostics`, `repair` | Gateway internal RTC clock, firmware, uptime, device types |
 | **Scenario Control (CEN)** | `15` | `device_trigger`, `event` | 3477, L4651/2, L4652/2 (Short / Long press) |
 | **Sound System** | `16` | `media_player`, `number`, `button` | F441, F441M (Audio matrix), L4561N / L4561, L4560, 3482, 3495 (Audio source interfaces & isolator), H4562, L4562, F502, 3484, 3487 (Room amplifiers), F500, F500N, F500COAX (FM RDS Tuners) |
-| **Energy Management** | `18` | `sensor` | F520, F521, F522, F523, 3522 |
-| **Sound Diffusion** | `22` | `media_player`, `number`, `button` | F500, F500N, F500COAX FM RDS tuners (`5#2#S` / `2#S`, including `WHO 22`-only gateways `3488`, `MyHomeServer1`, `F461`) and active-source area tracking (`4#<area>`) |
+| **Energy Management** | `18` | `sensor`, `binary_sensor`, `button` | F520, F521, F522, F523, 3522 (including F522/F523 load-control `Dimension 71` status `binary_sensor` and Enable/Force/End-force `button` controls) |
+| **Sound Diffusion** | `22` | `media_player`, `number`, `button` | Full room amplifier zone discovery, control, Dynamic Proxy streaming, speaker groups, and announcements on `WHO 22`-only gateways (`MyHomeServer1`, `F461`, `3488`), plus F500/F500N/F500COAX FM RDS tuners (`5#2#S` / `2#S`) and active-source area tracking (`4#<area>`) |
 | **Scenario Control (CEN+)** | `25` | `device_trigger`, `event` | L4652/3, LN4652, H4652 (Rotary dials, pushbuttons) |
 
 > [!IMPORTANT]

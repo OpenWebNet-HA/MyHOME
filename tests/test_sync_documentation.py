@@ -219,6 +219,34 @@ def test_check_markdown_link_health_detects_empty_and_broken(tmp_path, monkeypat
     assert any("Broken relative file link" in m and "missing_page.md" in m for m in messages)
 
 
+def test_check_markdown_link_health_supports_html_anchor_ids_outside_code_fences(tmp_path, monkeypatch):
+    """Verify check_markdown_link_health accepts explicit HTML <a id="..."> anchors outside code fences."""
+    doc = tmp_path / "anchors.md"
+    doc.write_text(
+        "# Anchors\n\n"
+        "[Valid HTML anchor](#custom-html-id)\n\n"
+        '<a id="custom-html-id"></a>\n'
+        "## Different Heading Title\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(syncdoc, "DOCS_DIR", tmp_path)
+    monkeypatch.setattr(syncdoc, "DOCS_V09_DIR", tmp_path / "missing_v09")
+    ok, messages = syncdoc.check_markdown_link_health()
+    assert ok is True, messages
+
+    doc.write_text(
+        "# Anchors\n\n"
+        "[Fenced HTML anchor](#fenced-only-id)\n\n"
+        "```html\n"
+        '<a id="fenced-only-id"></a>\n'
+        "```\n",
+        encoding="utf-8",
+    )
+    ok_bad, msgs_bad = syncdoc.check_markdown_link_health()
+    assert ok_bad is False
+    assert any("#fenced-only-id" in m for m in msgs_bad)
+
+
 
 
 
@@ -704,14 +732,14 @@ def test_roadmap_tables_empty_tx_oracle_partial_and_covered_states(tmp_path):
     fix_dir = tmp_path / "fixtures"
     fix_dir.mkdir()
 
-    # 1. Empty corpus: normal gateways are Needed, 3578 is Deferred, Dim 10=255 is Synthetic, CU 4695 is Needed
+    # 1. Empty corpus: normal gateways are Needed, 3578 is Shipped (v2.1.0 · Trace Needed), Dim 10=255 is Synthetic, CU 4695 is Needed
     empty_summary = urt.scan_fixture_corpus(fixtures_dir=fix_dir)
     gw_empty = {r.mermaid_id: r for r in urt.evaluate_gateway_rows(empty_summary)}
     sub_empty = {r.mermaid_id: r for r in urt.evaluate_subsystem_rows(empty_summary)}
     assert gw_empty["GW_F454"].status_cell == "🔴 **Needed**"
     assert gw_empty["GW_F453"].status_cell == "🔴 **Needed**"
     assert gw_empty["GW_F460"].status_cell == "⛔ **Unsupported (LAN)**"
-    assert gw_empty["GW_3578"].status_cell == "🔴 **Deferred (v2.1+)**"
+    assert gw_empty["GW_3578"].status_cell == "🟡 **Shipped (v2.1.0 · Trace Needed)**"
     assert sub_empty["SUB_COV_255"].status_cell == "🟡 **Synthetic**"
     assert sub_empty["SUB_CU4695"].status_cell == "🔴 **Needed**"
     assert sub_empty["SUB_WHO22"].status_cell == "🔴 **Needed**"
