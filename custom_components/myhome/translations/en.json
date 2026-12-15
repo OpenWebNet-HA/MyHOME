@@ -406,6 +406,7 @@
           "auto_join_streaming": "Auto-join streaming groups",
           "ignored_addresses": "Ignored addresses",
           "standalone_zones": "Standalone thermostats",
+          "clear_migrated_yaml": "Clear saved myhome.yaml configuration",
           "tuner_pictures": "Tuner pictures"
         },
         "data_description": {
@@ -416,6 +417,7 @@
           "auto_join_streaming": "Automatically join an active streaming group when turning on a room or adjusting volume from a physical wall control.",
           "ignored_addresses": "Permanently ignore listed addresses (e.g. 1/74, 1/74#4#01): skips discovery, entities and fault tracking. Separate multiple entries with newlines or commas.",
           "standalone_zones": "Thermostat zones (1-99, e.g. 2, 7) that are not managed by the central unit although the plant has one: their setpoint and mode are written to the thermostat itself (`*#4*Z*#14*...`) instead of through the central unit (`*#4*#Z*#14*...`). Leave empty to let the integration find out from the bus. Same as `standalone: true` in myhome.yaml.",
+          "clear_migrated_yaml": "Deletes the cached copy of myhome.yaml from this gateway’s options and reloads this gateway entry. If the file still contains a section for this gateway, Home Assistant automatically imports it again on reload. To stop using YAML, first delete or rename the file or this gateway’s section. Existing entities stay in the Home Assistant entity registry until you remove them there.",
           "tuner_pictures": "One MHz=URL per line (e.g. 96.2=/local/radio/one.png): the picture shown while a tuner is on that frequency. Your own images; none are bundled.",
           "command_worker_count": "Recommended for the {model}: {session_default}. It accepts at most {session_limit} command session(s), and each one plus the event session uses one of its few connections, which the Legrand/BTicino app and other clients need too. Raise it only if commands queue up.",
           "reapply_actuator_locks": "Re-send `*14*0*WHERE##` on startup (before the initial bus sweep) and every event-session reconnect for actuators tracked as locked in Home Assistant. Useful when SCS bus power cuts clear volatile actuator RAM locks; leave off if external clients unlock actuators while Home Assistant is disconnected."

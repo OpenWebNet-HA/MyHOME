@@ -98,7 +98,7 @@ OpenWebNet gateways manage communication using two distinct connection modes:
 You can adjust integration runtime parameters at any time without re-adding the gateway:
 
 1. Navigate to **Settings → Devices & Services → MyHOME**.
-2. Click **Configure** on the gateway integration card.
+2. Click **Configure** on the gateway integration card and select **Gateway settings**.
 
 <!-- GATEWAY_OPTIONS_START -->
 | Option | Key | Selector / Type | Default | Session / Model Limits | Description |
@@ -114,6 +114,7 @@ You can adjust integration runtime parameters at any time without re-adding the 
 | **Gateway Hardware Model** | `name` *(writes `entry.data["name"]` / model)* | Select | Current model | `SUPPORTED_GATEWAY_MODELS` | In-place override of the gateway hardware model and active OWNd profile (`model_source = "manual"`). |
 | **Ignored Bus Addresses** | `ignored_addresses` | Multiline Text | `[]` | All gateways | Newline- or comma-separated `WHO/WHERE` addresses (e.g. `1/74`, `1/74#4#01`) silenced from discovery, entity creation, and fault tracking. |
 | **Standalone Thermostats** | `standalone_zones` | Text | `[]` | Zones `1`..`99` (local bus) | Comma-separated thermostat zones (e.g. `2, 7`) that are not managed by the central unit of a plant that has one: written as `*#4*Z*#14*...` instead of `*#4*#Z*#14*...`. Empty: found from the bus (see [Climate](climate.md)). Same as `standalone: true` in `myhome.yaml`. The emulated firmware of F453, F453AV, H4684, MH200 and MH200N refuses that direct form (own-firmware-oracle `trace-corpus.tsv:55`; not yet seen on a real gateway): a refused write fails the service call. |
+| **Clear saved myhome.yaml configuration** | `clear_migrated_yaml` *(one-time action)* | Boolean | `False` | Gateways with a saved YAML configuration | Clears the cached copy and reloads this gateway. Delete or rename the file or this gateway’s section first to prevent automatic re-import. Registered entities remain until you remove them from the Home Assistant entity registry. |
 | **Bus Topology** | `bus_topology` | Select | `standalone` | `standalone`, `shared` *(multi-gateway setups)* | Declares whether this gateway operates on an independent SCS bus (`standalone`) or shares a physical SCS bus with another configured gateway (`shared`). |
 | **Gateway Role** | `gateway_role` | Select | `primary` | `primary`, `secondary`, `standby` *(shared bus)* | Shared-bus coordination role: `primary` owns general bus discovery, `secondary` handles delegated `WHO` subsystems, and `standby` stays passive for hot failover. |
 | **Primary Gateway** | `primary_gateway` | Select | First peer gateway | Configured non-follower gateways | Target primary gateway MAC address paired with a `secondary` or `standby` follower on a shared SCS bus. |

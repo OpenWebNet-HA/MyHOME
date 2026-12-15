@@ -674,6 +674,15 @@ GATEWAY_OPTIONS_SPECS: list[dict[str, object]] = [
         "description": "Comma-separated thermostat zones (e.g. `2, 7`) that are not managed by the central unit of a plant that has one: written as `*#4*Z*#14*...` instead of `*#4*#Z*#14*...`. Empty: found from the bus (see [Climate](climate.md)). Same as `standalone: true` in `myhome.yaml`. The emulated firmware of F453, F453AV, H4684, MH200 and MH200N refuses that direct form (own-firmware-oracle `trace-corpus.tsv:55`; not yet seen on a real gateway): a refused write fails the service call.",
     },
     {
+        "keys": ("clear_migrated_yaml",),
+        "option": "**Clear saved myhome.yaml configuration**",
+        "key_cell": "`clear_migrated_yaml` *(one-time action)*",
+        "selector": "Boolean",
+        "default": "`False`",
+        "limits": "Gateways with a saved YAML configuration",
+        "description": "Clears the cached copy and reloads this gateway. Delete or rename the file or this gateway’s section first to prevent automatic re-import. Registered entities remain until you remove them from the Home Assistant entity registry.",
+    },
+    {
         "keys": ("bus_topology",),
         "option": "**Bus Topology**",
         "key_cell": "`bus_topology`",
@@ -934,11 +943,14 @@ def extract_options_flow_keys(
         if not file_path.exists():
             raise FileNotFoundError(f"{file_path} not found")
         tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+        # A form-only action can declare its key alongside the options flow.
+        module_env = dict(base_env)
+        _collect_schema_keys_from_stmts(tree.body, module_env, found)
         matched_fn = False
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == fn_name:
                 matched_fn = True
-                _collect_schema_keys_from_stmts(node.body, dict(base_env), found)
+                _collect_schema_keys_from_stmts(node.body, dict(module_env), found)
         if not matched_fn:
             raise ValueError(f"Expected function '{fn_name}' not found in {file_path}")
     return found

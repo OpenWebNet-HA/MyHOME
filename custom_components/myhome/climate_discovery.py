@@ -551,8 +551,6 @@ class ZoneDiscovery:
         if pair is None and (master := four_zone_central_zone(ctx.address.clean_where)) is not None:
             if not self._has_separate_master_zone(master, ctx.address.interface):
                 pair = (master, _two_digit_interface(ctx.address.interface))
-                if ctx.source == "bus":
-                    self._prune_superseded_master_zone(pair, target=entity)
         if pair is not None:
             self._candidates.pop(pair, None)
             self._candidates_unanswered.discard(pair)
@@ -619,7 +617,7 @@ class ZoneDiscovery:
         source_device_id: str | None = None,
         hand_over_settings: bool = False,
     ) -> None:
-        """Move any 0-10 V actuator output sensors from a superseded Zone N device onto ``#0#N``."""
+        """Rebind live master sensors and move registered actuator outputs onto ``#0#N``."""
         routing = f"{BUS_ROUTING}{pair[1]}" if pair[1] else ""
         cu_dev_id = f"#0#{pair[0]}{routing}"
         default_name = (
@@ -732,10 +730,9 @@ class ZoneDiscovery:
                     self._seed_master_zone_telemetry(superseded, target)
             live_sensors = getattr(self._runtime, "entities", {}).get(Platform.SENSOR)
             if isinstance(live_sensors, dict):
-                for suffix in ("-temperature", "-humidity"):
-                    comp = live_sensors.pop(f"4-{zone_addr.key}{suffix}", None)
-                    if comp is not None and hasattr(comp, "supersede_by_central"):
-                        comp.supersede_by_central()
+                comp = live_sensors.pop(f"4-{zone_addr.key}-humidity", None)
+                if comp is not None and hasattr(comp, "supersede_by_central"):
+                    comp.supersede_by_central()
         try:
             registry = er.async_get(self._hass)
             entries = list(er.async_entries_for_config_entry(registry, self._config_entry.entry_id))

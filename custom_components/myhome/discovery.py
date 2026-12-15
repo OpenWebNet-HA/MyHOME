@@ -788,7 +788,7 @@ def _prune_climate_companions_by_id(
         hass, registry, cfg_entry, runtime, zone, iface
     )
     excluded_suffixes: set[str] = set()
-    if keep_yaml_temp:
+    if keep_yaml_temp or unified_into_central:
         excluded_suffixes.add("-temperature")
     if unified_into_central:
         excluded_suffixes.add("-output-level")
@@ -799,6 +799,8 @@ def _prune_climate_companions_by_id(
     def _remove_sensor(entity_id: str) -> None:
         reg_ent = registry.async_get(entity_id)
         if reg_ent is not None:
+            if reg_ent.config_entry_id != config_entry_id:
+                return
             if (
                 not removing_four_zone_central
                 and zone is not None
@@ -812,11 +814,35 @@ def _prune_climate_companions_by_id(
                 touched_devices.add(reg_ent.device_id)
         registry.async_remove(entity_id)
 
+    def _master_sensor_stems(zkey: str) -> set[str]:
+        """Match older MAC spellings and move the probe without replacing its registry row."""
+        matched: set[str] = set()
+        for sensor in er.async_entries_for_config_entry(registry, config_entry_id):
+            if sensor.domain != "sensor" or not sensor.unique_id:
+                continue
+            who, tail = parse_unique_id(sensor.unique_id, gw_mac, *macs)
+            if who != "4" or tail not in (f"{zkey}-temperature", f"{zkey}-humidity"):
+                continue
+            matched.add(sensor.unique_id.rsplit("-", 1)[0])
+            if not unified_into_central or keep_yaml_temp or not tail.endswith("-temperature"):
+                continue
+            central = dev_reg.async_get_or_create(
+                config_entry_id=config_entry_id,
+                identifiers={(DOMAIN, f"{gw_mac or entry_mac}-4-#0#{zkey}")},
+            )
+            if sensor.device_id != central.id:
+                if sensor.device_id:
+                    touched_devices.add(sensor.device_id)
+                registry.async_update_entity(sensor.entity_id, device_id=central.id)
+        return matched
+
     if not sibling_climate:
         stems: set[str] = {unique_id} if unique_id else set()
         if zone is not None:
             zkey = f"{zone}{BUS_ROUTING}{iface}" if iface else zone
             stems.update(f"{m}-4-{zkey}" for m in macs if m)
+            if unified_into_central or removing_four_zone_central:
+                stems.update(_master_sensor_stems(zkey))
         for stem in stems:
             for suffix in allowed_suffixes:
                 comp_sensor = registry.async_get_entity_id("sensor", DOMAIN, f"{stem}{suffix}")

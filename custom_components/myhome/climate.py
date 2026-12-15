@@ -413,6 +413,9 @@ async def async_setup_entry(
                     return _untrack_climate
 
                 bind_entity_lifecycle(ent, _attach_climate)
+                # The pruner must see the new owner even before HA registers it.
+                if ent._unified_master and (master := four_zone_central_zone(ent._where)) is not None:
+                    zones._prune_superseded_master_zone((master, ent._interface), target=ent)
         async_add_entities(entity_list, *args, **kwargs)
 
     zones = ZoneDiscovery(hass, config_entry, runtime, build)
@@ -1023,10 +1026,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
 
     def _companion_zone_payload(self, *, include_temperature: bool) -> dict[str, Any] | None:
-        """Build companion-sensor metadata for confirmed non-central climate zones (#981)."""
-        if self._central or is_probe(self._where) or is_actuator_where(self._where):
+        """Announce a confirmed zone or the built-in temperature probe of a 4695."""
+        if self._unified_master:
+            zone = four_zone_central_zone(self._where)
+        elif self._central or is_probe(self._where) or is_actuator_where(self._where):
             return None
-        zone = canonical_thermo_zone(self._where)
+        else:
+            zone = canonical_thermo_zone(self._where)
         if zone is None:
             return None
         clean_dev_id = str(self._device_id)
@@ -1039,9 +1045,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             "name": self._device_name,
             "manufacturer": self._manufacturer,
             "model": self._model,
-            "humidity": self._humidity,
+            "humidity": self._humidity and not self._unified_master,
             "current_humidity": (
-                self._attr_current_humidity if self._humidity_reported else None
+                self._attr_current_humidity if self._humidity_reported and not self._unified_master else None
             ),
         }
         if include_temperature:
@@ -1056,7 +1062,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     @callback
     def _announce_climate_zone(self) -> None:
-        """Notify the sensor platform that this confirmed non-central zone is live (#981)."""
+        """Notify the sensor platform that this confirmed zone is live (#981)."""
         target_hass = self.hass or self._hass
         if target_hass is None:
             return
@@ -1077,7 +1083,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     @callback
     def _announce_climate_humidity(self) -> None:
         """Notify the sensor platform when a zone reports Dimension 60 humidity (#981)."""
-        if not self._climate_announced or self._humidity_announced:
+        if self._unified_master or not self._climate_announced or self._humidity_announced:
             return
         target_hass = self.hass or self._hass
         if target_hass is None:

@@ -43,6 +43,7 @@ from .gateway import (
     gateway_remote_blocked_whos,
 )
 from .ignored import validate_ignored_addresses
+from .legacy_yaml import CONF_MIGRATED_YAML_PLATFORMS
 from .panel import (
     CONF_SHOW_SIDEBAR,
     async_get_panel_sidebar,
@@ -58,6 +59,8 @@ from .topology import (
 )
 from .typing_compat import flow_schema
 from .where_grammar import validate_standalone_zones
+
+CONF_CLEAR_MIGRATED_YAML = "clear_migrated_yaml"
 
 _PASSWORD_SELECTOR = selector.TextSelector(
     selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
@@ -136,6 +139,8 @@ class MyhomeOptionsFlowHandler(
         has_stored_password = bool(self.data.get(CONF_PASSWORD))
 
         is_serial = CONF_SERIAL_PORT in self.data
+        snapshot = self.options.get(CONF_MIGRATED_YAML_PLATFORMS)
+        has_snapshot = isinstance(snapshot, dict) and any(snapshot.values())
 
         if user_input is not None:
             if not is_serial:
@@ -203,6 +208,8 @@ class MyhomeOptionsFlowHandler(
                 self.options.update(
                     {CONF_BROADCAST_RESYNC: user_input.get(CONF_BROADCAST_RESYNC, True)}
                 )
+                if has_snapshot and user_input.get(CONF_CLEAR_MIGRATED_YAML) is True:
+                    self.options.pop(CONF_MIGRATED_YAML_PLATFORMS, None)
                 if is_serial:
                     self.options.pop(CONF_TRANSITION_MODE, None)
                     self.options.pop(CONF_REAPPLY_ACTUATOR_LOCKS, None)
@@ -517,6 +524,17 @@ class MyhomeOptionsFlowHandler(
                 ] = bool
             self._append_audio_schema(schema_dict, user_input=submitted)
             self._append_topology_schema(schema_dict, user_input=submitted)
+
+        if has_snapshot:
+            schema_dict[
+                vol.Optional(
+                    CONF_CLEAR_MIGRATED_YAML,
+                    default=False,
+                    description={
+                        "suggested_value": (submitted or {}).get(CONF_CLEAR_MIGRATED_YAML, False)
+                    },
+                )
+            ] = bool
 
         return self.async_show_form(
             step_id="user",
