@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import copy
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from time import monotonic as monotonic
@@ -27,7 +28,7 @@ from homeassistant.components.websocket_api.decorators import (
     require_admin,
     websocket_command,
 )
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import CONF_MAC, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CoreState, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
@@ -60,6 +61,7 @@ from .cover_profiles import (
 from .cover_settings import ROLL_SOURCES, precision_class, profile_source, roll_settings
 from .cover_translation import event_age
 from .data import MyHOMERuntimeData
+from .topology import entry_primary_mac
 from .typing_compat import as_any
 from .where_grammar import (
     ZIGBEE_BROADCAST_WHERE_RE,
@@ -117,12 +119,15 @@ RECLOSE_RISE_SECONDS = 2.0
 RECLOSE_MARGIN_SECONDS = 4.0
 RECLOSE_MARGIN_SHARE = 0.25
 # In the basic calibration a full run ends at whichever comes first, the operator's press or the actuator's own stop:
-# on that stop the session confirms the run by itself, timed to it. Not on a stop at an actuator's relay timer (60 s,
-# or 120 s with configurator M=1, #837): there the motor ran on past the end stop, and the operator's press is the end.
-# The same tolerance as `_actuator_cutoff`: up to CALIBRATION_CUTOFF_EARLY before the timer, CALIBRATION_CUTOFF_LATE_PER_MIN
-# per minute after it (59-65 s, 119-130 s; M=1 actuators were traced stopping at 125.5-127.1 s).
-TIMER_STOP_WINDOWS = tuple((limit - CALIBRATION_CUTOFF_EARLY, limit + limit / 60.0 * CALIBRATION_CUTOFF_LATE_PER_MIN)
-                           for limit in CALIBRATION_CUTOFFS[:2])
+# on that stop the session confirms the run by itself, timed to it. Not on a stop at an actuator's relay timer
+# (60..600 s across configurator M=0..9, #837): there the motor ran on past the end stop, and the operator's press is
+# the end. The same tolerance as `_actuator_cutoff`: up to CALIBRATION_CUTOFF_EARLY before the timer,
+# CALIBRATION_CUTOFF_LATE_PER_MIN per minute after it (59-65 s, 119-130 s, ..., 599-650 s; M=1 actuators were traced
+# stopping at 125.5-127.1 s).
+TIMER_STOP_WINDOWS = tuple(
+    (limit - CALIBRATION_CUTOFF_EARLY, limit + limit / 60.0 * CALIBRATION_CUTOFF_LATE_PER_MIN)
+    for limit in CALIBRATION_CUTOFFS
+)
 # A stop status this soon after the run's anchor (the bus's movement status) is the actuator stopping at the end stop
 # the cover already stood at. The gateway's own interlock Stop precedes the movement status (in bus traces 0.07-0.16 s
 # after the write, the movement at 0.56-0.67 s), and no full run of a shutter lasts 2 s (the shortest measured: about
@@ -254,6 +259,8 @@ class CalibrationSession:
         self.writing: asyncio.Event | None = None
         self.close_asked: tuple[str, bool] | None = None
         self.close_limit: asyncio.TimerHandle | None = None
+        self._unloading_stop: bool = False
+        self._last_stop_written: asyncio.Future[float] | None = None
         self.reservation = CalibrationReservation(self, lambda: monotonic(), STATUS_REPLY_SECONDS)
         # When our status requests reaching this cover were sent, and when the session learnt of the run's movement
         # (see `answers_status_request`).
@@ -685,9 +692,11 @@ class CalibrationSession:
         try:
             written = self.cover._gateway_handler.async_queue_calibration(
                 OWNAutomationCommand.stop_shutter(self.cover._full_where),
-                # During HA shutdown retain the best-effort Stop even after
-                # runtime ownership/timers have been cleaned up.
-                lambda: ((self.store.calibration is self or self.hass.state == CoreState.stopping)
+                # During HA shutdown or config-entry unload retain the best-effort
+                # Stop even after runtime ownership/timers have been cleaned up.
+                lambda: ((self.store.calibration is self
+                          or self._unloading_stop
+                          or self.hass.state == CoreState.stopping)
                          and generation == self.reservation.generation
                          and monotonic() <= expires), self.store.calibration_command_lock,
             )
@@ -697,6 +706,7 @@ class CalibrationSession:
             LOGGER.warning("Calibration Stop could not be queued for %s; use the physical control", self.cover.entity_id)
         else:
             self.stop_requested = True
+            self._last_stop_written = written if isinstance(written, asyncio.Future) else None
             return written
 
     def interrupt(self, reason: str, send_stop: Any=True) -> None:
@@ -751,6 +761,33 @@ class CalibrationSession:
                 self.deadline.cancel()
             if not self.reservation.pending:
                 self.release()
+
+    def cancel_for_unload(self, reason: str = "cover_unavailable") -> asyncio.Future[float] | None:
+        """Close and release a session immediately for config-entry unload or removal.
+
+        Cancels any pending save-close timeout (`close_limit`) and 600 s reservation
+        timer so reloading or removing an entry never pins a torn-down cover in
+        `store.calibration` or leaks event-loop timers, while keeping an unload
+        Stop authorised until the gateway command pool closes.
+        """
+        self._unloading_stop = True
+        if self.writing is not None:
+            self.write_over()
+        self.close(reason)
+        stop_written = self._last_stop_written
+        self.reservation.completed()
+        return stop_written
+
+    async def async_cancel_for_unload(
+        self, reason: str = "cover_unavailable"
+    ) -> asyncio.Future[float] | None:
+        """Wait for any in-flight save write before closing and releasing for unload."""
+        writing = self.writing
+        if writing is not None:
+            self.close(reason)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(writing.wait(), SAVE_CLOSE_SECONDS)
+        return self.cancel_for_unload(reason)
 
     def write_over(self) -> tuple[str, bool] | None:
         """The save's write is over (written, failed, or given up on): whoever waits for it goes on. Returns the close
@@ -816,12 +853,21 @@ class CalibrationSession:
         expires = monotonic() + START_SECONDS
         self.arm_deadline(START_SECONDS, "start_timeout")
 
-        def guard() -> Any:
-            if self._motion_token is not token or self.phase != starting or monotonic() > expires:
+        def can_send() -> bool:
+            return (
+                self._motion_token is token
+                and self.phase == starting
+                and monotonic() <= expires
+            )
+
+        def guard() -> bool:
+            if not can_send():
                 return False
             self.armed = True
             self.reservation.dispatched()
             return True
+
+        setattr(guard, "pre_check", can_send)
 
         command = OWNAutomationCommand.raise_shutter if direction == "open" else OWNAutomationCommand.lower_shutter
         try:
@@ -1031,7 +1077,7 @@ class CalibrationSession:
 
     def at_relay_timer(self) -> bool:
         """The stop came when an actuator's relay timer runs out (#837): the motor may have run on past the end stop."""
-        return any(low <= cast(float, self.stopped_elapsed) <= high for low, high in TIMER_STOP_WINDOWS)
+        return _actuator_cutoff(cast(float, self.stopped_elapsed)) is not None
 
     def stop_arrives(self) -> bool:
         """The actuator's own stop ends the run by itself (`arrive`) instead of waiting for the operator's `endpoint`:
@@ -1931,6 +1977,38 @@ def get_last_calibration_trace(gateway_mac: str | None = None, hass: Any = None)
     return []
 
 
+def _session_matches_gateway_mac(
+    hass: Any, entry_id: str, session: Any, wanted_mac: str
+) -> bool:
+    """Return True if ``wanted_mac`` matches this panel session's gateway or shared-bus follower."""
+    cover_gw = getattr(getattr(session, "cover", None), "_gateway_handler", None)
+    session_macs: set[str] = set()
+    if (gw_mac := _normalize_mac(getattr(cover_gw, "mac", None))) is not None:
+        session_macs.add(gw_mac)
+    entries_api = getattr(hass, "config_entries", None)
+    if entries_api is not None and (entry := entries_api.async_get_entry(entry_id)) is not None:
+        entry_data = getattr(entry, "data", None)
+        if isinstance(entry_data, Mapping) and (
+            entry_mac := _normalize_mac(entry_data.get(CONF_MAC))
+        ) is not None:
+            session_macs.add(entry_mac)
+        if wanted_mac in session_macs:
+            return True
+        if session_macs:
+            for other in entries_api.async_entries(DOMAIN):
+                other_data = getattr(other, "data", None)
+                other_mac = (
+                    _normalize_mac(other_data.get(CONF_MAC))
+                    if isinstance(other_data, Mapping)
+                    else None
+                )
+                if other_mac != wanted_mac:
+                    continue
+                if _normalize_mac(entry_primary_mac(other)) in session_macs:
+                    return True
+    return wanted_mac in session_macs
+
+
 async def async_stop_cover_calibration(hass: Any = None, gateway_mac: str | None = None) -> bool:
     """Stop active and queued cover calibrations on one or all gateways."""
     stopped_any = False
@@ -1941,6 +2019,23 @@ async def async_stop_cover_calibration(hass: Any = None, gateway_mac: str | None
             continue
         if await hub.async_stop():
             stopped_any = True
+
+    if hass is not None:
+        stores = getattr(hass, "data", {}).get(DATA_KEY, {})
+        if isinstance(stores, Mapping):
+            for entry_id, store in list(stores.items()):
+                session = getattr(store, "calibration", None)
+                if session is None or session.closed:
+                    continue
+                if wanted_mac and not _session_matches_gateway_mac(
+                    hass, entry_id, session, wanted_mac
+                ):
+                    continue
+                session.close(
+                    "cancelled",
+                    send_stop=bool(session.active or session.reservation.pending),
+                )
+                stopped_any = True
 
     return stopped_any
 

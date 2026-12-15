@@ -49,10 +49,10 @@ const MEASURED_RUN = (view) => view && ((view.mode === "geometry" && ["opening",
  */
 const MOTOR_STOPPED = (view) => view?.motor_stopped === true;
 /**
- * A stop frame within one of these windows is an actuator's timer (about 60 s or 120 s), never the real end of the
- * run: the backend's `TIMER_STOP_WINDOWS`.
+ * A stop frame within one of these windows is an actuator's relay timer (60..600 s across configurator M=0..9),
+ * never the real end of the run: mirrors the backend's `TIMER_STOP_WINDOWS`.
  */
-export const TIMER_STOP_WINDOWS = [[59, 65], [119, 130]];
+export const TIMER_STOP_WINDOWS = Array.from({ length: 10 }, (_, i) => [(i + 1) * 60 - 1, (i + 1) * 60 + (i + 1) * 5]);
 /** Why a full run is not valid: stopped at the actuator's timer, or by anything else before ②. */
 export const stopVerdict = (seconds) => TIMER_STOP_WINDOWS.some(([low, high]) => seconds >= low && seconds <= high) ? "timer" : "late";
 /**

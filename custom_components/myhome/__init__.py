@@ -39,7 +39,7 @@ from .const import (
     get_ownd_version,
     redact_serial_port_for_log,
 )
-from .cover_profiles import remove_entry
+from .cover_profiles import remove_entry, unload_entry
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData
 from .decoder_pool import decoder_pool_store
 from .device_health import DeviceHealth
@@ -666,6 +666,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
 
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
+
+    await unload_entry(hass, entry.entry_id)
 
     domain_data = hass.data.get(DOMAIN, {})
     domain_data.pop(entry.data.get(CONF_MAC), None)
