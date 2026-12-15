@@ -1269,3 +1269,41 @@ async def test_ws_myhomeserver1_display_casing_in_info_and_send_errors(
     assert "Refusing to send *22*33*3#1#1## on MyHomeServer1:" in err_msg
     assert "MYHOMESERVER1" not in err_msg
 
+
+async def test_ws_eui64_gateway_lookup_and_calibration_trace(
+    hass: HomeAssistant, mock_ws_connection, attach_gateway
+):
+    """8-octet IEEE EUI-64 serial gateways resolve under compact/dashed/colon spellings."""
+    from custom_components.myhome.websocket import (
+        _get_gateway_and_monitor,
+        ws_cover_calibration_trace,
+    )
+
+    eui = "00:12:4b:00:01:02:03:04"
+    gw = MagicMock()
+    gw.mac = "00124B0001020304"
+    gw.is_follower = False
+    attach_gateway(eui, gw)
+
+    found_gw, _ = _get_gateway_and_monitor(hass, "00-12-4B-00-01-02-03-04")
+    assert found_gw is gw
+
+    with patch(
+        "custom_components.myhome.cover.get_last_calibration_trace",
+        return_value=[{"raw": "*2*1*700920901#9##"}],
+    ) as trace:
+        ws_cover_calibration_trace(
+            hass,
+            mock_ws_connection,
+            {
+                "id": 78,
+                "type": "myhome/cover/calibration_trace",
+                "mac": "00124B0001020304",
+            },
+        )
+        await hass.async_block_till_done()
+    trace.assert_called_once_with(gateway_mac=eui, hass=hass)
+    mock_ws_connection.send_result.assert_called_once_with(
+        78,
+        {"mac": eui, "frames": [{"raw": "*2*1*700920901#9##"}]},
+    )

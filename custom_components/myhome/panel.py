@@ -54,6 +54,9 @@ _LOCK = "_panel_setup_lock"
 _PREFERENCES = "_panel_preferences"
 PANEL_STORAGE_KEY = "myhome_panel"
 CONF_SHOW_SIDEBAR = "show_sidebar"
+_ZIGBEE_COMPANION_SUFFIX_RE = re.compile(
+    r"-(?:calibrate|min_position_delta|invert|disable|enable|motion|illuminance)$"
+)
 
 
 class PanelPreferences:
@@ -138,6 +141,20 @@ def _is_gateway_device(
     )
 
 
+def _mac_pattern(mac: str | None) -> tuple[str, str] | None:
+    """Return normalized hex digits and exact-length octet regex for 6-octet MAC or 8-octet EUI-64."""
+    if not mac:
+        return None
+    normalized = _normalize_mac(mac)
+    if len(normalized) == 12:
+        extra = 5
+    elif len(normalized) == 16:
+        extra = 7
+    else:
+        return None
+    return normalized, rf"[0-9a-f]{{2}}(?:[:.\-]?[0-9a-f]{{2}}){{{extra}}}"
+
+
 def _device_metadata(
     identifiers: set[tuple[str, str]], mac: str | None
 ) -> tuple[str | None, dict[str, str | None] | None]:
@@ -147,16 +164,17 @@ def _device_metadata(
     identifier is the source for both device and entity grouping. Ambiguous or
     legacy identifiers remain unclassified rather than treating WHERE as WHO.
     """
-    if not mac:
+    mac_info = _mac_pattern(mac)
+    if mac_info is None:
         return None, None
-    normalized_mac = _normalize_mac(mac)
+    normalized_mac, mac_re = mac_info
     identities = set()
     for domain, identifier in identifiers:
         if domain != DOMAIN:
             continue
-        # Consume all six MAC octets before WHO; device IDs can contain hyphens.
+        # Consume exact MAC/EUI-64 octets before WHO; device IDs can contain hyphens.
         match = re.fullmatch(
-            r"([0-9a-f]{2}(?:[:.\-]?[0-9a-f]{2}){5})-(\d+)-(.+)",
+            rf"({mac_re})-(\d+)-(.+)",
             str(identifier),
             re.IGNORECASE,
         )
@@ -172,13 +190,62 @@ def _device_metadata(
     return who, address
 
 
-def _address_details(who: str, raw: str) -> dict[str, str | None] | None:
+def _zigbee_node_address(
+    identifiers: set[tuple[str, str]], mac: str | None
+) -> str | None:
+    """Return the numeric ZigBee node ID from ``{mac}-zigbee-{addr}`` identifiers."""
+    mac_info = _mac_pattern(mac)
+    if mac_info is None:
+        return None
+    normalized_mac, mac_re = mac_info
+    addrs = set()
+    for domain, identifier in identifiers:
+        if domain != DOMAIN:
+            continue
+        match = re.fullmatch(
+            rf"({mac_re})-zigbee-([0-9]+)",
+            str(identifier),
+            re.IGNORECASE,
+        )
+        if match and re.sub(r"[:.\-]", "", match[1]).lower() == normalized_mac:
+            addrs.add(match[2])
+    return next(iter(addrs)) if len(addrs) == 1 else None
+
+
+def _zigbee_entity_metadata(
+    unique_id: str | None, mac: str | None, zb_addr: str
+) -> tuple[str | None, dict[str, str | None] | None]:
+    """Derive per-unit WHO and ZigBee WHERE from an entity's ``unique_id``."""
+    fallback = (None, _address_details(None, zb_addr, zigbee=True))
+    mac_info = _mac_pattern(mac)
+    if mac_info is None or not unique_id:
+        return fallback
+    normalized_mac, mac_re = mac_info
+    uid = str(unique_id)
+    match = re.fullmatch(rf"({mac_re})-(\d+)-(.+)", uid, re.IGNORECASE)
+    if match and re.sub(r"[:.\-]", "", match[1]).lower() == normalized_mac:
+        who = str(int(match[2]))
+        raw = _ZIGBEE_COMPANION_SUFFIX_RE.sub("", match[3]).removeprefix(f"{who}-")
+        return who, _address_details(who, raw, zigbee=True) or fallback[1]
+    sensor_match = re.fullmatch(
+        rf"({mac_re})-(\d+#9)-(?:motion|illuminance)", uid, re.IGNORECASE
+    )
+    if sensor_match and re.sub(r"[:.\-]", "", sensor_match[1]).lower() == normalized_mac:
+        return "1", _address_details("1", sensor_match[2], zigbee=True)
+    return fallback
+
+
+def _address_details(
+    who: str | None, raw: str, *, zigbee: bool = False
+) -> dict[str, str | None] | None:
     """Expose recorded addresses without confusing zones/objects with A/PL."""
     if who == "16":
         raw = raw.removesuffix("#16")  # Media player registry discriminator, not WHERE.
     if not re.fullmatch(r"#?[0-9]+(?:#[0-9]+)*", raw):
         return None
-    address = {"raw": raw, "a": None, "pl": None, "interface": None}
+    address: dict[str, str | None] = {"raw": raw, "a": None, "pl": None, "interface": None}
+    if zigbee or (raw.endswith("#9") and "#4#" not in raw):
+        return address
     base = raw
     routed = re.fullmatch(r"(.+)#4#([0-9]{1,2})", raw)
     if routed and int(routed[2]) <= 15:
@@ -230,9 +297,22 @@ def async_panel_inventory(
         entry_device_metadata: dict[
             str, tuple[str | None, dict[str, str | None] | None, bool]
         ] = {}
+        entry_zigbee_nodes: dict[str, str] = {}
+        zigbee_entity_whos: dict[str, set[str]] = {}
+        zigbee_entity_addrs: dict[str, dict[str, dict[str, str | None]]] = {}
         for device in dr.async_entries_for_config_entry(devices, entry.entry_id):
             who, address = _device_metadata(device.identifiers, mac)
-            is_gateway = who is None and _is_gateway_device(device, gateway_mac, runtime_device_id)
+            zb_addr = _zigbee_node_address(device.identifiers, mac) if who is None else None
+            if zb_addr is not None:
+                entry_zigbee_nodes[device.id] = zb_addr
+                zigbee_entity_whos[device.id] = set()
+                zigbee_entity_addrs[device.id] = {}
+                address = _address_details(None, zb_addr, zigbee=True)
+            is_gateway = (
+                who is None
+                and zb_addr is None
+                and _is_gateway_device(device, gateway_mac, runtime_device_id)
+            )
             if is_gateway and matched_gateway_device_id is None:
                 matched_gateway_device_id = device.id
             entry_device_metadata[device.id] = (who, address, is_gateway)
@@ -296,9 +376,19 @@ def async_panel_inventory(
         for entity in er.async_entries_for_config_entry(entities, entry.entry_id):
             if entity.platform != DOMAIN:
                 continue
-            who, address, is_gateway = entry_device_metadata.get(
-                entity.device_id or "", (None, None, False)
-            )
+            device_id = entity.device_id or ""
+            zb_addr = entry_zigbee_nodes.get(device_id)
+            if zb_addr is not None:
+                who, address = _zigbee_entity_metadata(entity.unique_id, mac, zb_addr)
+                is_gateway = False
+                if who is not None:
+                    zigbee_entity_whos[device_id].add(who)
+                if address is not None and address["raw"] is not None:
+                    zigbee_entity_addrs[device_id][address["raw"]] = address
+            else:
+                who, address, is_gateway = entry_device_metadata.get(
+                    device_id, (None, None, False)
+                )
             state = hass.states.get(entity.entity_id)
             restored = (
                 entity.disabled_by is None
@@ -329,6 +419,15 @@ def async_panel_inventory(
                 "restored": restored,
                 "available": available,
             }
+        for device_id, zb_addr in entry_zigbee_nodes.items():
+            whos = zigbee_entity_whos[device_id]
+            addrs = zigbee_entity_addrs[device_id]
+            device_payloads[device_id]["who"] = next(iter(whos)) if len(whos) == 1 else None
+            device_payloads[device_id]["address"] = (
+                next(iter(addrs.values()))
+                if len(addrs) == 1
+                else _address_details(None, zb_addr, zigbee=True)
+            )
     return {
         "version": INTEGRATION_VERSION,
         "panel_version": PANEL_VERSION,

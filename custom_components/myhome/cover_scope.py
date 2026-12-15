@@ -26,7 +26,11 @@ from .typing_compat import (
     COVER_SERVICE_ARG_POSITION,
     COVER_SERVICE_ARG_TILT_POSITION,
 )
-from .where_grammar import canonical_point_spelling, normalize_where
+from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
+    canonical_point_spelling,
+    normalize_where,
+)
 
 if TYPE_CHECKING:
     from .cover import MyHOMECover
@@ -86,7 +90,7 @@ class CoverScope:
         """The scope a WHERE addresses, or ``None`` for a point-to-point address."""
         where = str(where)
         norm_iface = _normalize_scope_iface(interface)
-        if where == "0":
+        if where == "0" or ZIGBEE_BROADCAST_WHERE_RE.fullmatch(where) is not None:
             return cls("general", where, norm_iface)
         if where in _AREA_WHERES:
             return cls("area", where, norm_iface)
@@ -102,6 +106,14 @@ class CoverScope:
         own_iface = _normalize_scope_iface(self.interface)
         cov_iface = _normalize_scope_iface(cover._interface)
         if self.kind == "general":
+            zb_bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(self.where)
+            if zb_bcast is not None:
+                bcast_unit = zb_bcast.group(1) or "00"
+                return (
+                    cov_iface is None
+                    and cover._zb_parts is not None
+                    and (bcast_unit == "00" or cover._zb_parts[1] == bcast_unit)
+                )
             # as relay_general delivers it; behind an interface, that interface's covers
             return own_iface is None or cov_iface == own_iface
         if self.kind == "area":

@@ -115,7 +115,12 @@ from .gateway import MyHOMEGatewayHandler
 from .gateway_sessions import RECENT_ACKED_DIMENSION_WINDOW_S
 from .ignored import IgnoredAddresses
 from .migrate import _carry_entity_customisations
-from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
+from .myhome_device import (
+    MyHOMEEntity,
+    bind_entity_lifecycle,
+    extra_where_attributes,
+    gateway_address_family,
+)
 from .thermo_switch import load_thermo_switch_subentries
 from .topology import peer_unique_id
 from .typing_compat import as_any
@@ -601,6 +606,17 @@ async def async_setup_entry(
         if not _has_illuminance_reading(message):
             return None
         where = str(getattr(message, "where", "") or "").strip()
+        if getattr(message, "is_zigbee", False) is True:
+            zb_where = getattr(message, "zigbee_where", None)
+            zb_str = str(zb_where).strip() if isinstance(zb_where, str) and zb_where else ""
+            if (
+                getattr(message, "is_general", False) is True
+                or not zb_str
+                or is_broadcast_where(zb_str)
+                or zb_str.startswith("#")
+            ):
+                return None
+            return Address(zb_str, None)
         if getattr(message, "is_general", False) is True or not where or where in ("0", "00"):
             return None
         valid_iface, interface = bus_interface_from_message(message)
@@ -625,9 +641,14 @@ async def async_setup_entry(
         if primary in ("0", "00") or ctx.address.clean_where in ("0", "00"):
             return None
         label_addr = Address.from_device_id(normalize_where(clean) or clean)
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(gateway) == "zigbee"
+            else "BTicino"
+        )
         sensor = MyHOMEIlluminanceSensor(
             hass=hass, device_id=primary, who="1", where=primary, name=f"Illuminance {label_addr.suffix}",
-            device_class=SensorDeviceClass.ILLUMINANCE, manufacturer="BTicino", model="Light Sensor", gateway=gateway,
+            device_class=SensorDeviceClass.ILLUMINANCE, manufacturer=default_mfg, model="Light Sensor", gateway=gateway,
         )
         if ctx.registry_entry is not None:
             # yaml-era ids are `{mac}-1-{where}-illuminance`; a rebuilt id would orphan
@@ -2637,14 +2658,9 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
         self._attr_should_poll = True
         self._attr_native_value = None
         where_base, has_iface, iface = str(where).partition(BUS_ROUTING)
-        half = len(where_base) // 2
-        attrs: dict[str, Any] = {
-            "A": where_base[:half] if half > 0 else "0",
-            "PL": where_base[half:] if half > 0 else where_base,
-        }
-        if has_iface and iface:
-            attrs["Int"] = iface
-        self._attr_extra_state_attributes = attrs
+        self._attr_extra_state_attributes = extra_where_attributes(
+            where_base, iface if has_iface and iface else None, gateway
+        )
         # Monotonic timestamp of the last addressed (non-anonymous) illuminance reading.
         # Scenarios-mode sensors push periodically (e.g. every 1-5 min) and suppress
         # background polling while pushes remain fresh; Stand-alone detectors (such as
@@ -2719,7 +2735,9 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
         super()._handle_availability_update()
 
     async def async_update(self) -> None:
-        """Poll illuminance unless an addressed bus push arrived recently or the read was refused."""
+        """Poll illuminance unless ZigBee, an addressed bus push arrived recently, or the read was refused."""
+        if self._is_zigbee:
+            return
         if getattr(self._gateway_handler, "illuminance_request_refused", False) is True:
             return
         if self._push_is_fresh():

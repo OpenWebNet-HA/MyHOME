@@ -37,6 +37,7 @@ data in files or directories instead of rewriting (the pre-commit hook and
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gzip
 import json
 import re
@@ -48,11 +49,27 @@ from typing import Any
 import yaml
 
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-MAC = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
-WHO13_IPV4 = re.compile(
-    r"(\*#13\*[^*]*\*#?(?:10|13|50|51|52))\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})\*?##"
+EUI64 = re.compile(r"(?<![0-9A-Fa-f:-])\b(?:[0-9A-Fa-f]{2}[:-]){7}[0-9A-Fa-f]{2}\b(?![0-9A-Fa-f:-])")
+COMPACT_EUI64_CONTEXT = re.compile(
+    r"(zigbee_inventory\.|myhome_trace_)([0-9A-Fa-f]{16})(?![0-9A-Fa-f])"
 )
-WHO13_MAC = re.compile(r"(\*#13\*[^*]*\*#?12)((?:\*[0-9A-Fa-f]{1,3}){4,8})\*?##")
+MAC = re.compile(r"(?<![0-9A-Fa-f]{2}:)\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b(?!:[0-9A-Fa-f]{2})")
+WHO13_IPV4 = re.compile(
+    r"(\*#13\*[^*]*\*#?(?:10|13|50|51|52))\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})(?:\*?##|(?![0-9*#]))"
+)
+WHO13_MAC = re.compile(
+    r"(\*#13\*[^*]*\*#?12)((?:\*[0-9A-Fa-f]{1,3}){4,8})(?:\*?##|(?![0-9A-Fa-f*#]))"
+)
+ZIGBEE_UNICAST_WHERE = re.compile(
+    r"(?<![0-9A-Za-z#])([1-9]\d{3,9})(\d{2})#9(?![0-9]|#(?!#))"
+)
+ZIGBEE_DEVICE_LABEL = re.compile(r"\b(ZigBee\s+|zigbee_)([1-9]\d{4,9})(?=_|\b)")
+ZIGBEE_JSON_ADDR_FIELD = re.compile(
+    r'("(?:addr|address)"\s*:\s*"?)([1-9]\d{4,9})("?)(?=\s*[,}\]])'
+)
+SYNTHETIC_ZIGBEE_ADDR = re.compile(r"^(?:700\d{3,6}|1000\d{2})$")
+SERIAL_BY_ID = re.compile(r"/dev/serial/by-(?:id|path)/[^\s\"',]+")
+SYNTHETIC_SERIAL_BY_ID = "/dev/serial/by-id/usb-0000_0000-if00"
 YAML_KEY = re.compile(r"^(\s*)([^\s#][^:]*):(\s*)(.*)$")
 
 LABELS = {
@@ -87,48 +104,131 @@ class Anonymizer:
         self.plant = plant
         self.ips: dict[str, str] = {}
         self.macs: dict[str, str] = {}
+        self.eui64s: dict[str, str] = {}
+        self.zigbee_addrs: dict[str, str] = {}
         self.entity_ids: dict[str, str] = {}
         #: (platform, old device key) -> (new device key, new name)
         self.devices: dict[tuple[str, str], tuple[str, str]] = {}
 
     # ── scalars ──────────────────────────────────────────────────────
 
+    def _plant_offset(self, seen_count: int) -> int:
+        # Plant-specific so fixtures never share a gateway identity: the first number in
+        # the plant name (the issue number) fills the last two octets, later entries count up.
+        number = re.search(r"\d+", self.plant)
+        return int((number.group(0) if number else "0")[-4:], 16) + seen_count
+
+    def _zigbee_offset(self, seen_count: int) -> int:
+        number = re.search(r"\d+", self.plant)
+        base = int((number.group(0) if number else "0")[-4:])
+        return (base if base > 0 else 1) + seen_count
+
+    def zigbee_addr(self, raw_addr: str) -> str:
+        addr = raw_addr.strip()
+        if not (addr.isascii() and addr.isdigit() and 1 <= int(addr) <= 4294967295):
+            return raw_addr
+        if addr in self.zigbee_addrs:
+            return self.zigbee_addrs[addr]
+        if _is_safe_zigbee_addr(addr):
+            return addr
+        idx = len(self.zigbee_addrs)
+        candidate = f"700{self._zigbee_offset(idx):04d}"
+        used = set(self.zigbee_addrs.values())
+        while candidate in used:
+            idx += 1
+            candidate = f"700{self._zigbee_offset(idx):04d}"
+        self.zigbee_addrs[addr] = candidate
+        return candidate
+
+    def _zigbee_where_sub(self, match: re.Match[str]) -> str:
+        addr, unit = match.group(1), match.group(2)
+        if not (1 <= int(addr) <= 4294967295):
+            return match.group(0)
+        return f"{self.zigbee_addr(addr)}{unit}#9"
+
+    def _zigbee_label_sub(self, match: re.Match[str]) -> str:
+        prefix, addr = match.group(1), match.group(2)
+        if not (1 <= int(addr) <= 4294967295):
+            return match.group(0)
+        return f"{prefix}{self.zigbee_addr(addr)}"
+
+    def _zigbee_json_addr_sub(self, match: re.Match[str]) -> str:
+        head, addr, tail = match.group(1), match.group(2), match.group(3)
+        if not (1 <= int(addr) <= 4294967295):
+            return match.group(0)
+        return f"{head}{self.zigbee_addr(addr)}{tail}"
+
     def ip(self, match: re.Match[str]) -> str:
         return self.ips.setdefault(match.group(0), f"192.0.2.{len(self.ips) + 1}")
 
+    def eui64(self, match: re.Match[str]) -> str:
+        raw = match.group(0)
+        canon = raw.lower().replace("-", ":")
+        base = self._plant_offset(len(self.eui64s))
+        synth = self.eui64s.setdefault(
+            canon,
+            f"00:03:50:00:00:00:{base >> 8:02x}:{base & 0xFF:02x}",
+        )
+        return synth.replace(":", "-") if "-" in raw and ":" not in raw else synth
+
+    def compact_eui64_context(self, match: re.Match[str]) -> str:
+        prefix, hex16 = match.group(1), match.group(2).lower()
+        colon = ":".join(hex16[i : i + 2] for i in range(0, 16, 2))
+        base = self._plant_offset(len(self.eui64s))
+        synth = self.eui64s.setdefault(
+            colon,
+            f"00:03:50:00:00:00:{base >> 8:02x}:{base & 0xFF:02x}",
+        )
+        return f"{prefix}{synth.replace(':', '')}"
+
     def mac(self, match: re.Match[str]) -> str:
-        # Plant-specific so fixtures never share a gateway identity: the first number in
-        # the plant name (the issue number) fills the last two octets, later MACs count up.
-        number = re.search(r"\d+", self.plant)
-        base = int((number.group(0) if number else "0")[-4:], 16) + len(self.macs)
+        base = self._plant_offset(len(self.macs))
         return self.macs.setdefault(match.group(0).lower(), f"00:03:50:00:{base >> 8:02x}:{base & 0xFF:02x}")
 
     def who13_ip(self, match: re.Match[str]) -> str:
         octets = (match.group(2), match.group(3), match.group(4), match.group(5))
-        if all(int(o) == 0 for o in octets):
+        if all(int(o) == 0 for o in octets) or any(int(o) > 255 for o in octets):
             return match.group(0)
         dotted = ".".join(str(int(o)) for o in octets)
         synth = self.ips.setdefault(dotted, f"192.0.2.{len(self.ips) + 1}")
-        return f"{match.group(1)}*{synth.replace('.', '*')}##"
+        term = "##" if match.group(0).endswith("##") else ""
+        return f"{match.group(1)}*{synth.replace('.', '*')}{term}"
 
     def who13_mac(self, match: re.Match[str]) -> str:
         parts = match.group(2).lstrip("*").split("*")
         if all(p in ("0", "00", "000") for p in parts):
             return match.group(0)
+        term = "##" if match.group(0).endswith("##") else ""
+        if len(parts) == 8 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+            colon = ":".join(f"{int(p):02x}" for p in parts)
+            base = self._plant_offset(len(self.eui64s))
+            synth = self.eui64s.setdefault(
+                colon, f"00:03:50:00:00:00:{base >> 8:02x}:{base & 0xFF:02x}"
+            )
+            dec_octets = "*".join(str(int(o, 16)) for o in synth.split(":"))
+            return f"{match.group(1)}*{dec_octets}{term}"
         if len(parts) == 6 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
             colon = ":".join(f"{int(p):02x}" for p in parts)
         elif len(parts) == 6 and all(len(p) <= 2 for p in parts):
             colon = ":".join(p.lower().zfill(2) for p in parts)
+        elif all(p.isdigit() for p in parts) and any(int(p) > 255 for p in parts):
+            return match.group(0)
         else:
-            return f"{match.group(1)}{'*0' * len(parts)}##"
+            return f"{match.group(1)}{'*0' * len(parts)}{term}"
         number = re.search(r"\d+", self.plant)
         base = int((number.group(0) if number else "0")[-4:], 16) + len(self.macs)
         synth = self.macs.setdefault(colon, f"00:03:50:00:{base >> 8:02x}:{base & 0xFF:02x}")
         dec_octets = "*".join(str(int(o, 16)) for o in synth.split(":"))
-        return f"{match.group(1)}*{dec_octets}##"
+        return f"{match.group(1)}*{dec_octets}{term}"
 
     def scrub_text(self, text: str) -> str:
+        text = SERIAL_BY_ID.sub(SYNTHETIC_SERIAL_BY_ID, text)
+        text = COMPACT_EUI64_CONTEXT.sub(self.compact_eui64_context, text)
         text = WHO13_MAC.sub(self.who13_mac, WHO13_IPV4.sub(self.who13_ip, text))
+        text = ZIGBEE_UNICAST_WHERE.sub(self._zigbee_where_sub, text)
+        text = ZIGBEE_DEVICE_LABEL.sub(self._zigbee_label_sub, text)
+        text = ZIGBEE_JSON_ADDR_FIELD.sub(self._zigbee_json_addr_sub, text)
+        text = EUI64.sub(self.eui64, text)
         return MAC.sub(self.mac, IPV4.sub(self.ip, text))
 
     # ── myhome.yaml ──────────────────────────────────────────────────
@@ -148,7 +248,7 @@ class Anonymizer:
         for old_key, cfg in devices.items():
             if not isinstance(cfg, dict):
                 continue
-            where = str(cfg.get("where", cfg.get("zone", old_key)))
+            where = self.scrub_text(str(cfg.get("where", cfg.get("zone", old_key))))
             interface = cfg.get("interface") or cfg.get("bus_interface")
             address = where.replace("#", "_").strip("_") + (f"I{interface}" if interface else "")
             klass = next((str(cfg[k]) for k in CLASS_KEYS if cfg.get(k)), "")
@@ -226,17 +326,39 @@ class Anonymizer:
                     original_id = k
                     break
 
-        def walk(value: Any, key: str | None = None) -> Any:
+        def walk(value: Any, key: str | None = None, *, in_zigbee_inv: bool = False) -> Any:
+            in_zb = in_zigbee_inv or key == "zigbee_inventory"
             if isinstance(value, dict):
                 if key == "custom_components":
                     # what else the home runs is nobody's business
-                    return {k: walk(v, k) for k, v in value.items() if k == "myhome"}
-                return {
-                    (entry_id if original_id and k == original_id else k): walk(v, k)
-                    for k, v in value.items()
-                }
+                    return {
+                        k: walk(v, k, in_zigbee_inv=in_zb)
+                        for k, v in value.items()
+                        if k == "myhome"
+                    }
+                out_dict: dict[Any, Any] = {}
+                for k, v in value.items():
+                    if original_id and k == original_id:
+                        new_k: Any = entry_id
+                    elif (
+                        in_zb
+                        and key == "products"
+                        and isinstance(k, str)
+                        and k.isascii()
+                        and k.isdigit()
+                        and 1 <= int(k) <= 4294967295
+                    ):
+                        new_k = self.zigbee_addr(k)
+                    elif isinstance(k, str):
+                        new_k = self.scrub_text(k)
+                    else:
+                        new_k = k
+                    out_dict[new_k] = walk(
+                        v, k if isinstance(k, str) else None, in_zigbee_inv=in_zb
+                    )
+                return out_dict
             if isinstance(value, list):
-                return [walk(v, key) for v in value]
+                return [walk(v, key, in_zigbee_inv=in_zb) for v in value]
             if key in SECRET_KEYS:
                 return None  # whatever the type: "12345", 12345, null
             if key == "entry_id" and isinstance(value, str):
@@ -245,8 +367,26 @@ class Anonymizer:
                 return "UTC"
             if key == "file_path" and isinstance(value, str):
                 return "/config/myhome.yaml"
+            if key == "serial_port" and isinstance(value, str):
+                return value if value == "**REDACTED**" else "/dev/ttyUSB0"
             if key == "copied_from" and isinstance(value, str):
                 return self.entity_ids.get(value, "cover.cover_11i02")
+            if key in ("addr", "address"):
+                if (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and (in_zb or 10000 <= value <= 4294967295)
+                    and 1 <= value <= 4294967295
+                ):
+                    return int(self.zigbee_addr(str(value)))
+                if (
+                    isinstance(value, str)
+                    and value.isascii()
+                    and value.isdigit()
+                    and (in_zb or 10000 <= int(value) <= 4294967295)
+                    and 1 <= int(value) <= 4294967295
+                ):
+                    return self.zigbee_addr(value)
             if isinstance(value, str):
                 if value in self.entity_ids:
                     value = self.entity_ids[value]
@@ -258,7 +398,7 @@ class Anonymizer:
         return walk(diag)
 
 
-SECRET_KEYS = frozenset({"password", "pin", "token", "secret", "UDN", "friendly_name"})
+SECRET_KEYS = frozenset({"password", "pin", "token", "secret", "UDN", "friendly_name", "serial_number"})
 
 
 def dump_json(value: Any, indent: int = 0) -> str:
@@ -301,7 +441,7 @@ ALLOW_SAMPLES = "privacy-check: allow-samples"
 
 
 DATA_SUFFIXES = (".json", ".yaml", ".yml", ".jsonl")
-TRACE_FILENAME_MAC = re.compile(r"(?:^|_)([0-9a-fA-F]{12})_\d{8}_\d{6}")
+TRACE_FILENAME_MAC = re.compile(r"(?:^|_)([0-9a-fA-F]{16}|[0-9a-fA-F]{12})_\d{8}_\d{6}")
 UNREDACTED_TRACE_HEADER = re.compile(
     r'"schema"\s*:\s*"myhome_bus_trace_v\d+"[^\n]*"redacted"\s*:\s*false'
     r'|"redacted"\s*:\s*false[^\n]*"schema"\s*:\s*"myhome_bus_trace_v\d+"'
@@ -324,7 +464,7 @@ def _is_safe_who13_mac(fields_blob: str) -> bool:
     parts = fields_blob.lstrip("*").split("*")
     if all(p in ("0", "00", "000") for p in parts):
         return True
-    if len(parts) == 6:
+    if len(parts) in (6, 8):
         if (
             all(p.isdigit() for p in parts)
             and [int(p) for p in parts[:4]] == [0, 3, 80, 0]
@@ -337,6 +477,77 @@ def _is_safe_who13_mac(fields_blob: str) -> bool:
                     return True
             except ValueError:
                 pass
+    return False
+
+
+def _is_safe_zigbee_addr(addr: str) -> bool:
+    return (
+        addr.isascii()
+        and addr.isdigit()
+        and 1 <= int(addr) <= 4294967295
+        and SYNTHETIC_ZIGBEE_ADDR.fullmatch(addr) is not None
+    )
+
+
+def _json_has_real_zigbee_addr(
+    value: Any, key: str | None = None, *, in_zigbee_inv: bool = False
+) -> bool:
+    in_zb = in_zigbee_inv or key == "zigbee_inventory"
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if (
+                in_zb
+                and key == "products"
+                and isinstance(k, str)
+                and k.isascii()
+                and k.isdigit()
+                and 1 <= int(k) <= 4294967295
+                and not _is_safe_zigbee_addr(k)
+            ):
+                return True
+            if _json_has_real_zigbee_addr(
+                v, k if isinstance(k, str) else None, in_zigbee_inv=in_zb
+            ):
+                return True
+        return False
+    if isinstance(value, list):
+        return any(_json_has_real_zigbee_addr(v, key, in_zigbee_inv=in_zb) for v in value)
+    if key in ("addr", "address"):
+        if (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and (in_zb or 10000 <= value <= 4294967295)
+            and 1 <= value <= 4294967295
+        ):
+            return not _is_safe_zigbee_addr(str(value))
+        if (
+            isinstance(value, str)
+            and value.isascii()
+            and value.isdigit()
+            and (in_zb or 10000 <= int(value) <= 4294967295)
+            and 1 <= int(value) <= 4294967295
+        ):
+            return not _is_safe_zigbee_addr(value)
+    return False
+
+
+def _has_real_zigbee_addr(text: str) -> bool:
+    for m in ZIGBEE_UNICAST_WHERE.finditer(text):
+        addr = m.group(1)
+        if 1 <= int(addr) <= 4294967295 and not _is_safe_zigbee_addr(addr):
+            return True
+    for m in ZIGBEE_DEVICE_LABEL.finditer(text):
+        addr = m.group(2)
+        if 1 <= int(addr) <= 4294967295 and not _is_safe_zigbee_addr(addr):
+            return True
+    for m in ZIGBEE_JSON_ADDR_FIELD.finditer(text):
+        addr = m.group(2)
+        if 1 <= int(addr) <= 4294967295 and not _is_safe_zigbee_addr(addr):
+            return True
+    if "zigbee_inventory" in text or '"products"' in text:
+        with contextlib.suppress(Exception):
+            if _json_has_real_zigbee_addr(json.loads(text)):
+                return True
     return False
 
 
@@ -370,7 +581,11 @@ def findings(text: str, data_file: bool = True, *, filename: str = "") -> list[s
     found: list[str] = []
     if ALLOW_SAMPLES in text:
         return found
-    if filename == "firmware_oracle.json" and '"generator": "own-firmware-oracle"' in text:
+    is_firmware_oracle = (
+        filename == "firmware_oracle.json"
+        and '"generator": "own-firmware-oracle"' in text
+    )
+    if is_firmware_oracle:
         for qemu_frame in _ORACLE_QEMU_WHO13_FRAMES:
             text = text.replace(qemu_frame, "")
     has_lan_ip = bool(PRIVATE_IP.search(text)) or any(
@@ -380,8 +595,15 @@ def findings(text: str, data_file: bool = True, *, filename: str = "") -> list[s
     if data_file and has_lan_ip:
         found.append("LAN address")
     has_real_mac = (
-        any(not m.lower().startswith("00:03:50:00:") for m in MAC.findall(text))
+        any(
+            not m.lower().replace("-", ":").startswith("00:03:50:00:")
+            for m in EUI64.findall(text) + MAC.findall(text)
+        )
         or any(not _is_safe_who13_mac(m.group(2)) for m in WHO13_MAC.finditer(text))
+        or any(
+            not m.group(2).lower().startswith("00035000")
+            for m in COMPACT_EUI64_CONTEXT.finditer(text)
+        )
         or any(
             not m.lower().startswith("00035000")
             for m in TRACE_FILENAME_MAC.findall(filename)
@@ -389,6 +611,10 @@ def findings(text: str, data_file: bool = True, *, filename: str = "") -> list[s
     )
     if data_file and has_real_mac:
         found.append("non-synthetic MAC")
+    if data_file and not is_firmware_oracle and _has_real_zigbee_addr(text):
+        found.append("non-synthetic ZigBee address")
+    if data_file and any(m != SYNTHETIC_SERIAL_BY_ID for m in SERIAL_BY_ID.findall(text)):
+        found.append("serial by-id path")
     if data_file and SECRET.search(text):
         found.append("secret value")
     if data_file and UNREDACTED_TRACE_HEADER.search(text):
@@ -439,8 +665,18 @@ def main(argv: list[str] | None = None) -> int:
     mapping: dict[str, Any] = {}
     for plant in args.plant:
         a = anonymize(plant)
-        mapping[plant.name] = {"entity_ids": a.entity_ids, "ips": a.ips, "macs": a.macs}
-        print(f"{plant}: {len(a.devices)} devices, {len(a.ips)} IPs, {len(a.macs)} MACs rewritten")
+        mapping[plant.name] = {
+            "entity_ids": a.entity_ids,
+            "ips": a.ips,
+            "macs": a.macs,
+            "eui64s": a.eui64s,
+            "zigbee_addresses": a.zigbee_addrs,
+        }
+        print(
+            f"{plant}: {len(a.devices)} devices, {len(a.ips)} IPs, "
+            f"{len(a.macs)} MACs, {len(a.eui64s)} EUI-64s, "
+            f"{len(a.zigbee_addrs)} ZigBee addresses rewritten"
+        )
     if args.mapping:
         args.mapping.write_text(json.dumps(mapping, indent=2), encoding="utf-8")
     return 0

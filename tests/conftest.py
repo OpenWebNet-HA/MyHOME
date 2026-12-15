@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -74,6 +75,22 @@ def _has_paired_ownd_branch(branch: str) -> bool:
     )
 
 
+def _ha_constraint_args() -> list[str]:
+    """Return ``['-c', path]`` when Home Assistant's ``package_constraints.txt`` exists."""
+    try:
+        import homeassistant
+
+        constraints = os.path.join(
+            os.path.dirname(os.path.abspath(homeassistant.__file__)),
+            "package_constraints.txt",
+        )
+        if os.path.isfile(constraints):
+            return ["-c", constraints]
+    except Exception:
+        pass
+    return []
+
+
 def _install_ownd_for_tests(
     manifest_path: str | None = None,
     *,
@@ -82,6 +99,7 @@ def _install_ownd_for_tests(
     """Install OWNd from a paired CI branch, the manifest.json pin, or master if unreleased."""
     active_env = os.environ if env is None else env
     in_ci = bool(active_env.get("GITHUB_ACTIONS"))
+    constraint_args = _ha_constraint_args()
     if manifest_path is None:
         manifest_path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -99,6 +117,7 @@ def _install_ownd_for_tests(
                 "-m",
                 "pip",
                 "install",
+                *constraint_args,
                 "--upgrade",
                 "--force-reinstall",
                 target,
@@ -114,7 +133,9 @@ def _install_ownd_for_tests(
 
     if reqs:
         try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", *reqs])
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", *constraint_args, *reqs]
+            )
             return reqs[0]
         except subprocess.CalledProcessError:
             if not in_ci:
@@ -129,6 +150,7 @@ def _install_ownd_for_tests(
         "-m",
         "pip",
         "install",
+        *constraint_args,
         "--upgrade",
         "--force-reinstall",
         fallback,
@@ -145,6 +167,7 @@ if not os.environ.get("OWND_SMOKE_TEST"):
             OWNCenCommand,
             OWNHeatingCommand,
             OWNLightingCommand,
+            OWNMessage,
             area_of_where,
             is_apl_address,
             normalize_where,
@@ -153,6 +176,8 @@ if not os.environ.get("OWND_SMOKE_TEST"):
             raise AttributeError("central_status not found on OWNHeatingCommand")
         if not hasattr(OWNLightingCommand, "get_hsv_color"):
             raise AttributeError("get_hsv_color not found on OWNLightingCommand")
+        if not hasattr(OWNMessage, "is_zigbee"):
+            raise AttributeError("is_zigbee not found on OWNMessage")
     except (ImportError, AttributeError):
         _install_ownd_for_tests()
         importlib.invalidate_caches()
@@ -497,6 +522,10 @@ def event_loop():
 def pytest_configure(config):
     """Configure pytest to ignore third-party HA dependency warnings."""
     get_ha_deprecation_guard()
+    if importlib.util.find_spec("pytest_freezer") is None:
+        config.addinivalue_line(
+            "markers", "freeze_time(...): use freezegun to freeze time"
+        )
     config.addinivalue_line(
         "filterwarnings",
         "ignore::aiohttp.web_exceptions.NotAppKeyWarning",
@@ -687,3 +716,18 @@ def _cancel_open_central_cycles(monkeypatch: pytest.MonkeyPatch):
         for cancel in list(health._central_cycles.values()):
             cancel()
         health._central_cycles.clear()
+
+
+if importlib.util.find_spec("pytest_freezer") is None:
+    import freezegun
+
+    freezegun.configure(extend_ignore_list=["_pytest.terminal", "_pytest.runner"])
+
+    @pytest.fixture
+    def freezer(request):
+        """Provide freezegun time control when pytest-freezer is not installed."""
+        marker = request.node.get_closest_marker("freeze_time")
+        args = getattr(marker, "args", ())
+        kwargs = getattr(marker, "kwargs", {})
+        with freezegun.freeze_time(*args, **kwargs) as frozen:
+            yield frozen
