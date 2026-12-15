@@ -1111,6 +1111,12 @@
     "local_offset_uncertain": {
       "message": "{name}: l'offset locale della manopola non è confermato dopo uno stato non numerico; attendi che la zona segnali il setpoint e riprova"
     },
+    "invalid_temperature": {
+      "message": "{name}: la temperatura obiettivo deve essere un numero finito"
+    },
+    "setpoint_out_of_offset_range": {
+      "message": "{name}: un target di {requested} °C con offset locale {offset} °C richiede un setpoint nominale di {nominal} °C fuori dall'intervallo bus 5.0–40.0 °C (intervallo effettivo raggiungibile: {min_reachable}–{max_reachable} °C; la regolazione hardware oltre 5.0–40.0 °C non è verificata)"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} non ha ancora segnalato alcun setpoint: imposta prima una temperatura"
     },

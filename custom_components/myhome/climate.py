@@ -594,9 +594,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._attr_native_temperature_unit = UnitOfTemperature.CELSIUS
         self._attr_precision = 0.1
         self._attr_target_temperature_step = 0.5
-        self._attr_min_temp = 5
-        # BTicino 4695 ROM 0x0EA350..0x0EA3AB enforces B6 in 0x0A..0x46 (5.0..35.0 °C) on C1 02/12/22.
-        self._attr_max_temp = 35 if self._is_four_zone_central else 40
 
         # HVACMode.OFF is always available, so climate.turn_off / turn_on must be
         # advertised explicitly (mandatory since core 2025.1).
@@ -3854,6 +3851,21 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self.async_write_ha_state()
 
     @property
+    def min_temp(self) -> float:
+        """Minimum displayable target temperature in native °C, widening for negative 4692 dial offsets."""
+        if self._central:
+            return 5.0
+        return min(5.0, round(5.0 + self._applied_local_offset, 1))
+
+    @property
+    def max_temp(self) -> float:
+        """Maximum displayable target temperature in native °C, widening for positive 4692 dial offsets."""
+        if self._central:
+            # BTicino 4695 ROM 0x0EA350..0x0EA3AB enforces B6 in 0x0A..0x46 (5.0..35.0 °C) on C1 02/12/22.
+            return 35.0 if self._is_four_zone_central else 40.0
+        return max(40.0, round(40.0 + self._applied_local_offset, 1))
+
+    @property
     def native_target_temperature(self) -> float | None:
         if self._local_target_temperature is not None:
             return self._local_target_temperature
@@ -4597,6 +4609,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         raw_temperature = kwargs.get("temperature", self._local_target_temperature)
         if raw_temperature is None:
             return
+        parsed_temperature = _finite_temperature(raw_temperature)
+        if parsed_temperature is None:
+            raise ServiceValidationError(
+                f"{self._display_name}: target temperature must be a finite number",
+                translation_domain=DOMAIN,
+                translation_key="invalid_temperature",
+                translation_placeholders={"name": self._display_name},
+            )
         if (
             not self._central
             and self._local_offset_reconcile_needed
@@ -4620,10 +4640,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     translation_key="local_offset_uncertain",
                     translation_placeholders={"name": self._display_name},
                 )
-        target_temperature = round(
-            float(raw_temperature) - self._applied_local_offset,
-            1,
-        )
+        offset = self._applied_local_offset
+        target_temperature = round(parsed_temperature - offset, 1)
         if self._central:
             # Serialized with mode/season commands so a setpoint write never lands between a
             # season frame and its ``*4*3100*...##`` restore.
@@ -4633,6 +4651,26 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # ``*4*110#TTTT*#0#N##``), not an optimistic write: when Remote Control
             # (Telegestione) is disabled the gateway still ACKs while the central unit ignores it.
             return
+        quantized_nominal = round(target_temperature * 2) / 2
+        if quantized_nominal < 5.0 or quantized_nominal > 40.0:
+            min_reachable = round(5.0 + offset, 1)
+            max_reachable = round(40.0 + offset, 1)
+            raise ServiceValidationError(
+                f"{self._display_name}: target {parsed_temperature:.1f} °C with local dial offset "
+                f"{offset:+.0f} °C requires nominal {quantized_nominal:.1f} °C outside the 5.0–40.0 °C "
+                f"bus range (reachable effective range: {min_reachable:.1f}–{max_reachable:.1f} °C; "
+                "physical hardware regulation beyond 5.0–40.0 °C is unverified)",
+                translation_domain=DOMAIN,
+                translation_key="setpoint_out_of_offset_range",
+                translation_placeholders={
+                    "name": self._display_name,
+                    "requested": f"{parsed_temperature:.1f}",
+                    "offset": f"{offset:+.0f}",
+                    "nominal": f"{quantized_nominal:.1f}",
+                    "min_reachable": f"{min_reachable:.1f}",
+                    "max_reachable": f"{max_reachable:.1f}",
+                },
+            )
         await self._send_in_zone_form(
             lambda direct: OWNHeatingCommand.set_temperature(
                 where=self._bus_where, temperature=target_temperature, mode=SETPOINT_WRITE_MODE, standalone=direct

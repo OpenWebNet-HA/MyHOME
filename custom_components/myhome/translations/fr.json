@@ -1111,6 +1111,12 @@
     "local_offset_uncertain": {
       "message": "{name} : le décalage local de la molette n'est pas confirmé après un état non numérique ; attendez que la zone signale sa consigne et réessayez"
     },
+    "invalid_temperature": {
+      "message": "{name} : la température cible doit être un nombre fini"
+    },
+    "setpoint_out_of_offset_range": {
+      "message": "{name} : une consigne de {requested} °C avec un décalage local de {offset} °C nécessite une valeur nominale de {nominal} °C hors de la plage bus 5.0–40.0 °C (plage effective atteignable : {min_reachable}–{max_reachable} °C ; la régulation matérielle au-delà de 5.0–40.0 °C n'est pas vérifiée)"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} n'a pas encore signalé de consigne : définissez d'abord une température"
     },

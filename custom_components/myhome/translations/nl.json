@@ -1111,6 +1111,12 @@
     "local_offset_uncertain": {
       "message": "{name}: de lokale draaiknop-offset is niet bevestigd na een niet-numerieke statusmelding; wacht tot de zone haar setpoint meldt en probeer opnieuw"
     },
+    "invalid_temperature": {
+      "message": "{name}: de doeltemperatuur moet een eindig getal zijn"
+    },
+    "setpoint_out_of_offset_range": {
+      "message": "{name}: doel {requested} °C met lokale draaiknop-offset {offset} °C vereist nominaal {nominal} °C buiten het busbereik 5.0–40.0 °C (bereikbaar effectief bereik: {min_reachable}–{max_reachable} °C; fysieke hardwareregeling buiten 5.0–40.0 °C is niet geverifieerd)"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} heeft nog geen setpoint gemeld: stel eerst een temperatuur in"
     },

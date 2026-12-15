@@ -1108,6 +1108,12 @@
     "local_offset_uncertain": {
       "message": "{name}: the local dial offset is unconfirmed after a non-numeric status report; wait for the zone to report its setpoint and retry"
     },
+    "invalid_temperature": {
+      "message": "{name}: target temperature must be a finite number"
+    },
+    "setpoint_out_of_offset_range": {
+      "message": "{name}: target {requested} °C with local dial offset {offset} °C requires nominal {nominal} °C outside the 5.0–40.0 °C bus range (reachable effective range: {min_reachable}–{max_reachable} °C; physical hardware regulation beyond 5.0–40.0 °C is unverified)"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} has not reported a setpoint yet: set a temperature first"
     },

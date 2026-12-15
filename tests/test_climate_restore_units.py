@@ -50,7 +50,9 @@ def _assert_native(entity):
         assert entity.temperature_unit == UnitOfTemperature.CELSIUS
         assert entity.current_temperature == 20.0
         assert entity.target_temperature == 21.0
-    assert (entity.min_temp, entity.max_temp) == (5, 40)
+    expected_min = min(5.0, round(5.0 + entity._applied_local_offset, 1))
+    expected_max = max(40.0, round(40.0 + entity._applied_local_offset, 1))
+    assert (entity.min_temp, entity.max_temp) == (expected_min, expected_max)
 
 
 async def test_legacy_fahrenheit_restore(hass):
