@@ -78,6 +78,7 @@ def _polls(entity: MyHOMEClimate) -> list[str]:
 @pytest.mark.parametrize(
     ("model", "firmware", "supported", "quirk"),
     [
+        # Firmware emulated by the oracle.
         ("MH200", "2.1.2", False, False),
         ("H4684", "2.0.54", False, False),
         ("MH200N", "1.1.8", True, False),
@@ -86,14 +87,25 @@ def _polls(entity: MyHOMEClimate) -> list[str]:
         ("F461", "2.0.11", True, True),
         ("3488", "3.2.5", True, True),
         ("L4686SDK", "1.20.1", True, False),
-        ("F461", "9.0.0", None, None),
-        ("MH200", "9.0.0", None, None),
+        # Firmware reported by physical gateways (tests/fixtures).
+        ("MH200", "2.1.0", False, False),
+        ("F453", "2.0.10", True, False),
+        ("F454", "1.0.34", True, False),
+        ("MH202", "1.0.21", True, True),
+        ("MyHomeServer1", "3.87.13", True, True),
+        ("F455", "1.0.76", True, None),
+        ("MH201", "3.6.43", True, None),
+        # No evidence about the central unit.
+        ("H4684", "6.0.11", None, None),
+        ("H4890", "4.0.15", None, None),
+        ("F452", None, None, None),
+        ("Unknown", None, None, None),
     ],
 )
 def test_real_profiles_and_delegated_tx(
-    model: str, firmware: str, supported: bool | None, quirk: bool | None
+    model: str, firmware: str | None, supported: bool | None, quirk: bool | None
 ) -> None:
-    """Stock 2.0.3 has no verified central capabilities. Never infer them from model names."""
+    """The flags come from the OWNd profile alone, and stock 2.0.3 profiles have none."""
     target = object.__new__(MyHOMEGatewayHandler)
     target.gateway = SimpleNamespace(profile=get_gateway_profile(model, firmware))
     primary = object.__new__(MyHOMEGatewayHandler)
