@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import inspect
 import logging
 from collections.abc import Callable
@@ -18,10 +19,15 @@ if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
 
 __all__ = [
+    "SERIAL_RECONNECT_BACKOFF_STEPS",
     "SerialCommandAdapter",
     "SerialEventAdapter",
     "SharedSerialRuntime",
 ]
+
+# Exponential backoff matching OWNd AsyncSerialTransport.RECONNECT_BACKOFF_STEPS
+# so failed initial connects and USB unplugs share one bounded retry cadence.
+SERIAL_RECONNECT_BACKOFF_STEPS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 10.0)
 
 
 class SharedSerialRuntime:
@@ -54,10 +60,12 @@ class SharedSerialRuntime:
             "raw_frame_callback": self._on_raw_frame,
             "busy_retry": True,
         }
-        if "auto_restore_supervisor" in inspect.signature(AsyncSerialTransport).parameters:
+        transport_params = inspect.signature(AsyncSerialTransport).parameters
+        if "auto_restore_supervisor" in transport_params:
             transport_kwargs["auto_restore_supervisor"] = False
+        if "reconnect" in transport_params:
+            transport_kwargs["reconnect"] = False
         self.transport = AsyncSerialTransport(**transport_kwargs)
-        self.transport._auto_restore_supervisor = False
 
     def _fanout_state_change(self, connected: bool) -> None:
         for cb in tuple(self._state_callbacks):
@@ -80,31 +88,22 @@ class SharedSerialRuntime:
             self.unparsed_raw_frames.append(redact_raw_bus_frame(raw_clean))
         self.handler.bus_monitor.record_frame(direction=direction, raw=raw, parsed=parsed)
 
-    def _reconnect_active(self) -> bool:
-        rt = getattr(self.transport, "_reconnect_task", None)
-        return rt is not None and not rt.done()
-
     async def _acquire_internal(
         self,
         *,
         adopt_preflight: bool = False,
         already_held: bool = False,
-        hold_when_reconnecting: bool = False,
     ) -> tuple[bool, bool]:
         """Acquire or retain a reference, returning ``(connected, held)``."""
         async with self._lock:
             if already_held:
                 if self.transport.is_connected:
                     return True, True
-                if self._reconnect_active():
-                    return False, True
                 return await self.transport.connect(), True
             if adopt_preflight and self._preflight_held:
                 self._preflight_held = False
                 if self.transport.is_connected:
                     return True, True
-                if self._reconnect_active():
-                    return False, True
                 ok = await self.transport.connect()
                 if not ok:
                     self._refcount = max(0, self._refcount - 1)
@@ -112,11 +111,6 @@ class SharedSerialRuntime:
             if self.transport.is_connected:
                 self._refcount += 1
                 return True, True
-            if self._reconnect_active():
-                if hold_when_reconnecting:
-                    self._refcount += 1
-                    return False, True
-                return False, False
             ok = await self.transport.connect()
             if ok:
                 self._refcount += 1
@@ -129,16 +123,21 @@ class SharedSerialRuntime:
         ok, _ = await self._acquire_internal(
             adopt_preflight=adopt_preflight,
             already_held=already_held,
-            hold_when_reconnecting=False,
         )
         return ok
 
-    async def release(self) -> None:
-        """Release a transport reference and disconnect once no holder remains."""
+    async def release(self, *, force_disconnect: bool = False) -> None:
+        """Release a transport reference and disconnect once no holder remains or forced."""
         async with self._lock:
             if self._refcount > 0:
                 self._refcount -= 1
-            if self._refcount == 0 and not self._preflight_held:
+            if force_disconnect or (self._refcount == 0 and not self._preflight_held):
+                await self.transport.disconnect()
+
+    async def disconnect_unhealthy(self) -> None:
+        """Disconnect an unhealthy transport even when other adapters hold references."""
+        async with self._lock:
+            if not self.transport.is_connected:
                 await self.transport.disconnect()
 
     async def shutdown(self) -> None:
@@ -197,6 +196,8 @@ class SerialEventAdapter:
         self._held = False
         self._closed = False
         self._notified_connected = False
+        self._reconnect_attempt = 0
+        self._wake_event = asyncio.Event()
 
     @property
     def is_connected(self) -> bool:
@@ -229,6 +230,9 @@ class SerialEventAdapter:
         if self._closed or (connected and (not self._held or self._notified_connected)):
             return
         self._notified_connected = connected
+        if connected:
+            self._reconnect_attempt = 0
+            self._wake_event.set()
         if self._on_state_change is not None:
             self._on_state_change(connected)
         if not connected:
@@ -241,10 +245,10 @@ class SerialEventAdapter:
         ok, held = await self._runtime._acquire_internal(
             adopt_preflight=not self._held,
             already_held=self._held,
-            hold_when_reconnecting=True,
         )
         self._held = held
         if ok:
+            self._reconnect_attempt = 0
             self._notified_connected = True
             return {"Success": True, "Message": "connected"}
         if not self._held:
@@ -255,38 +259,54 @@ class SerialEventAdapter:
         )
         return {"Success": False, "Message": reason}
 
+    async def _wait_reconnect_backoff(self, delay: float) -> None:
+        """Wait up to ``delay`` seconds, returning early on reconnect or close."""
+        self._wake_event.clear()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(delay):
+                await self._wake_event.wait()
+
     async def get_next(self) -> OWNMessage | str | None:
         """Return the next inbound OpenWebNet message or ``None`` on disconnect."""
         if self._closed:
             return None
         if not self.is_connected and self._queue.empty():
-            await asyncio.sleep(1.0)
-            if (
-                not self._closed
-                and not self.is_connected
-                and not self._runtime._reconnect_active()
-            ):
+            delay = SERIAL_RECONNECT_BACKOFF_STEPS[
+                min(self._reconnect_attempt, len(SERIAL_RECONNECT_BACKOFF_STEPS) - 1)
+            ]
+            self._reconnect_attempt += 1
+            await self._wait_reconnect_backoff(delay)
+            if not self._closed and (not self._held or not self.is_connected):
+                self._ensure_subscriptions()
                 ok, held = await self._runtime._acquire_internal(
                     already_held=self._held,
-                    hold_when_reconnecting=True,
                 )
                 self._held = held
-                if self._held:
-                    self._ensure_subscriptions()
+                if not self._held:
+                    self._clear_subscriptions()
                 if ok:
+                    self._reconnect_attempt = 0
                     self._handle_state(True)
             return None
         return await self._queue.get()
 
     async def close(self) -> None:
         """Unsubscribe from transport listeners and release the runtime reference."""
+        was_closed = self._closed
         self._closed = True
         self._notified_connected = False
+        self._reconnect_attempt = 0
         self._clear_subscriptions()
+        self._wake_event.set()
+        if was_closed:
+            return
         self._queue.put_nowait(None)
+        unhealthy = not self.is_connected
         if self._held:
             self._held = False
-            await self._runtime.release()
+            await self._runtime.release(force_disconnect=unhealthy)
+        elif unhealthy:
+            await self._runtime.disconnect_unhealthy()
 
 
 class SerialCommandAdapter:

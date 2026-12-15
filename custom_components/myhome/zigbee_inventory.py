@@ -53,6 +53,7 @@ __all__ = [
     "UNIT_POLL_TIMEOUT",
     "ZIGBEE_DIMMER_DEV_IDS",
     "ZIGBEE_ECHO_WATCHDOG_S",
+    "ZIGBEE_NON_ACTUATOR_DEV_IDS",
     "ZIGBEE_WHO1_ACTUATOR_DEV_IDS",
     "ZIGBEE_WHO2_ACTUATOR_DEV_IDS",
     "ZigbeeInventoryData",
@@ -93,12 +94,38 @@ DIAGNOSTIC_PROBE_FRAMES: tuple[str, ...] = (
 )
 
 # OpenZigBee DEV_ID actuator mapping per openwebnet4j OpenDeviceType (EPL-2.0) and
-# Encyclopedia Machine KB ownkb:claim:c001851, c001954. Controls/sensors stay who=None.
+# Encyclopedia Machine KB ownkb:claim:c001851, c001890, c001954. Controls/sensors stay who=None.
 ZIGBEE_WHO1_ACTUATOR_DEV_IDS: frozenset[int] = frozenset(
     {256, 258, 259, 261, 263, 264, 265, 269, 275}
 )
 ZIGBEE_DIMMER_DEV_IDS: frozenset[int] = frozenset({258, 263, 265})
 ZIGBEE_WHO2_ACTUATOR_DEV_IDS: frozenset[int] = frozenset({513, 515})
+# Confirmed non-actuator controls, sensors, interfaces, and video switches from the
+# OpenZigBee v4.0 Device-ID registry (ownkb:claim:c001890). Unknown future DEV_IDs are
+# intentionally excluded so newer lighting/shutter actuators are never pruned or blocked.
+ZIGBEE_NON_ACTUATOR_DEV_IDS: frozenset[int] = frozenset(
+    {
+        2,
+        257,
+        260,
+        262,
+        266,
+        267,
+        268,
+        270,
+        271,
+        272,
+        273,
+        274,
+        512,
+        514,
+        1024,
+        1025,
+        1029,
+        1030,
+        1536,
+    }
+)
 
 
 def dev_id_to_who(dev_id: int | None) -> int | None:
@@ -140,8 +167,8 @@ def zigbee_frame_proves_reachability(message: Any) -> str | None:
             return None
         dim = getattr(message, "dimension", None)
         if dim is not None:
-            return addr if dim == 66 else None
-        return addr if getattr(message, "what", None) in (32, 33, 66) else None
+            return addr if dim in (16, 17, 26, 66, 72) else None
+        return addr if getattr(message, "what", None) in (31, 32, 33, 66, 67) else None
     return addr
 
 
@@ -470,9 +497,9 @@ class ZigbeeInventoryManager:
         return rec is not None and rec.get("dev_id") in ZIGBEE_DIMMER_DEV_IDS
 
     def is_non_actuator_where(self, where: str) -> bool:
-        """Return True when ``where`` is known in inventory as a non-actuator control/sensor."""
+        """Return True when ``where`` is known in inventory as a confirmed non-actuator."""
         rec = self.get_unit_record(where)
-        return rec is not None and rec.get("who") is None and rec.get("dev_id", 0) > 0
+        return rec is not None and rec.get("dev_id") in ZIGBEE_NON_ACTUATOR_DEV_IDS
 
     def get_node_model(self, addr: str) -> str | None:
         """Return the cached human-readable model label for ZigBee node ``addr``."""
@@ -576,7 +603,7 @@ class ZigbeeInventoryManager:
             if not product.get("reachable"):
                 continue
             for unit_rec in product["units"].values():
-                if unit_rec.get("who") == 1:
+                if unit_rec["unit"] != "00" and unit_rec.get("who") == 1:
                     wheres.append(unit_rec["where"])
         return sorted(wheres)
 
@@ -586,6 +613,8 @@ class ZigbeeInventoryManager:
         """Seed or enrich WHO 1/2 actuator units into ``configured_platforms``."""
         for product in self._data["products"].values():
             for unit_rec in product["units"].values():
+                if unit_rec["unit"] == "00":
+                    continue
                 who = unit_rec.get("who")
                 where = unit_rec["where"]
                 if who == 1:
@@ -1115,7 +1144,7 @@ class ZigbeeInventoryManager:
         if isinstance(platforms, dict):
             self.seed_configured_platforms(platforms)
             hass = getattr(self.handler, "hass", None)
-            if who in (1, 2) and isinstance(hass, HomeAssistant):
+            if unit != "00" and who in (1, 2) and isinstance(hass, HomeAssistant):
                 async_dispatcher_send(
                     hass,
                     f"myhome_reconfigure_{self.handler.mac}",
@@ -1123,13 +1152,13 @@ class ZigbeeInventoryManager:
                 )
 
         self._update_device_registry_model(addr, model)
-        if who is None:
+        if dev_id in ZIGBEE_NON_ACTUATOR_DEV_IDS:
             self._prune_non_actuator_entities(zb_where)
 
         if prev_unit != new_unit or not was_reachable:
             self._schedule_save()
             self._notify_availability()
-        if prev_unit is None and who in (1, 2):
+        if prev_unit is None and unit != "00" and who in (1, 2):
             self._enqueue_unit_poll(who, zb_where)
         if cur_scan_id is not None:
             with contextlib.suppress(AttributeError, TypeError):
@@ -1217,45 +1246,83 @@ class ZigbeeInventoryManager:
         eff_epoch = self._enrich_epochs.pop(addr, None) if op_epoch is None else op_epoch
         tok = _CURRENT_OP_EPOCH.set(eff_epoch)
         try:
-            old_count = _safe_nonneg_int(self._data.get("product_count"), 0)
-            count_outcome = await self._send_lowest_tier(
-                OWNGatewayCommand.request_product_count(),
-                timeout=CONTROL_TIMEOUT,
-            )
-            new_count: int | None = None
-            for item in count_outcome.responses:
-                cnt = getattr(item, "network_product_count", None)
-                if isinstance(cnt, int) and not isinstance(cnt, bool):
-                    new_count = cnt
-                    break
-            if new_count is None or new_count <= 0:
-                return
-            self._data["product_count"] = new_count
-            now_iso = dt_util.utcnow().isoformat()
-            tail_indices = (
-                list(range(old_count, new_count))
-                if 0 <= old_count < new_count
-                else list(range(new_count))
-            )
-            fallback_indices = [
-                idx for idx in range(new_count) if idx not in tail_indices
-            ]
-            for idx in [*tail_indices, *fallback_indices]:
+            async with self._scan_lock:
                 if self._is_stale_for_forgotten(addr, eff_epoch):
                     return
-                info_outcome = await self._send_lowest_tier(
-                    OWNGatewayCommand.get_product_info(idx),
-                    timeout=PRODUCT_INFO_TIMEOUT,
-                )
-                if info_outcome.responses:
-                    self._ingest_dim66_frames(
-                        idx, info_outcome.responses, now_iso, op_epoch=eff_epoch
+                existing = self._data["products"].get(addr)
+                if existing is not None and existing["units"]:
+                    return
+                now_iso = dt_util.utcnow().isoformat()
+                known_idx = existing.get("index") if existing is not None else None
+                if (
+                    existing is not None
+                    and isinstance(known_idx, int)
+                    and not isinstance(known_idx, bool)
+                ):
+                    info_outcome = await self._send_lowest_tier(
+                        OWNGatewayCommand.get_product_info(known_idx),
+                        timeout=PRODUCT_INFO_TIMEOUT,
                     )
-                if addr in self._data["products"] and self._data["products"][addr]["units"]:
-                    break
+                    resp_addrs: set[str] = set()
+                    if info_outcome.responses:
+                        self._ingest_dim66_frames(
+                            known_idx, info_outcome.responses, now_iso, op_epoch=eff_epoch
+                        )
+                        for ev in info_outcome.responses:
+                            if (
+                                isinstance(ev, OWNGatewayEvent)
+                                and getattr(ev, "dimension", None) == 66
+                            ):
+                                resp_addr = self._extract_zigbee_addr(ev)
+                                if resp_addr:
+                                    resp_addrs.add(resp_addr)
+                    if resp_addrs and addr not in resp_addrs:
+                        existing["index"] = None
+                    else:
+                        return
+
+                old_count = _safe_nonneg_int(self._data.get("product_count"), 0)
+                count_outcome = await self._send_lowest_tier(
+                    OWNGatewayCommand.request_product_count(),
+                    timeout=CONTROL_TIMEOUT,
+                )
+                new_count: int | None = None
+                for item in count_outcome.responses:
+                    cnt = getattr(item, "network_product_count", None)
+                    if isinstance(cnt, int) and not isinstance(cnt, bool):
+                        new_count = cnt
+                        break
+                if new_count is None or new_count <= 0:
+                    return
+                self._data["product_count"] = new_count
+                tail_indices = (
+                    list(range(old_count, new_count))
+                    if 0 <= old_count < new_count
+                    else list(range(new_count))
+                )
+                fallback_indices = [
+                    idx for idx in range(new_count) if idx not in tail_indices
+                ]
+                for idx in [*tail_indices, *fallback_indices]:
+                    if self._is_stale_for_forgotten(addr, eff_epoch):
+                        return
+                    if addr in self._data["products"] and self._data["products"][addr]["units"]:
+                        break
+                    info_outcome = await self._send_lowest_tier(
+                        OWNGatewayCommand.get_product_info(idx),
+                        timeout=PRODUCT_INFO_TIMEOUT,
+                    )
+                    if info_outcome.responses:
+                        self._ingest_dim66_frames(
+                            idx, info_outcome.responses, now_iso, op_epoch=eff_epoch
+                        )
+                    if addr in self._data["products"] and self._data["products"][addr]["units"]:
+                        break
         finally:
             _CURRENT_OP_EPOCH.reset(tok)
             self._enriching_addrs.discard(addr)
+            if not self._scan_lock.locked():
+                self._drain_post_scan_queues()
 
     def _handle_zigbee_join(self, addr: str | None) -> None:
         """Handle ``WHO 13 WHAT 33`` join announcement (KB ``c001825``)."""
