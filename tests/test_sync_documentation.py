@@ -268,6 +268,51 @@ def test_sync_version_references_mismatch_const_manifest(monkeypatch):
     assert any("Version mismatch" in m for m in messages)
 
 
+def test_sync_version_references_card_version_drift_and_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify sync_version_references checks and updates CARD_VERSION in panel-bus-monitor-view.js."""
+    expected_version = syncdoc.extract_integration_version_from_const()
+    assert expected_version
+
+    fake_docs = tmp_path / "docs"
+    fake_docs.mkdir()
+    fake_view = tmp_path / "panel-bus-monitor-view.js"
+    fake_view.write_text(
+        '// Fallback only\nconst CARD_VERSION = "1.0.0";\nconst DEFAULT_MAX_FRAMES = 500;\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(syncdoc, "DOCS_DIR", fake_docs)
+    monkeypatch.setattr(syncdoc, "ROADMAP_MD", tmp_path / "ROADMAP.md")
+    monkeypatch.setattr(syncdoc, "BUS_VIEW_JS", fake_view)
+
+    ok, messages = syncdoc.sync_version_references(update=False)
+    assert ok is False
+    assert any("Outdated CARD_VERSION" in m for m in messages)
+
+    ok_up, messages_up = syncdoc.sync_version_references(update=True)
+    assert ok_up is True
+    assert any(f"Updated CARD_VERSION to '{expected_version}'" in m for m in messages_up)
+    updated_text = fake_view.read_text(encoding="utf-8")
+    assert f'const CARD_VERSION = "{expected_version}";' in updated_text
+    assert "const DEFAULT_MAX_FRAMES = 500;" in updated_text
+
+    ok_after, messages_after = syncdoc.sync_version_references(update=False)
+    assert ok_after is True
+    assert any(f"CARD_VERSION '{expected_version}' in sync" in m for m in messages_after)
+
+    # Missing CARD_VERSION fails in both check and update modes
+    fake_view.write_text("const DEFAULT_MAX_FRAMES = 500;\n", encoding="utf-8")
+    ok_missing, messages_missing = syncdoc.sync_version_references(update=False)
+    assert ok_missing is False
+    assert any("Could not read CARD_VERSION" in m for m in messages_missing)
+
+    ok_missing_up, _ = syncdoc.sync_version_references(update=True)
+    assert ok_missing_up is False
+
+
 def test_sync_supported_domains_missing_platform(tmp_path, monkeypatch):
     """Verify sync_supported_domains flags missing platforms in supported_functions.md."""
     (tmp_path / "configuration").mkdir(parents=True, exist_ok=True)
