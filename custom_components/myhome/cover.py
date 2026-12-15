@@ -2584,7 +2584,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._probing_p2p_direction = None
         self._following_scope = False
         if self._attr_current_cover_position is not None:
-            self._attr_is_closed = (self._attr_current_cover_position == 0)
+            if self._motion.model is not None and not self._advanced:
+                self._attr_is_closed = self._motion_is_closed(self._motion.position)
+            else:
+                self._attr_is_closed = (self._attr_current_cover_position == 0)
         elif unwritten_move:
             self._attr_is_closed = self._is_closed_before_move
         elif self._strategy.assumed_state and (is_opening or is_closing):
@@ -3045,12 +3048,26 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Return if the cover is closing."""
         return self._attr_is_closing  # type: ignore
 
+    def _motion_is_closed(self, position: MotionPosition | None) -> bool | None:
+        """Return closed state for a nonlinear ``MotionPosition``.
+
+        Venetian blinds (``slat_tilt: true``) tie ``is_closed`` strictly to curtain
+        height (``current_cover_position == 0``) because slat angle has independent
+        tilt controls; non-``slat_tilt`` roller shutters with ventilation slots keep
+        ``MotionPosition(0, 0)`` so Home Assistant keeps the Close button enabled
+        while the slots remain open on the sill.
+        """
+        if position is None:
+            return None
+        if self._slat_tilt:
+            return round(position.height * 100) == 0
+        return position == MotionPosition(0, 0)
+
     @property
     def is_closed(self) -> bool | None:
         """Return if the cover is closed (None while that is unknown)."""
-        if self._motion.model is not None:
-            position = self._motion.sample(time.monotonic())
-            return position == MotionPosition(0, 0) if position is not None else None
+        if self._motion.model is not None and not self._advanced:
+            return self._motion_is_closed(self._motion.sample(time.monotonic()))
         if self.current_cover_position is not None:
             return self.current_cover_position == 0
         return self._attr_is_closed
@@ -3174,41 +3191,45 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._restore_last_run(record)
             self._restore_strategy_state(record)
             return
-        if (model := self._motion.model) is not None:
-            # Only the model state saved with the same motion model gives both the
-            # curtain height and the slat phase; anything else is unknown, never
-            # open. It stays an estimate (the cover may have moved while Home
-            # Assistant was offline) until the next full run re-anchors it.
-            if self._ran_since_start or self._motion.anchor is not None:
-                self._restore_last_run(record)
-                return
-            self._motion.configure(model)
-            generation = self._run_generation
-            position = await self._async_restored_motion(model)
-            # A real frame can arrive while the restore cache is being read.
-            if generation != self._run_generation:
-                self._restore_last_run(record)
-                return
-            self._motion.position = position
-            self._attr_current_cover_position = self._start_position = (
-                round(position.height * 100) if position is not None else None
-            )
-            self._attr_is_closed = position == MotionPosition(0, 0) if position is not None else None
-            self._restore_last_run(record)
-            self._restore_strategy_state(record)
-            return
         # Home Assistant keeps a state's attributes only while the entity is available
         # (Entity.__async_calculate_state), so a state saved while the gateway was
         # unreachable (the 15-minute dump, an entry reload, a stop) is "unavailable"
         # with no position. What the entity knew then is in its own restore record.
         saved_unavailable = last_state.state == STATE_UNAVAILABLE
-        moving_on_add = bool(self._attr_is_opening or self._attr_is_closing)
+        moving_on_add = bool(
+            self._attr_is_opening
+            or self._attr_is_closing
+            or self._motion.anchor is not None
+        )
         # Set by every real run-completion path (bus stops, write-settled stops,
         # timer settles, and delivered slat pulses) rather than _last_stop_at, which
         # misses write-settled/timer stops and is also set by static *2*0*WHERE##
         # status polls received while idle before restore finishes.
         ran_since_start = self._ran_since_start
-        if self._strategy.assumed_state:
+        if (model := self._motion.model) is not None:
+            # Only the model state saved with the same motion model gives both the
+            # curtain height and the slat phase; anything else is unknown, never
+            # open. It stays an estimate (the cover may have moved while Home
+            # Assistant was offline) until the next full run re-anchors it.
+            if not ran_since_start and self._motion.anchor is None:
+                self._motion.configure(model)
+                generation = self._run_generation
+                position = await self._async_restored_motion(model)
+                # A real frame can arrive while the restore cache is being read.
+                if generation == self._run_generation:
+                    self._motion.position = position
+                    self._attr_current_cover_position = self._start_position = (
+                        round(position.height * 100) if position is not None else None
+                    )
+                    self._attr_is_closed = self._motion_is_closed(position)
+            # Re-read live flags in case a bus frame arrived during the await above.
+            ran_since_start = self._ran_since_start
+            moving_on_add = bool(
+                self._attr_is_opening
+                or self._attr_is_closing
+                or self._motion.anchor is not None
+            )
+        elif self._strategy.assumed_state:
             if not moving_on_add and not ran_since_start:
                 if last_state.state == STATE_CLOSED:
                     self._attr_is_closed = True
@@ -4712,15 +4733,41 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             if self._attr_is_opening or self._attr_is_closing:
                 await self.async_stop_cover()
             return
-        curr_pos = current_motion.height * 100
-        diff = target_position - curr_pos  # never 0: 0 % and 100 % are full runs above
         self._cancel_stop_task()
 
+        target_int = int(round(target_position))
+        if self._stops_before_move(False):
+            self._pending_timed_target = target_int
+            try:
+                await self._async_stop_before_move()
+            except _MoveSuperseded:
+                return
+            finally:
+                self._pending_timed_target = None
+            current_motion = self._motion.sample(time.monotonic())
+            if current_motion is None:
+                raise HomeAssistantError(
+                    "Complete a full opening or closing run before setting an intermediate position",
+                    translation_domain=DOMAIN,
+                    translation_key="cover_position_unknown",
+                    translation_placeholders={"name": self._display_name},
+                )
+            if current_motion == target_motion:
+                return
+
+        curr_pos = current_motion.height * 100
+        diff = target_position - curr_pos  # never 0: 0 % and 100 % are full runs above
+
         gen_box: list[int] = []
+        self._pending_timed_target = target_int
         try:
-            written = await self._async_move("open" if diff > 0 else "close", _gen_out=gen_box)
-        except _MoveSuperseded:
-            return
+            written = await self._async_move(
+                "open" if diff > 0 else "close",
+                pre_stopped=True,
+                _gen_out=gen_box,
+            )
+        finally:
+            self._pending_timed_target = None
         if not gen_box or self._run_generation != gen_box[0]:
             return
         generation = gen_box[0]
