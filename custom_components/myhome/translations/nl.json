@@ -406,6 +406,7 @@
           "auto_join_streaming": "Automatisch aansluiten bij streaminggroepen",
           "ignored_addresses": "Genegeerde adressen",
           "standalone_zones": "Zelfstandige thermostaten",
+          "clear_migrated_yaml": "Opgeslagen configuratie van myhome.yaml wissen",
           "tuner_pictures": "Tunerafbeeldingen"
         },
         "data_description": {
@@ -416,6 +417,7 @@
           "auto_join_streaming": "Sluit automatisch aan bij een actieve streaminggroep wanneer een ruimte wordt aangezet of het volume wordt aangepast via een fysieke wandbediening.",
           "ignored_addresses": "Negeer vermelde adressen permanent (bijv. 1/74, 1/74#4#01): slaat detectie, entiteiten en storingsregistratie over. Scheid meerdere vermeldingen met nieuwe regels of komma's.",
           "standalone_zones": "Thermostaatzones (1-99, bijv. 2, 7) die niet door de centrale worden beheerd hoewel de installatie er wel een heeft: hun setpoint en modus worden rechtstreeks naar de thermostaat geschreven (`*#4*Z*#14*...`) in plaats van via de centrale (`*#4*#Z*#14*...`). Laat leeg om de integratie dit zelf vanaf de bus te laten bepalen. Gelijk aan `standalone: true` in myhome.yaml.",
+          "clear_migrated_yaml": "Wist de kopie van myhome.yaml uit de opties van deze gateway en laadt de configuratie van deze gateway opnieuw. Als het bestand nog een sectie voor deze gateway bevat, importeert Home Assistant die automatisch opnieuw bij het herladen. Verwijder of hernoem eerst het bestand of de sectie voor deze gateway om YAML niet meer te gebruiken. Bestaande entiteiten blijven in het entiteitenregister van Home Assistant staan totdat je ze daar verwijdert.",
           "tuner_pictures": "Eén MHz=URL per regel (bijv. 96.2=/local/radio/one.png): de afbeelding die wordt getoond zolang een tuner op die frequentie staat. Je eigen afbeeldingen; er worden er geen meegeleverd.",
           "command_worker_count": "Aanbevolen voor de {model}: {session_default}. Hij accepteert maximaal {session_limit} commandosessie(s), en elke sessie gebruikt samen met de eventsessie een van de weinige verbindingen, die ook de Legrand/BTicino-app en andere clients nodig hebben. Verhoog alleen als commando's in de wachtrij komen.",
           "reapply_actuator_locks": "Verstuurt `*14*0*WHERE##` opnieuw bij opstarten (vóór de initiële busscan) en bij elke herverbinding van de eventsessie voor actuatoren die in Home Assistant als vergrendeld worden bijgehouden. Handig wanneer stroomonderbrekingen op de SCS-bus vluchtige actuatorvergrendelingen wissen; laat uitgeschakeld als externe clients actuatoren ontgrendelen terwijl Home Assistant niet verbonden is."

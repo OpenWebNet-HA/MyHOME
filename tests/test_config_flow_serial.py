@@ -6,9 +6,11 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PORT
+from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from OWNd.message import OWNMessage
 from OWNd.profiles import Legrand3578Profile
@@ -25,7 +27,10 @@ from custom_components.myhome.config_flow import (
     _resolve_serial_by_id_sync,
     _validated_eui64,
 )
-from custom_components.myhome.config_flow_options import MyhomeOptionsFlowHandler
+from custom_components.myhome.config_flow_options import (
+    CONF_CLEAR_MIGRATED_YAML,
+    MyhomeOptionsFlowHandler,
+)
 from custom_components.myhome.config_flow_topology import (
     ConfigFlowTopologyMixin,
     OptionsFlowTopologyMixin,
@@ -46,6 +51,7 @@ from custom_components.myhome.const import (
     TOPOLOGY_STANDALONE,
     redact_serial_port_for_log,
 )
+from custom_components.myhome.legacy_yaml import CONF_MIGRATED_YAML_PLATFORMS
 from custom_components.myhome.topology import (
     GatewayTopologyMixin,
     entry_is_follower,
@@ -228,9 +234,12 @@ async def test_async_probe_zigbee_serial_paths(hass) -> None:
 
 async def test_serial_user_flow_and_subentry_exclusion(hass) -> None:
     """User can choose USB/serial, hit probe errors, succeed without topology step, and deduplicate."""
-    with patch(
-        "custom_components.myhome.config_flow._async_list_serial_options",
-        return_value=[{"value": TEST_PORT, "label": "BTicino 3578"}],
+    with (
+        patch("custom_components.myhome.config_flow.find_gateways", return_value=[]),
+        patch(
+            "custom_components.myhome.config_flow._async_list_serial_options",
+            return_value=[{"value": TEST_PORT, "label": "BTicino 3578"}],
+        ),
     ):
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_USER}
@@ -304,6 +313,38 @@ async def test_serial_user_flow_and_subentry_exclusion(hass) -> None:
         assert result2["type"] is FlowResultType.ABORT
         assert result2["reason"] == "already_configured"
         assert entry.data[CONF_SERIAL_PORT] == ALT_PORT
+
+
+@pytest.mark.parametrize("model", ["3578", "L4686SDK"])
+async def test_clear_serial_snapshot(hass: HomeAssistant, model: str) -> None:
+    """Serial gateways can also have saved definitions from the shared YAML loader."""
+    snapshot = {"light": {"office": {"where": "1", "name": "Office"}}}
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: TEST_EUI64, CONF_NAME: model, CONF_SERIAL_PORT: TEST_PORT},
+        options={CONF_MIGRATED_YAML_PLATFORMS: snapshot, CONF_GENERATE_EVENTS: True},
+    )
+    entry.add_to_hass(hass)
+    manager = hass.config_entries.options
+
+    async def gateway_form():
+        menu = await manager.async_init(entry.entry_id)
+        return await manager.async_configure(menu["flow_id"], {"next_step_id": "user"})
+
+    form = await gateway_form()
+    fields = {CONF_GENERATE_EVENTS: True}
+    assert form["data_schema"](fields)[CONF_CLEAR_MIGRATED_YAML] is False
+    with patch.object(hass.config_entries, "async_reload", return_value=True) as reload:
+        await manager.async_configure(
+            form["flow_id"], user_input={**fields, CONF_CLEAR_MIGRATED_YAML: True}
+        )
+        await hass.async_block_till_done()
+        reload.assert_awaited_once_with(entry.entry_id)
+    assert entry.options[CONF_GENERATE_EVENTS] is True
+    assert CONF_MIGRATED_YAML_PLATFORMS not in entry.options
+    assert CONF_CLEAR_MIGRATED_YAML not in entry.options
+    again = await gateway_form()
+    assert CONF_CLEAR_MIGRATED_YAML not in again["data_schema"].schema
 
 
 async def test_serial_reconfigure_self_probe_skip_and_mismatch(hass) -> None:
