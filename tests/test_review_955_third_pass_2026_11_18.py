@@ -510,7 +510,12 @@ def test_the_hardware_table_names_what_the_sweep_sends_in_place_of_the_general_r
             handler.gateway.host = "127.0.0.1"
         general = ugp.GENERAL_ZONE_STATUS in ugp.cast_list(row.get("sweep_omits"))
         sent = [frame for frame in handler._discovery_frames() if frame.startswith("*#4*")]
-        assert sent == (ugp.cast_list(row.get("sweep_replaces")) if general else [ugp.GENERAL_ZONE_STATUS]), row["model"]
+        expected = (
+            []
+            if not handler._profile_supports_who(4)
+            else (ugp.cast_list(row.get("sweep_replaces")) if general else [ugp.GENERAL_ZONE_STATUS])
+        )
+        assert sent == expected, row["model"]
     table = ugp.generate_gateway_discovery_table()
     assert "WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in table
     assert "WHO 1, 2, 5, 16 (firmware drops `*#4*0##`) |" in table  # an MH200: nothing is sent in its place

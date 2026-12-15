@@ -729,7 +729,7 @@ def _travel_time_schema(default_down: float, default_up: float) -> Any:
 def _legacy_zero_padded_alias(device_id: str) -> str | None:
     """Return legacy 4-digit ``000X`` option key for canonical ``01``..``09`` covers."""
     base, sep, rest = str(device_id).partition("#")
-    if len(base) == 2 and base[0] == "0" and base[1] != "0":
+    if rest != "9" and len(base) == 2 and base[0] == "0" and base[1] != "0":
         return f"00{base}{sep}{rest}"
     return None
 
@@ -739,6 +739,9 @@ def _canonical_cover_device_id(device_id: str) -> str:
     dev = str(device_id)
     if dev.startswith("2-"):
         dev = dev[2:]
+    _base, _sep, rest = dev.partition("#")
+    if rest == "9":
+        return dev
     return canonical_point_address(dev)
 
 

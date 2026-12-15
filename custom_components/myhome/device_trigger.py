@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -30,6 +31,7 @@ from .const import (
     CONF_SHORT_PRESS,
     CONF_SHORT_RELEASE,
     DOMAIN,
+    normalize_gateway_mac,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -94,35 +96,129 @@ TRIGGER_SCHEMA = vol.Any(
 )
 
 
+_HYPHENATED_GATEWAY_MAC_RE = re.compile(
+    r"^[0-9a-fA-F]{2}(?:(?:-[0-9a-fA-F]{2}){7}|(?:-[0-9a-fA-F]{2}){5})$",
+    re.ASCII,
+)
+_GATEWAY_PREFIX_CHILD_RE = re.compile(
+    r"^(?P<mac>"
+    r"(?:[0-9a-fA-F]{2}[:.]){7}[0-9a-fA-F]{2}"
+    r"|(?:[0-9a-fA-F]{2}[:.]){5}[0-9a-fA-F]{2}"
+    r"|(?:[0-9a-fA-F]{2}-){7}[0-9a-fA-F]{2}"
+    r"|(?:[0-9a-fA-F]{2}-){5}[0-9a-fA-F]{2}"
+    r"|[0-9a-fA-F]{16}"
+    r"|[0-9a-fA-F]{12}"
+    r")-(?P<seg>[A-Za-z0-9_]+)-(?P<rest>.+)$",
+    re.ASCII,
+)
+_NON_SCENARIO_DEVICE_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "zigbee",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "9",
+        "13",
+        "14",
+        "16",
+        "17",
+        "18",
+        "22",
+        "1001",
+        "1004",
+        "1013",
+    }
+)
+
+
+def _is_child_device(device: dr.BaseDeviceEntry) -> bool:
+    """Return True when ``device`` is a child device linked to a parent gateway."""
+    if isinstance(device, dr.ChildDeviceEntry):
+        return True
+    via_device_id = getattr(device, "via_device_id", None)
+    return isinstance(via_device_id, str) and bool(via_device_id)
+
+
+def _parse_child_identifier(
+    ident: str, *, is_child: bool
+) -> tuple[str, str, str] | None:
+    """Parse ``<gateway_mac>-<segment>-<rest>`` from the left.
+
+    For root/gateway devices (``is_child=False``), bare 6-octet and 8-octet
+    hyphenated MAC/EUI-64 strings (e.g. ``00-12-4B-00-01-02-15-04``) are never
+    split as child identifiers. Child devices (``is_child=True``) are never
+    classified as bare 8-octet gateways, so 6-octet hyphenated MACs with 2-digit
+    WHO and 2-digit WHERE (e.g. ``00-03-50-44-55-66-15-51``) parse cleanly.
+    """
+    if not is_child and _HYPHENATED_GATEWAY_MAC_RE.fullmatch(ident) is not None:
+        return None
+    match = _GATEWAY_PREFIX_CHILD_RE.fullmatch(ident)
+    if match is not None:
+        return match.group("mac"), match.group("seg"), match.group("rest")
+    parts = ident.split("-")
+    if len(parts) == 3 and _HYPHENATED_GATEWAY_MAC_RE.fullmatch(ident) is None:
+        return parts[0], parts[1], parts[2]
+    return None
+
+
+def _scenario_where_from_rest(seg: str, rest: str) -> str:
+    """Strip an optional repeated ``<who>-`` YAML key prefix from ``rest``."""
+    return rest.removeprefix(f"{seg}-")
+
+
+def _macs_mismatch(event_mac: object, target_gateway_mac: str) -> bool:
+    """Return True when ``event_mac`` is present and names a different gateway."""
+    if event_mac is None:
+        return False
+    raw_event = str(event_mac)
+    norm_event = normalize_gateway_mac(raw_event) or raw_event
+    norm_target = normalize_gateway_mac(target_gateway_mac) or target_gateway_mac
+    return norm_event.lower() != norm_target.lower()
+
+
 def _get_gateway_mac_from_device(device: dr.AnyDeviceEntry) -> str | None:
-    """Extract gateway MAC address from device entry."""
+    """Extract normalized gateway MAC / EUI-64 address from device entry."""
     # A child device has no network connections; reading them is deprecated.
     connections = () if isinstance(device, dr.ChildDeviceEntry) else device.connections
     for conn_type, conn_val in connections:
-        if conn_type == dr.CONNECTION_NETWORK_MAC:
-            return str(conn_val)
+        if conn_type in (dr.CONNECTION_NETWORK_MAC, dr.CONNECTION_ZIGBEE):
+            raw = str(conn_val)
+            return normalize_gateway_mac(raw) or raw
+    is_child = _is_child_device(device)
     for identifier in device.identifiers:
         if identifier[0] != DOMAIN:
             continue
         ident = str(identifier[1])
-        parts = ident.split("-")
-        if len(parts) >= 3 and parts[-2] in ("15", "25", "cen", "cenplus"):
-            return parts[0]
-        if len(parts) == 1:
-            return ident
+        parsed = _parse_child_identifier(ident, is_child=is_child)
+        if parsed is not None:
+            raw_mac, seg, _rest = parsed
+            if seg in ("15", "25", "cen", "cenplus", "zigbee"):
+                return normalize_gateway_mac(raw_mac) or raw_mac
+            continue
+        if "-" not in ident or (
+            not is_child and _HYPHENATED_GATEWAY_MAC_RE.fullmatch(ident) is not None
+        ):
+            return normalize_gateway_mac(ident) or ident
     return None
 
 
 def _get_cen_address_from_device(device: dr.BaseDeviceEntry) -> str | None:
     """Extract scenario address as string from device entry deterministically."""
     candidates: list[str] = []
+    is_child = _is_child_device(device)
     for identifier in device.identifiers:
         if identifier[0] != DOMAIN:
             continue
         ident = str(identifier[1])
-        parts = ident.split("-")
-        if len(parts) >= 3 and parts[-2] in ("15", "25", "cen", "cenplus"):
-            candidates.append(parts[-1])
+        parsed = _parse_child_identifier(ident, is_child=is_child)
+        if parsed is not None:
+            _raw_mac, seg, rest = parsed
+            if seg in ("15", "25", "cen", "cenplus"):
+                candidates.append(_scenario_where_from_rest(seg, rest))
         elif ident.startswith("cen_") or ident.startswith("cenplus_"):
             candidates.append(ident.split("_", 1)[1])
     if not candidates:
@@ -142,31 +238,35 @@ def _get_cen_info_from_device(device: dr.BaseDeviceEntry) -> tuple[bool, int | N
     if not is_myhome:
         return False, None
 
+    is_child = _is_child_device(device)
     for identifier in device.identifiers:
         if identifier[0] != DOMAIN:
             continue
         ident = str(identifier[1])
-        parts = ident.split("-")
-        # Identifiers like "{mac}-15-{where}" or "{mac}-25-{where}"
-        if len(parts) >= 3 and parts[-2] in ("15", "25", "cen", "cenplus"):
-            try:
-                return True, int(parts[-1].split("#")[0])
-            except ValueError:
-                pass
+        parsed = _parse_child_identifier(ident, is_child=is_child)
+        # Identifiers like "{mac}-15-{where}", "{mac}-15-15-{where}", or "{mac}-25-{where}"
+        if parsed is not None:
+            _raw_mac, seg, rest = parsed
+            if seg in ("15", "25", "cen", "cenplus"):
+                where = _scenario_where_from_rest(seg, rest)
+                try:
+                    return True, int(where.split("#")[0])
+                except ValueError:
+                    pass
         elif ident.startswith("cen_") or ident.startswith("cenplus_"):
             try:
                 return True, int(ident.split("_", 1)[1].split("#")[0])
             except ValueError:
                 pass
 
-    # Reject standard entities that are not button transmitters
-    # (e.g. lights, covers, thermostats, binary sensors with WHO in 1, 2, 4, 5, 9, 18)
+    # Reject standard entities and ZigBee end-devices that are not button transmitters
+    # (e.g. lights, covers, thermostats, binary sensors, audio, ZigBee nodes)
     for identifier in device.identifiers:
         if identifier[0] != DOMAIN:
             continue
         ident = str(identifier[1])
-        parts = ident.split("-")
-        if len(parts) >= 3 and parts[-2] in ("1", "2", "4", "5", "9", "18"):
+        parsed = _parse_child_identifier(ident, is_child=is_child)
+        if parsed is not None and parsed[1] in _NON_SCENARIO_DEVICE_SEGMENTS:
             return False, None
 
     # Gateway or unspecified MyHOME device
@@ -175,15 +275,17 @@ def _get_cen_info_from_device(device: dr.BaseDeviceEntry) -> tuple[bool, int | N
 
 def _get_cen_family_from_device(device: dr.BaseDeviceEntry) -> str | None:
     """Return "15" for a CEN device, "25" for a CEN+ device, else None."""
+    is_child = _is_child_device(device)
     for identifier in device.identifiers:
         if identifier[0] != DOMAIN:
             continue
         ident = str(identifier[1])
-        parts = ident.split("-")
-        if len(parts) >= 3 and parts[-2] in ("15", "cen"):
-            return "15"
-        if len(parts) >= 3 and parts[-2] in ("25", "cenplus"):
-            return "25"
+        parsed = _parse_child_identifier(ident, is_child=is_child)
+        if parsed is not None:
+            if parsed[1] in ("15", "cen"):
+                return "15"
+            if parsed[1] in ("25", "cenplus"):
+                return "25"
         if ident.startswith("cen_"):
             return "15"
         if ident.startswith("cenplus_"):
@@ -265,10 +367,10 @@ async def async_attach_trigger(
         async def _handle_gateway_event(event: Any) -> None:
             event_data = event.data
             if event_data.get("event") == expected_event:
-                if target_gateway_mac is not None:
-                    event_mac = event_data.get("gateway_mac")
-                    if event_mac is not None and event_mac != target_gateway_mac:
-                        return
+                if target_gateway_mac is not None and _macs_mismatch(
+                    event_data.get("gateway_mac"), target_gateway_mac
+                ):
+                    return
                 await action(
                     {
                         "trigger": {
@@ -323,10 +425,10 @@ async def async_attach_trigger(
             and event_data.get("pushbutton") == button_num
         ):
             # Gateway MAC filtering for multi-gateway plant isolation (P6)
-            if target_gateway_mac is not None:
-                event_mac = event_data.get("gateway_mac")
-                if event_mac is not None and event_mac != target_gateway_mac:
-                    return
+            if target_gateway_mac is not None and _macs_mismatch(
+                event_data.get("gateway_mac"), target_gateway_mac
+            ):
+                return
 
             # Address filtering with string and numeric tolerance (P2)
             if target_address is not None:

@@ -31,7 +31,13 @@ from .const import (
 )
 from .discovery import Address, parse_unique_id
 from .ignored import IgnoredAddresses
-from .where_grammar import canonical_point_spelling
+from .where_grammar import (
+    canonical_point_spelling,
+    effective_message_where,
+    is_zigbee_where,
+    parse_zigbee_group_where,
+    parse_zigbee_where,
+)
 
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
@@ -118,9 +124,21 @@ class LightingResyncManager:
         return None
 
     @staticmethod
-    def _normalize_group_key(group_where: str | int, interface: str | None = None) -> str:
-        """Normalize a group address to ``#G`` or ``#G#4#<interface>``."""
+    def _normalize_group_key(
+        group_where: str | int,
+        interface: str | None = None,
+        *,
+        address_family: str | None = None,
+    ) -> str:
+        """Normalize a group address to ``#G``, ``#G#9`` (zigbee), or ``#G#4#<interface>``."""
         raw = str(group_where).strip()
+        if address_family == "zigbee" or is_zigbee_where(raw, address_family="zigbee"):
+            grp = parse_zigbee_group_where(raw, address_family="zigbee")
+            if grp is not None:
+                return f"#{grp}#9"
+            body = raw[1:] if raw.startswith("#") else raw
+            grp_norm = str(int(body)) if body.isdigit() else body
+            return f"#{grp_norm}#9"
         body = raw[1:] if raw.startswith("#") else raw
         grp_part, sep, iface_part = body.partition(BUS_ROUTING)
         grp_norm = str(int(grp_part)) if grp_part.isdigit() else grp_part
@@ -131,9 +149,16 @@ class LightingResyncManager:
         return f"#{grp_norm}"
 
     @staticmethod
-    def _normalize_ptp_where(raw_where: str | int | None, interface: str | None = None) -> str:
-        """Normalize a point-to-point WHERE while preserving any ``#4#<interface>`` suffix."""
+    def _normalize_ptp_where(
+        raw_where: str | int | None,
+        interface: str | None = None,
+        *,
+        address_family: str | None = None,
+    ) -> str:
+        """Normalize a point-to-point WHERE while preserving ZigBee ``#9`` or ``#4#<interface>``."""
         where_str = str(raw_where).strip()
+        if address_family == "zigbee" or is_zigbee_where(where_str, address_family="zigbee"):
+            return where_str
         base_part, sep, iface_part = where_str.partition(BUS_ROUTING)
         # `0009` is the area-zero point `09` (the one alias the integration renames).
         clean_base = canonical_point_spelling(str(normalize_where(base_part.split("#", 1)[0])))
@@ -180,9 +205,18 @@ class LightingResyncManager:
 
     def register_group_members(self, group_where: str, members: list[str] | set[str]) -> None:
         """Register the point-to-point member WHERE addresses belonging to a group."""
-        key = self._normalize_group_key(group_where)
+        addr_family = (
+            "zigbee"
+            if getattr(self.handler, "is_zigbee_address_family", False) is True
+            else None
+        )
+        key = self._normalize_group_key(group_where, address_family=addr_family)
         grp_iface = key.lstrip("#").partition(BUS_ROUTING)[2] or None
-        cleaned = {self._normalize_ptp_where(m, grp_iface) for m in members if str(m).strip()}
+        cleaned = {
+            self._normalize_ptp_where(m, grp_iface, address_family=addr_family)
+            for m in members
+            if str(m).strip()
+        }
         if cleaned:
             self._group_members[key] = cleaned
         else:
@@ -209,12 +243,17 @@ class LightingResyncManager:
         """Handle point-to-point lighting message echo cancellation."""
         now = float(self._time.monotonic())
         self._prune_recent_ptp(now)
-        interface = self._message_interface(message)
-        ptp_where = self._normalize_ptp_where(message.where, interface)
-        clean_where = normalize_where(str(message.where).split("#", 1)[0])
-        bare_area = self._point_area(clean_where)
-        # The area on the echo's own bus: `09#4#01` reports for `00#4#01`, not for `00`.
-        area = self._area_scope(bare_area, interface) if bare_area else None
+        if getattr(message, "is_zigbee", False) is True:
+            eff = effective_message_where(message)
+            ptp_where = eff if eff else str(message.where)
+            area: str | None = ptp_where
+        else:
+            interface = self._message_interface(message)
+            ptp_where = self._normalize_ptp_where(message.where, interface)
+            clean_where = normalize_where(str(message.where).split("#", 1)[0])
+            bare_area = self._point_area(clean_where)
+            # The area on the echo's own bus: `09#4#01` reports for `00#4#01`, not for `00`.
+            area = self._area_scope(bare_area, interface) if bare_area else None
         msg_on = getattr(message, "is_on", None)
         self._recent_ptp.append((now, ptp_where, area))
         self._ptp_polarities[(now, ptp_where)] = msg_on
@@ -263,11 +302,18 @@ class LightingResyncManager:
                 self._resync_expected_on.pop(g, None)
 
     def _known_area_map(self) -> dict[str, set[str]]:
-        """Return mapping of area scope to registered light/switch WHERE addresses.
+        """Return mapping of area scope (or reachable ZigBee unicast WHERE) to light/switch WHEREs.
 
         Keyed per bus: `05` belongs to `00`, `09#4#01` to `00#4#01` (`_area_scope`).
         """
         area_map: dict[str, set[str]] = {}
+        is_zigbee = getattr(self.handler, "is_zigbee_address_family", False) is True
+        inv = getattr(self.handler, "zigbee_inventory", None) if is_zigbee else None
+        handler_ignored = IgnoredAddresses.from_config_entry(getattr(self.handler, "config_entry", None))
+        if is_zigbee and inv is not None:
+            for zb_where in inv.reachable_light_wheres():
+                if not handler_ignored.is_ignored(1, zb_where):
+                    area_map.setdefault(zb_where, set()).add(zb_where)
         # A warm standby or WHO=1-delegated secondary carrying the primary's traffic
         # reads the primary's lights too: entities discovered before delegation stay on
         # the primary's config entry (discovery.py).
@@ -278,7 +324,8 @@ class LightingResyncManager:
                 owners.append(primary)
         registry: er.EntityRegistry | None = None
         seen_entries: set[str] = set()
-        handler_ignored = IgnoredAddresses.from_config_entry(getattr(self.handler, "config_entry", None))
+        disabled_zb_wheres: set[str] = set()
+        enabled_zb_wheres: set[str] = set()
         for owner in owners:
             config_entry = getattr(owner, "config_entry", None)
             entry_id = getattr(config_entry, "entry_id", None) if config_entry is not None else None
@@ -302,10 +349,29 @@ class LightingResyncManager:
             raw_entry_mac = entry_data.get(CONF_MAC) if isinstance(entry_data, Mapping) else None
             entry_mac = raw_entry_mac if isinstance(raw_entry_mac, str) else None
             for entry in er.async_entries_for_config_entry(registry, entry_id):
-                if entry.domain not in ("light", "switch") or getattr(entry, "disabled", False) is True:
+                if entry.domain not in ("light", "switch"):
+                    continue
+                is_disabled = getattr(entry, "disabled", False) is True
+                if is_disabled and not is_zigbee:
                     continue
                 who, key = parse_unique_id(entry.unique_id, str(owner.mac), entry_mac)
                 if not key or (who is not None and who.isdigit() and who != "1"):
+                    continue
+                if is_zigbee:
+                    parsed_zb = parse_zigbee_where(key, address_family="zigbee")
+                    if parsed_zb is None:
+                        continue
+                    addr, unit = parsed_zb
+                    zb_key = f"{addr}{unit}#9"
+                    if is_disabled:
+                        disabled_zb_wheres.add(zb_key)
+                        continue
+                    if any(ig.is_ignored(1, zb_key) for ig in ignored_for_owner):
+                        continue
+                    if inv is not None and addr in inv.products and not inv.is_reachable(addr):
+                        continue
+                    enabled_zb_wheres.add(zb_key)
+                    area_map.setdefault(zb_key, set()).add(zb_key)
                     continue
                 address = Address.from_device_id(key)
                 clean_where = normalize_where(address.clean_where)
@@ -321,6 +387,8 @@ class LightingResyncManager:
                     continue
                 scope = self._area_scope(area, address.interface)
                 area_map.setdefault(scope, set()).add(ptp_where)
+        for disabled_zb in disabled_zb_wheres - enabled_zb_wheres:
+            area_map.pop(disabled_zb, None)
         return area_map
 
     def known_light_areas(self) -> list[str]:
@@ -462,7 +530,8 @@ class LightingResyncManager:
             for t, w, entry_a in self._recent_ptp:
                 if entry_a != target_area:
                     continue
-                latest_pol[str(w)] = self._ptp_polarities.get((t, str(w)))
+                clean_w = self._normalize_ptp_where(str(w))
+                latest_pol[clean_w] = self._ptp_polarities.get((t, str(w)))
             return {
                 ptp_w
                 for ptp_w, entry_pol in latest_pol.items()
@@ -473,14 +542,30 @@ class LightingResyncManager:
         area_seed_echoes: dict[str, set[str]] = {}
         group_seed_echoes: dict[str, set[str]] = {}
         if getattr(message, "is_group", False):
-            group_key = self._normalize_group_key(message.group, self._message_interface(message))
+            is_zb_msg = getattr(message, "is_zigbee", False) is True
+            addr_family = "zigbee" if is_zb_msg else None
+            if is_zb_msg:
+                zb_where = effective_message_where(message)
+                group_key = (
+                    zb_where
+                    if zb_where
+                    else self._normalize_group_key(
+                        message.group,
+                        self._message_interface(message),
+                        address_family="zigbee",
+                    )
+                )
+            else:
+                group_key = self._normalize_group_key(
+                    message.group, self._message_interface(message)
+                )
             if self._is_own_sweep_reply(group_key, msg_is_on, now):
                 LOGGER.debug("%s group %s frame answers our own status request, not sweeping", self.handler.log_id, group_key)
                 return
             members = self._group_members.get(group_key)
             latest_grp_pol: dict[str, bool | None] = {}
             for t, w, _ in self._recent_ptp:
-                ptp_w = self._normalize_ptp_where(w)
+                ptp_w = self._normalize_ptp_where(w, address_family=addr_family)
                 if members is not None:
                     if ptp_w not in members:
                         continue
@@ -516,17 +601,32 @@ class LightingResyncManager:
                 return
             area_seed_echoes[raw_where] = leading_echoes
             targets.append(raw_where)
-        elif getattr(message, "is_general", False):
+        elif getattr(message, "is_general", False) or (
+            getattr(message, "is_zigbee", False) is True
+            and str(getattr(message, "where", "")) == "0"
+        ):
             known_areas = (
                 self.handler._known_light_areas()
                 if hasattr(self.handler, "_known_light_areas")
                 else self.known_light_areas()
+            )
+            zb_unit = (
+                getattr(message, "zigbee_unit", None)
+                if getattr(message, "is_zigbee", False) is True
+                else None
+            )
+            zb_unit_suffix = (
+                f"{zb_unit}#9"
+                if isinstance(zb_unit, str) and zb_unit and zb_unit != "00"
+                else ""
             )
             # `0` is the general of the system and `0#4#<Int>` the general of the bus
             # behind interface `Int` (WHO 1 PDF, WHERE table): the first sweeps every
             # known scope, the second only the scopes of that bus.
             general_iface = self._area_scope("", self._message_interface(message))
             for a in known_areas:
+                if zb_unit_suffix and not a.endswith(zb_unit_suffix):
+                    continue
                 if general_iface and not a.endswith(general_iface):
                     continue
                 leading_echoes = _leading_echoes_for_area(a)
