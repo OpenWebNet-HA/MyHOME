@@ -6,7 +6,7 @@ const viewPath = "/myhome_static/panel/panel-bus-monitor-view.js";
 const cardUrl = new URL(import.meta.url);
 const viewUrl = new URL(viewPath, cardUrl);
 if (cardUrl.search) viewUrl.search = cardUrl.search;
-const { BusMonitorView } = await import(viewUrl.href);
+const { BusMonitorView, CARD_VERSION } = await import(viewUrl.href);
 
 class MyHomeBusCard extends BusMonitorView {
   static getStubConfig() {
@@ -43,7 +43,7 @@ function registerCardElements() {
   }
   if (!ce.get("myhome-bus-card")) {
     try {
-      customElements.define("myhome-bus-card", class extends MyHomeBusCard {});
+      ce.define("myhome-bus-card", class extends MyHomeBusCard {});
     } catch (e) {
       // Ignore if already registered in active scope
     }
@@ -59,7 +59,10 @@ if (typeof window !== "undefined") {
   const watcher = window.setInterval(() => {
     if (
       window.customElements !== lastRegistry ||
-      (window.customElements && !window.customElements.get("myhome-openwebnet-bus-monitor"))
+      (window.customElements && (
+        !window.customElements.get("myhome-openwebnet-bus-monitor") ||
+        !window.customElements.get("myhome-bus-card")
+      ))
     ) {
       lastRegistry = window.customElements;
       registerCardElements();
@@ -69,7 +72,7 @@ if (typeof window !== "undefined") {
 }
 
 console.info(
-  "%c MYHOME-BUS-CARD %c compatibility 0.34.0 ",
+  `%c MYHOME-BUS-CARD %c compatibility ${CARD_VERSION} `,
   "background:#03a9f4;color:#fff;font-weight:bold;padding:2px 4px;border-radius:3px 0 0 3px;",
   "background:#263238;color:#fff;padding:2px 4px;border-radius:0 3px 3px 0;"
 );

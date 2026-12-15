@@ -102,7 +102,14 @@ function yieldLate(id) {
   kept.delete(id);
   held.delete(id);
   hold(storage, null);
-  for (const view of views) view._reidentify();
+  for (const ref of [...views]) {
+    const view = typeof WeakRef === "function" ? ref.deref() : ref;
+    if (!view) {
+      views.delete(ref);
+      continue;
+    }
+    view._reidentify();
+  }
 }
 
 function inUse(id) {
@@ -167,13 +174,17 @@ function abandon(hass, end, first, hold) {
 export class CoverCalibration {
   constructor() {
     this._generation = 0;
-    views.add(this);
+    this._viewRef = null;
     // Settled as soon as the panel loads, so that a copy of this tab finds it already held.
     checkedCalibrationClient().catch(() => {});
   }
 
   /** `control`: with `cancel`, the session's `control` the caller knew when it decided to leave (`known`). */
   close({ cancel = false, leave = true, control = null } = {}) {
+    if (this._viewRef) {
+      views.delete(this._viewRef);
+      this._viewRef = null;
+    }
     this._generation++;
     this._pin?.();
     this._pin = null;
@@ -200,7 +211,6 @@ export class CoverCalibration {
 
   /** Close, and stop answering for this view when the tab's identity changes: it will not be opened again. */
   dispose(options) {
-    views.delete(this);
     return this.close(options);
   }
 
@@ -210,6 +220,8 @@ export class CoverCalibration {
     if (context.resume) calibrationExits.resuming(context.resume.session_id);
     // Reopening the same session swaps the subscription without leaving it.
     this.close({ leave: !context.resume || context.resume.session_id !== this._state?.session_id });
+    this._viewRef = typeof WeakRef === "function" ? new WeakRef(this) : this;
+    views.add(this._viewRef);
     if (context.resume) context = { ...context, mode: context.resume.mode, direction: context.resume.direction,
       entity_ids: context.resume.batch ? context.resume.targets.map((item) => item.entity_id) : undefined };
     this._context = context;
