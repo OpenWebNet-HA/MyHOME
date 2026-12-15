@@ -359,6 +359,10 @@ async def test_non_timed_covers_clear_stale_configuration_url_and_guard_edge_cas
     cov_no_dev = _make_cover(None, gw, device_id="42", where="42")
     cov_no_dev._sync_device_configuration_url()  # hass=None & device_entry=None -> clean return
 
+    # Uninitialized hass.data without entity_registry must not crash _resolve_cover_entity_id()
+    cov_no_er = _make_cover(SimpleNamespace(data={}), gw, device_id="43", where="43")
+    assert cov_no_er._resolve_cover_entity_id() is None
+
 
 async def test_prune_removed_cover_calibration_buttons_edges_and_idempotency(
     hass: HomeAssistant,

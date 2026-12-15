@@ -1816,6 +1816,7 @@ export class CalibrationTab {
    * leads to takes its place in the same frame: «Cambia profilo» (`_assignProfile`), a flow (Refine, Recalibrate).
    */
   _openPage(key, { how = false } = {}) {
+    this._cancelPageClose();
     // What opened the details gets the focus back when they close.
     this._pageOpener = this._openerOf();
     this._pageNotice = "";
@@ -1842,6 +1843,7 @@ export class CalibrationTab {
    */
   _switchPage(key) {
     if (!this._page || key === this._page || !this._item(key)) return;
+    this._cancelPageClose();
     this._pageNotice = "";
     this._travelEdit = null;
     this._slatsEdit = null;
@@ -2039,8 +2041,17 @@ export class CalibrationTab {
     if (page) watchEdges(page.querySelector(".cal-page-body"), { top: page.querySelector(".cal-page-head"), bottom: page.querySelector(".cal-page-actions") })();
   }
 
+  /** Cancel any in-flight fade-out close timer on the cover/assign overlay dialog. */
+  _cancelPageClose() {
+    clearTimeout(this._pageCloseTimer);
+    this._pageCloseTimer = null;
+    this._pageDialog?.classList.remove("is-leaving");
+  }
+
   /** The frame goes at once, whatever it holds (a flow, the details, «Cambia profilo»). */
   _dropOverlay() {
+    clearTimeout(this._pageCloseTimer);
+    this._pageCloseTimer = null;
     const dialog = this._flow || this._pageDialog;
     this._flow = null;
     this._pageDialog = null;
@@ -2060,9 +2071,15 @@ export class CalibrationTab {
     // The tendina slides down, the dialog fades (none with reduced motion); its entry in the browser's history goes.
     if (dialog && layout.animates() && !dialog.classList.contains("is-leaving")) {
       dialog.classList.add("is-leaving");
-      setTimeout(() => { if (this._pageDialog === dialog) this._closePage(); }, layout.sheets() ? SHEET_OUT_MS : FLOW_OUT_MS);
+      clearTimeout(this._pageCloseTimer);
+      this._pageCloseTimer = setTimeout(() => {
+        this._pageCloseTimer = null;
+        if (this._pageDialog === dialog && dialog.classList.contains("is-leaving")) this._closePage();
+      }, layout.sheets() ? SHEET_OUT_MS : FLOW_OUT_MS);
       return;
     }
+    clearTimeout(this._pageCloseTimer);
+    this._pageCloseTimer = null;
     // Back to what opened what was shown (the row, its ⋮), quietly after a tap.
     const fromList = !!this._assign && !this._assign.fromPage, opener = fromList ? this._assign.opener : this._pageOpener;
     this._page = null;
@@ -2303,6 +2320,7 @@ export class CalibrationTab {
       }
       const key = JSON.stringify([entryId, entityId]);
       if (this._page === key && !this._assign) {
+        this._cancelPageClose();
         this._coverReturn = onReturn;
         return true;
       }
@@ -2313,6 +2331,7 @@ export class CalibrationTab {
         this._coverReturn = onReturn;
         if (this._page && key !== this._page) this._switchPage(key);
         else if (wasAssign || !this._page) {
+          this._cancelPageClose();
           this._pageNotice = "";
           this._travelEdit = null;
           this._slatsEdit = null;
@@ -2324,7 +2343,7 @@ export class CalibrationTab {
         return true;
       }
       const row = this._rows.get(entryId);
-      if (!row || (!row.data && !row.error)) {
+      if (!row || (!row.data && !row.error && !row.removed)) {
         this.dismissOverlay();
         this._pendingCover = { entryId, entityId, returnTo: onReturn };
         return true;
@@ -2356,12 +2375,12 @@ export class CalibrationTab {
     const pending = this._pendingWizard;
     if (!pending || !this._wizard || this._mode.kind !== "list") return false;
     const row = this._rows.get(pending.entryId);
-    if (!row || (!row.data && !row.error)) return false;
+    if (!row || (!row.data && !row.error && !row.removed)) return false;
     this._pendingWizard = null;
     const item = this._covers().find((entry) => entry.entry.entry_id === pending.entryId && entry.cover.entity_id === pending.entityId);
     // As the list's own measure (`_drawList`): not while a session holds the gateway, may hold it, or the gateway could
     // not be read again.
-    if (!item || row.session || (row.reserved && !row.sessionKnown) || row.error) return false;
+    if (!item || row.session || (row.reserved && !row.sessionKnown) || row.error || row.removed) return false;
     this._openWizard({ start: "path", item });
     return true;
   }
@@ -2419,6 +2438,7 @@ export class CalibrationTab {
    */
   _openFlowDialog() {
     if (this._flow?.isConnected) return this._flow.querySelector(".cal-flow-body");
+    this._cancelPageClose();
     const dialog = this._overlayDialog();
     this._pageDialog = null;
     this._assign = null;
@@ -2481,6 +2501,20 @@ export class CalibrationTab {
   _layerPush() {
     const view = this._context?.host?.ownerDocument?.defaultView;
     if (this._layer || !view?.history) return;
+    if (this._pendingLayerPop) {
+      const pending = this._pendingLayerPop;
+      if (view.history.state?.myhomeCalibration === pending.id) {
+        pending.cancel();
+        if (view.location.href === pending.at) {
+          this._layer = pending.id;
+          this._layerAt = pending.at;
+          return;
+        }
+        const { myhomeCalibration, ...rest } = view.history.state;
+        void myhomeCalibration;
+        try { view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href); } catch { /* no history */ }
+      }
+    }
     this._layer = ++layerCount;
     try { view.history.pushState({ ...(view.history.state || {}), myhomeCalibration: this._layer }, "", view.location.href); this._layerAt = view.location.href; } catch { this._layer = null; }
   }
@@ -2495,7 +2529,12 @@ export class CalibrationTab {
     const id = this._layer, at = this._layerAt, view = this._context?.host?.ownerDocument?.defaultView;
     this._layer = null;
     if (!id || !view?.history) return;
+    let cancelled = false;
+    let timer = null;
+    const clearPending = () => { if (this._pendingLayerPop === pending) this._pendingLayerPop = null; };
     const pop = () => {
+      clearPending();
+      if (cancelled) return;
       try {
         const state = view.history.state;
         if (state?.myhomeCalibration !== id) return;
@@ -2505,9 +2544,22 @@ export class CalibrationTab {
         view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href);
       } catch { /* no history */ }
     };
-    const later = () => setTimeout(pop, 0);
-    if (after) Promise.resolve(after).then(later, later);
-    else if (this._guard) later(); else pop();
+    const pending = {
+      id,
+      at,
+      cancel: () => {
+        cancelled = true;
+        clearTimeout(timer);
+        clearPending();
+      },
+    };
+    const later = () => {
+      if (cancelled) return;
+      timer = setTimeout(pop, 0);
+    };
+    if (after) { this._pendingLayerPop = pending; Promise.resolve(after).then(later, later); }
+    else if (this._guard) { this._pendingLayerPop = pending; later(); }
+    else pop();
   }
 
   _popped(event) {

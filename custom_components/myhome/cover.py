@@ -1516,6 +1516,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if (
             target_hass is not None
             and isinstance(getattr(target_hass, "data", None), Mapping)
+            and er.DATA_REGISTRY in target_hass.data
             and self.unique_id
         ):
             resolved = er.async_get(target_hass).async_get_entity_id(
