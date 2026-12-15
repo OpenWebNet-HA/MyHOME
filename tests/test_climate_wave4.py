@@ -14,9 +14,11 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from OWNd.message import OWNCommand, OWNEvent
 from OWNd.profiles import get_gateway_profile
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome import climate
 from custom_components.myhome.climate import MyHOMEClimate
+from custom_components.myhome.const import DOMAIN
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.gateway_events import GatewayEventDispatcher, note_central_unit_report
 from custom_components.myhome.gateway_sessions import CommandWorkerPool
@@ -172,6 +174,25 @@ async def test_fixed_season_abort_when_removed() -> None:
     gw.send_status_request.side_effect = lambda _: entity._on_central_remove()
     await entity.async_turn_on()
     assert not _sent(gw)
+
+
+@pytest.mark.parametrize(
+    ("where", "address"), [("0", "#0"), ("4-0", "#0"), ("0#4#01", "#0#4#01")]
+)
+def test_direct_central_zero_address(where: str, address: str) -> None:
+    """Direct construction bypasses the platform's address normalization."""
+    entity = _make_zone(_connected_gateway(), where)
+    assert entity._bus_where == "#0"
+    assert entity._health_address == (4, address)
+    assert entity._request_where == address
+
+
+def test_missing_ack_keeps_detected_standalone_zone() -> None:
+    entity = _make_zone(_connected_gateway(), "3")
+    entity._standalone_detected = True
+    written = SimpleNamespace(_gateway_nack=False)
+    assert entity._drop_refused_standalone_finding(written, "*4*303*3##") is False
+    assert entity._standalone_detected is True
 
 
 async def test_collapsed_addresses_blocked_on_tx_and_rx(hass: HomeAssistant) -> None:
@@ -453,6 +474,37 @@ async def test_generic_timed_manual_waits_for_live_season(where: str) -> None:
     assert len(_polls(entity)) == 1
 
 
+async def test_config_entry_unload_cancels_confirmation_before_add(hass: HomeAssistant) -> None:
+    entity = _central()
+    entity._hass = hass
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    entity._gateway_handler.config_entry = entry
+    _report(entity, "1102")
+    task = entity._central_poll_task
+    assert isinstance(task, asyncio.Task)
+    assert task.get_name() == "myhome_central_poll_#0#1"
+    await entry._async_process_on_unload(hass)
+    assert task.cancelled()
+    assert not _polls(entity)
+
+
+async def test_confirmation_uses_hass_without_entry_task_factory(hass: HomeAssistant) -> None:
+    entity = _central()
+    entity.hass = hass
+    entity._gateway_handler.config_entry = SimpleNamespace()
+    with patch.object(
+        HomeAssistant, "async_create_background_task", wraps=hass.async_create_background_task
+    ) as create_task:
+        _report(entity, "1102")
+        create_task.assert_called_once()
+    task = entity._central_poll_task
+    assert isinstance(task, asyncio.Task)
+    assert task.get_name() == "myhome_central_poll_#0#1"
+    await task
+    assert _polls(entity) == ["*#4*#0#1##"]
+
+
 async def test_confirmation_suppressed_on_exit_or_refusal_and_no_retry_on_failure() -> None:
     entity = _central()
     entity._gateway_handler.is_connected = False
@@ -493,18 +545,55 @@ async def test_3550_resume_clears_previous_verified_manual(support: bool | None)
     assert _sent(gw) == (["*4*3100*#0##"] if support is False else ["*4*1*#0##", "*4*3100*#0##"])
 
 
-@pytest.mark.parametrize("param", ["1100", "1355", "11255"])
+@pytest.mark.parametrize("param", ["1100", "1355", "11255", "4101", "11101"])
 async def test_holiday_deactivation_does_not_invent_a_program_or_target(param: str) -> None:
     entity = _central()
     message = _report(entity, "3000#" + param)
     if hasattr(get_gateway_profile("F461"), "supports_four_zone_central"):
         assert message.program is None
-        assert entity._program is None
+    assert entity._program is None
+    assert entity._central_schedule_what == "3000"
     assert entity.target_temperature is None
     assert entity._has_central_schedule
     _replay(entity, ["*#4*1*12*0190*3##"])
     _report(entity, "3000#" + param)
     assert entity.target_temperature == 19.0
+
+
+@pytest.mark.parametrize("where", ["#0", "#0#1"])
+@pytest.mark.parametrize(
+    ("what", "expected"),
+    [
+        ("115#1100", None),
+        ("115#4101", None),
+        ("215#4101", None),
+        ("315#11101", None),
+        ("13001#1355", None),
+        ("13001#4101", None),
+        ("23255#4101", None),
+        ("33001#4101", None),
+        ("3000#1101", 1),
+        ("115#2116", 16),
+        ("13005#3103", 3),
+    ],
+)
+async def test_holiday_return_program(where: str, what: str, expected: int | None) -> None:
+    entity = _central(where)
+    _report(entity, what)
+    assert entity._program == expected
+    assert entity.extra_state_attributes.get("program") == expected
+    assert entity._has_central_schedule
+    assert entity.target_temperature is None
+
+
+@pytest.mark.parametrize(
+    ("saved", "expected"), [(0, None), (55, None), (True, None), (1.5, None), ("16", 16)]
+)
+async def test_restored_program_range(saved: object, expected: int | None) -> None:
+    entity = _central()
+    await entity.async_restore_last_state(State(entity.entity_id, "heat", {"program": saved}))
+    assert entity._program == expected
+    assert entity._has_central_schedule is (expected is not None)
 
 
 async def test_fixed_season_reconnect_rechecks_idle() -> None:
@@ -541,6 +630,44 @@ async def test_master_setpoint_between_event_and_poll_is_retained() -> None:
     assert entity._program == 3
     assert entity.target_temperature == 18.0
     assert not _polls(entity)
+
+
+@pytest.mark.parametrize("quirk", [False, True, None], ids=["gen-b-c", "gen-d", "unknown"])
+async def test_parameterized_four_zone_modes(quirk: bool | None) -> None:
+    entity = _central(quirk=quirk)
+    with patch.object(
+        entity, "_apply_four_zone_schedule_setpoint", wraps=entity._apply_four_zone_schedule_setpoint
+    ) as apply_schedule:
+        _report(entity, "1101#10")
+        apply_schedule.assert_called_once()
+        assert entity.hvac_mode == HVACMode.HEAT
+        assert entity._has_central_schedule
+        assert entity._program == (None if quirk else 1)
+        assert entity.target_temperature is None
+        await _flush(entity)
+        assert _polls(entity) == (["*#4*#0#1##"] if quirk else [])
+
+        _report(entity, "102#10")
+        assert entity._central_operation == "antifreeze"
+        assert entity.hvac_mode == HVACMode.HEAT
+        assert entity._central_reported_idle is True
+        assert not entity._has_central_schedule
+        assert entity.target_temperature is None
+
+        _report(entity, "103#10")
+        assert entity.hvac_mode == HVACMode.OFF
+        assert entity._central_operation is None
+        assert entity._central_reported_idle is True
+        assert entity.target_temperature is None
+
+        for what, timed in (("110#0200", False), ("112#0200#02", True)):
+            _report(entity, what)
+            assert entity.hvac_mode == HVACMode.HEAT
+            assert entity._central_reported_idle is False
+            assert entity.target_temperature == 20.0
+            assert entity._central_timed_manual is timed
+            assert entity._timed_manual_hours == (2 if timed else None)
+        apply_schedule.assert_called_once()
 
 
 async def test_parameterized_schedule_requires_poll_evidence() -> None:

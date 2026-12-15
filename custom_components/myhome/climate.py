@@ -527,6 +527,37 @@ def _finite_temperature(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _program_number(value: object) -> int | None:
+    """Only weekly programs 1 through 16 can be selected."""
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 16:
+        return None
+    return value
+
+
+def _validated_program(message: OWNHeatingEvent, raw_what: str, what_code: str) -> int | None:
+    """Check holiday return programs before trusting OWNd 2.0.3's last two digits."""
+    program = _program_number(getattr(message, "program", None))
+    if program is None:
+        return None
+    if what_code in ("115", "215", "315", "3000") or (
+        len(what_code) == 5
+        and what_code.isascii()
+        and what_code.isdigit()
+        and what_code[:2] in ("13", "23", "33")
+        and 1 <= int(what_code[2:]) <= 255
+    ):
+        param = raw_what.partition("#")[2].partition("#")[0]
+        if not (
+            len(param) == 4
+            and param.isascii()
+            and param.isdigit()
+            and param[:2] in ("11", "21", "31")
+            and 1 <= int(param[2:]) <= 16
+        ):
+            return None
+    return program
+
+
 class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     _unrecorded_attributes = frozenset({"actuator_levels"})
 
@@ -1637,8 +1668,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if not mode_live:
                 if "program" in last_state.attributes:
                     try:
-                        self._program = int(last_state.attributes["program"])
-                    except (ValueError, TypeError):
+                        saved_program = last_state.attributes["program"]
+                        self._program = _program_number(
+                            int(saved_program) if isinstance(saved_program, str) else saved_program
+                        )
+                    except ValueError:
                         pass
                 if "holiday_days" in last_state.attributes:
                     try:
@@ -4113,18 +4147,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if self._central_poll_task is None or self._central_poll_task.done():
             coro = self._poll_ambiguous_central()
             target_hass = self.hass or self._hass
-            create_bg = (
-                getattr(target_hass, "async_create_background_task", None)
-                if target_hass is not None
-                else None
-            )
-            task = (
-                create_bg(coro, name=f"myhome_central_poll_{self._request_where}")
-                if callable(create_bg)
-                else None
-            )
-            if isinstance(task, asyncio.Task):
-                self._central_poll_task = task
+            name = f"myhome_central_poll_{self._request_where}"
+            # Discovery can replay a report before async_added_to_hass registers cleanup.
+            entry = getattr(self._gateway_handler, "config_entry", None)
+            create_entry_task = getattr(entry, "async_create_background_task", None)
+            create_hass_task = getattr(target_hass, "async_create_background_task", None)
+            if target_hass is not None and callable(create_entry_task):
+                self._central_poll_task = create_entry_task(target_hass, coro, name=name)
+            elif callable(create_hass_task):
+                self._central_poll_task = create_hass_task(coro, name=name)
             else:
                 self._central_poll_task = asyncio.create_task(  # frenck-ignore: FRENCK-STY-07 - unit double without HA task factory
                     coro
@@ -6868,7 +6899,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         elif message.message_type == MESSAGE_TYPE_MODE or (
             self._central
             and message.message_type == MESSAGE_TYPE_MODE_TARGET
-            and (not self._is_four_zone_central or self._is_offset_schedule(message))
             # OWNd treats any parameter as a temperature, even 1101#10
             # (weekly program), protection and OFF. Only manual modes have one.
             and message.what not in (110, 210, 310, 112, 212, 312)
@@ -6924,7 +6954,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if self._central:
                 self._central_timed_manual = False
                 self._timed_manual_hours = None
-            self._program = getattr(message, "program", None)
+            self._program = _validated_program(message, raw_what, what_code)
             self._holiday_days = getattr(message, "holiday_days", None)
             self._daily_holiday = what_code in ("115", "215", "315")
             self._scenario = getattr(message, "scenario", None)
@@ -7155,19 +7185,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             timed = self._central and str(message.what) in ("112", "212", "312")
             if self._central:
                 self._central_operation = None
-                # A manual setpoint (``*4*110#0180*#0##``) runs; off is idle.
-                if message.mode == CLIMATE_MODE_OFF:
-                    self._note_central_reported_state(message, True)
-                else:
-                    self._note_central_reported_state(
-                        message, False if timed or isinstance(getattr(message, "season", None), str) else None
-                    )
+                self._note_central_reported_state(
+                    message, False if timed or isinstance(getattr(message, "season", None), str) else None
+                )
             prev_mode = self._attr_hvac_mode
             previous_season = self._season
             self._remember_season(message)
             self._clear_central_nominal_on_season_change(previous_season)
             self._note_own_season(message)
-            self._program = getattr(message, "program", None)
+            self._program = _program_number(getattr(message, "program", None))
             self._holiday_days = getattr(message, "holiday_days", None)
             self._daily_holiday = False
             self._scenario = getattr(message, "scenario", None)

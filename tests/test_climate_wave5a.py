@@ -722,6 +722,26 @@ async def test_mixed_mac_routed_registry_collision_and_broadcast_pruning(hass: H
     assert all(registry.async_get(phantom.entity_id) is None for phantom in phantoms)
 
 
+async def test_central_collision_without_legacy_device(hass: HomeAssistant) -> None:
+    mac = "00:03:50:5a:aa:08"
+    entry = _make_entry(hass, mac)
+    runtime = attach_runtime(hass, entry, mac, _mock_gateway(entry, mac))
+    devices, registry = dr.async_get(hass), er.async_get(hass)
+    device = devices.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, f"{mac}-4-#0")}
+    )
+    old = registry.async_get_or_create(Platform.CLIMATE, DOMAIN, f"{mac}-4-0", config_entry=entry)
+    registry.async_update_entity(old.entity_id, name="Plant")
+    kept = registry.async_get_or_create(
+        Platform.CLIMATE, DOMAIN, f"{mac}-4-#0", config_entry=entry, device_id=device.id
+    )
+    ZoneDiscovery(hass, entry, runtime, lambda *_: MagicMock()).correct_saved_central_address()
+    assert registry.async_get(old.entity_id) is None
+    survivor = registry.async_get(kept.entity_id)
+    assert survivor.device_id == device.id
+    assert survivor.name == "Plant"
+
+
 async def test_device_only_collision_and_unrelated_entries(hass: HomeAssistant) -> None:
     mac = "00:03:50:5a:aa:07"
     entry = _make_entry(hass, mac)
