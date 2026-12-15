@@ -1685,8 +1685,12 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if fw != self.gateway.firmware:
             self.gateway.firmware = fw
             self.gateway.profile = _profile_for_model(self.gateway.model_name, fw)
-            if hasattr(self.serial_runtime.transport, "_gateway"):
-                self.serial_runtime.transport._gateway = self.gateway.profile
+            transport = self.serial_runtime.transport
+            gateway_prop = getattr(type(transport), "gateway", None)
+            if isinstance(gateway_prop, property) and gateway_prop.fset is not None:
+                setattr(transport, "gateway", self.gateway.profile)
+            elif hasattr(transport, "_gateway"):
+                transport._gateway = self.gateway.profile
             if self.config_entry is not None:
                 new_data = dict(self.config_entry.data)
                 if new_data.get(CONF_FIRMWARE) != fw:

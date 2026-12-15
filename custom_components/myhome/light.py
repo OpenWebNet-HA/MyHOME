@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import time
+from collections.abc import Mapping
 from typing import Any, cast
 
 from homeassistant.components.light import (  # type: ignore[attr-defined, unused-ignore]
@@ -116,7 +117,10 @@ from .where_grammar import (
 
 PARALLEL_UPDATES = 0
 _UNSET = object()
-_ZIGBEE_MOTION_DEV_IDS: frozenset[int] = frozenset({259, 268, 269, 270})
+# Pure motion detectors only (268 = motion_detector, 270 = motion_detector_II).
+# Combo switch+motion actuators (259 = switch_motion_detector, 269 = switch_motion_detector_II,
+# ownkb:claim:c001899 / c001919) own a WHO 1 lighting load and stay in binary_sensor.ZIGBEE_MOTION_DEV_IDS.
+_ZIGBEE_MOTION_DEV_IDS: frozenset[int] = frozenset({268, 270})
 
 
 def _is_zigbee_toggle(message: Any) -> bool:
@@ -127,13 +131,13 @@ def _is_zigbee_toggle(message: Any) -> bool:
     )
 
 
-def _is_zigbee_motion_detector(gateway: Any, where: str) -> bool:
-    """Return True when ZigBee inventory identifies ``where`` as a motion detector (259/268/269/270)."""
+def _zigbee_unit_record(gateway: Any, where: str) -> Mapping[str, Any] | None:
+    """Return the cached ZigBee inventory unit record for ``where``, or ``None``."""
     zb_parts = parse_zigbee_where(
         where, address_family=gateway_address_family(gateway)
     )
     if zb_parts is None:
-        return False
+        return None
     products = getattr(getattr(gateway, "zigbee_inventory", None), "products", None)
     units = (
         products.get(zb_parts[0], {}).get("units")
@@ -141,9 +145,27 @@ def _is_zigbee_motion_detector(gateway: Any, where: str) -> bool:
         else None
     )
     unit_rec = units.get(zb_parts[1]) if isinstance(units, dict) else None
+    return unit_rec if isinstance(unit_rec, Mapping) else None
+
+
+def _is_zigbee_motion_detector(gateway: Any, where: str) -> bool:
+    """Return True when ZigBee inventory identifies ``where`` as a pure motion detector (268/270)."""
+    unit_rec = _zigbee_unit_record(gateway, where)
+    return unit_rec is not None and unit_rec.get("dev_id") in _ZIGBEE_MOTION_DEV_IDS
+
+
+def _is_zigbee_who1_actuator(gateway: Any, where: str) -> bool:
+    """Return True when ZigBee inventory identifies ``where`` as a WHO 1 lighting actuator."""
+    unit_rec = _zigbee_unit_record(gateway, where)
+    return unit_rec is not None and unit_rec.get("who") == 1
+
+
+def _is_zigbee_inventory_unenriched(gateway: Any, where: str) -> bool:
+    """Return True when ``where`` is on a ZigBee gateway whose inventory has not yet learned it."""
     return (
-        isinstance(unit_rec, dict)
-        and unit_rec.get("dev_id") in _ZIGBEE_MOTION_DEV_IDS
+        gateway_address_family(gateway) == "zigbee"
+        and getattr(gateway, "zigbee_inventory", None) is not None
+        and _zigbee_unit_record(gateway, where) is None
     )
 
 
@@ -337,6 +359,11 @@ async def async_setup_entry(
         if not foreign.blocks_light(ctx.address, ctx.key):
             return False
         if foreign.is_sensor_only(ctx.address, ctx.key):
+            # On OpenZigBee, combo switch+motion actuators (DEV_ID 259/269) legitimately
+            # share a WHERE with a motion binary_sensor. When .storage was cleared and
+            # DIM 66 has not enriched this unit yet, defer pruning to DIM 66 ingestion.
+            if _is_zigbee_inventory_unenriched(gateway, ctx.address.where):
+                return False
             LOGGER.warning(
                 "Removing %s: WHO 1 address %s also reports motion or illuminance, so its light was"
                 " taken for sensor telemetry. If a light actuator shares this address (a detector"
@@ -347,9 +374,15 @@ async def async_setup_entry(
         return True
 
     def accept(ctx: DeviceContext) -> bool:
-        return not foreign.blocks_light(
-            ctx.address, ctx.key
-        ) and not _is_zigbee_non_actuator(gateway, ctx.address.where, ctx.cfg)
+        if _is_zigbee_non_actuator(gateway, ctx.address.where, ctx.cfg):
+            return False
+        if not foreign.blocks_light(ctx.address, ctx.key):
+            return True
+        return (
+            ctx.source == "registry"
+            and foreign.is_sensor_only(ctx.address, ctx.key)
+            and _is_zigbee_inventory_unenriched(gateway, ctx.address.where)
+        )
 
     hinted: set[str] = set()
 
@@ -364,7 +397,7 @@ async def async_setup_entry(
         if _is_zigbee_toggle(message):
             # Wireless ZigBee toggle senders (WHAT 32, ownkb:chunk:r000288) are
             # event-only for lights/switches: never auto-discover or poll them, and
-            # mark ZigBee motion detectors (259/268/269/270) whose keepalives are
+            # mark pure ZigBee motion detectors (268/270) whose keepalives are
             # routed directly by binary_sensor.py.
             if _is_zigbee_motion_detector(gateway, address.where):
                 foreign.mark_sensor(address)
@@ -459,18 +492,17 @@ class _ForeignAddresses:
         self, hass: HomeAssistant, config_entry: MyHOMEConfigEntry, gateway_mac: str, entry_mac: str
     ) -> None:
         runtime = config_entry.runtime_data
+        self._platforms: Mapping[str, Any] = runtime.platforms
+        self._gateway: Any = getattr(runtime, "gateway", None)
+        self._synced_light_keys: set[str] = set()
         self.switches: set[str] = set()
         self.covers: set[str] = set()
         self.sensors: set[str] = set()
-        #: Lights declared in myhome.yaml: they keep their address even when a
-        #: WHO 1 sensor reports on it (#777).
+        #: Lights declared in myhome.yaml or seeded dynamically by ZigBee DIM 66:
+        #: they keep their address even when a WHO 1 sensor reports on it (#777).
         self.lights: set[str] = set()
 
-        for dev_id, cfg in runtime.platforms.get("light", {}).items():
-            address = Address.from_config(dev_id, cfg)
-            if address.where.startswith("#"):
-                continue
-            self.lights.update(self._spellings(address))
+        self._sync_configured_lights()
 
         for dev_id, cfg in runtime.platforms.get("switch", {}).items():
             if str(cfg.get(CONF_WHO, "1")) != "1":
@@ -583,9 +615,23 @@ class _ForeignAddresses:
             candidates.add(key)
         return bool(candidates & self.sensors)
 
+    def _sync_configured_lights(self) -> None:
+        """Refresh configured WHO=1 lights from ``runtime.platforms['light']``."""
+        for dev_id, cfg in self._platforms.get("light", {}).items():
+            if dev_id in self._synced_light_keys:
+                continue
+            self._synced_light_keys.add(dev_id)
+            address = Address.from_config(dev_id, cfg)
+            if address.where.startswith("#"):
+                continue
+            self.lights.update(self._spellings(address))
+
     def is_configured_light(self, address: Address) -> bool:
-        """Whether myhome.yaml declares a light at this address (and bus interface)."""
-        return bool(self._spellings(address) & self.lights)
+        """Whether myhome.yaml or ZigBee inventory declares a WHO=1 light at this address."""
+        self._sync_configured_lights()
+        if bool(self._spellings(address) & self.lights):
+            return True
+        return _is_zigbee_who1_actuator(self._gateway, address.where)
 
     def blocks_light(self, address: Address, key: str) -> bool:
         """Whether no light may exist at this address.

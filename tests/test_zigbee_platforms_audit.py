@@ -788,10 +788,16 @@ async def test_switch_sensor_and_motion_zigbee_boundaries_and_what32_keepalive(
     zb_gw = _make_gateway(zigbee=True, inventory=inv)
     scs_gw = _make_gateway(zigbee=False)
 
-    assert _is_zigbee_motion_detector(zb_gw, "700050101#9") is True
+    # Combo switch+motion actuators (259, 269) are NOT pure motion detectors for light.py,
+    # while pure detectors (268, 270) are blocked in light.py; binary_sensor.py keeps all four.
+    assert _is_zigbee_motion_detector(zb_gw, "700050101#9") is False
     assert _is_zigbee_motion_detector(zb_gw, "700050201#9") is True
+    assert _is_zigbee_motion_detector(zb_gw, "700050301#9") is False
+    assert _is_zigbee_motion_detector(zb_gw, "700050401#9") is True
     assert _is_zigbee_motion_detector(zb_gw, "invalid") is False
     assert _is_zigbee_motion_detector(scs_gw, "700050101#9") is False
+    assert _is_zigbee_inventory_motion_sensor(zb_gw, "700050101#9") is True
+    assert _is_zigbee_inventory_motion_sensor(zb_gw, "700050201#9") is True
     assert _is_zigbee_inventory_motion_sensor(zb_gw, "700050301#9") is True
     assert _is_zigbee_inventory_motion_sensor(zb_gw, "700050401#9") is True
     assert _is_zigbee_inventory_motion_sensor(zb_gw, "invalid") is False

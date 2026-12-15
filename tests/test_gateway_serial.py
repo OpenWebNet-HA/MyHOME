@@ -246,7 +246,10 @@ async def test_serial_adapters_raw_frames_queue_and_reconnect(monkeypatch) -> No
     assert await ev_adapter.get_next() is None
 
     # Disconnected with empty queue triggers backoff & acquire when not held.
-    monkeypatch.setattr("custom_components.myhome.gateway_serial.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr(
+        "custom_components.myhome.gateway_serial.SERIAL_RECONNECT_BACKOFF_STEPS",
+        (0.0,),
+    )
     ev_adapter._held = False
     assert await ev_adapter.get_next() is None
     assert states == [False, True]
@@ -592,16 +595,25 @@ async def test_serial_command_worker_nack_responses_and_unicast_watchdog_hook(
         await asyncio.wait_for(worker, timeout=2.0)
     await handler.close_listener()
 
-    # Real AsyncSerialTransport constructor receives auto_restore_supervisor=False
+    # Real AsyncSerialTransport constructor receives auto_restore_supervisor=False and reconnect=False
     real_rt = SharedSerialRuntime(handler, TEST_PORT, DEFAULT_BAUDRATE, MagicMock())
     assert real_rt.transport._auto_restore_supervisor is False
+    assert real_rt.transport._reconnect is False
 
 
-async def test_serial_reconnect_refcount_integrity_and_active_reconnect_guard(
+async def test_serial_reconnect_refcount_integrity_and_backoff(
     monkeypatch,
 ) -> None:
-    """P0-3: Serial adapters preserve refcounts and never cancel active transport._reconnect_task."""
-    monkeypatch.setattr("custom_components.myhome.gateway_serial.asyncio.sleep", AsyncMock())
+    """Serial adapters preserve refcounts, apply bounded backoff, and recover cleanly."""
+    sleep_delays: list[float] = []
+
+    async def _fake_backoff(_self, delay: float) -> None:
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(
+        "custom_components.myhome.gateway_serial.SerialEventAdapter._wait_reconnect_backoff",
+        _fake_backoff,
+    )
     handler = _make_runtime_handler()
     with patch(
         "custom_components.myhome.gateway_serial.AsyncSerialTransport",
@@ -640,31 +652,30 @@ async def test_serial_reconnect_refcount_integrity_and_active_reconnect_guard(
     assert await ev_adapter.connect() == {"Success": True, "Message": "connected"}
     assert runtime._refcount == 2
 
-    # Simulate USB unplug while AsyncSerialTransport._reconnect_task is actively running.
+    # Simulate USB unplug: single-attempt backoff in SerialEventAdapter.get_next()
     transport.is_connected = False
     runtime._fanout_state_change(False)
     assert await ev_adapter.get_next() is None
     assert states == [False]
 
-    bg_gate = asyncio.Event()
-    reconnect_task = asyncio.create_task(bg_gate.wait())
-    transport._reconnect_task = reconnect_task  # type: ignore[attr-defined]
     transport.last_error = SimpleNamespace(reason="connection_lost")
+    transport.connect_results = [False, False, False, False]
 
-    # Queued command calling cmd_adapter.connect() OR unheld adapter calling acquire() MUST NOT cancel reconnect_task!
+    # Failed cmd_adapter.connect() preserves refcount; unheld cmd_adapter does not leak refcount.
     assert await cmd_adapter.connect() == {"Success": False, "Message": "connection_lost"}
     unheld_cmd = runtime.create_command_session()
     assert await unheld_cmd.connect() == {"Success": False, "Message": "connection_lost"}
-    assert await ev_adapter.get_next() is None
-    assert not reconnect_task.cancelled()
     assert cmd_adapter._held is True
+    assert unheld_cmd._held is False
     assert runtime._refcount == 2
 
-    # Once _reconnect_task finishes/exits while still disconnected, ev_adapter.get_next() & cmd_adapter.connect()
-    # recover via acquire(already_held=True) without leaking _refcount and without duplicate True callbacks!
-    bg_gate.set()
-    await reconnect_task
+    # Two failed reconnect cycles in get_next() step through 1.0s -> 2.0s backoff.
+    assert await ev_adapter.get_next() is None
+    assert await ev_adapter.get_next() is None
+    assert sleep_delays == [1.0, 2.0]
+    assert runtime._refcount == 2
 
+    # Next get_next() sleeps 4.0s, reconnects cleanly, resets backoff, and fires True ONCE!
     orig_connect = transport.connect
 
     async def _connect_with_fanout() -> bool:
@@ -675,6 +686,7 @@ async def test_serial_reconnect_refcount_integrity_and_active_reconnect_guard(
 
     transport.connect = _connect_with_fanout  # type: ignore[method-assign]
     assert await ev_adapter.get_next() is None
+    assert sleep_delays == [1.0, 2.0, 4.0]
     assert transport.is_connected is True
     assert states == [False, True]  # fired ONCE, never duplicated!
     assert runtime._refcount == 2

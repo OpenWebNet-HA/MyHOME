@@ -512,31 +512,20 @@ async def test_serial_runtime_reconnect_handoff_unconditional_release_and_raw_re
     assert ev_fail_preflight._held is False
     assert runtime._refcount == 0
 
-    # 1. Preflight succeeds, then serial drops with _reconnect_task active BEFORE ev_adapter.connect()
+    # 1. Preflight succeeds, then serial drops BEFORE ev_adapter.connect(); adopt_preflight
+    #    reconnects synchronously when transport recovers.
     assert await runtime.test_connection() == {"Success": True, "Message": "connected"}
     assert runtime._preflight_held is True and runtime._refcount == 1
 
     transport.is_connected = False
-    transport.last_error = SimpleNamespace(reason="connection_lost")
-    reconnect_gate = asyncio.Event()
-    reconnect_task = asyncio.create_task(reconnect_gate.wait())
-    transport._reconnect_task = reconnect_task
-
+    transport.connect_results = [True]
     states: list[bool] = []
     ev_adapter = runtime.create_event_session(on_state_change=states.append)
     res = await ev_adapter.connect()
-    assert res == {"Success": False, "Message": "connection_lost"}
-    # Event adapter adopted preflight reference and stays _held == True!
+    assert res == {"Success": True, "Message": "connected"}
     assert ev_adapter._held is True
     assert runtime._preflight_held is False
     assert runtime._refcount == 1
-
-    # Background _reconnect_task succeeds -> _handle_state(True) fires with _held == True & _refcount == 1
-    transport.is_connected = True
-    reconnect_gate.set()
-    await reconnect_task
-    runtime._fanout_state_change(True)
-    assert states == [True]
     assert ev_adapter.is_session_open is True
 
     # Command adapter connects (_refcount == 2) and closes (_refcount == 1) without disconnecting transport!
@@ -548,33 +537,24 @@ async def test_serial_runtime_reconnect_handoff_unconditional_release_and_raw_re
     assert transport.disconnect_calls == 0
     assert ev_adapter.is_session_open is True
 
-    # 2. Serial drops again with a new _reconnect_task; closing last adapter while disconnected
-    #    MUST still call transport.disconnect() and cancel _reconnect_task!
+    # 2. Serial drops while cmd_adapter still holds a reference; closing unhealthy ev_adapter
+    #    MUST still force transport.disconnect() for stall teardown!
+    assert await cmd_adapter.connect() == {"Success": True, "Message": "connected"}
+    assert runtime._refcount == 2
     transport.is_connected = False
     runtime._fanout_state_change(False)
-    orphan_gate = asyncio.Event()
-    orphan_reconnect = asyncio.create_task(orphan_gate.wait())
-    transport._reconnect_task = orphan_reconnect
-
-    # Also verify a second non-preflight ev_adapter connecting during active _reconnect_task balances refcount
-    ev_second = runtime.create_event_session()
-    assert await ev_second.connect() == {"Success": False, "Message": "connection_lost"}
-    assert ev_second._held is True
-    assert runtime._refcount == 2
-    await ev_second.close()
-    assert runtime._refcount == 1
-    assert not orphan_reconnect.cancelled()
+    assert states == [False]
 
     await ev_adapter.close()
-    with pytest.raises(asyncio.CancelledError):
-        await orphan_reconnect
-    assert runtime._refcount == 0
+    assert runtime._refcount == 1
     assert transport.disconnect_calls == 1
-    assert orphan_reconnect.cancelled() is True
-    transport._reconnect_task = None
+    await cmd_adapter.close()
+    assert runtime._refcount == 0
+    assert transport.disconnect_calls == 2
 
-    # Also exercise get_next() when disconnected
+    # Also exercise get_next() when initial connect() fails (unheld)
     ev_third = runtime.create_event_session()
+    transport.last_error = SimpleNamespace(reason="connection_lost")
     transport.connect_results = [False]
     assert await ev_third.connect() == {"Success": False, "Message": "connection_lost"}
     assert ev_third._held is False
@@ -582,7 +562,10 @@ async def test_serial_runtime_reconnect_handoff_unconditional_release_and_raw_re
     ev_third._handle_state(True)
     assert ev_third._notified_connected is False
     transport.connect_results = [True]
-    with patch("custom_components.myhome.gateway_serial.asyncio.sleep", new=AsyncMock()):
+    with patch(
+        "custom_components.myhome.gateway_serial.SERIAL_RECONNECT_BACKOFF_STEPS",
+        (0.0,),
+    ):
         assert await ev_third.get_next() is None
     assert ev_third._held is True
     await ev_third.close()
