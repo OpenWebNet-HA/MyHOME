@@ -128,11 +128,13 @@ _WHO13_NET_DIM_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _WHO13_DIM50_MODELS: tuple[str, ...] = ("F453", "F453AV", "MH200N")
 _L4686SDK_MODELS: tuple[str, ...] = ("L4686SDK",)
 _WHO13_WHERE0_CLOCK_RESET_MODELS: tuple[str, ...] = ("F455", "L4686SDK")
-# Dimensions handled locally (or safely without SCS bus output) by F455 0x08010f78
-# on canonical WHO 13 empty-WHERE frames; all other dimensions fall through into
-# Bus/EZ 0x08026ff4 and broadcast 00:00:00 on non-'#' value-bearing frames.
-_F455_WHO13_LOCAL_SAFE_DIMS: frozenset[int] = frozenset(
-    {0, 1, 10, 11, 12, 15, 16, 17, 19, 22, 27}
+# Exact canonical DIMENSION tokens handled locally (or safely without SCS bus output)
+# by F455 0x08010f78 (plus 17 in tokenizer 0x08018fac..0x08018fb8) on canonical WHO 13
+# empty-WHERE frames. F455 matches both numeric value and exact digit count, so any
+# leading-zero spelling (e.g. *#13**00##, *#13**01##, *#13**010*200##), non-local
+# dimension, or '#'-subparameter exits 0x08010f78 into Bus/EZ 0x08026ff4.
+_F455_WHO13_LOCAL_SAFE_DIM_TOKENS: frozenset[str] = frozenset(
+    {"0", "1", "10", "11", "12", "15", "16", "17", "19", "22", "27"}
 )
 _BAREMETAL_DIAGNOSTIC_WHOS: frozenset[int] = frozenset(
     {1000, 1001, 1004, 1005, 1008, 1013, 1018, 1022}
@@ -279,9 +281,11 @@ _GATEWAY_RULE_CATALOG: tuple[_GatewayRuleDescriptor, ...] = (
     _GatewayRuleDescriptor(
         rule_id="l4686sdk_who13_clock_reset",
         summary=(
-            "WHO 13 empty-WHERE time/date reads (*#13**0## / *#13**1##) and non-'#' "
-            "value-bearing frames (*#13**<DIM>*<VAL...>##) ignore the '#' write flag on "
-            "L4686SDK and broadcast 00:00:00 / 00/00/0000 onto the SCS bus."
+            "WHO 13 empty-WHERE canonical local-dimension time/date reads "
+            "(*#13**0## / *#13**1##) and local-dimension non-'#' value-bearing "
+            "report forms (*#13**<DIM>*<VAL...>## for canonical DIM in "
+            "{0, 1, 10, 11, 12, 15, 16, 17, 19, 22, 27}) ignore the '#' write flag "
+            "on L4686SDK and broadcast 00:00:00 / 00/00/0000 onto the SCS bus."
         ),
         affected_models=_L4686SDK_MODELS,
         oracle_ref="own-firmware-oracle/4686SDK_012001",
@@ -289,11 +293,12 @@ _GATEWAY_RULE_CATALOG: tuple[_GatewayRuleDescriptor, ...] = (
     _GatewayRuleDescriptor(
         rule_id="who13_where0_clock_reset",
         summary=(
-            "WHO 13 WHERE=0/#0 clock reads (*#13*0*0## / *#13*#0*0## / *#13*0*1##), "
-            "non-local empty-WHERE non-'#' value-bearing frames (*#13**<DIM>*<VAL...>##), "
-            "bare-metal mod-256 WHO > 255 aliases (*#269**0## / *#269*0*0## / *#269*#0*0##), "
-            "and mod-256 DIMENSION aliases (*#13**256## / *#13**#256*##) broadcast zeroed "
-            "clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus."
+            "WHO 13 WHERE=0/#0 (mod 2^32) reads/reports (*#13*0*0## / *#13*#0*0## / "
+            "*#13*0*1##), leading-zero or non-local empty-WHERE reads/reports "
+            "(*#13**00## / *#13**01## / *#13**010*200## / *#13**66*0##), bare-metal "
+            "mod-256 WHO > 255 aliases (*#269**0## / *#269*0*0## / *#269*#0*0##), "
+            "and mod-256 DIMENSION aliases (*#13**256## / *#13**#256*##) broadcast "
+            "zeroed clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus."
         ),
         affected_models=_WHO13_WHERE0_CLOCK_RESET_MODELS,
         oracle_ref="own-firmware-oracle/ownd-audit-frames",
@@ -395,15 +400,16 @@ def _is_baremetal_mod256_who_alias(who: int | None, target_who: int) -> bool:
 
 
 def _is_who13_zero_where(raw_where: str) -> bool:
-    """True when ``raw_where`` is a single numeric zero token with optional leading ``#``.
+    """True when ``raw_where`` is a single numeric zero (mod 2^32) token with optional leading ``#``.
 
-    Both F455 (``0x08027046..0x08027054``) and L4686SDK (``0xA934``) check
-    ``WHERE.count == 1 && WHERE.val[0] == 0`` without inspecting the ``#`` group
-    prefix, so ``0``, ``00``, ``#0``, and ``#00`` all enter Bus/EZ WHO 13
-    (whereas 2-subfield ``0#0`` NACKs cleanly).
+    Both F455 (``0x08027046..0x08027054``) and L4686SDK (``0xA934``) parse
+    ``WHERE`` as unsigned 32-bit and check ``WHERE.count == 1 && WHERE.val[0] == 0``
+    without inspecting the ``#`` group prefix, so ``0``, ``00``, ``#0``, ``#00``,
+    ``4294967296``, and ``#4294967296`` all enter Bus/EZ WHO 13 (whereas ``256``,
+    ``65536``, and 2-subfield ``0#0`` NACK cleanly).
     """
     token = raw_where[1:] if raw_where.startswith("#") else raw_where
-    return _is_token_int(token, 0)
+    return token.isascii() and token.isdigit() and (int(token) & 0xFFFFFFFF) == 0
 
 
 def _is_truncated_who13_clock_write(
@@ -1387,11 +1393,10 @@ def _match_per_gateway_crash_rules(
                     )
                 )
             elif raw_where == "":
-                if (
-                    not is_truncated_clock_write
-                    and dim in _F455_WHO13_LOCAL_SAFE_DIMS
-                    and "#" not in raw_dim_token
-                ):
+                # Exact canonical token membership inherently excludes leading-zero
+                # spellings (00/01/010), non-local dims, '#'-writes (including
+                # truncated writes), '#'-subparameters, and dim > 255 aliases.
+                if raw_dim_token in _F455_WHO13_LOCAL_SAFE_DIM_TOKENS:
                     matches.append(
                         (
                             "l4686sdk_who13_clock_reset",
@@ -1409,10 +1414,10 @@ def _match_per_gateway_crash_rules(
                         (
                             "who13_where0_clock_reset",
                             (
-                                f"WHO 13 empty-WHERE frame ({clean}) bypasses F455 local handling "
-                                "(0x08010f78 -> Bus/EZ 0x08026ff4 / 0x08027056 uxtb) and L4686SDK "
-                                "(0xA8D4 / 0xE910) and broadcasts zeroed clock/date frames "
-                                "(00:00:00 / 00/00/0000) onto the SCS bus"
+                                f"WHO 13 empty-WHERE frame ({clean}) bypasses F455 exact-token "
+                                "local handling (0x08010f78 -> Bus/EZ 0x08026ff4 / 0x08027056 uxtb) "
+                                "and L4686SDK (0xA8D4 / 0xE910) and broadcasts zeroed clock/date "
+                                "frames (00:00:00 / 00/00/0000) onto the SCS bus"
                             ),
                             _WHO13_WHERE0_CLOCK_RESET_MODELS,
                             "own-firmware-oracle/ownd-audit-frames",

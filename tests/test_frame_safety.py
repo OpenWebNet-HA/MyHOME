@@ -2310,7 +2310,7 @@ def test_review_6113446797_m2_m5_a6_gen_c_hyphens_and_polish() -> None:
 
 
 def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
-    """WHO 13 clock-reset rules: empty-WHERE blocked on L4686SDK only; WHERE=0 blocked on F455 & L4686SDK."""
+    """WHO 13 clock-reset rules: canonical local empty-WHERE on L4686SDK; leading-zero & WHERE=0 on F455 & L4686SDK."""
     from custom_components.myhome.frame_safety import (
         ALL_EMULATED_GATEWAYS,
         active_gateway_protections,
@@ -2319,11 +2319,13 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
     assert len(ALL_EMULATED_GATEWAYS) == 16
     assert {"F455", "MH201", "L4686SDK"}.issubset(ALL_EMULATED_GATEWAYS)
 
+    # Canonical empty-WHERE local-dimension forms stay local on F455 (WHO is matched numerically,
+    # while DIMENSION requires exact canonical digit count) and are blocked on L4686SDK only.
     empty_where_frames = (
         "*#13**0##",
         "*#13**1##",
-        "*#013**00##",
-        "*#013**01##",
+        "*#013**0##",
+        "*#013**1##",
         "*#13**0*12*30*00*001##",
         "*#13**1*04*25*12*2025##",
         "*#13**15*200##",
@@ -2339,11 +2341,36 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
         "*#13*#0*0##",
         "*#13*#00*0##",
         "*#13*#0*1##",
+        "*#13*4294967296*0##",
+        "*#13*#4294967296*0##",
+        "*#13*4294967296*1##",
+        "*#13*4294967296*15*200##",
         "*#13*0*0*12*30*00*001##",
         "*#13*0*1*04*25*12*2025##",
         "*#13*0*15*200##",
         "*#13*#0*15*200##",
         "*#13*0*15*##",
+        # Leading-zero DIMENSION tokens exit F455 local 0x08010f78 into Bus/EZ 0x08026ff4
+        # and broadcast 00:00:00 / 00/00/0000 on both F455 and L4686SDK.
+        "*#13**00##",
+        "*#13**000##",
+        "*#013**00##",
+        "*#0013**00##",
+        "*#13**01##",
+        "*#13**001##",
+        "*#013**01##",
+        "*#0013**01##",
+        "*#13**00*12*30*00*001##",
+        "*#13**01*04*25*12*2025##",
+        "*#13**010*200##",
+        "*#13**011*200##",
+        "*#13**012*200##",
+        "*#13**015*200##",
+        "*#13**016*1##",
+        "*#13**019*0##",
+        "*#13**027*0##",
+        "*#13**010*##",
+        "*#13**015*##",
     )
 
     for alias in ("L4686SDK", "3559", "03559", "003559", "088230", "N4686SDK", "0 882 30", "0 035 59"):
@@ -2374,7 +2401,8 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
             assert v_bad.blocked is True, (alias, malformed)
             assert v_bad.severity == "invalid", (alias, malformed)
 
-        # Explicit writes and non-clock reads (plus 2-subfield 0#0 WHERE) remain allowed
+        # Explicit writes, non-clock reads (including leading-zero bare reads outside 00/01),
+        # non-zero uint32 WHERE (256/65536), and 2-subfield 0#0 WHERE remain allowed
         for safe_frame in (
             "*#13*0*#0*12*30*00*001##",
             "*#13*#0*#0*12*30*00*001##",
@@ -2385,8 +2413,12 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
             "*#13*0*16##",
             "*#13*#0*16##",
             "*#13*0#0*0##",
+            "*#13*256*0##",
+            "*#13*65536*0##",
             "*#13**15##",
             "*#13**16##",
+            "*#13**015##",
+            "*#13**016##",
         ):
             v_safe = evaluate_frame_safety(h, safe_frame)
             assert v_safe.blocked is False, (alias, safe_frame)
@@ -2405,8 +2437,9 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
         assert v_bm_66.rule_id == "who13_where0_clock_reset", bm_model
         assert v_bm_66.affected_models == ("F455", "L4686SDK"), bm_model
 
-    # F455: explicit WHERE=0 clock/date reads are hard-blocked (bus write 00:00:00),
-    # while empty-WHERE local RTC reads (*#13**0## / *#13**1##) remain safe with no warning.
+    # F455: explicit WHERE=0/#0 (mod 2^32) and leading-zero empty-WHERE frames are hard-blocked
+    # (bus write 00:00:00 / 00/00/0000), while canonical empty-WHERE local RTC reads/reports
+    # (*#13**0##, *#13**1##, *#013**0##, *#013**1##) remain safe with no warning.
     f455 = _make_handler("F455")
     for frame in where0_frames:
         v_f455_bad = evaluate_frame_safety(f455, frame)
@@ -2419,8 +2452,17 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
         v_f455_ok = evaluate_frame_safety(f455, frame)
         assert v_f455_ok.blocked is False, frame
         assert v_f455_ok.severity is None, frame
+    for frame in ("*#13*256*0##", "*#13*65536*0##", "*#13**015##", "*#13**016##"):
+        v_f455_safe = evaluate_frame_safety(f455, frame)
+        assert v_f455_safe.blocked is False, frame
+        assert v_f455_safe.severity is None, frame
 
-    # MH201: safe on both empty-WHERE (local RTC) and WHERE=0 (clean NACK) with no warning
+    # Leading-zero DIM 10/11/12 empty-WHERE reports remain blocked on H4684/MH200 too
+    for model in WHO13_10_11_12_CRASH_MODELS:
+        v_net_lz = evaluate_frame_safety(_make_handler(model), "*#13**010*200##")
+        assert v_net_lz.blocked is True and v_net_lz.rule_id == "who13_network_dims_10_11_12", model
+
+    # MH201: safe on both empty-WHERE (local RTC) and WHERE=0 / leading-zero (clean NACK) with no warning
     mh201 = _make_handler("MH201")
     for frame in (*empty_where_frames, *where0_frames):
         v_mh201 = evaluate_frame_safety(mh201, frame)
@@ -2608,6 +2650,9 @@ def test_baremetal_who_gt_255_mod256_who13_aliasing_in_frame_safety() -> None:
     assert _is_who13_zero_where("00") is True
     assert _is_who13_zero_where("#0") is True
     assert _is_who13_zero_where("#00") is True
+    assert _is_who13_zero_where("4294967296") is True
+    assert _is_who13_zero_where("#4294967296") is True
+    assert _is_who13_zero_where("8589934592") is True
     assert _is_who13_zero_where("") is False
     assert _is_who13_zero_where("#") is False
     assert _is_who13_zero_where("##0") is False
@@ -2615,6 +2660,9 @@ def test_baremetal_who_gt_255_mod256_who13_aliasing_in_frame_safety() -> None:
     assert _is_who13_zero_where("#0#0") is False
     assert _is_who13_zero_where("1") is False
     assert _is_who13_zero_where("#1") is False
+    assert _is_who13_zero_where("256") is False
+    assert _is_who13_zero_where("65536") is False
+    assert _is_who13_zero_where("4294967295") is False
 
     assert _is_truncated_who13_clock_write("0", 0, ()) is False
     assert _is_truncated_who13_clock_write("#0", None, ("",)) is False
@@ -2662,6 +2710,8 @@ def test_baremetal_who_gt_255_mod256_who13_aliasing_in_frame_safety() -> None:
         "*#269*#0*1##",
         "*#269*#0*0*12*30*00*001##",
         "*#269*#0*15*200##",
+        "*#269*4294967296*0##",
+        "*#269*#4294967296*0##",
         "*#269**#0*##",
         "*#269**#0*0##",
         "*#269**#0*12*30##",
@@ -2759,6 +2809,8 @@ def test_baremetal_who_gt_255_mod256_who13_aliasing_in_frame_safety() -> None:
             assert v_unk.affected_models == ("F455", "L4686SDK"), (unk_model, frame)
 
     summaries = {r.rule_id: r.summary for r in _GATEWAY_RULE_CATALOG}
+    assert "local-dimension" in summaries["l4686sdk_who13_clock_reset"]
+    assert "*#13**00##" in summaries["who13_where0_clock_reset"]
     assert "*#269**0##" in summaries["who13_where0_clock_reset"]
     assert gateway_crash_frame_reason(_make_handler("F455"), "*#269**0##") is not None
     assert gateway_crash_frame_reason(_make_handler("F461"), "*#269**0##") is None
@@ -2831,12 +2883,17 @@ def test_who13_multi_rule_non_local_fallthrough_and_dim_mod256_in_frame_safety()
             v = evaluate_frame_safety(_make_handler(model), bare)
             assert v.blocked is False and v.severity is None, (model, bare)
 
-    # 2. Empty-WHERE canonical WHO 13 non-'#' value-bearing frames outside F455's safe local
-    #    set {0, 1, 10, 11, 12, 15, 16, 17, 19, 22, 27} fall through 0x08010f78 into Bus/EZ
-    #    0x08026ff4 and broadcast 00:00:00 on both F455 and L4686SDK.
+    # 2. Empty-WHERE canonical WHO 13 non-'#' value-bearing frames outside F455's exact
+    #    canonical local-safe token set {"0", "1", "10", "11", "12", "15", "16", "17",
+    #    "19", "22", "27"} fall through 0x08010f78 into Bus/EZ 0x08026ff4 and broadcast
+    #    00:00:00 on both F455 and L4686SDK (e.g. *#13**66*0##, *#13**18*0*0##, *#13**2*0##);
+    #    non-canonical '#'-subparam forms (*#13**0#1##, which emits 01:00:00 on L4686SDK
+    #    while staying local on F455, and *#13**15#1*200##, local on both) are also
+    #    defensively blocked under the same exact-token guard.
     f455_non_local_empty_where = (
         "*#13**66*0##",
         "*#13**18*0##",
+        "*#13**18*0*0##",
         "*#13**18*##",
         "*#13**2*0##",
         "*#13**2*##",
