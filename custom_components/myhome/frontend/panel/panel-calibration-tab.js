@@ -2565,18 +2565,33 @@ export class CalibrationTab {
         if (state?.myhomeCalibration !== id) return;
         if (view.location.href === at) {
           this._clearInflightLayerPop();
-          const finishInflight = () => {
+          const finishInflight = (timedOut = false) => {
             if (this._inflightLayerPop !== inflight) return;
             this._clearInflightLayerPop();
             const deferred = this._deferredLayerPush;
             this._deferredLayerPush = null;
-            deferred?.();
+            if (!deferred) return;
+            if (timedOut && view.history.state?.myhomeCalibration === id) {
+              if (!this._layer && this._context && (this._page || this._assign || this._mode.kind !== "list")) {
+                if (view.location.href === at) {
+                  this._layer = id;
+                  this._layerAt = at;
+                  return;
+                }
+                const { myhomeCalibration, ...rest } = view.history.state;
+                void myhomeCalibration;
+                try { view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href); } catch { /* no history */ }
+              } else {
+                return;
+              }
+            }
+            deferred();
           };
           const onPop = () => {
             if (view.history.state?.myhomeCalibration === id) return;
-            finishInflight();
+            finishInflight(false);
           };
-          const inflightTimer = setTimeout(finishInflight, 500);
+          const inflightTimer = setTimeout(() => finishInflight(true), 500);
           const inflight = {
             id,
             at,

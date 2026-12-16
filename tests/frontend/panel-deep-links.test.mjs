@@ -1847,3 +1847,112 @@ test("Cutoff Repairs dialog click-through handles direct Browser Back with anima
     window.matchMedia = prevWindowMM;
   }
 });
+
+test("In-flight _layerPop timeout adopts existing layer without stacking duplicates, and slow WS reconnect preserves Back to /config/repairs", async () => {
+  // 1. In-flight history.back() that does not fire popstate within 500 ms adopts existing layer in place on same URL
+  const { panel, root } = await mountAt("/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  const tab = panel._calibrationTab;
+  const origBack = window.history.back.bind(window.history);
+  try {
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    const initialLayer = tab._layer;
+    assert.ok(initialLayer != null);
+    assert.equal(window.history.state?.myhomeCalibration, initialLayer);
+    const lenBefore = window.history.length;
+
+    // Suppress history.back() so popstate never fires before the 500 ms fallback timer
+    window.history.back = () => {};
+    tab._layerPop();
+    assert.equal(tab._layer, null);
+    tab._layerPush();
+    await new Promise((resolve) => setTimeout(resolve, 560));
+
+    assert.equal(window.history.length, lenBefore, "timeout must adopt existing layer rather than push a duplicate");
+    assert.equal(tab._layer, initialLayer);
+    assert.equal(window.history.state?.myhomeCalibration, initialLayer);
+
+    // If the URL changed before timeout fired, strip stale myhomeCalibration via replaceState before pushing cleanly
+    tab._layerPop();
+    window.history.replaceState(window.history.state, "", "/myhome?entry_id=one&tab=calibration&cover=cover.salotto");
+    tab._layerPush();
+    await new Promise((resolve) => setTimeout(resolve, 560));
+
+    assert.equal(window.history.length, lenBefore + 1);
+    assert.notEqual(tab._layer, initialLayer);
+    assert.equal(window.history.state?.myhomeCalibration, tab._layer);
+    window.history.back = origBack;
+    window.history.back();
+    await tick(6);
+    assert.equal(window.history.state?.myhomeCalibration, undefined, "previous entry was unmarked via replaceState");
+  } finally {
+    window.history.back = origBack;
+    panel.remove();
+    document.body.replaceChildren();
+    await tick(4);
+  }
+
+  // 2. Slow WebSocket overview (> setTimeout(pop, 0)) during hass.connection reconnect still keeps a single Back to /config/repairs
+  const data = baseInventory();
+  const makeSlowHass = (connection, overviewDelayMs = 0) => ({
+    language: "en",
+    states: {
+      "cover.cucina": { state: "open", attributes: { friendly_name: "Tapparella cucina" } },
+    },
+    connection,
+    callWS: async (message) => {
+      if (message.type === "myhome/panel/inventory") return structuredClone(data);
+      if (message.type === "myhome/cover_profiles/overview") {
+        if (overviewDelayMs) await new Promise((resolve) => setTimeout(resolve, overviewDelayMs));
+        return {
+          entry_id: message.entry_id,
+          revision: 1,
+          capabilities: { profile_management: true, profile_assignment: true },
+          profiles: [],
+          covers: [{
+            entity_id: "cover.cucina",
+            name: "Tapparella cucina",
+            available: true,
+            advanced: false,
+            overrides: {},
+            effective: {
+              opening: { value: 24, origin: "native", provenance: { source: "automatic" } },
+              closing: { value: 23, origin: "native", provenance: { source: "automatic" } },
+            },
+          }],
+        };
+      }
+      if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+      return { session: null };
+    },
+  });
+  window.history.replaceState(null, "", "/config/repairs");
+  window.history.pushState({ from: "/config/repairs" }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  const reconnectPanel = document.createElement("myhome-panel");
+  reconnectPanel.panel = { url_path: "myhome" };
+  reconnectPanel.hass = makeSlowHass({ subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} }, 0);
+  document.body.append(reconnectPanel);
+  try {
+    await tick(8);
+    assert.equal(openCard(reconnectPanel.shadowRoot)?.dataset.entity, "cover.cucina");
+
+    // Reconnect with realistic 30 ms WS overview delay (after deferred pop's 0 ms timer fires)
+    reconnectPanel.hass = makeSlowHass({ subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} }, 30);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await tick(6);
+    assert.equal(openCard(reconnectPanel.shadowRoot)?.dataset.entity, "cover.cucina");
+
+    reconnectPanel.shadowRoot.querySelector(".cal-page-close").click();
+    await tick(10);
+    assert.equal(openCard(reconnectPanel.shadowRoot), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/config/repairs");
+  } finally {
+    reconnectPanel.remove();
+    document.body.replaceChildren();
+    await tick(4);
+  }
+});
