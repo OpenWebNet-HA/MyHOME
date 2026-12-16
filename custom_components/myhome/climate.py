@@ -884,6 +884,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._restored_nominal: tuple[float, float] | None = None
         self._hvac_mode_restored = False
         self._humidity_reported = False
+        self._humidity_session: tuple[Any, int] | None = None
+        self._humidity_reported_at = 0.0
         self._climate_announced: bool = False
         self._temp_announced: bool = False
         self._humidity_announced: bool = False
@@ -1894,6 +1896,25 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 return True
         return False
 
+    @property
+    def _humidity_swept(self) -> bool:
+        """A local broadcast never covers a routed probe."""
+        covers = defined_callable(self._gateway_handler, "startup_sweep_covers")
+        return covers is not None and covers(self._request_where, 60) is True
+
+    def _humidity_report_fresh(self) -> bool:
+        """Require this probe's own reply for the current session and sweep."""
+        if not self._humidity_reported:
+            return False
+        session = who4_session(self._gateway_handler)
+        if session != self._humidity_session:
+            return False
+        return all(
+            self._humidity_reported_at >= handler.humidity_sweep_started_at
+            for handler in (self._gateway_handler, session[0])
+            if isinstance(handler, MyHOMEGatewayHandler)
+        )
+
     async def _send_zone_poll_frame(
         self,
         request: OWNCommand,
@@ -1905,6 +1926,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         handler = self._gateway_handler
         async with who4_read_turn(handler, hydration=True) as target:
             if who4_stopped(who4_session(handler)):
+                return
+            # A direct update can wait behind discovery long enough for this
+            # probe to answer. An ACK alone must not silence a missing probe.
+            if request.dimension == 60 and self._humidity_swept and self._humidity_report_fresh():
                 return
             frames_before = self._poll_health.frames
             written = await handler.send_status_request(request)
@@ -1994,7 +2019,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
             )
             and not humidity_coalesced
-            and (not skip_reported or not self._humidity_reported)
+            and (not skip_reported or not self._humidity_report_fresh())
         )
         ask_offset = self._asks_local_offset and not ask_status
         if skip_reported and not (ask_status or ask_master_temp or ask_temp or ask_fan or ask_humidity or ask_offset):
@@ -2019,11 +2044,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # second trace frames 1..4: *4*110#0160*#0#1##, *4*21*#0#1##, *4*31*#0#1##; oracle
             # plant-cu4695 / Gen B/C/D). Dimension 14 (*#4*#0*14##) is NACKed. The poll is
             # informational: an unanswered one never counts towards the "unresponsive zone" repair.
-            await self._send_zone_poll_frame(
-                OWNHeatingCommand.status(self._request_where),
-                pace=pace,
-                track_health=not self._central,
-            )
+            poll_central = defined_callable(self._gateway_handler, "poll_central_status")
+            if self._central and self._request_where == "#0" and poll_central is not None:
+                await poll_central()
+            else:
+                await self._send_zone_poll_frame(
+                    OWNHeatingCommand.status(self._request_where),
+                    pace=pace,
+                    track_health=not self._central,
+                )
         elif ask_temp:
             # One bus query instead of the four that *#4*Z## expands into: *#4*Z*0## is forwarded on
             # all thirteen oracle images (thermo-ts10.tsv:22) and a populated zone answers it in ~120 ms
@@ -2143,6 +2172,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         hum_ok = not wants_humidity or self._humidity_reported
         self._bus_state_complete = bool(core_ok and fan_ok and hum_ok)
 
+    def _poll_on_add_covered(self) -> bool:
+        """Do not enqueue another local CU poll while the shared request drains."""
+        return (
+            self._central and self._request_where == "#0"
+            and isinstance(getattr(who4_session(self._gateway_handler)[0], "_central_status_in_flight", None), asyncio.Task)
+        )
+
     def _poll_on_add_waits(self) -> bool:
         """Also while actuator-only or candidate-confirmation reads are running.
 
@@ -2197,7 +2233,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 else (master_zone or "")
             )
         humidity_coalesced = False
-        if wants_humidity and not self._humidity_reported and _ZONE_WHERE.fullmatch(humidity_where):
+        # After a delivered sweep, recover an unanswered probe with a point
+        # read instead of repeating the broadcast for every late YAML add.
+        if (
+            wants_humidity and not self._humidity_report_fresh() and not self._humidity_swept
+            and _ZONE_WHERE.fullmatch(humidity_where)
+        ):
             humidity_coalesced = self._request_zone_dimension(60)
 
         wait_zone_reqs = defined_callable(handler, "wait_for_zone_bootstrap", "wait_for_zone_requests")
@@ -2538,6 +2579,27 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return self._compound[1]
         return self._four_zone.owner(self._interface, self._zone_number)
 
+    async def _wait_for_zone_topology(self) -> None:
+        """Resolve implicit Z versus #Z before choosing any mode or setpoint."""
+        if self._standalone_config is not None or self._slave_controller is not None:
+            return
+        target, _ = who4_session(self._gateway_handler)
+        if getattr(target, "central_discovery_pending", False) is True:
+            if not await target.wait_for_central_discovery():
+                raise HomeAssistantError(
+                    "The gateway is still checking for a central unit",
+                    translation_domain=DOMAIN,
+                    translation_key="central_discovery_pending",
+                )
+
+    @property
+    def _has_local_central(self) -> bool:
+        """A delegated transmitter can receive the report before the owner."""
+        return self._interface is None and (
+            getattr(self._gateway_handler, "has_central_unit", False) is True
+            or getattr(who4_session(self._gateway_handler)[0], "has_central_unit", False) is True
+        )
+
     def _validate_zone_write(self, mode: HVACMode | None = None) -> None:
         """Block ignored master writes and avoid turning AUTO into a manual override."""
         self._check_central_address()
@@ -2592,10 +2654,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return True
         if self._standalone_config is not None:
             return self._standalone_config
-        if (
-            self._interface is not None
-            or getattr(self._gateway_handler, "has_central_unit", False) is not True
-        ):
+        if not self._has_local_central:
             return True
         # Read from the constructor (``_advertised_hvac_modes``) before the field exists.
         return bool(getattr(self, "_standalone_detected", False))
@@ -2625,10 +2684,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         modes = [HVACMode.OFF]
         if self._heating or self._cooling:
-            has_central = (
-                self._interface is None
-                and getattr(self._gateway_handler, "has_central_unit", False) is True
-            )
+            has_central = self._has_local_central
             if self._central or not (self._standalone and has_central):
                 modes.append(HVACMode.AUTO)
             # Called from the constructor before the season fields exist.
@@ -4941,6 +4997,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     async def async_turn_on(self) -> None:
         """Turn the central unit or zone on without switching the plant's active season."""
+        await self._wait_for_zone_topology()
         self._validate_zone_write()
         if self._refuse_interface_write():
             return
@@ -5050,6 +5107,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new target hvac mode."""
+        await self._wait_for_zone_topology()
         self._validate_zone_write(hvac_mode)
         if self._refuse_interface_write():
             return
@@ -5078,10 +5136,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 lambda direct: OWNHeatingCommand.set_mode(where=self._bus_where, mode=CLIMATE_MODE_OFF, standalone=direct)
             )
         elif hvac_mode == HVACMode.AUTO:
-            has_central = (
-                self._interface is None
-                and getattr(self._gateway_handler, "has_central_unit", False) is True
-            )
+            has_central = self._has_local_central
             if self._standalone and not has_central:
                 # Automatic is the central unit's program. On a plant without one the
                 # gateway ACKs *4*311*#Z## and nobody acts on it, and *4*311*Z## is
@@ -5134,11 +5189,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
         elif hvac_mode in (HVACMode.HEAT, HVACMode.COOL):
             heat = hvac_mode == HVACMode.HEAT
-            under_central = (
-                not self._standalone
-                and self._interface is None
-                and getattr(self._gateway_handler, "has_central_unit", False) is True
-            )
+            under_central = not self._standalone and self._has_local_central
             if under_central and self._season_reported and self._season is not None and (
                 self._season in _CONDITIONING_SEASONS if heat else self._season == SEASON_HEATING
             ):
@@ -5387,6 +5438,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature."""
+        await self._wait_for_zone_topology()
         self._validate_zone_write()
         if self._refuse_interface_write():
             return
@@ -6476,6 +6528,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._enable_humidity()
                 self._attr_current_humidity = message.main_humidity if is_99_central else hum_val
                 self._humidity_reported = True
+                self._humidity_session = who4_session(self._gateway_handler, message)
+                self._humidity_reported_at = time.monotonic()
                 self._announce_climate_humidity()
         elif message.message_type == MESSAGE_TYPE_TARGET_TEMPERATURE:
             if self._is_four_zone_central:

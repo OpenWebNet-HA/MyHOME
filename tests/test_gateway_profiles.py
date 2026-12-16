@@ -187,8 +187,8 @@ def _sound_row_cells(profile_name: str) -> str:
     from OWNd.profiles import get_gateway_profile
 
     if get_gateway_profile(profile_name).supports_who(16):
-        return "WHO 1, 2, 4, 16, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`, `*#16*0*5##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`)"
-    return "WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`)"
+        return "WHO 1, 2, 4, 16, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`, `*#16*0*5##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`)"
+    return "WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`)"
 
 
 def test_generate_gateway_discovery_table_and_verify_oracle():
@@ -197,19 +197,19 @@ def test_generate_gateway_discovery_table_and_verify_oracle():
     assert ugp.DISCOVERY_START_MARKER in block
     assert ugp.DISCOVERY_END_MARKER in block
     # Rows whose profile has not changed between OWNd releases: the literal cells.
-    assert "| **F454** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **F459** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **L4686SDK** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 16, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **F454** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    assert "| **F459** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) |" in block
+    assert "| **L4686SDK** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 16, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
     assert "| **F452 / F452V** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 4, 16, 18 |" in block
-    assert "| **F453 / F453AV** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **3488 / 067259** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **F460** *(Unsupported over LAN)* | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **F455** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **F450** | WHO 4 | none (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **MH200** *(Legacy)* | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`) |" in block
-    assert "| **MH200N** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **MH201** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **H4684 / H/L4684** | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`) |" in block
+    assert "| **F453 / F453AV** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; deferred `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    assert "| **3488 / 067259** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) |" in block
+    assert "| **F460** *(Unsupported over LAN)* | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) |" in block
+    assert "| **F455** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*0#0*20##`; deferred `*#4*#0##`) |" in block
+    assert "| **F450** | WHO 4 | none (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    assert "| **MH200** *(Legacy)* | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`; deferred `*#4*#0##`) |" in block
+    assert "| **MH200N** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; deferred `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    assert "| **MH201** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    assert "| **H4684 / H/L4684** | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`; deferred `*#4*#0##`) |" in block
     # Rows that follow the OWNd profile (WHO 16 on the F461 / MyHomeServer1 is being dropped
     # in OWNd): derived from the installed profile, so the test is right before and after.
     assert f"| **F461** | {_sound_row_cells('F461')} |" in block
@@ -289,10 +289,10 @@ def test_discovery_row_drops_who16_when_the_profile_does(monkeypatch: pytest.Mon
     assert rows["**MH202**"]["sweep_omits"] == ["*#4*0##"]
     block = ugp.build_discovery_block()
     assert (
-        "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) | "
+        "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) | "
         "Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only"
     ) in block
-    assert "| **MyHomeServer1** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) | " in block
+    assert "| **MyHomeServer1** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) | " in block
 
 
 def test_discovery_table_without_ownd_uses_the_pinned_rows(monkeypatch: pytest.MonkeyPatch):
@@ -514,7 +514,7 @@ def test_discovery_table_without_ownd_follows_the_pinned_rows_at_the_pin_bump(mo
     assert calibrated["**MH202**"]["sweep_omits"] == ["*#4*0##"]
     monkeypatch.setattr(ugp, "GATEWAY_DISCOVERY_METADATA", rows)
     block = ugp.build_discovery_block()
-    assert "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) | Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only" in block
+    assert "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) | Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only" in block
     assert "| **MH202** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`) |" in block
 
 

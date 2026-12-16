@@ -288,7 +288,7 @@ async def test_discovery_asks_an_mh200n_for_its_amplifiers(hass, mock_config_ent
     while not gateway_handler.send_buffer.empty():
         queued.append(str(gateway_handler.send_buffer.get_nowait()["message"]))
     # Gen B MH200N *#4*0## polls non-existent zone 0 (findings/bt-termo.md QUIRK-15),
-    # so the sweep omits *#4*0## and sends the oracle-verified all-actuators read *#4*0#0*20##
+    # so the sweep omits *#4*0## and sends central status followed by the all-actuator read
     # after the critical lighting, cover, alarm, sound and energy reads.
     assert queued == [
         "*#1*0##",
@@ -297,6 +297,7 @@ async def test_discovery_asks_an_mh200n_for_its_amplifiers(hass, mock_config_ent
         "*#16*0*5##",
         "*#18*51*51##",
         "*#18*51*113##",
+        "*#4*#0##",
         "*#4*0#0*20##",
     ]
 

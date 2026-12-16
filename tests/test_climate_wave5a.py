@@ -634,10 +634,9 @@ async def test_f17_1_gen_b_critical_readiness_unblocks_before_slow_actuator_swee
     await asyncio.wait_for(gw.wait_for_initial_discovery(), timeout=0.5)
     assert gw._initial_discovery_done.is_set()
     assert not gw.sweep_active
-    assert CENTRAL_STATUS_REQUEST in sent_order
-    assert sent_order[0] == CENTRAL_STATUS_REQUEST
-
     await asyncio.wait_for(actuator_started.wait(), timeout=0.5)
+    assert sent_order[-2:] == [CENTRAL_STATUS_REQUEST, ALL_ACTUATORS_REQUEST]
+    assert sent_order.count(CENTRAL_STATUS_REQUEST) == 1
     assert not gw._actuator_sweep_done.is_set()
     assert not ask_task.done()  # MUST NOT have exited early with empty _held!
 
@@ -949,7 +948,7 @@ async def test_failed_or_interrupted_discovery_unblocks_without_false_success(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gw = MyHOMEGatewayHandler(hass, _make_entry(hass, "00:03:50:5a:aa:09", "MH200N"))
-    paced = AsyncMock(side_effect=[[], OSError("disconnected")])
+    paced = AsyncMock(side_effect=[[], [], OSError("disconnected")])
     monkeypatch.setattr(gw, "send_paced", paced)
     await gw.initial_discovery()
     await asyncio.wait_for(gw.wait_for_actuator_sweep(), 0.5)

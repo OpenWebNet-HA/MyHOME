@@ -668,7 +668,7 @@ class MyHOMEEntity(RestoreEntity):
 
     async def _async_poll_if_needed(self) -> None:
         """Poll initial status if requested, deferring until any active discovery sweep finishes."""
-        if not self._poll_on_add:
+        if not self._poll_on_add or self._poll_on_add_covered():
             return
         if self._poll_on_add_waits():
             target_hass = self.hass or self._hass
@@ -685,6 +685,10 @@ class MyHOMEEntity(RestoreEntity):
                 self.async_on_remove(_cancel_poll)
                 return
         await self.async_update()
+
+    def _poll_on_add_covered(self) -> bool:
+        """Whether a shared request already covers this entity's initial poll."""
+        return False
 
     def _poll_on_add_waits(self) -> bool:
         """Whether the poll on add is left to ``_async_poll_after_discovery``; platforms extend."""

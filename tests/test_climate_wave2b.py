@@ -651,8 +651,8 @@ async def test_f06_cold_start_silence_does_not_overwrite_running_manual(
 
 
 async def test_f06_known_central_status_inserted_once_ahead_of_sweep(hass: HomeAssistant) -> None:
-    """Known #0 (registry/YAML) inserts *#4*#0## once at head of sweep without changing STARTUP_CENTRAL_STATUS_REQUEST."""
-    assert "F459" not in STARTUP_CENTRAL_STATUS_REQUEST
+    """A known local #0 leads the inline or deferred WHO 4 requests, once per sweep."""
+    assert "F459" in STARTUP_CENTRAL_STATUS_REQUEST
     assert "MH200N" not in STARTUP_CENTRAL_STATUS_REQUEST
 
     def _make_handler(model: str) -> MyHOMEGatewayHandler:
@@ -673,11 +673,11 @@ async def test_f06_known_central_status_inserted_once_ahead_of_sweep(hass: HomeA
         gw.send_paced = AsyncMock(side_effect=lambda frames, *, hold_sweep=True: list(frames))  # type: ignore[method-assign]
         return gw
 
-    # 1. F459 without known #0: does NOT send *#4*#0##
+    # 1. F459 without known #0 also sends *#4*#0##
     gw_blank = _make_handler("F459")
     await gw_blank.initial_discovery()
     sent_blank = gw_blank.send_paced.await_args.args[0]
-    assert CENTRAL_STATUS_REQUEST not in sent_blank
+    assert sent_blank.count(CENTRAL_STATUS_REQUEST) == 1
 
     # 2. YAML #0 is known before HA starts async_added_to_hass.
     gw_known = _make_handler("F459")
@@ -710,9 +710,10 @@ async def test_f06_known_central_status_inserted_once_ahead_of_sweep(hass: HomeA
     await climate.async_setup_entry(hass, entry, entities.extend)  # frenck-ignore: FRENCK-TST-01 - isolated platform unit test
     await gw_saved.initial_discovery()
     await gw_saved.wait_for_actuator_sweep()
-    critical, deferred = gw_saved.send_paced.await_args_list
-    assert critical.args[0][0] == CENTRAL_STATUS_REQUEST
-    assert critical.args[0].count(CENTRAL_STATUS_REQUEST) == 1
+    critical, central, deferred = gw_saved.send_paced.await_args_list
+    assert CENTRAL_STATUS_REQUEST not in critical.args[0]
+    assert central.args == ([CENTRAL_STATUS_REQUEST],)
+    assert central.kwargs == {"hold_sweep": False}
     assert ALL_ACTUATORS_REQUEST not in critical.args[0]
     assert deferred.args == ([ALL_ACTUATORS_REQUEST],)
     assert deferred.kwargs == {"hold_sweep": False}
@@ -748,7 +749,7 @@ async def test_f06_known_central_status_inserted_once_ahead_of_sweep(hass: HomeA
     assert CENTRAL_STATUS_REQUEST not in g_ref._discovery_frames()
 
     # 5. Interface-routed #0#4#01 does NOT register local #0
-    gw_iface = _make_handler("F459")
+    gw_iface = _make_handler("MH202")
     cu_iface = _make_zone(gw_iface, "#0", central=True, interface="01")
     cu_iface.hass = hass
     cu_iface._hass = hass

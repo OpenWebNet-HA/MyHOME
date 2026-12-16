@@ -242,20 +242,22 @@ GATEWAY_METADATA: list[dict[str, object]] = [
 # does not advertise is not an omission (nothing is sent for that WHO at all) and is left out of
 # the generated row. ``sweep_replaces`` lists what the sweep sends in place of an omitted general
 # request (``_heating_startup_requests`` in gateway.py; tests/test_review_955_third_pass_2026_11_18.py
-# checks the lists against the sweep itself), so the column does not read as "no WHO 4 request".
+# checks the lists against the sweep itself). ``sweep_deferred`` is the subset that runs in
+# the background after critical startup. Firmware-specific exceptions appear in the notes.
 # ``notes`` describes the row; where a profile may list or drop WHO 16 between
 # OWNd releases, ``notes_without_who16`` is used instead when the row does not carry WHO 16.
 GENERAL_ZONE_STATUS = "*#4*0##"
 SOUND_STATUS = "*#16*0*5##"
 CENTRAL_UNIT_STATUS = "*#4*#0##"
 ALL_ACTUATORS_STATUS = "*#4*0#0*20##"
+ALL_HUMIDITY_STATUS = "*#4*0*60##"
 GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
     {
         "model": "**MH202**",
         "profile_name": "MH202",
         "pinned_whos": [1, 2, 4, 5, 16, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "notes": "Burglar Alarm (`*#5*0##`), Sound (`bt_difson` firmware-verified, own-firmware-oracle), and Energy (`*#18*51*...`) queries. The `010024` firmware drops `*#4*0##` (own-firmware-oracle), so climate zones are polled with `*#4*<WHERE>##` (#866).",
+        "notes": "Automatic central probing is disabled until an empty-bus cold boot rules out synthetic replies. Known central units are still queried. Burglar Alarm (`*#5*0##`), Sound (`bt_difson` firmware-verified, own-firmware-oracle), and Energy (`*#18*51*...`) queries. The `010024` firmware drops `*#4*0##` (own-firmware-oracle), so climate zones are polled with `*#4*<WHERE>##` (#866).",
     },
     {
         "model": "**H4890 / AM4890**",
@@ -269,15 +271,15 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "F454",
         "pinned_whos": [1, 2, 4, 5, 16, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [ALL_ACTUATORS_STATUS],
-        "notes": "Full lighting, cover, burglar alarm (`cosoai` on `scsai:21001`, confirmed in live corpus), sound (`bt_difson` firmware-verified), and energy meter 51 queries. The `020051` firmware drops `*#4*0##` (own-firmware-oracle), so the sweep asks every actuator in its place (`*#4*0#0*20##`); zones are polled with `*#4*<WHERE>##` (#629, #866).",
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
+        "notes": "Firmware before 2.0 defers the central status request. Full lighting, cover, burglar alarm (`cosoai` on `scsai:21001`, confirmed in live corpus), sound (`bt_difson` firmware-verified), and energy meter 51 queries. The `020051` firmware drops `*#4*0##` (own-firmware-oracle), so the sweep asks every actuator in its place (`*#4*0#0*20##`); zones are polled with `*#4*<WHERE>##` (#629, #866).",
     },
     {
         "model": "**F459**",
         "profile_name": "F459",
         "pinned_whos": [1, 2, 4, 5, 16, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [ALL_ACTUATORS_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS, ALL_HUMIDITY_STATUS],
         "notes": "Lighting, cover, burglar alarm (`cosoai` on `scsai:21001`), sound (`bt_difson` firmware-verified, own-firmware-oracle), and energy meter 51 queries. The `020105` firmware drops `*#4*0##` (own-firmware-oracle), so the sweep asks every actuator in its place (`*#4*0#0*20##`); zones are polled with `*#4*<WHERE>*0##`.",
     },
     {
@@ -292,7 +294,8 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "F453AV",
         "pinned_whos": [1, 2, 4, 5, 16, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [ALL_ACTUATORS_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
+        "sweep_deferred": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
         "notes": "Lighting, cover, climate, burglar alarm (`bt_alarm` firmware-verified on F453/F453AV), sound (`bt_difson` firmware-verified on F453/F453AV), and energy meter 51 queries. On Gen B (`F453`/`F453AV`), `*#4*0##` polls non-existent zone 0 point-to-point (own-firmware-oracle `findings/bt-termo.md` QUIRK-15) and stalls with 0 replies on physical plants, so the sweep asks every actuator in its place (`*#4*0#0*20##`) and each climate zone asks `*#4*<WHERE>*0##` itself.",
     },
     {
@@ -300,7 +303,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "3488",
         "pinned_whos": [1, 2, 4, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS, ALL_HUMIDITY_STATUS],
         "notes": "HOMETOUCH 7\" touch screen (SMARTDES, local HMAC OpenWebNet server on TCP port 20000): lighting, cover, climate, and energy meter 51 queries. Sound is WHO 22 only (no `bt_difson`; WHO 16 refused, own-firmware-oracle `030205`). The firmware drops `*#4*0##`, so the sweep asks the central unit's status (`*#4*#0##`) and every actuator (`*#4*0#0*20##`) in its place; zones are polled with `*#4*<WHERE>##` (confirmed live on fw 3.2.5). Alarm query omitted.",
         "notes_without_who16": "HOMETOUCH 7\" touch screen (SMARTDES, local HMAC OpenWebNet server on TCP port 20000): lighting, cover, climate, and energy meter 51 queries. Sound is WHO 22 only (no `bt_difson`; WHO 16 refused, own-firmware-oracle `030205`). The firmware drops `*#4*0##`, so the sweep asks the central unit's status (`*#4*#0##`) and every actuator (`*#4*0#0*20##`) in its place; zones are polled with `*#4*<WHERE>##` (confirmed live on fw 3.2.5). Alarm query omitted.",
     },
@@ -309,7 +312,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "F460",
         "pinned_whos": [1, 2, 4, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS, ALL_HUMIDITY_STATUS],
         "notes": "❌ **Not supported over LAN**: BTicino restricts F460 exclusively to Home + Control — stock `cfg/openserver` sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN (the WHO list above applies to localhost/`127.0.0.1` emulation only). Replace with **F461** (mutually exclusive with F460 per `ST-00002702`) or another supported OpenWebNet gateway.",
         "notes_without_who16": "❌ **Not supported over LAN**: BTicino restricts F460 exclusively to Home + Control — stock `cfg/openserver` sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN (the WHO list above applies to localhost/`127.0.0.1` emulation only). Replace with **F461** (mutually exclusive with F460 per `ST-00002702`) or another supported OpenWebNet gateway.",
     },
@@ -318,7 +321,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "F461",
         "pinned_whos": [1, 2, 4, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS, ALL_HUMIDITY_STATUS],
         "notes": "Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only (no `bt_difson`; every WHO 16 frame refused, own-firmware-oracle `020011`, confirmed live on 2.0.11). The firmware also drops `*#4*0##`, so the sweep asks the central unit's status (`*#4*#0##`) and every actuator (`*#4*0#0*20##`) in its place; zones are polled with `*#4*<WHERE>##`. Alarm query omitted.",
         "notes_without_who16": "Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only (no `bt_difson`; every WHO 16 frame refused, own-firmware-oracle `020011`, confirmed live on 2.0.11). The firmware also drops `*#4*0##`, so the sweep asks the central unit's status (`*#4*#0##`) and every actuator (`*#4*0#0*20##`) in its place; zones are polled with `*#4*<WHERE>##`. Alarm query omitted.",
     },
@@ -327,7 +330,8 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "F455",
         "pinned_whos": [1, 2, 4, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [ALL_ACTUATORS_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
+        "sweep_deferred": [CENTRAL_UNIT_STATUS],
         "notes": "Entry-level bare-metal gateway (`F455_1_1_2.bin` disassembly + live 1.0.76): lighting, cover, and energy meter 51 queries. A physical F455 1.0.76 ACKed `*#4*0##` after 9.1 s with no zone frame although its zones answer single reads (`tests/fixtures/traces/issue_466`), so the sweep asks every actuator in its place (`*#4*0#0*20##`); a climate zone that stays silent is asked read by read after the sweep (#466, #932). Sound (WHO 16/22) absent; Alarm (WHO 5) omitted from sweep.",
     },
     {
@@ -335,7 +339,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "F450",
         "pinned_whos": [4],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [ALL_ACTUATORS_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
         "notes": "BACnet / OpenWebNet thermoregulation gateway (`020010` via `bacclient`): routes WHO 4 (`bt_termo`) and WHO 13/10xx (`bt_device`) only. Drops `*#4*0##` (own-firmware-oracle), so the sweep asks every actuator (`*#4*0#0*20##`) in its place; lighting, cover, alarm, sound, and energy are absent.",
     },
     {
@@ -343,7 +347,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "MyHomeServer1",
         "pinned_whos": [1, 2, 4, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS, ALL_HUMIDITY_STATUS],
         "notes": "Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only (no `bt_difson`; every WHO 16 frame refused, own-firmware-oracle `028206`, confirmed live on 3.87.13). The firmware also drops `*#4*0##`, so the sweep asks the central unit's status (`*#4*#0##`) and every actuator (`*#4*0#0*20##`) in its place; zones are polled with `*#4*<WHERE>##`. Alarm query omitted.",
         "notes_without_who16": "Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only (no `bt_difson`; every WHO 16 frame refused, own-firmware-oracle `028206`, confirmed live on 3.87.13). The firmware also drops `*#4*0##`, so the sweep asks the central unit's status (`*#4*#0##`) and every actuator (`*#4*0#0*20##`) in its place; zones are polled with `*#4*<WHERE>##`. Alarm query omitted.",
     },
@@ -352,7 +356,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "MH201",
         "pinned_whos": [1, 2, 4, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [ALL_ACTUATORS_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
         "notes": "Bare-metal scenario programmer (`MH201_3_6_44_signed.bin` disassembly + live 3.3.6 / 3.6.43): lighting, cover, climate, and energy meter 51 queries. `*#4*0##` returns no zone frames (`tests/fixtures/traces/issue_466`), so the sweep asks every actuator in its place (`*#4*0#0*20##`, `0x08044eb2`) and each climate zone asks `*#4*<WHERE>*0##` itself. Sound (WHO 16/22) and Alarm (WHO 5) are absent from firmware.",
     },
     {
@@ -360,6 +364,8 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "MH200",
         "pinned_whos": [1, 2, 4, 5, 16],
         "sweep_omits": [GENERAL_ZONE_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS],
+        "sweep_deferred": [CENTRAL_UNIT_STATUS],
         "notes": "Lighting, cover, climate, burglar alarm (`bt_alarm` firmware-verified), and sound queries (`bt_difson` hardware and firmware-verified). The `020102` firmware drops `*#4*0##` (own-firmware-oracle), so its climate zones ask `*#4*<WHERE>*0##` themselves. Energy query omitted.",
     },
     {
@@ -367,7 +373,8 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "MH200N",
         "pinned_whos": [1, 2, 4, 5, 16, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [ALL_ACTUATORS_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
+        "sweep_deferred": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
         "notes": "Lighting, cover, climate, burglar alarm (`bt_alarm` firmware-verified), sound (`bt_difson` hardware and firmware-verified), and energy meter 51 queries (`bt_supervisione` in the `010108` image; a physical MH200N 1.1.8 answers `*#18*51*51##`, `tests/fixtures/traces/issue_466`). On Gen B (`MH200N`), `*#4*0##` polls non-existent zone 0 point-to-point (own-firmware-oracle `findings/bt-termo.md` QUIRK-15) and stalls with 0 replies on physical plants, so the sweep asks every actuator in its place (`*#4*0#0*20##`) and each climate zone asks `*#4*<WHERE>*0##` itself.",
     },
     {
@@ -375,7 +382,9 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "H4684",
         "pinned_whos": [1, 2, 4, 5, 16],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "notes": "Lighting, cover, climate, burglar alarm (`bt_alarm` firmware-verified), and sound queries (`bt_multi` WHO 22 also enabled on firmware >= `6.0.0`). Both `020054` (own-firmware-oracle) and live `6.0.11` (`tests/fixtures/traces/issue_466`) drop `*#4*0##`, so each climate zone asks `*#4*<WHERE>*0##` itself; the SSDP spellings `H/L4684` and `HL4684` resolve to `H4684Profile`. Energy (WHO 18) is absent (`bt_supervisione` not shipped).",
+        "sweep_replaces": [CENTRAL_UNIT_STATUS],
+        "sweep_deferred": [CENTRAL_UNIT_STATUS],
+        "notes": "Automatic central discovery is unverified and disabled from firmware 6.0 onward. Lighting, cover, climate, burglar alarm (`bt_alarm` firmware-verified), and sound queries (`bt_multi` WHO 22 also enabled on firmware >= `6.0.0`). Both `020054` (own-firmware-oracle) and live `6.0.11` (`tests/fixtures/traces/issue_466`) drop `*#4*0##`, so each climate zone asks `*#4*<WHERE>*0##` itself; the SSDP spellings `H/L4684` and `HL4684` resolve to `H4684Profile`. Energy (WHO 18) is absent (`bt_supervisione` not shipped).",
     },
     {
         "model": "**L4686SDK**",
@@ -1138,8 +1147,12 @@ def generate_gateway_discovery_table(*, use_pinned: bool = False) -> str:
         if omitted:
             sent += " (firmware drops " + ", ".join(f"`{frame}`" for frame in omitted)
             replaced = cast_list(row.get("sweep_replaces"))
-            if replaced:
-                sent += "; " + ", ".join(f"`{frame}`" for frame in replaced) + f" sent in place of `{GENERAL_ZONE_STATUS}`"
+            deferred = cast_list(row.get("sweep_deferred"))
+            inline = [frame for frame in replaced if frame not in deferred]
+            if inline:
+                sent += "; inline " + ", ".join(f"`{frame}`" for frame in inline)
+            if deferred:
+                sent += "; deferred " + ", ".join(f"`{frame}`" for frame in deferred)
             sent += ")"
         notes = row["notes"]
         lines.append(f"| {model} | {who_str} | {sent} | {notes} |")

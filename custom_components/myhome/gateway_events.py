@@ -137,6 +137,9 @@ def note_central_unit_report(handler: Any, message: Any) -> tuple[bool, bool]:
         four_zone_topology(handler).reported_by_3550.add(zone)
     found_by_zone = news and zone is not None
     handler.has_central_unit = True
+    resolved = getattr(handler, "central_unit_reported", None)
+    if callable(resolved):
+        resolved()
     season = central_unit_season(message)
     if season is not None:
         news = news or getattr(handler, "central_season", None) != season

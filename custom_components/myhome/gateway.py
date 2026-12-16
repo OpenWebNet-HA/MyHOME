@@ -475,15 +475,16 @@ ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "L4686SDK", "MH201"})
 # in 0.50 s with all 17 humidity-probe zones answering (myhomeserver1_live_2026-10-24, #886),
 # and the live F461 2.0.11 answered it in 2.13 s (f461_live_2026-10-23).
 ALL_ACTUATORS_REQUEST = "*#4*0#0*20##"
+ALL_HUMIDITY_REQUEST = "*#4*0*60##"
 ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
-    "3488": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "3488": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
     "F455": {20: ALL_ACTUATORS_REQUEST},
-    "F459": {60: "*#4*0*60##"},
-    "F460": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
-    "F461": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "F459": {60: ALL_HUMIDITY_REQUEST},
+    "F460": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
+    "F461": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
     "L4686SDK": {20: ALL_ACTUATORS_REQUEST},
     "MH201": {20: ALL_ACTUATORS_REQUEST},
-    "MYHOMESERVER1": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "MYHOMESERVER1": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
 }
 # What a gateway that drops the general request (``GENERAL_ZONE_REQUEST_REFUSED``) is asked at
 # start instead. Without it nothing asks a thermostat on those gateways, and a freshly added
@@ -499,13 +500,9 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   sent where the oracle shows it dropped (H4684, MH200, MH202). Every actuator answers as
 #   ``Z#N``: a fan coil creates its zone at once, a plain valve is kept until the zone is known
 #   to be a thermostat (#785), see ``climate._ask_actuator_only_zones``.
-# - The central unit's status, ``*#4*#0##``, on the PIC18 and selected IP gateways. The F461
-#   answered it in 0.16 s with the 3550's state, and a MyHomeServer1 with no central unit
-#   NACKed it after 2.09 s. Not on the F455: it answered in 1.07 s on a plant with a 3550, but
-#   it holds a WHO 4 read that nothing answers for about 9 s (``*#4*9*0##``: NACK after
-#   8.95 s), the reason ``*#4*0##`` is not sent there. Not in the sweep of the models nobody
-#   tried it on. On every model the same request is sent once later, when a report about a
-#   zone shows that a central unit is there to answer it (``request_central_status``).
+# - Central status runs inline or in the background according to the cost of a
+#   missing CU. MH202 needs an empty-bus control for synthetic #0 replies first.
+#   A known central unit or independent evidence still warrants a point read.
 # Note on Gen B (`F453`, `F453AV`, `MH200N`): per own-firmware-oracle `findings/bt-termo.md` §7.2
 # (`plant-cu4695.tsv:47`), Gen B executes `*#4*0#0*20##` in Mode `0` (`cmd:` NACKs after ~7-8 s
 # without a `0#N` pump, or ACKs immediately after `0#1` dropping `1..99` from `cmd:`). That is safe
@@ -524,8 +521,12 @@ STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
 DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST = frozenset({"F453", "F453AV", "MH200N"})
 # Startup coverage says nothing about the cost of an unanswered per-zone read.
 UNANSWERED_ZONE_READ_CHEAP = frozenset({"3488", "F460", "F461", "MYHOMESERVER1"})
-# L4686SDK forwards both startup reads. C0 does not imply support for central writes.
-STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"3488", "F460", "F461", "L4686SDK", "MYHOMESERVER1"})
+# F460 supports the sweep on loopback only. F454 before 2.0 defers central
+# status. H4684 from 6.0 has no verified automatic central probe.
+STARTUP_CENTRAL_STATUS_REQUEST = frozenset(
+    {"3488", "F450", "F454", "F459", "F460", "F461", "L4686SDK", "MH201", "MYHOMESERVER1"}
+)
+DEFERRED_STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"F453", "F453AV", "F455", "H4684", "MH200", "MH200N"})
 # A zone created from the answers to the sweep's all-actuator request asks for its actuators as
 # it is added (``watch_zone_actuators``). For this long after the sweep sent that request the
 # zone is taken as served: on a live F461 the zones found that way put the same request on the
@@ -1145,8 +1146,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         # and the (zone, dimension) requests waiting for the next paced run.
         self._actuator_zones: dict[str, int] = {}
         self._zone_requests: set[tuple[str, int]] = set()
-        # Zones whose actuator request goes out although every actuator was asked a moment ago.
-        self._zone_requests_again: set[str] = set()
+        # Forced refreshes bypass a recent sweep for this address and dimension only.
+        self._zone_requests_again: set[tuple[str, int]] = set()
         self._zone_request_task: asyncio.Task[None] | None = None
         self._central_status_task: asyncio.Task[None] | None = None
         self._who4_startup_poll_lock: asyncio.Lock = asyncio.Lock()
@@ -1169,9 +1170,15 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._who4_session_cleanup: set[Callable[[], object]] = set()
         # When the startup sweep last asked every actuator (monotonic), 0 before it did.
         self._all_actuators_swept_at: float = 0.0
-        # The same for the central unit's status (``CENTRAL_STATUS_REQUEST``), asked by the
-        # sweep or by ``request_central_status``.
+        # A Gen C pump fallback is not a new startup sweep of zones 1..99.
+        self._pump_fallback_at = 0.0
+        # The last delivered local #0 status read, shared by discovery and entity polls.
         self._central_status_swept_at: float = 0.0
+        self._central_discovery_done = asyncio.Event()
+        self._central_discovery_done.set()
+        self._central_status_in_flight: asyncio.Task[Any] | None = None
+        self._all_humidity_swept_at = 0.0
+        self.humidity_sweep_started_at = 0.0
         # Known local #0 central unit (from registry or YAML) to poll once ahead of the sweep.
         self._known_central_status = False
         # Zones (number, interface) found not to be run by the plant's central unit
@@ -1507,6 +1514,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     def _reset_who4_session(self) -> None:
         """Withdraw guarded reads and retire timers when the reporting session ends."""
+        self._all_humidity_swept_at = 0.0
+        self._all_actuators_swept_at = self._pump_fallback_at = 0.0
+        self._central_status_swept_at = 0.0
         for cancel in tuple(self._who4_session_cleanup):
             cancel()
 
@@ -1529,13 +1539,15 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             # the installed OWNd (>= 2.0.0b12) can tell the forms apart.
             raise ValueError("WHO 4 dimension 22 is never requested for a zone")
         where = _validate_zone_where(where)
+        if not again and self.startup_sweep_covers(where, dimension):
+            return
         if guard is not None:
             self._zone_guards[_zone_request_frame(where, dimension)] = guard
         self._zone_requests.add((where, dimension))
         if self._bootstrap_read(where, dimension):
             self._zone_bootstrap_idle.clear()
         if again:
-            self._zone_requests_again.add(where)
+            self._zone_requests_again.add((where, dimension))
         if self._zone_request_task is None or self._zone_request_task.done():
             self._zone_batch_done = asyncio.Event()
             self._zone_request_task = self.hass.async_create_background_task(
@@ -1583,7 +1595,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self._zone_batch = pending
             self._zone_requests.difference_update(pending)
             coalesce = not self._zone_requests
-            again = self._zone_requests_again.intersection(where for where, _ in pending)
+            again = self._zone_requests_again.intersection(pending)
             self._zone_requests_again.difference_update(again)
             self._batch_guards = {
                 frame: self._zone_guards.pop(frame)
@@ -1602,12 +1614,19 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if not any(self._bootstrap_read(*key) for key in self._zone_requests):
                     self._zone_bootstrap_idle.set()
 
-    async def _send_zone_batch(self, pending: set[tuple[str, int]], again: set[str]) -> None:
+    async def _send_zone_batch(self, pending: set[tuple[str, int]], again: set[tuple[str, int]]) -> None:
         """Apply the serving gateway's coalescing and refusal rules to this batch."""
         frames: list[str] = []
         target = self._who4_target()
         for dimension in sorted({dim for _where, dim in pending}):
-            wheres = sorted(where for where, dim in pending if dim == dimension)
+            # Recheck at snapshot time, before Gen C rewrites local pumps into a
+            # broadcast. The serving gateway may have swept since enqueue.
+            wheres = sorted(
+                where for where, dim in pending
+                if dim == dimension and ((where, dim) in again or not self.startup_sweep_covers(where, dim))
+            )
+            if not wheres:
+                continue
             if target.interface_zone_request_refused:
                 routed = [where for where in wheres if BUS_ROUTING in where]
                 if routed:
@@ -1647,21 +1666,17 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 continue
             # The one request for every zone first: it also serves a gateway that refuses
             # the zone form (the F455 and MH201 answer *#4*0#0*20## with every actuator).
-            # Left to ask on their own: zones behind an interface, and on a gateway that refuses
-            # the zone form an actuator named by a thermo switch (``Z#N``, #873), which alone
-            # does not call for every actuator of the plant.
+            # Keep normal Gen D coalescing outside startup. An explicit Z#N
+            # after a sweep remains a point read, never a second broadcast.
             all_zones = target.all_zone_request(dimension)
-            own_actuators = dimension == 20 and target.zone_actuator_request_refused
+            own_actuators = dimension == 20 and (
+                target.zone_actuator_request_refused or self._recent_sweep(target, 20)
+            )
             served = [
-                where
-                for where in wheres
+                where for where in wheres
                 if BUS_ROUTING not in where
                 and not (own_actuators and not _is_zone_level_where(where))
-                and not (
-                    dimension == 20
-                    and _is_pump_actuator_where(where)
-                    and not target.pump_actuator_request_refused
-                )
+                and not (dimension == 20 and _is_pump_actuator_where(where))
             ]
             # Gen C gateways (F450, F454, F459) drop direct ``*#4*0#N*20##`` before the bus
             # (thermo-four-zone-central.tsv:42) and do not coalesce regular zone queries into
@@ -1681,24 +1696,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if served:
                     all_zones = ALL_ACTUATORS_REQUEST
             if all_zones is not None and served:
-                # 0 is "no sweep asked yet", not a time: on a host whose monotonic clock is
-                # itself under ALL_ACTUATORS_SWEEP_FRESH it would read as a sweep just sent.
-                # Every actuator of the bus was asked, by this gateway or by the one that
-                # serves WHO 4 for it (a delegated secondary, the warm standby): the answers
-                # reached this entry's zones either way, so both gateways' marks count.
-                swept_at = max(self._all_actuators_swept_at, getattr(target, "_all_actuators_swept_at", 0.0))
-                reads_running = (
-                    self._actuator_only_reads_running
-                    or getattr(target, "_actuator_only_reads_running", False) is True
-                )
-                just_swept = (
-                    all_zones == ALL_ACTUATORS_REQUEST
-                    and swept_at > 0
-                    and (time.monotonic() - swept_at < ALL_ACTUATORS_SWEEP_FRESH or reads_running)
-                    and again.isdisjoint(served)
-                )
-                if not just_swept:
-                    frames.append(all_zones)
+                frames.append(all_zones)
                 wheres = [where for where in wheres if where not in served]
             if dimension == 20 and target.zone_actuator_request_refused:
                 zones = [where for where in wheres if _is_zone_level_where(where)]
@@ -1738,7 +1736,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             delivered = await self.send_paced(frames)
             if isinstance(delivered, list) and ALL_ACTUATORS_REQUEST in delivered:
                 # Asked for every zone: the zones added in the next moments are served too.
-                self._all_actuators_swept_at = target._all_actuators_swept_at = time.monotonic()
+                if target.all_zone_request(20) == ALL_ACTUATORS_REQUEST:
+                    self._all_actuators_swept_at = target._all_actuators_swept_at = time.monotonic()
+                else:
+                    self._pump_fallback_at = target._pump_fallback_at = time.monotonic()
         except Exception:  # a transport error must not end the task silently (#593)
             LOGGER.exception("%s Zone requests %s could not be sent", self.log_id, frames)
 
@@ -2114,8 +2115,6 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 # actuator requests that follow are not taken as served by the startup sweep,
                 # and the central unit's season is not known until it reports again (a zone is
                 # not compared with a season that may have changed meanwhile).
-                self._all_actuators_swept_at = 0.0
-                self._central_status_swept_at = 0.0
                 self.central_season = None
                 self._reset_who4_session()
                 self.event_connections += 1
@@ -2677,15 +2676,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     def request_central_status(self) -> None:
         """Ask the central unit's status once a report about one of its zones shows it is there.
 
-        The sweep asks it only where a request nothing answers is cheap
-        (``STARTUP_CENTRAL_STATUS_REQUEST``). Elsewhere the central unit becomes known from its
-        report about a zone (``*4*110*#3##``), and its quarter-hour push names zones only: on
-        a live F455 alone on the bus, 2026-11-18, zones 2, 3 and 4 were found, no ``#0`` frame
-        came, and the central unit had no entity. Once it is known to exist the request is
-        answered (the F455 in 1.07 s on that plant; every emulated firmware puts it on the
-        bus, own-firmware-oracle trace-corpus.tsv:50), and the answer creates its entity. Not
-        sent when the sweep, or an earlier call, has just asked.
+        On a plant with no known central status, a report about a zone can be
+        the first evidence of a CU. Share the request with startup and poll-on-add.
         """
+        if self._who4_target()._central_status_in_flight is not None:
+            return
         if self._central_status_task is None or self._central_status_task.done():
             run = self._ask_central_status()
             task: object = self.hass.async_create_background_task(run, name=f"myhome_{self.mac}_central_status")
@@ -2697,20 +2692,68 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     async def _ask_central_status(self) -> None:
         """After the sweep, under the start-up poll lock (an F455 mixes up crossing WHO 4 reads)."""
         await self.wait_for_initial_discovery()
-        async with self._who4_target()._who4_startup_poll_lock:
-            if self.central_status_just_asked:
-                return
-            delivered = await self.send_paced([CENTRAL_STATUS_REQUEST])
-            if CENTRAL_STATUS_REQUEST in delivered:
-                self._central_status_swept_at = time.monotonic()
+        await self.poll_central_status()
+
+    async def poll_central_status(self) -> None:
+        """Share the serving gateway's local #0 read with discovery and entity adds."""
+        target = self._who4_target()
+        if (
+            target._central_status_in_flight is not None or target.central_status_just_asked
+            or self.central_status_just_asked or target._refused_by_gateway(CENTRAL_STATUS_REQUEST)
+        ):
+            return
+        session = who4_session(self)
+        target._central_status_in_flight = asyncio.current_task()
+        try:
+            async with target._who4_startup_poll_lock:
+                if who4_stopped(session):
+                    return
+                delivered = await self.send_paced([CENTRAL_STATUS_REQUEST], hold_sweep=False)
+                if CENTRAL_STATUS_REQUEST in delivered and not who4_stopped(session):
+                    target._central_status_swept_at = time.monotonic()
+        finally:
+            target._central_status_in_flight = None
+
+    @property
+    def central_discovery_pending(self) -> bool:
+        """Whether implicit zone addressing still awaits the local CU probe."""
+        return not self._central_discovery_done.is_set()
+
+    def central_unit_reported(self) -> None:
+        """A validated local report resolves routing even while the read drains."""
+        self._central_discovery_done.set()
+
+    async def wait_for_central_discovery(self, timeout: float | None = None) -> bool:
+        """Wait for evidence or terminal drain, independently of Gen B actuators."""
+        if timeout is None:
+            timeout = PACED_WRITE_TIMEOUT + (1 + WHO4_RECOVERY_QUIET_WINDOWS) * BUS_QUIET_CAP
+        try:
+            async with asyncio.timeout(timeout):
+                while self.central_discovery_pending:
+                    await self._central_discovery_done.wait()
+        except TimeoutError:
+            return False
+        return True
+
+    @property
+    def _defer_central_status(self) -> bool:
+        """Apply firmware exceptions before partitioning the gated startup schedule."""
+        version = _who4_firmware(self.firmware or getattr(self.profile, "firmware_version", None))
+        if self._model_key == "F454":
+            return version is not None and version < (2, 0, 0)
+        if self._model_key == "H4684" and version is not None and version >= (6, 0, 0):
+            return False
+        return self._model_key in DEFERRED_STARTUP_CENTRAL_STATUS_REQUEST
 
     def _heating_startup_requests(self) -> list[str]:
-        """What replaces ``*#4*0##`` at start on a gateway that drops it."""
+        """What replaces *#4*0## before slow probes are moved to the background."""
         frames: list[str] = []
-        if self._model_key in STARTUP_CENTRAL_STATUS_REQUEST:
+        if self._model_key in STARTUP_CENTRAL_STATUS_REQUEST or self._defer_central_status:
             frames.append(CENTRAL_STATUS_REQUEST)
         if self._model_key in STARTUP_ALL_ACTUATORS_REQUEST:
             frames.append(ALL_ACTUATORS_REQUEST)
+        if self.all_zone_request(60) == ALL_HUMIDITY_REQUEST and not self.humidity_request_refused:
+            frames.append(ALL_HUMIDITY_REQUEST)
         return frames
 
     def _should_discover_who22_zones(self) -> bool:
@@ -2740,17 +2783,25 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     self.gateway.model_name,
                 )
                 continue
-            if frame == "*#4*0##" and self._known_central_status:
-                # The same topology and TX gates apply to the point request.
-                if not self.central_status_just_asked and not self._refused_by_gateway(CENTRAL_STATUS_REQUEST):
-                    frames.insert(0, CENTRAL_STATUS_REQUEST)
-            if self._refused_by_gateway(frame):
+            refused = self._refused_by_gateway(frame)
+            if frame == "*#4*0##":
+                replacements = self._heating_startup_requests() if refused else []
+                if (
+                    (self._known_central_status or CENTRAL_STATUS_REQUEST in replacements)
+                    and not self.central_status_just_asked
+                    and self._central_status_in_flight is None
+                    and not self._refused_by_gateway(CENTRAL_STATUS_REQUEST)
+                ):
+                    if self._known_central_status:
+                        frames.insert(0, CENTRAL_STATUS_REQUEST)
+                    else:
+                        frames.append(CENTRAL_STATUS_REQUEST)
+                frames.extend(
+                    request for request in replacements
+                    if request != CENTRAL_STATUS_REQUEST and not self._refused_by_gateway(request)
+                )
+            if refused:
                 LOGGER.debug("%s Skipping `%s`: %s firmware refuses it.", self.log_id, frame, self.gateway.model_name)
-                if frame == "*#4*0##":
-                    frames.extend(
-                        request for request in self._heating_startup_requests()
-                        if request != CENTRAL_STATUS_REQUEST or not self._known_central_status
-                    )
                 continue
             frames.append(frame)
         if self._should_discover_who22_zones():
@@ -2764,52 +2815,111 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if clean in ("#0", "0"):
             self._known_central_status = True
 
-    def _note_all_actuators_swept(self) -> None:
-        """Record a completed startup all-actuator sweep and drop redundant queued zone Dim 20 reads."""
-        self._all_actuators_swept_at = time.monotonic()
-        if self.all_zone_request(20) == ALL_ACTUATORS_REQUEST:
-            # The sweep has just asked every actuator: the zones that were waiting for it
-            # with their own actuator request (``watch_zone_actuators``) are served, and a
-            # second burst is not put on the bus (43 actuators on one MyHomeServer1 plant).
-            # Still asked: a zone behind an interface, and an actuator named by a thermo
-            # switch where the zone form is refused, as in ``_send_zone_requests``.
-            own_actuators = self.zone_actuator_request_refused
-            self._zone_requests = {
-                (where, dimension)
-                for where, dimension in self._zone_requests
-                if dimension != 20
-                or BUS_ROUTING in where
-                or (_is_pump_actuator_where(where) and not self.pump_actuator_request_refused)
-                or (own_actuators and not _is_zone_level_where(where))
-            }
-            if not self._zone_requests:
-                self._zone_bootstrap_idle.set()
+    def startup_sweep_covers(self, where: str, dimension: int) -> bool:
+        """Whether a recent broadcast already served this local zone request.
+
+        A DIM 60 broadcast covers the queued broadcast only. A configured
+        probe without a live value can still ask for its own humidity.
+        """
+        if dimension not in (20, 60) or BUS_ROUTING in where:
+            return False
+        target = self._who4_target()
+        pump = dimension == 20 and _is_pump_actuator_where(where)
+        if dimension == 20:
+            if target._model_key in DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST:
+                return False  # Mode 0 does not guarantee replies from zones 1..99.
+            if not _is_zone_level_where(where) and not (pump and target.pump_actuator_request_refused):
+                return False
+        return self._recent_sweep(target, dimension, pump=pump)
+
+    def _recent_sweep(self, target: MyHOMEGatewayHandler, dimension: int, *, pump: bool = False) -> bool:
+        """Both gateway entries can receive the same broadcast on a shared bus."""
+        if dimension == 60:
+            swept_at = max(self._all_humidity_swept_at, target._all_humidity_swept_at)
+        else:
+            swept_at = max(self._all_actuators_swept_at, target._all_actuators_swept_at)
+            if pump:
+                swept_at = max(swept_at, self._pump_fallback_at, target._pump_fallback_at)
+        return swept_at > 0 and (
+            self._actuator_only_reads_running or target._actuator_only_reads_running
+            or time.monotonic() - swept_at < ALL_ACTUATORS_SWEEP_FRESH
+        )
+
+    def _note_startup_sweeps(self, delivered: list[str]) -> None:
+        """Prune only covered dimensions, leaving explicit refreshes in the queue."""
+        if ALL_ACTUATORS_REQUEST in delivered:
+            self._all_actuators_swept_at = time.monotonic()
+        if ALL_HUMIDITY_REQUEST in delivered:
+            self._all_humidity_swept_at = time.monotonic()
+        self._zone_requests = {
+            key for key in self._zone_requests
+            if key in self._zone_requests_again or not self.startup_sweep_covers(*key)
+        }
+        if not self._zone_requests:
+            self._zone_bootstrap_idle.set()
 
     def _cancel_deferred_actuator_sweep(self) -> None:
         """Withdraw a pending read, even when the task has not started yet."""
         if (task := self._deferred_actuator_sweep_task) is not None:
             task.cancel()
 
+    def _finish_central_discovery(self, task: asyncio.Task[Any] | None) -> None:
+        """Release only the generation that owns the pending central read."""
+        if self._central_status_in_flight is task:
+            self._central_status_in_flight = None
+            self._central_discovery_done.set()
+
     @callback
     def _finish_actuator_sweep(self, task: asyncio.Task[None]) -> None:
-        """An old task must never release the waiter for its replacement."""
+        """Also runs on cancellation before the first background turn."""
         if self._deferred_actuator_sweep_task is task:
             self._deferred_actuator_sweep_task = None
+            self._finish_central_discovery(task)
             self._actuator_sweep_done.set()
 
-    async def _run_deferred_actuator_sweep(self) -> None:
-        """Use the same command queue and reply drain as the critical startup reads."""
+    def _start_deferred_sweep(self, frames: list[str]) -> None:
+        """Reserve discovery before opening the initial barrier, including on slow F455."""
+        release = self._who4_target().reserve_who4_discovery()
+        run = self._run_deferred_actuator_sweep(frames)
+        task: object = None
         try:
-            delivered = await self.send_paced([ALL_ACTUATORS_REQUEST], hold_sweep=False)
-            task = asyncio.current_task()
+            task = self.hass.async_create_background_task(
+                run, name=f"myhome_{self.mac}_deferred_who4", eager_start=False
+            )
+        finally:
+            if isinstance(task, asyncio.Task):
+                self._deferred_actuator_sweep_task = task
+                if CENTRAL_STATUS_REQUEST in frames:
+                    self._central_status_in_flight = task
+                task.add_done_callback(self._finish_actuator_sweep)
+                task.add_done_callback(lambda _: release())
+            else:
+                release()
+                run.close()
+
+    async def _run_deferred_actuator_sweep(self, frames: list[str]) -> None:
+        """Drain central status first. Its failure must not suppress the actuator read."""
+        task = asyncio.current_task()
+        for frame in frames:
             if (
-                task is not None and task is self._deferred_actuator_sweep_task and not task.cancelling()
-                and isinstance(delivered, list)
-                and ALL_ACTUATORS_REQUEST in delivered
+                task is None or task is not self._deferred_actuator_sweep_task
+                or task.cancelling() or who4_stopped(who4_session(self))
             ):
-                self._note_all_actuators_swept()
-        except Exception:  # frenck-ignore: FRENCK-STY-04 - top-level background task exception boundary
-            LOGGER.exception("%s Deferred actuator sweep failed", self.log_id)
+                return
+            try:
+                delivered = await self.send_paced([frame], hold_sweep=False)
+                if task is not self._deferred_actuator_sweep_task or task.cancelling():
+                    return
+                if isinstance(delivered, list) and frame in delivered:
+                    if frame == CENTRAL_STATUS_REQUEST:
+                        self._central_status_swept_at = time.monotonic()
+                    else:
+                        self._note_startup_sweeps(delivered)
+            except Exception:  # frenck-ignore: FRENCK-STY-04 - independent background read boundary
+                LOGGER.exception("%s Deferred WHO 4 read %s failed", self.log_id, frame)
+            finally:
+                if frame == CENTRAL_STATUS_REQUEST:
+                    self._finish_central_discovery(task)
 
     async def initial_discovery(self) -> None:
         """Send the startup sweep that discovers devices missing from the config."""
@@ -2824,45 +2934,50 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self.zigbee_inventory.schedule_background_refresh()
             return
         self._cancel_deferred_actuator_sweep()
+        if self._central_status_in_flight is self._deferred_actuator_sweep_task:
+            self._central_status_in_flight = None
         self._deferred_actuator_sweep_task = None  # Disown the cancelled task's done callback.
         self._actuator_sweep_done.clear()
         self._initial_discovery_done.clear()
-        self._all_actuators_swept_at = 0.0
+        self._all_actuators_swept_at = self._all_humidity_swept_at = self._pump_fallback_at = 0.0
+        self.humidity_sweep_started_at = time.monotonic()
         self._startup_reapplied_keys.clear()
+        current = asyncio.current_task()
+        defer_actuators = False
         try:
             await self._run_startup_lock_reapply()
             frames = self._discovery_frames()
+            deferred: list[str] = []
+            if CENTRAL_STATUS_REQUEST in frames:
+                self._central_status_in_flight = current
+                self._central_discovery_done.clear()
+                if self._defer_central_status:
+                    deferred.append(CENTRAL_STATUS_REQUEST)
             defer_actuators = (
                 self._model_key in DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST
                 and ALL_ACTUATORS_REQUEST in frames
             )
             if defer_actuators:
-                frames = [frame for frame in frames if frame != ALL_ACTUATORS_REQUEST]
+                deferred.append(ALL_ACTUATORS_REQUEST)
             self._startup_sweep_in_progress = True
-            delivered = await self.send_paced(frames)
-            # Only a request the gateway took counts as asked: after a refused or lost one the
-            # zones' own actuator requests still go out.
-            if isinstance(delivered, list) and ALL_ACTUATORS_REQUEST in delivered:
-                self._note_all_actuators_swept()
-            if isinstance(delivered, list) and CENTRAL_STATUS_REQUEST in delivered:
-                self._central_status_swept_at = time.monotonic()
-            if defer_actuators and not self._sender_stop.is_set() and not self._startup_catchup_abort.is_set():
-                release = self._who4_target().reserve_who4_discovery()
-                run = self._run_deferred_actuator_sweep()
-                task: object = self.hass.async_create_background_task(
-                    run, name=f"myhome_{self.mac}_actuator_sweep", eager_start=False
-                )
-                if isinstance(task, asyncio.Task):
-                    self._deferred_actuator_sweep_task = task
-                    task.add_done_callback(self._finish_actuator_sweep)
-                    task.add_done_callback(lambda _: release())
-                else:
-                    release()
-                    run.close()  # a hass double that schedules nothing
+            session = who4_session(self)
+            delivered = await self.send_paced([frame for frame in frames if frame not in deferred])
+            # A serial sweep can be queued before its first listener opens.
+            active = who4_session(self)
+            if (session == active or (session[1] == 0 and active == (session[0], 1))) and not who4_stopped(active):
+                if isinstance(delivered, list):
+                    self._note_startup_sweeps(delivered)
+                    if CENTRAL_STATUS_REQUEST in delivered:
+                        self._central_status_swept_at = time.monotonic()
+                if deferred:
+                    self._start_deferred_sweep(deferred)
         finally:
             self._startup_sweep_in_progress = False
             self._startup_sweep_disconnected = False
-            if self._deferred_actuator_sweep_task is None:
+            self._finish_central_discovery(current)
+            if self._central_status_in_flight is None:
+                self._central_discovery_done.set()
+            if not defer_actuators or self._deferred_actuator_sweep_task is None:
                 self._actuator_sweep_done.set()
             self._initial_discovery_done.set()
         runtime = getattr(self.config_entry, "runtime_data", None)
@@ -3328,9 +3443,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     async def wait_for_actuator_sweep(self, timeout: float | None = None) -> None:
         """Wait until critical initial discovery AND any deferred startup actuator sweep finish."""
         if timeout is None:
-            # Include startup, a queued write and all post-timeout WHO 4 drain windows.
-            timeout = (len(DISCOVERY_REQUESTS) + 1) * (PACED_WRITE_TIMEOUT + BUS_QUIET_CAP)
-            timeout += WHO4_RECOVERY_QUIET_WINDOWS * BUS_QUIET_CAP
+            # Both deferred reads can incur a full write and recovery drain.
+            timeout = (len(DISCOVERY_REQUESTS) + 2) * (PACED_WRITE_TIMEOUT + BUS_QUIET_CAP)
+            timeout += 2 * WHO4_RECOVERY_QUIET_WINDOWS * BUS_QUIET_CAP
         try:
             async with asyncio.timeout(timeout):
                 await self.wait_for_initial_discovery()
@@ -3374,6 +3489,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._failover_locks_resynced = False
         self._reset_who4_session()
         self._zone_requests.clear()
+        self._zone_requests_again.clear()
         for guard in self._zone_guards.values():
             guard.finish(False)
         self._zone_guards.clear()
@@ -3390,6 +3506,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._active_sweeps = 0
         self._sweep_epoch += 1
         self._sweep_idle.set()
+        self._central_discovery_done.set()
         self._actuator_sweep_done.set()
         self._initial_discovery_done.set()
         if self.is_standby:
