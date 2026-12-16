@@ -2332,6 +2332,12 @@ class CommandWorkerPool:
                                 )
                             raise
                         finally:
+                            if isinstance(written, asyncio.Future) and not written.done():
+                                setattr(
+                                    written,
+                                    "_cmd_latency_ms",
+                                    round((time.monotonic_ns() - tx_mono_ns) / 1_000_000.0, 1),
+                                )
                             still_unclaimed = sent_msg in self._in_flight_messages
                             with contextlib.suppress(ValueError):
                                 self._in_flight_messages.remove(sent_msg)

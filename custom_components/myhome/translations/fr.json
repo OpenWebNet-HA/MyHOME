@@ -558,6 +558,10 @@
         "force": {
           "name": "Forcer le balayage",
           "description": "Force le balayage de tous les sous-systèmes (y compris Alarme et Énergie) quelles que soient les restrictions du profil de la passerelle, y compris les requêtes générales normalement ignorées par le firmware."
+        },
+        "probe_capabilities": {
+          "name": "Tester les capacités de la passerelle",
+          "description": "Effectuer des vérifications supplémentaires en lecture seule et enregistrer les résultats dans les diagnostics. Ces vérifications sont automatiques pour les passerelles non identifiées. Les passerelles ZigBee utilisent leur propre balayage."
         }
       }
     },

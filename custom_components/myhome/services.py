@@ -30,6 +30,12 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
+from .capability_probe import (
+    IDENTITY_REQUESTS,
+    _is_unknown_gateway_profile,
+    async_probe_capabilities,
+    sweep_log_id,
+)
 from .const import (
     ATTR_ACTION,
     ATTR_GATEWAY,
@@ -150,6 +156,7 @@ SWEEP_BUS_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_GATEWAY): cv.string,
         vol.Optional("force", default=False): cv.boolean,
+        vol.Optional("probe_capabilities", default=False): cv.boolean,
     }
 )
 STOP_COVER_CALIBRATION_SCHEMA = vol.Schema(
@@ -656,7 +663,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         for _gw_mac, handler in target_gateways.items():
             _LOGGER.info(
                 "Executing diagnostic bus sweep on gateway %s (force=%s)",
-                getattr(handler, "log_id", None) or "MyHOME",
+                sweep_log_id(handler),
                 force,
             )
             zigbee_inv = getattr(handler, "zigbee_inventory", None)
@@ -706,17 +713,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         on_unload(_cancel_sweep_on_unload)
                         sweep_task.add_done_callback(_cleanup_sweep_unload)
                 continue
-            gateway_queries = [
-                "*#13**15##",    # Gateway device model (before clock read so model is identified first)
-                "*#13**16##",    # Gateway firmware version
-                "*#13**23##",    # Gateway kernel version (modern Linux gateways; NACK ignored on older)
-                "*#13**24##",    # Gateway distribution version (modern Linux gateways; NACK ignored on older)
-                "*#1013**1##",   # Gateway diagnostic OBJECT_MODEL (empty WHERE required on F455/MH201)
-            ]
+            # Decide before the identity reads can change an unidentified model.
+            unknown_profile = _is_unknown_gateway_profile(handler)
+            probe = unknown_profile or call.data.get("probe_capabilities") is True
+            gateway_queries = list(IDENTITY_REQUESTS)
             # L4686SDK (3559 / 088230, 012001) ignores the '#' write flag on *#13**0## and
             # broadcasts 00:00:00 onto the SCS bus (own-firmware-oracle who13-clock-readback.tsv).
             # Omit *#13**0## for L4686SDK and unidentified gateways even when force=True.
-            if _handler_model_key(handler) not in ("", "L4686SDK"):
+            if not unknown_profile and _handler_model_key(handler) not in ("", "L4686SDK"):
                 gateway_queries.insert(2, "*#13**0##")  # Gateway real-time clock
             general_queries: tuple[tuple[int, str], ...] = (
                 (1, "*#1*0##"),
@@ -786,6 +790,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             await handler.send_paced(general)
             for query in point_queries:
                 await _send_query(handler, query)
+            if probe:
+                await async_probe_capabilities(handler)
 
         return
 

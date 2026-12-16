@@ -558,6 +558,10 @@
         "force": {
           "name": "Force probe",
           "description": "Force sweep across all subsystems (including Alarm and Energy) regardless of gateway profile restrictions, including the general requests the gateway firmware normally drops."
+        },
+        "probe_capabilities": {
+          "name": "Probe gateway capabilities",
+          "description": "Run additional read-only checks and save the results in Diagnostics. Unidentified gateways run these checks automatically. ZigBee gateways use their own scan."
         }
       }
     },

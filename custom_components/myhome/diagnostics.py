@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
 from .binary_sensor import classify_binary_sensor_registry_entry
+from .capability_probe import frame_secrets, scrub_probe_reply
 from .const import (
     BUS_ROUTING,
     CONF_ADVANCED_SHUTTER,
@@ -603,6 +604,7 @@ async def async_get_config_entry_diagnostics(
     bus_monitor_info: dict[str, Any] = {}
     trace_recorder_info: dict[str, Any] = {}
     zigbee_inventory_info: dict[str, Any] | None = None
+    capability_probe: dict[str, Any] | None = None
     unparsed_raw_frames: list[str] | None = None
 
     if gateway_handler is not None:
@@ -654,13 +656,20 @@ async def async_get_config_entry_diagnostics(
         if isinstance(health, DeviceHealth):
             gw_info["device_faults"] = health.faults
 
-        entry_secrets = tuple(
-            str(val).strip()
-            for key in (CONF_PASSWORD, CONF_PIN_CODE, "pin", CONF_CODE)
-            if (val := entry.data.get(key)) is not None
-            and not isinstance(val, bool)
-            and str(val).strip()
-        )
+        entry_secrets = frame_secrets(entry.data)
+        probe = getattr(gateway_handler, "last_capability_probe", None)
+        if isinstance(probe, Mapping):
+            capability_probe = dict(probe)
+            capability_probe["frames"] = {
+                frame: {
+                    **reading,
+                    "sample_replies": [
+                        scrub_probe_reply(reply, entry_secrets)
+                        for reply in reading.get("sample_replies", ())
+                    ],
+                }
+                for frame, reading in probe.get("frames", {}).items()
+            }
         bus_monitor = getattr(gateway_handler, "bus_monitor", None)
         if bus_monitor is not None:
             recent_frames: list[dict[str, Any]] = []
@@ -737,6 +746,8 @@ async def async_get_config_entry_diagnostics(
     }
     if zigbee_inventory_info is not None:
         result["zigbee_inventory"] = zigbee_inventory_info
+    if capability_probe is not None:
+        result["capability_probe"] = capability_probe
     if unparsed_raw_frames is not None:
         result["unparsed_raw_frames"] = unparsed_raw_frames
     raw_entry_mac = str(entry.data.get("mac") or "").replace(":", "").replace("-", "").strip()

@@ -476,6 +476,7 @@ async def test_serial_command_worker_dispatch_and_busy_nack(hass) -> None:
         )
         await fut1
         assert getattr(fut1, "_collected_responses", None) == [dim67, zb_light, "raw-unparsed"]
+        assert fut1._cmd_latency_ms >= 0
         assert fake_cmd_session.send.call_args.kwargs["timeout"] == 35.0
         # Serial worker never double-records frames into BusMonitor.
         handler.bus_monitor.record_frame.assert_not_called()
@@ -497,6 +498,7 @@ async def test_serial_command_worker_dispatch_and_busy_nack(hass) -> None:
             await fut2
         assert getattr(fut2, "_gateway_nack", False) is True
         assert getattr(fut2, "_gateway_busy", False) is True
+        assert fut2._cmd_latency_ms >= 0
         assert "timeout" not in fake_cmd_session.send.call_args.kwargs
 
         # ZigBee handler bypasses TCP desync backoff and dimension-where claim.
