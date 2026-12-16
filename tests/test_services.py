@@ -589,7 +589,7 @@ async def test_sweep_bus_on_an_f455_without_known_meters_reads_the_factory_addre
     with caplog.at_level("INFO", logger="custom_components.myhome"):
         assert await _sweep_who18(hass, f455) == ["*#18*51*51##", "*#18*51*113##"]
         (message,) = _limit_logs(caplog)
-        assert message.startswith(f"{f455.log_id} {SWEEP_LIMITED} to the known or default address(es) 51: F455")
+        assert message.startswith(f"{services.sweep_log_id(f455)} {SWEEP_LIMITED} to the known or default address(es) 51: F455")
         assert "force: true" in message
         assert F455_MAC not in message
 
@@ -820,6 +820,10 @@ def _reads(where: str, *dimensions: int) -> list[str]:
     return [f"*#18*{where}*{dimension}##" for dimension in dimensions]
 
 
+# The two WHO 18 reads in the 28-frame capability fingerprint, before the energy scan.
+PROBE_READS = ["*#18*51*51##", "*#18*71#0*71##"]
+
+
 # The scan of 18 empty slots when the gateway waited for an answer to each read, and when it did not.
 PRUNED_SCAN = [
     *(read for n in range(1, 10) for read in _reads(f"5{n}", 113)),
@@ -916,6 +920,7 @@ async def _command_worker(gateway, far_end: _FarEnd):
         patch("custom_components.myhome.services.time", far_end),
         patch("custom_components.myhome.gateway_sessions.time", MagicMock(wraps=time, monotonic=far_end.monotonic)),
         patch.object(pool, "send_status_request", count_waiting),
+        patch.object(gateway, "_wait_for_bus_quiet", AsyncMock()),
         patch("asyncio.sleep", AsyncMock()),
     ):
         worker = asyncio.create_task(gateway.sending_loop(0))
@@ -971,10 +976,11 @@ async def test_sweep_bus_has_one_who18_read_in_the_send_queue_at_a_time(
     with caplog.at_level("INFO", logger="custom_components.myhome"):
         reads = await _sweep_through_worker(hass, gateway, far_end, force=force)
 
+    probe = PROBE_READS if model == "Generic" else []
     if force:
-        assert reads == ENERGY_READS + ACTUATOR_READS
+        assert reads == probe + ENERGY_READS + ACTUATOR_READS
     else:
-        assert reads == (_reads("51", 51, 113) if model == "F455" else PRUNED_SCAN)
+        assert reads == probe + (_reads("51", 51, 113) if model == "F455" else PRUNED_SCAN)
     assert far_end.waiting == [1] * len(reads)
     assert _stop_logs(caplog) == []  # 1.1 s and 2.01 s are no slow gateway
 
@@ -1121,8 +1127,8 @@ async def test_sweep_bus_leaves_nothing_out_when_a_read_tells_nothing(
     far_end = _FarEnd({**_nobody_answers(ACK, 0.1), "113": (outcome, seconds)})
 
     with caplog.at_level("INFO", logger="custom_components.myhome"):
-        assert await _sweep_through_worker(hass, gateway, far_end) == WHOLE_SCAN
-    assert far_end.waiting == [1] * len(WHOLE_SCAN)
+        assert await _sweep_through_worker(hass, gateway, far_end) == PROBE_READS + WHOLE_SCAN
+    assert far_end.waiting == [1] * len(PROBE_READS + WHOLE_SCAN)
     assert _stop_logs(caplog) == []
 
 
@@ -1169,7 +1175,7 @@ async def test_sweep_bus_stops_only_the_unreachable_gateway(
     elif phase == "unconfirmed":
         expected = _reads("51", 113, 51)
     assert far_end.reads == expected
-    assert _stop_logs(caplog) == [f"{gateway.log_id} WHO 18 sweep stopped because the gateway could not be reached"]
+    assert _stop_logs(caplog) == [f"{services.sweep_log_id(gateway)} WHO 18 sweep stopped because the gateway could not be reached"]
     assert gateway._sweep_bus_in_flight is False
     sent = [str(call.args[0]) for call in other.send_status_request.await_args_list]
     assert [frame for frame in sent if frame.startswith("*#18*")] == (
@@ -1189,7 +1195,7 @@ async def test_sweep_bus_stops_after_two_waits_for_the_event_session(hass: HomeA
     queued = [item for item in gateway.send_buffer._queue if item["message"].who == 18]
     assert [str(item["message"]) for item in queued] == _reads("51", 113, 51)
     assert all(item["written"].cancelled() for item in queued)
-    assert _stop_logs(caplog) == [f"{gateway.log_id} WHO 18 sweep stopped because the gateway could not be reached"]
+    assert _stop_logs(caplog) == [f"{services.sweep_log_id(gateway)} WHO 18 sweep stopped because the gateway could not be reached"]
 
 
 async def test_sweep_bus_needs_each_read_of_an_address_to_show_that_it_is_empty(hass: HomeAssistant) -> None:
@@ -1206,16 +1212,17 @@ async def test_sweep_bus_stops_the_scan_of_a_gateway_as_slow_as_an_f455(
 ) -> None:
     """The first empty slot ends the scan; the known devices are read before it, slow or not."""
     _, gateway = _create_mock_gateway(hass, GATEWAY_MAC, name=model)
+    probe = PROBE_READS if model == "Generic" else []
     _know(hass, "53", "72#0")
     far_end = _FarEnd(_nobody_answers(outcome, seconds))
 
     with caplog.at_level("INFO", logger="custom_components.myhome"):
         reads = await _sweep_through_worker(hass, gateway, far_end)
-        assert reads == [
+        assert reads == probe + [
             *_reads("53", 51, 113), *_reads("72#0", 51, 113), *_reads("72#0", 71), *_reads("51", 113),
         ]
         assert _stop_logs(caplog) == [
-            f"{gateway.log_id} WHO 18 sweep stopped scanning unconfirmed slots after slow unanswered read on "
+            f"{services.sweep_log_id(gateway)} WHO 18 sweep stopped scanning unconfirmed slots after slow unanswered read on "
             f"51 ({seconds:.1f}s); call myhome.sweep_bus with force: true to scan all 18 slots"
         ]
 
@@ -1223,8 +1230,8 @@ async def test_sweep_bus_stops_the_scan_of_a_gateway_as_slow_as_an_f455(
         caplog.clear()
         far_end.sent.clear()
         far_end.waiting.clear()
-        assert await _sweep_through_worker(hass, gateway, far_end, force=True) == ENERGY_READS + ACTUATOR_READS
-        assert far_end.waiting == [1] * 45
+        assert await _sweep_through_worker(hass, gateway, far_end, force=True) == probe + ENERGY_READS + ACTUATOR_READS
+        assert far_end.waiting == [1] * (len(probe) + 45)
         assert _stop_logs(caplog) == []
 
 
@@ -1238,7 +1245,7 @@ async def test_sweep_bus_stops_the_scan_at_any_slow_read(
     """Not only the first one: here only the actuator status, first asked of 71#0, is slow."""
     _, gateway = _create_mock_gateway(hass, GATEWAY_MAC, name="Generic")
     far_end = _FarEnd({**LINUX, "71": (outcome, seconds)})
-    assert await _sweep_through_worker(hass, gateway, far_end) == reads
+    assert await _sweep_through_worker(hass, gateway, far_end) == PROBE_READS + reads
 
 
 async def test_sweep_bus_does_not_take_a_wait_in_the_send_queue_for_a_slow_gateway(hass: HomeAssistant) -> None:
@@ -1448,7 +1455,7 @@ async def test_sweep_bus_does_not_start_twice_on_a_gateway(hass: HomeAssistant, 
             async with asyncio.timeout(20):
                 await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
         assert [r.getMessage() for r in caplog.records if "already running" in r.getMessage()] == [
-            f"{gateway.log_id} Bus sweep already running on this gateway; not starting a second one"
+            f"{services.sweep_log_id(gateway)} Bus sweep already running on this gateway; not starting a second one"
         ]
         assert far_end.reads == ["*#18*51*113##"]
         gateway.send_paced.assert_awaited_once()
@@ -1558,7 +1565,7 @@ async def test_sweep_bus_sends_nothing_to_a_gateway_that_is_stopping(hass: HomeA
         await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
     gateway.send_status_request.assert_not_awaited()
     gateway.send_paced.assert_not_awaited()
-    assert f"{gateway.log_id} No bus sweep: the gateway is unloading or refused the password" in caplog.messages
+    assert f"{services.sweep_log_id(gateway)} No bus sweep: the gateway is unloading or refused the password" in caplog.messages
 
 
 def test_is_sweep_handler_stopping_ignores_what_is_no_flag() -> None:

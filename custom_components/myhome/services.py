@@ -622,7 +622,11 @@ def _is_sweep_handler_stopping(handler: MyHOMEGatewayHandler) -> bool:
             and getattr(standby, "is_connected", False) is True
             and not _is_sweep_handler_stopping(standby)
         )
-    return _is_handler_stopping(handler)
+    return (
+        getattr(handler, "_terminate_listener", False) is True
+        or getattr(getattr(handler, "_command_pool", None), "_terminate_sender", False) is True
+        or getattr(getattr(handler, "send_buffer", None), "_is_shutdown", False) is True
+    )
 
 
 def _transport_failure_streak(
@@ -762,7 +766,7 @@ def _sweep_in_flight(handler: MyHOMEGatewayHandler) -> Iterator[None]:
         absorbed = True
         if task.uncancel() > 0:
             raise
-        _LOGGER.debug("%s Bus sweep ended by the unload of the gateway", sweep_log_id(handler))
+        _LOGGER.info("%s bus sweep stopped because the gateway was unloaded", sweep_log_id(handler))
     finally:
         running = False
         if unloaded and not absorbed and task is not None:
@@ -1244,8 +1248,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     ):
                         # send_paced() had nothing to wait for: the gateway queries are still queued.
                         await wait_for_write(last_written, last_msg)
-                    await _probe_until_unload(_gw_mac, handler)
-                    if _is_sweep_handler_stopping(handler):
+                    await async_probe_capabilities(handler)
+                    if _is_handler_stopping(handler):
                         # No worker is left to send the energy queries either.
                         _LOGGER.info(
                             "%s bus sweep stopped because the gateway connection was closed",
@@ -1267,38 +1271,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         for result in results:
             if isinstance(result, BaseException):
                 raise result
-
-    async def _probe_until_unload(mac: str, handler: MyHOMEGatewayHandler) -> None:
-        """Run the capability checks until they are done or the config entry unloads.
-
-        They get a task of their own, like the ZigBee scan: cancelling the task of the service
-        call would abort the script that made it, leave a websocket client without an answer
-        and skip the gateways still to sweep.
-        """
-        cfg_entry = getattr(handler, "config_entry", None)
-        on_unload = getattr(cfg_entry, "async_on_unload", None)
-        probe_task = hass.async_create_task(
-            async_probe_capabilities(handler),
-            name=f"myhome_{_redact_gateway_log_id(mac)}_capability_probe",
-            eager_start=True,
-        )
-
-        def _cancel_probe_on_unload() -> None:
-            probe_task.cancel()
-
-        if not probe_task.done() and callable(on_unload):
-            on_unload(_cancel_probe_on_unload)
-        try:
-            await probe_task
-        except asyncio.CancelledError:
-            service_task = asyncio.current_task()
-            if service_task is not None and service_task.cancelling() > 0:
-                raise
-        finally:
-            unload_list = getattr(cfg_entry, "_on_unload", None)
-            if isinstance(unload_list, list):
-                with contextlib.suppress(ValueError):
-                    unload_list.remove(_cancel_probe_on_unload)
 
     async def _send_query(handler: MyHOMEGatewayHandler, query: str) -> tuple[object, object]:
         """Queue one single-reply query of the sweep, paced like any command burst.

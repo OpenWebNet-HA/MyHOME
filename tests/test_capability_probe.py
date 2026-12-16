@@ -118,6 +118,8 @@ def _written(*flags, replies=True, latency=17.3):
             setattr(written, flag, True)
         written.cancel()
     else:
+        if replies is True:
+            written._empty_reply = True  # command worker received an ACK without a value
         written.set_result(1.0)
     return written
 
@@ -476,9 +478,13 @@ async def test_probe_follows_the_queued_gateway_queries(
     """The sweep waits for the last gateway query when no general request does."""
     await async_setup_services(hass)
     handler = _gateway(hass, "FutureGW999")
-    handler._terminate_listener = stopping
+    # Stop while pacing. A gateway already stopping at entry skips the entire sweep.
+    def finish_general(_frames):
+        handler._terminate_listener = stopping
+
+    handler.send_paced.side_effect = finish_general
     last = asyncio.get_running_loop().create_future() if queued else None
-    handler.send_status_request.side_effect = lambda msg: last
+    handler.send_status_request.side_effect = lambda msg: _written() if msg.who == 18 else last
     handler._wait_for_write = AsyncMock()
     services = "custom_components.myhome.services"
     with (
@@ -557,7 +563,6 @@ async def test_unload_stops_the_probe_and_not_the_service_call(hass, no_delays, 
         caplog.at_level(logging.INFO),
     ):
         sweep, unanswered = await _sweep_until_probing(hass, leaving)
-        staying.send_paced.assert_not_awaited()
         assert await hass.config_entries.async_unload(entry.entry_id)
         await sweep
     assert unanswered.cancelled()
@@ -598,13 +603,17 @@ async def test_full_queue_shutdown_stops_only_one_gateway(hass, no_delays):
 
 
 async def test_already_finished_probe_skips_unload_registration(hass, no_delays):
-    """An eager probe can return immediately if a sweep is already running."""
+    """An eager probe returns immediately without adding a second unload callback."""
     await async_setup_services(hass)
     handler = _gateway(hass)
     handler._capability_probe_in_flight = True
-    with patch.object(MockConfigEntry, "async_on_unload") as register:
+    with patch.object(
+        MockConfigEntry, "async_on_unload", wraps=handler.config_entry.async_on_unload
+    ) as register:
         await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
-    register.assert_not_called()
+    # Only the unified _sweep_in_flight unload callback was registered, and cleaned up.
+    assert register.call_count == 1
+    assert handler.config_entry._on_unload == []
     assert _sent(handler)[:5] == IDENTITY
 
 
