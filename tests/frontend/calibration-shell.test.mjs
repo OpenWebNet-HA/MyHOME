@@ -85,6 +85,6 @@ describe("opening a cover's card", async () => {
     const source = (name) => readFileSync(new URL(`../../custom_components/myhome/frontend/panel/${name}`, import.meta.url), "utf8");
     assert.equal(source("myhome-panel.js").match(/_openCalibrationCover\(/g).length, 1, "defined, called by nothing");
     for (const name of ["panel-cover-profile-list.js", "panel-cover-profiles.js", "panel-profile-catalogue-editor.js"]) assert.doesNotMatch(source(name), /requestCover|_openCalibrationCover/);
-    assert.ok(readFileSync(new URL("../../docs/panel-calibration-open-cover.md", import.meta.url), "utf8").includes("requestCover(entryId, entityId, { returnTo } = {})"));
+    assert.ok(readFileSync(new URL("../../docs/panel-calibration-open-cover.md", import.meta.url), "utf8").includes("requestCover(entryId, entityId, { returnTo = null, replace = false } = {})"));
   });
 });

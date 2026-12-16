@@ -8,9 +8,11 @@ import re
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from homeassistant.components import repairs as ha_repairs
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant
@@ -830,13 +832,24 @@ async def test_repairs_cutoff_flows_deep_link_to_cover_and_fallback_when_entity_
     assert res_fallback["description_placeholders"]["panel_url"] == panel_gateway_path(entry.entry_id)
 
 
+def _repairs_flow_manager(hass: HomeAssistant) -> Any:
+    """Return HA's RepairsFlowManager across HA <=2026.10 (dict) and >=2026.12 (RepairsData / helper)."""
+    helper = getattr(ha_repairs, "repairs_flow_manager", None)
+    if callable(helper):
+        return helper(hass)
+    repairs_data = hass.data["repairs"]
+    if isinstance(repairs_data, dict):
+        return repairs_data["flow_manager"]
+    return repairs_data.flow_manager
+
+
 async def test_repairs_flow_manager_cutoff_and_legacy_deep_links_end_to_end(
     hass: HomeAssistant,
 ) -> None:
     """Real HA RepairsFlowManager serves Markdown-safe /myhome?... cutoff deep-links across all locales and clears on panel save."""
     hass.config.components.add(DOMAIN)
     assert await async_setup_component(hass, "repairs", {})
-    flow_mgr = hass.data["repairs"]["flow_manager"]
+    flow_mgr = _repairs_flow_manager(hass)
     issue_reg = ir.async_get(hass)
 
     entry = MockConfigEntry(
@@ -1075,7 +1088,7 @@ async def test_repairs_cutoff_deep_link_tracks_renamed_cover_entity_id(
     """Renaming a cover entity after cutoff issue creation updates the Repairs panel_url to the live entity_id."""
     hass.config.components.add(DOMAIN)
     assert await async_setup_component(hass, "repairs", {})
-    flow_mgr = hass.data["repairs"]["flow_manager"]
+    flow_mgr = _repairs_flow_manager(hass)
 
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -1120,6 +1133,177 @@ async def test_repairs_cutoff_deep_link_tracks_renamed_cover_entity_id(
             )
         finally:
             flow_mgr.async_abort(step["flow_id"])
+    finally:
+        entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+async def test_repairs_cutoff_deep_link_edge_cases_and_panel_clear_paths(
+    hass: HomeAssistant,
+) -> None:
+    """Verify zero-padded legacy cutoff resolution, unavailable cover init menu link, and overrides/assign clear paths."""
+    hass.config.components.add(DOMAIN)
+    assert await async_setup_component(hass, "repairs", {})
+    flow_mgr = _repairs_flow_manager(hass)
+    issue_reg = ir.async_get(hass)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: MAC},
+        unique_id=MAC,
+        state=ConfigEntryState.LOADED,
+    )
+    entry.add_to_hass(hass)
+    try:
+        gw_dev = dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, MAC)},
+            name="F454",
+        )
+        gw = _make_gateway(entry, via_device_id=gw_dev.id)
+        cover_padded = _make_cover(hass, gw, device_id="05", where="05", name="Padded Shutter")
+        cover_offline = _make_cover(hass, gw, device_id="23", where="23", name="Offline Shutter")
+        cover_follower = _make_cover(hass, gw, device_id="24", where="24", name="Follower Shutter")
+
+        runtime = MyHOMERuntimeData(gateway=gw)
+        runtime.entities["cover"] = {
+            "05": cover_padded,
+            "23": cover_offline,
+            "24": cover_follower,
+        }
+        entry.runtime_data = runtime
+
+        ent_reg = er.async_get(hass)
+        reg_padded = ent_reg.async_get_or_create(
+            "cover", DOMAIN, f"{MAC}-2-05", suggested_object_id="padded_shutter", config_entry=entry
+        )
+        reg_offline = ent_reg.async_get_or_create(
+            "cover", DOMAIN, f"{MAC}-2-23", suggested_object_id="offline_shutter", config_entry=entry
+        )
+        reg_follower = ent_reg.async_get_or_create(
+            "cover", DOMAIN, f"{MAC}-2-24", suggested_object_id="follower_shutter", config_entry=entry
+        )
+        cover_padded.entity_id = reg_padded.entity_id
+        cover_offline.entity_id = reg_offline.entity_id
+        cover_follower.entity_id = reg_follower.entity_id
+
+        # 1. Zero-padded legacy cutoff ("0005") resolves live canonical cover ("05")
+        async_sync_legacy_cover_cutoff_issues(
+            hass,
+            entry.entry_id,
+            [
+                {
+                    "device_id": "0005",
+                    "entity_id": None,
+                    "name": "Padded Shutter",
+                    "down": 60.9,
+                    "up": 61.0,
+                }
+            ],
+        )
+        padded_issue_id = f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_0005"
+        assert issue_reg.async_get_issue(DOMAIN, padded_issue_id) is not None
+
+        step_padded = await flow_mgr.async_init(DOMAIN, context={"issue_id": padded_issue_id})
+        try:
+            assert step_padded["type"] == FlowResultType.MENU
+            assert step_padded["description_placeholders"]["panel_url"] == panel_cover_calibration_path(
+                entry.entry_id, reg_padded.entity_id
+            )
+        finally:
+            flow_mgr.async_abort(step_padded["flow_id"])
+
+        # 2. Temporarily unavailable cover still exposes the init menu panel_url; only live motion aborts
+        gw.is_who_available = MagicMock(return_value=False)
+        assert cover_offline.available is False
+        async_create_cover_cutoff_issue(
+            hass, entry.entry_id, "23", reg_offline.entity_id, "Offline Shutter", 60.0, 60.9
+        )
+        offline_issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_23"
+        step_offline = await flow_mgr.async_init(DOMAIN, context={"issue_id": offline_issue_id})
+        try:
+            assert step_offline["type"] == FlowResultType.MENU
+            assert step_offline["description_placeholders"]["panel_url"] == panel_cover_calibration_path(
+                entry.entry_id, reg_offline.entity_id
+            )
+            ready = await flow_mgr.async_configure(
+                step_offline["flow_id"], {"next_step_id": "timed_close_ready"}
+            )
+            assert ready["type"] == FlowResultType.FORM
+            aborted = await flow_mgr.async_configure(step_offline["flow_id"], {})
+            assert aborted["type"] == FlowResultType.ABORT
+            assert aborted["reason"] == "cover_unavailable"
+            assert issue_reg.async_get_issue(DOMAIN, offline_issue_id) is not None
+        finally:
+            gw.is_who_available = MagicMock(return_value=True)
+            if any(p["flow_id"] == step_offline["flow_id"] for p in flow_mgr.async_progress()):
+                flow_mgr.async_abort(step_offline["flow_id"])
+
+        # 3. Bind covers and verify partial override keeps cutoff issue open, complete overrides clear it,
+        #    and assigning an existing shared profile clears a second cutoff-flagged cover
+        async_create_cover_cutoff_issue(
+            hass, entry.entry_id, "24", reg_follower.entity_id, "Follower Shutter", 60.0, 60.8
+        )
+        follower_issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_24"
+        for cover in (cover_padded, cover_offline, cover_follower):
+            cover.async_write_ha_state = MagicMock()
+            await bind_cover(hass, cover)
+
+        # Partial single-direction override must NOT clear the cutoff issue
+        snap1 = await write_profile(
+            hass,
+            {
+                "entry_id": entry.entry_id,
+                "entity_id": reg_offline.entity_id,
+                "revision": 0,
+                "action": "overrides",
+                "overrides": {"opening": 24.0},
+            },
+        )
+        assert issue_reg.async_get_issue(DOMAIN, offline_issue_id) is not None
+
+        # Completing the opposite directional override auto-clears the cutoff issue
+        snap2 = await write_profile(
+            hass,
+            {
+                "entry_id": entry.entry_id,
+                "entity_id": reg_offline.entity_id,
+                "revision": snap1["revision"],
+                "action": "overrides",
+                "overrides": {"closing": 22.0},
+            },
+        )
+        assert issue_reg.async_get_issue(DOMAIN, offline_issue_id) is None
+
+        # Saving a profile on the zero-padded cover auto-clears the legacy 0005 cutoff issue
+        snap3 = await write_profile(
+            hass,
+            {
+                "entry_id": entry.entry_id,
+                "entity_id": reg_padded.entity_id,
+                "revision": snap2["revision"],
+                "action": "save",
+                "profile": {
+                    "name": "Shared Standard",
+                    "opening_time": 25.0,
+                    "closing_time": 23.0,
+                },
+            },
+        )
+        assert issue_reg.async_get_issue(DOMAIN, padded_issue_id) is None
+        shared_profile_id = snap3["profiles"][0]["id"]
+
+        # Assigning the existing shared profile to cover_follower auto-clears its cutoff issue
+        await write_profile(
+            hass,
+            {
+                "entry_id": entry.entry_id,
+                "entity_id": reg_follower.entity_id,
+                "revision": snap3["revision"],
+                "action": "assign",
+                "profile_id": shared_profile_id,
+            },
+        )
+        assert issue_reg.async_get_issue(DOMAIN, follower_issue_id) is None
     finally:
         entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
