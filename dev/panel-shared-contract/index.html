@@ -1,0 +1,3626 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Modern async Home Assistant integration for Legrand & BTicino MyHOME SCS bus systems via OpenWebNet.">
+      
+      
+        <meta name="author" content="OpenWebNet-HA Community">
+      
+      
+        <link rel="canonical" href="https://openwebnet-ha.github.io/MyHOME/dev/panel-shared-contract/">
+      
+      
+        <link rel="prev" href="../panel-status/">
+      
+      
+        <link rel="next" href="../panel-websocket-api/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Shared Contract - MyHOME for Home Assistant</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="light-blue" data-md-color-accent="blue">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#shared-myhome-panel-contract-implementation-and-proposal" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="MyHOME for Home Assistant" class="md-header__button md-logo" aria-label="MyHOME for Home Assistant" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            MyHOME for Home Assistant
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Shared Contract
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="light-blue" data-md-color-accent="blue"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="light-blue" data-md-color-accent="blue"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/OpenWebNet-HA/MyHOME" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    OpenWebNet-HA/MyHOME
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../configuration/" class="md-tabs__link">
+          
+  
+  
+  Getting Started
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../configuration/gateways/" class="md-tabs__link">
+          
+  
+  
+  Device Configuration
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../sidepanel/" class="md-tabs__link">
+          
+  
+  
+  Diagnostics & Monitoring
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../architecture/anti-drift-safeguards/" class="md-tabs__link">
+          
+  
+  
+  Architecture
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../panel-status/" class="md-tabs__link">
+          
+  
+  
+  Panel Architecture & Specs
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../migration/upgrade-from-094/" class="md-tabs__link">
+          
+  
+  
+  Migration & Legacy
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../roadmap/" class="md-tabs__link">
+          
+  
+  
+  Roadmap
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="MyHOME for Home Assistant" class="md-nav__button md-logo" aria-label="MyHOME for Home Assistant" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    MyHOME for Home Assistant
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/OpenWebNet-HA/MyHOME" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    OpenWebNet-HA/MyHOME
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started/installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started/hardware-compatibility/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware Compatibility
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started/removal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Removal & Clean Uninstall
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Device Configuration
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Device Configuration
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/gateways/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateways & Connection
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/gateway-identification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Identification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/openzigbee/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenZigBee USB Gateways (3578)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/lights/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lights & Dimmers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/covers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Covers & Shutters
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/climate/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Climate & Heating
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/media_player/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sound System (Diffusione Sonora)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/intercom/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Intercom & Door Entry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/cen_cenplus/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenario Buttons (CEN / CEN+)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/switches/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Switches & Relays
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sensors & Energy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/binary-sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Binary Sensors & Contacts
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/alarm/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Burglar Alarm
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/expose/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Expose to SCS Bus
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/services/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Integration Services
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Diagnostics & Monitoring
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Diagnostics & Monitoring
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../sidepanel/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Administration Sidepanel
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/bus_monitor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lovelace Bus Monitor Card
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../diagnostics/repair-issues/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home Assistant Repairs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/lovelace_recipes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard Recipes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../recipes/adaptive_lighting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Adaptive Lighting Recipe
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../guides/hardware-coupled-sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware-Coupled Sensors & Curfew
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/known_limitations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known Limitations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/use_cases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Use Cases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/anti-drift-safeguards/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Anti-Drift Sentinel System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/runtime_behaviour/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime Behaviour
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/supported_functions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Supported Functions Matrix
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../openwebnet-who-specifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenWebNet Protocol & WHO Archive
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../protocol_conformance_matrix/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Protocol Conformance Matrix
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../trace-availability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware Trace Availability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quality_scale_plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quality Scale Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Panel Architecture & Specs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Panel Architecture & Specs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../panel-status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Implementation Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Shared Contract
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Shared Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#reviewed-baselines" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reviewed baselines
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implemented-since-the-original-comparison" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implemented since the original comparison
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#concrete-differences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Concrete differences
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#alignment-with-upstream-349" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alignment with upstream #349
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Alignment with upstream #349">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#persistence-convergence-proposal" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Persistence convergence proposal
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implemented-provenance-and-export-boundary-for-convergence" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implemented provenance and export: boundary for convergence
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#shellmodule-boundary" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Shell/module boundary
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#proposed-first-contract-slice" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Proposed first contract slice
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Proposed first contract slice">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-module-capabilities-and-explicit-gateway-scope" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Module capabilities and explicit gateway scope
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-texts-service" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Texts service
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-cover-read-model-and-configuration-changes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Cover read model and configuration changes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-refresh-subscriptions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Refresh subscriptions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#5-errors" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Errors
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#migration-sequence-and-review-decisions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Migration sequence and review decisions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#acceptance-cases-for-the-agreed-contract" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Acceptance cases for the agreed contract
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#next-review-step-and-verification-scope" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Next review step and verification scope
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#keeping-this-document-current" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Keeping this document current
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../panel-websocket-api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    WebSocket API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-flow-review/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Flow Review
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-calibration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Calibration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-calibration-reservation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Calibration Reservation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-guided-geometry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guided Geometry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../panel-calibration-screens/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Calibration Screens
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../panel-calibration-open-cover/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Open a Calibration Card
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-nonlinear-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Nonlinear Model
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-nonlinear-runtime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Nonlinear Runtime
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-settings-backend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Settings Backend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-travel-scaling/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Travel Scaling
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migration & Legacy
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Migration & Legacy
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration/upgrade-from-094/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrade from v0.9.4 to v2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration/sdomotica_to_myhome/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migrating from SDomotica
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration/legacy-yaml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Legacy YAML Configuration (< v0.9)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Roadmap
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Project Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#reviewed-baselines" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reviewed baselines
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implemented-since-the-original-comparison" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implemented since the original comparison
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#concrete-differences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Concrete differences
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#alignment-with-upstream-349" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alignment with upstream #349
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Alignment with upstream #349">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#persistence-convergence-proposal" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Persistence convergence proposal
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implemented-provenance-and-export-boundary-for-convergence" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implemented provenance and export: boundary for convergence
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#shellmodule-boundary" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Shell/module boundary
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#proposed-first-contract-slice" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Proposed first contract slice
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Proposed first contract slice">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-module-capabilities-and-explicit-gateway-scope" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Module capabilities and explicit gateway scope
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-texts-service" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Texts service
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-cover-read-model-and-configuration-changes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Cover read model and configuration changes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-refresh-subscriptions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Refresh subscriptions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#5-errors" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Errors
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#migration-sequence-and-review-decisions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Migration sequence and review decisions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#acceptance-cases-for-the-agreed-contract" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Acceptance cases for the agreed contract
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#next-review-step-and-verification-scope" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Next review step and verification scope
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#keeping-this-document-current" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Keeping this document current
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="shared-myhome-panel-contract-implementation-and-proposal">Shared MyHOME panel contract — implementation and proposal<a class="headerlink" href="#shared-myhome-panel-contract-implementation-and-proposal" title="Permanent link">&para;</a></h1>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p><strong>Historical Architecture Milestone Record</strong>: This page preserves the pre-merge fork comparison and contract convergence discussions (<code>0.9.0</code>–<code>0.31.0</code>) recorded prior to upstream <a href="https://github.com/OpenWebNet-HA/MyHOME/pull/374">PR #374</a>. Proposed draft endpoint names below (<code>myhome/panel/texts</code>, <code>myhome/covers/*</code>) were superseded during integration. For the shipped <code>v2.1.0</code> (<code>0.43.0</code>) implementation status and canonical WebSocket wire contract (storage v8, export v5, <code>myhome/panel/inventory</code>, <code>myhome/cover_profiles/*</code>, <code>myhome/cover_calibration/*</code>), see <a href="../panel-status/">Implementation Status</a> and <a href="../panel-websocket-api/">WebSocket API</a>.</p>
+</div>
+<blockquote>
+<p>Panel 0.31.0 adds <a href="../cover-guided-geometry/">guided slat/roll measurement</a>: basic new-profile path, backend tape fitting and atomic review/save.</p>
+<p>Runtime baseline — panel 0.30.0: <a href="../cover-nonlinear-runtime/">optional slat/roll profiles and runtime</a>
+add storage v8, export v5, explicit geometry, model-aware previews and motor
+tracking. Timing-only profiles remain linear; guided geometry measurement and
+physical accuracy checks are still pending. Older release notes below are historical.</p>
+</blockquote>
+<p><strong>Updated: 2026-09-17, panel 0.29.0.</strong> The shared backend now includes:
+storage v7 (optional reference/per-cover travel; manual edits without a fictitious origin), migration of native v2 fallbacks, one directional resolver, native
+service persistence through the shared transaction, gateway-wide read API,
+per-direction personal overrides and confirmed shared-profile impact previews.
+Single-cover measurement review now supports new profiles, personal values and
+confirmed assigned-profile updates; see <a href="../sidepanel/#measurement-save-destinations-0230">save semantics</a>.
+Panel 0.25.0 adds a <a href="../sidepanel/#shared-profile-view-0250">shared profile overview</a>
+inside WHO 2, reusing the same shell and cover editor. It shows the one-to-many
+relationship without adding a mandatory step to single-cover calibration. Direct
+profile-level editing, duplication and deletion are implemented in 0.26.0 through
+<a href="../panel-websocket-api/#gateway-profile-management-0260">the gateway management endpoint</a>,
+with exact-proposal confirmation and unchanged personal overrides. Version 0.27.0
+adds atomic multi-cover assignment from the same profile view, with complete
+selection validation and a single confirmed transaction.
+Version 0.28.0 separates closed-client lifetime from gateway reservation until
+Stop/guard completion. Version 0.29.0 adds the contract's optional linear height
+scaling, preserving overrides and using the same resolver for runtime and
+previews. See <a href="../cover-travel-scaling/">dimensions, normalization, migration and export v4</a>.
+Slat/roll fitting and physical accuracy checks remain future work.
+See <a href="../cover-settings-backend/">implemented schema, migration, API and limits</a>.
+The agreed proposal is pinned to <a href="https://github.com/Interstellar0verdrive/MyHOME-stability/blob/51ffaf73a3da3ac09246ee199751e613217e0a78/docs/calibration-contract-proposal.md">51ffaf7</a>.
+This is a review of that document; the historical fork-code comparison below stays
+pinned to <code>229b1eb</code> and is not a fresh audit of its runtime.</p>
+<p>Shared-backend baseline: <a href="https://github.com/xtimmy86x/MyHOME/commit/166b92324b714ad588f280ed1bd816d8e73c6017"><code>166b923</code></a>.
+The preceding implementation was panel 0.21.0 at <a href="https://github.com/xtimmy86x/MyHOME/commit/d40f02ff11d9bdbd34adcd870afa12cef0d71f0d"><code>d40f02f</code></a>, following <code>e472ff4</code>.
+The integrated v2 baseline is now <code>1dc4b3e</code> (2026-09-17), including FrameRouter,
+OWNd 2.0.0b7, delivery-failure handling and broadcast resync. The previous
+command-session signature and WHO=13 ambiguous F454 identification fixes remain included. Storage v5 and export v3 supersede
+the v4/v2 descriptions in the historical comparison below. Panel 0.24.0 adds
+<a href="../sidepanel/#session-recovery-0240">bounded checkpoint recovery</a> with one attached
+controller per gateway, rotating attachment tokens and interruption of unattended
+movement. Backend-supervised movement without a live panel and nonlinear
+calibration remain future work. Measurement saves now clear old overrides, retaining the
+configured opposite direction during single-direction measurement. WHO layout and the standalone
+bus card remain supported.</p>
+<p>The original comparison used our panel 0.9.0 at <code>02ce199</code> and the calibration fork
+at <code>229b1eb</code>; <code>9b839be</code> pins the preceding single-direction guided measurement.
+The backend from
+upstream #349 is compared separately. The calibration-fork column still describes
+its pinned baseline, not a fresh audit of its moving <code>master</code>.</p>
+<p>The <a href="https://github.com/orgs/OpenWebNet-HA/discussions/270#discussioncomment-18447590">one-panel discussion</a>
+and <a href="https://github.com/OpenWebNet-HA/MyHOME/pull/349#pullrequestreview-5212428784">Interstellar0verdrive's #349 review</a>
+support a common backend and calibration UI in the panel. Endpoint names, timing
+semantics, profile migration and the first nonlinear feature scope still need
+agreement in #270. Approval of #349 is not approval of this draft contract.</p>
+<p>The aim is one MyHOME panel containing inventory, bus diagnostics and calibration
+modules. <strong>The existing standalone bus card remains supported. Its removal is
+deferred to a separate future PR</strong>, even after native-monitor parity testing.
+Gateway connection settings remain in HA's Config Entry flows; entity/device names
+and areas remain in native registries. Automatic entity discovery remains
+independent of opening the panel.</p>
+<h2 id="reviewed-baselines">Reviewed baselines<a class="headerlink" href="#reviewed-baselines" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Implementation</th>
+<th>Exact baseline</th>
+<th>Relevant evidence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Our <code>feat/myhome-sidepanel</code>, panel 0.20.0</td>
+<td><a href="https://github.com/xtimmy86x/MyHOME/tree/9b839bedbbba05231557b7b0ba75a6ed7ea36e35"><code>9b839be</code></a></td>
+<td><a href="../panel-websocket-api/">Implemented API</a>, <code>panel.py</code>, <code>cover_profiles.py</code>, <code>cover_profile_provenance.py</code>, <code>cover_profile_export.py</code>, <code>cover_calibration.py</code>, <code>cover_calibration_automatic.py</code>, <code>cover_calibration_batch.py</code>, <code>frontend/panel/</code></td>
+</tr>
+<tr>
+<td>Integrated <code>v2-phase1-architecture</code> base</td>
+<td><a href="https://github.com/OpenWebNet-HA/MyHOME/tree/3f5e79128d5f7261b8e62060d093ec9c0d0c603a"><code>3f5e791</code></a></td>
+<td>Runtime-data and discovery refactoring; cover motor-start/echo timing and native calibration; monitor capture workflow; gateway identification, climate fixes and light feature locking</td>
+</tr>
+<tr>
+<td>Interstellar0verdrive's <code>MyHOME-stability</code>, <code>master</code></td>
+<td><a href="https://github.com/Interstellar0verdrive/MyHOME-stability/tree/229b1eb30558012674e1e7f5c2059a58300f09df"><code>229b1eb</code></a></td>
+<td><a href="https://github.com/Interstellar0verdrive/MyHOME-stability/blob/229b1eb30558012674e1e7f5c2059a58300f09df/docs/panel-websocket-api.md">API reference</a>, <code>websocket_api.py</code>, <code>panel_data.py</code>, <code>panel_write.py</code>, <code>panel_schemas.py</code>, <code>panel_src/</code></td>
+</tr>
+<tr>
+<td>Upstream #349, backend only</td>
+<td><a href="https://github.com/OpenWebNet-HA/MyHOME/tree/e807e9986ca9e09e8f3c516bd9c5d8b55e076485"><code>e807e99</code></a></td>
+<td><a href="https://github.com/OpenWebNet-HA/MyHOME/pull/349">PR #349</a>, <code>cover.py</code>, services, <a href="https://github.com/OpenWebNet-HA/MyHOME/blob/e807e9986ca9e09e8f3c516bd9c5d8b55e076485/docs/configuration/services.md">runtime/service documentation</a></td>
+</tr>
+</tbody>
+</table>
+<p>The original 0.9.0 baseline remains <a href="https://github.com/xtimmy86x/MyHOME/tree/02ce19908787297c1a6e2a65d56a289e766c0695"><code>02ce199</code></a>
+for historical comparison. Relative implementation links follow this panel branch;
+the commit links above pin the reviewed snapshots.</p>
+<p>This is a contract comparison checked against source, not a new full audit or a
+claim that the fork's UI can be imported unchanged. In particular, its
+<code>tests/test_panel_parity.py</code> checks panel values/origins against the real cover
+runtime. It is not simply a JSON-schema or documentation parity test.</p>
+<h2 id="implemented-since-the-original-comparison">Implemented since the original comparison<a class="headerlink" href="#implemented-since-the-original-comparison" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Panel version</th>
+<th>Implemented behavior relevant to this proposal</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0.10.0</td>
+<td>Backend-owned, socket-bound guided measurement for one standard cover, one session per gateway; manual endpoint confirmation; review and explicit save to a new assigned profile</td>
+</tr>
+<tr>
+<td>0.11.0</td>
+<td>Admin-only <code>myhome/cover_profiles/subscribe</code>; initial revision and post-persistence invalidations; clean editors refresh, dirty drafts require explicit reload; visible-only 15-second fallback reads</td>
+</tr>
+<tr>
+<td>0.11.1</td>
+<td>Idempotent session cleanup and one-shot HA shutdown-listener handling, avoiding a second unsubscribe</td>
+</tr>
+<tr>
+<td>0.12.0</td>
+<td>Native <code>BusMonitorView</code> loaded by the panel; existing Lovelace card is an adapter over the shared view; explicit selected gateway and stale callback cleanup</td>
+</tr>
+<tr>
+<td>0.13.0</td>
+<td>Shared EN/IT monitor catalog with regional-language and per-key English fallback; language changes preserve monitor input/state; no texts endpoint</td>
+</tr>
+<tr>
+<td>0.14.0</td>
+<td>Compact secondary entities (buttons and registry <code>config</code>/<code>diagnostic</code> categories); button timestamps omitted, diagnostic sensor states retained; native details/editing, filters and flags preserved</td>
+</tr>
+<tr>
+<td>0.15.0</td>
+<td>Live primary-entity state in collapsed device headers; multiple primary states labeled by entity, secondary buttons remain compact</td>
+</tr>
+<tr>
+<td>0.16.0</td>
+<td>Backend-owned opening/closing provenance and UTC dates; manual/guided/unknown sources; copies and assignments preserve unchanged evidence; version-1/2 storage migrates to version 3</td>
+</tr>
+<tr>
+<td>0.17.0</td>
+<td>Admin-only gateway-wide <code>myhome/cover_profiles/export</code>; versioned JSON of committed profiles, provenance and assignments, including unused profiles and removed covers; panel download preserves drafts</td>
+</tr>
+<tr>
+<td>0.18.0</td>
+<td>Optional single-cover automatic open/close/open cycle in the existing socket session; bus feedback, one-second pauses, 59–65 s cutoff rejection, 180 s timeout; explicit review/Save; automatic provenance; storage v4 and export v2</td>
+</tr>
+<tr>
+<td>0.19.0</td>
+<td>Explicit selection of 1–20 covers in one gateway; sequential automatic cycles in one session; whole-group interruption; final review and one atomic new-profile/assignment save; storage v4/export v2 unchanged</td>
+</tr>
+<tr>
+<td>0.20.0</td>
+<td>Optional guided opening-only or closing-only measurement from the assigned saved profile; retained opposite time/provenance; one leg then review; explicit new-copy save with shared session protections</td>
+</tr>
+</tbody>
+</table>
+<p>The current profile model uses version-4 storage with opaque profile IDs,
+native unique-ID assignments and two linear directional times. Writes are
+revision-checked and persisted before in-memory publication; HA storage write and
+serialization failures are surfaced through the existing error path. Saved profile
+changes apply after the current movement stops.</p>
+<p>The current guided session already implements ownership, step sequences, Stop,
+Cancel, heartbeat/lease expiry, start/travel timeouts, guarded queued movement,
+external-command interruption, disconnect/unload/shutdown cleanup and explicit
+save. These mechanisms should be retained and tested through a shared adapter,
+rather than listed as missing first implementations. An accepted persistence
+operation may still finish after the UI closes.</p>
+<h2 id="concrete-differences">Concrete differences<a class="headerlink" href="#concrete-differences" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Our panel 0.20.0</th>
+<th>Calibration fork at <code>229b1eb</code></th>
+<th>Proposed shared direction</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Scope</td>
+<td>Whole-installation inventory, primary header states, compact secondary entities, native monitor, profiles, guided/automatic measurement and export</td>
+<td>Gateway overview with profile groups and detailed calibration</td>
+<td>Keep the common shell; mount calibration as a section</td>
+</tr>
+<tr>
+<td>Gateway</td>
+<td>Profile reads/writes require exact <code>entry_id</code>; inventory lists all</td>
+<td><code>overview</code> and <code>subscribe</code> allow omission and choose first loaded entry</td>
+<td>Shell lists gateways; all module reads/writes/subscriptions use explicit entry</td>
+</tr>
+<tr>
+<td>Cover identity</td>
+<td>Request uses native <code>entity_id</code>; assignments store native unique ID</td>
+<td>Requests use <code>cover_unique_id</code>; row may lack an entity ID</td>
+<td>Module identity is <code>(entry_id, cover_unique_id)</code>; native entity ID is nullable navigation metadata</td>
+</tr>
+<tr>
+<td>Profile identity</td>
+<td>Opaque UUID ID; freely editable display name</td>
+<td>Name is the key and appears in assignments/YAML</td>
+<td>Opaque stable ID in shared payload; backend adapter handles legacy name mapping</td>
+</tr>
+<tr>
+<td>Runtime model</td>
+<td>Two linear full-travel times</td>
+<td>Height scaling, slats, directional roll, per-cover overrides/provenance</td>
+<td>Advertise supported model/operations; never interpret nonlinear values as linear</td>
+</tr>
+<tr>
+<td>Defaults and sources</td>
+<td>Assignment overrides YAML/default time; saved direction values have manual/guided/automatic/unknown provenance and inherited origin; YAML versus default remains indistinguishable</td>
+<td>Resolver combines file, profile, height and own measurements</td>
+<td>Backend exposes effective configuration and provenance; browser never resolves precedence</td>
+</tr>
+<tr>
+<td>Calibration export</td>
+<td>Gateway-wide saved JSON, format version 2; origin references and assignments; no import</td>
+<td>Not reassessed for export in this pinned comparison</td>
+<td>Agree a portable format and identity/conflict rules before implementing import; do not confuse export with store migration</td>
+</tr>
+<tr>
+<td>Texts</td>
+<td>Bundled shell and shared-monitor EN/IT catalogs; regional/per-key fallback; no texts endpoint</td>
+<td><code>myhome/calibration/texts</code> reads translation files</td>
+<td>User-language texts service, module namespace, per-key fallback</td>
+</tr>
+<tr>
+<td>Changes</td>
+<td>Profile revision invalidations, draft-safe refresh and visible fallback reads; native HA updates for runtime state</td>
+<td>Initial/after-write overview pushes, separate measuring event</td>
+<td>Shared subscription semantics, initial synchronization and explicit lifecycle</td>
+</tr>
+<tr>
+<td>Concurrency</td>
+<td>Gateway write lock, expected persisted revision and one socket-owned calibration session per gateway</td>
+<td>Refuses overlapping writes / active calibration; no expected revision in documented write payloads</td>
+<td>Retain revision conflict protection and calibration busy state</td>
+</tr>
+<tr>
+<td>Shared edits</td>
+<td>Only exclusive profiles can be updated</td>
+<td>Profile edits affect all followers</td>
+<td>Copy/exclusive edit first; shared changes need impact preview and explicit confirmation</td>
+</tr>
+<tr>
+<td>Delete</td>
+<td>Rejects all assigned profiles</td>
+<td>Removes stored assignments; reports file followers and supports undo</td>
+<td>Preserve unused-only deletion initially; broader delete requires fallback preview</td>
+</tr>
+<tr>
+<td>Batch/order</td>
+<td>Not implemented</td>
+<td>Assignment accepts an order; dedicated reorder also exists</td>
+<td>One validated persisted mutation for assignment+order; test failure atomicity before port</td>
+</tr>
+<tr>
+<td>Undo/preview</td>
+<td>Not implemented</td>
+<td>Preview via runtime resolver; one undo slot per gateway, five-minute expiry</td>
+<td>Capability-gated; undo is revision-checked configuration change, never a movement reversal</td>
+</tr>
+<tr>
+<td>Advanced covers</td>
+<td>Read-only profile response</td>
+<td>Excluded from overview; detail refuses</td>
+<td>Present unsupported status explicitly; calibration controls disabled</td>
+</tr>
+</tbody>
+</table>
+<p>Source review also found a documentation detail worth reconciling: the fork's
+texts reference describes three verbatim blocks, while <code>async_texts</code> merges
+English fallback per key and exports four blocks via <code>TEXT_BLOCKS</code>. The shared
+spec should describe the actual exported namespaces and fallback behavior.</p>
+<h2 id="alignment-with-upstream-349">Alignment with upstream #349<a class="headerlink" href="#alignment-with-upstream-349" title="Permanent link">&para;</a></h2>
+<p>As checked on 2026-09-15, #349 was merged into <code>split/09-cover-302</code>; this does
+not establish that it has shipped in a release or been integrated into our pinned
+panel branch. Its new card UI is separated into
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/355">draft #355</a>, intended for panel
+integration rather than the next beta.</p>
+<table>
+<thead>
+<tr>
+<th>Concern</th>
+<th>Our panel 0.20.0</th>
+<th>#349 at <code>e807e99</code></th>
+<th>Remaining shared-contract decision</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Entry point</td>
+<td>Experimental <code>myhome/cover_calibration/start</code> and <code>action</code> WebSockets, owned by one socket</td>
+<td><code>myhome.calibrate_cover</code>, native buttons, set/reset/stop operations</td>
+<td>One backend session/controller with explicit ownership and cancellation semantics for both socket and service clients</td>
+</tr>
+<tr>
+<td>Completion</td>
+<td>Guided endpoints remain operator-confirmed; optional automatic open/close/open completes each run on actuator stop, then requires review/Save</td>
+<td>Automatic sequence: open to establish position, close and measure, open and measure; actuator stop ends each run</td>
+<td>Define supported automatic/manual completion modes and their interruption rules</td>
+</tr>
+<tr>
+<td>Measurement boundary</td>
+<td>Matching bus feedback is required; guided duration ends at operator confirmation, or at the standard actuator stop if the confirmation follows it, automatic duration at standard actuator stop (<code>state == 0</code>); no write-clock fallback</td>
+<td>Motion anchor to actuator stop status; ordinary manually stopped runs expose duration to the Stop write through <code>last_run_seconds</code></td>
+<td>Agree one definition of the reported duration; retain manual endpoint evidence separately from physical Stop acknowledgement</td>
+</tr>
+<tr>
+<td>Persistence</td>
+<td><code>myhome.cover_profiles.&lt;entry_id&gt;</code> HA storage v4, opaque profiles, native unique-ID assignments, per-direction evidence and revision checks</td>
+<td>Config-entry options <code>cover_travel_times</code>, keyed by the cover's device ID; directional times and source metadata</td>
+<td>Define identity mapping, conflict policy and one authoritative persistence path</td>
+</tr>
+<tr>
+<td>Saving</td>
+<td>Review then explicitly save a new assigned profile</td>
+<td>Automatic calibration stores its result; manual set service also persists values</td>
+<td>Decide when automatic modes may save and how all writers update the same revision/notifications</td>
+</tr>
+<tr>
+<td>Device support</td>
+<td>Standard timed covers; advanced hardware-position covers read-only</td>
+<td>Automatic calibration rejects advanced covers</td>
+<td>Use capability checks; actuator stop feedback does not itself imply an advanced cover</td>
+</tr>
+<tr>
+<td>Guard</td>
+<td>Automatic 59–65 s rejection on every run, 180 s stop timeout, 10 s feedback deadline; shared lease and cancellation</td>
+<td>Rejects an automatic run in the 59–65 s window</td>
+<td>Keep the automatic-mode guard and document its limits without implying automatic physical endstop detection</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Timing is not yet identical.</strong> Our endpoint-confirmation duration includes
+operator reaction and the request's trip to HA, but excludes the later wait for
+the Stop write; when the actuator's stop status arrives before the confirmation,
+the duration ends at that status instead. #349's ordinary-run duration ends at that write or the actuator's
+stop status. Our automatic mode shares the bus-start/actuator-stop boundary when that feedback
+is available, but does not use #349’s write-time fallback. This does not make all
+values from the two implementations interchangeable. Queue delay, bus feedback latency, endpoint evidence and Stop
+confirmation need explicit acceptance cases.</p>
+<p>The #349 guard detects the approximately 60-second factory cutoff only. A
+different installer-set run time can still exceed physical travel and be stored
+as travel. The common API must preserve that limitation and provenance; a bus
+stop alone is not proof of a physical endpoint. Advanced-cover support mentioned
+in the discussion is a design question, not an implemented capability of either
+current calibration path.</p>
+<h3 id="persistence-convergence-proposal">Persistence convergence proposal<a class="headerlink" href="#persistence-convergence-proposal" title="Permanent link">&para;</a></h3>
+<p>Interstellar0verdrive proposes profiles with reference travel, per-cover
+overrides and value provenance, eventually including slat time and directional
+roll coefficients. Our current runtime implements two linear travel times and
+per-direction measurement provenance. Reference-height scaling, slats, roll and
+per-cover overrides are not implemented by this panel. Agree whether they belong
+in the first common slice or later capability-gated extensions.</p>
+<p>Before connecting both clients, define and verify:</p>
+<ul>
+<li>Map <code>travel_time_up/down</code> to <code>opening_time/closing_time</code> with explicit units
+  and gateway/cover identity; preserve source/timestamp metadata where present.</li>
+<li>Resolve existing profile assignments versus imported overrides explicitly.
+  Do not silently replace a profile, infer provenance that was never stored,
+  or collapse unrelated covers with identical bus addresses.</li>
+<li>Choose the authoritative store and an idempotent, versioned migration that
+  preserves the original data until successful completion. Define recovery and
+  downgrade behavior; profile storage v1/v2/v3-to-v4 migration already exists, but
+  no #349-to-profile migration exists at the pinned panel revision.</li>
+<li>Route panel, service and button writes through the same validation, revision,
+  persistence and notification path. Retain pending-versus-effective behavior
+  during movement; avoid two independently writable timing stores.</li>
+<li>Preserve service compatibility through an adapter while the panel adopts the
+  agreed API. Endpoint renames and migration are implementation work requiring
+  review, not effects of this document.</li>
+</ul>
+<h2 id="implemented-provenance-and-export-boundary-for-convergence">Implemented provenance and export: boundary for convergence<a class="headerlink" href="#implemented-provenance-and-export-boundary-for-convergence" title="Permanent link">&para;</a></h2>
+<p>Panel 0.16.0 records <code>source</code>, UTC <code>recorded_at</code> and stable origin unique ID for
+opening and closing independently. Guided dates are captured when HA processes
+the endpoint confirmation, not at later profile save. Manual creation or a changed
+numeric time records a manual value at save. Renaming, assigning and explicit
+copying preserve unchanged evidence. The write API accepts <code>copy_from_profile_id</code>
+for a new copy in the same gateway; clients cannot supply provenance metadata.</p>
+<p>The read API resolves current origin entity IDs/names and a target-dependent
+<code>inherited</code> flag. Assigning a kitchen profile to a bedroom does not claim that
+the bedroom was measured. Existing profiles migrate with <code>unknown</code> source and
+null origin/date. Storage version 4 adds the automatic source and preserves existing version-3
+evidence; it requires the updated integration; downgrading
+requires a compatible backup. Evidence describes saved values separately from
+pending/effective runtime values and unsaved editor drafts.</p>
+<p>Panel 0.17.0 exports all saved profiles and assignments for one explicit gateway,
+using the existing lock to capture a single committed revision. The document has
+<code>format: myhome.cover_calibration</code> and, since panel 0.18.0, <code>format_version: 2</code>, independent of panel
+and storage versions. It retains separate directional evidence, unused profiles
+and references to removed covers. Local cover references preserve relationships;
+current HA registry IDs, entity IDs and names identify surviving covers. Export
+references are not stable IDs across documents and do not expose internal
+MAC-bearing unique IDs. The export excludes live/session values and drafts,
+does not increment revision or send bus commands, and is available for offline
+or read-only targets. Closing/changing the UI before a response discards the
+pending download. See the <a href="../panel-websocket-api/#calibration-export-0170">exact export contract</a>.</p>
+<p>Panel 0.18.0 adapts #349’s three-run sequence into <code>AutomaticCalibrationSession</code>,
+a mode of the existing panel session. Starting reserves ownership but sends no
+movement until explicit <code>run</code>. Both modes share socket/gateway ownership, lease,
+queue guard, profile revision, Stop/Cancel and atomic Save. Automatic intermediate
+states include one-second <code>settling</code> pauses; every next run revalidates the target
+and HA state. A matching bus start is mandatory, standard stop feedback ends the
+run, and suspected 59–65-second cutoff or missing stop within 180 seconds discards
+all provisional evidence. The initial open is positioning only; close and final
+open enter review. Nothing is saved automatically. Automatic provenance dates
+come from the stop feedback and do not establish physical endpoints.</p>
+<p>Panel 0.19.0 adds <code>myhome/cover_calibration/targets</code> and <code>batch_start</code>. Selection
+starts empty, is limited to 1–20 eligible covers in one gateway, and executes in
+displayed entity-ID order. After explicit confirmation, each cover completes the
+same open/close/open cycle, with a one-second pause between covers. One session,
+socket, lease and gateway owner span the whole group; only the current cover is
+attached to the controller. Each queued move has its own token. Targets are
+validated before start, before their turn, and before Save. A measurement error
+or interruption discards all provisional group results and prevents later moves.
+Final review offers one new-profile name per cover; one atomic write creates and
+assigns every result, retains older profiles, increments revision once and emits
+one change notification. Validation or disk failure applies none of the group.
+An already accepted save may finish after the browser closes. Storage v4 and
+export v2 are unchanged. The user confirmed successful selected-cover physical
+operation on their actuators.</p>
+<p>Panel 0.20.0 adds optional <code>direction: opening|closing</code> to guided <code>start</code>, using
+the same controller. An assigned saved profile is required; the backend copies
+only the opposite time and its evidence under the revision lock. Confirmation
+starts one selected leg from the appropriate physical endpoint, and endpoint
+confirmation leads directly to review. The opposite source/date/origin remains
+unchanged, including inherited or unknown evidence. Save creates and assigns a
+new profile copy without changing shared originals. Automatic and batch modes
+keep their full cycles. No new storage/export format or persistence path is added.
+Single-direction physical testing is pending.</p>
+<p>This is a local adaptation of the cycle, not a completed adapter for #349’s native
+services/buttons or its options store. Import/restore and #349 persistence migration remain unimplemented. The local APIs are not jointly agreed common endpoints. A JSON
+export is a record of calibration data, not an HA backup or a migration adapter.
+Guided and automatic panel modes now share one session lifecycle and persistence
+path. Convergence with the upstream services/options store remains separate work
+and must retain these safety and revision guarantees.</p>
+<h2 id="shellmodule-boundary">Shell/module boundary<a class="headerlink" href="#shellmodule-boundary" title="Permanent link">&para;</a></h2>
+<p>The shell owns navigation, gateway selection, current HA connection, user language
+and the optional sidebar entry. A module receives these through a small host
+interface; it never independently chooses another gateway or accesses Python store
+internals. Lit is an implementation choice inside the module, not an API dependency
+for the shell.</p>
+<p>On entry/connection change or unmount, a module invalidates its pending reads,
+previews and subscription callbacks. A late subscription success must immediately
+unsubscribe if its owner has gone. Reconnect creates a new subscription and fresh
+snapshot even when the gateway ID is unchanged. A module may preserve a draft
+visually, but must label it stale and never silently resubmit it against new data.</p>
+<p>This does not cancel an accepted backend operation. Physical calibration needs a
+separate backend lifecycle; closing a browser is not evidence that a shutter stopped.</p>
+<h2 id="proposed-first-contract-slice">Proposed first contract slice<a class="headerlink" href="#proposed-first-contract-slice" title="Permanent link">&para;</a></h2>
+<p>The following names and shapes are discussion material, <strong>not callable endpoints</strong>.
+Do not change existing clients to use them until both sides agree and handlers,
+adapters and acceptance tests exist. Keep the currently implemented APIs available
+through the migration; documentation alone does not rename them.</p>
+<h3 id="1-module-capabilities-and-explicit-gateway-scope">1. Module capabilities and explicit gateway scope<a class="headerlink" href="#1-module-capabilities-and-explicit-gateway-scope" title="Permanent link">&para;</a></h3>
+<p>Retain the installation-wide inventory as the shell's gateway source. Add a
+small versioned descriptor for available modules; the exact discovery endpoint can
+be agreed with the existing inventory owner. For example:</p>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="p">{</span><span class="nt">"contract_version"</span><span class="p">:</span><span class="mi">1</span><span class="p">,</span><span class="nt">"modules"</span><span class="p">:{</span><span class="nt">"covers"</span><span class="p">:{</span><span class="nt">"model"</span><span class="p">:</span><span class="s2">"linear_timed"</span><span class="p">,</span><span class="nt">"operations"</span><span class="p">:[</span><span class="s2">"read"</span><span class="p">,</span><span class="s2">"save_exclusive"</span><span class="p">,</span><span class="s2">"copy"</span><span class="p">,</span><span class="s2">"assign"</span><span class="p">,</span><span class="s2">"delete_unused"</span><span class="p">]}}}</span>
+</span></code></pre></div>
+<p>A nonlinear backend advertises a different model and its actual operations.
+Unsupported operations are absent, not buttons that fail after a user fills a form.
+Contract version is independent of the panel asset and store versions. Unknown
+major versions require a clear incompatibility message, not guessed payload parsing.</p>
+<p>All proposed module/texts commands require administrator authorization at the
+backend, independently of the shell. All cover-module requests include <code>entry_id</code>;
+cover-specific requests also include
+<code>cover_unique_id</code>. Validate ownership server-side on every operation. The adapter
+must retain assignments through native entity renames and represent unregistered,
+unloaded and advanced covers explicitly. Removing a gateway terminates its module
+subscription with an unavailable/removed state; it never transfers to another entry.</p>
+<h3 id="2-texts-service">2. Texts service<a class="headerlink" href="#2-texts-service" title="Permanent link">&para;</a></h3>
+<p>Proposed request:</p>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="p">{</span><span class="nt">"id"</span><span class="p">:</span><span class="mi">10</span><span class="p">,</span><span class="nt">"type"</span><span class="p">:</span><span class="s2">"myhome/panel/texts"</span><span class="p">,</span><span class="nt">"module"</span><span class="p">:</span><span class="s2">"covers"</span><span class="p">,</span><span class="nt">"language"</span><span class="p">:</span><span class="s2">"it-CH"</span><span class="p">}</span>
+</span></code></pre></div>
+<p>Proposed result:</p>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="p">{</span><span class="nt">"module"</span><span class="p">:</span><span class="s2">"covers"</span><span class="p">,</span><span class="nt">"requested"</span><span class="p">:</span><span class="s2">"it-CH"</span><span class="p">,</span><span class="nt">"language"</span><span class="p">:</span><span class="s2">"it"</span><span class="p">,</span><span class="nt">"fallback"</span><span class="p">:</span><span class="kc">true</span><span class="p">,</span><span class="nt">"texts"</span><span class="p">:{</span><span class="nt">"profile.delete"</span><span class="p">:</span><span class="s2">"Elimina profilo"</span><span class="p">,</span><span class="nt">"error.revision_conflict"</span><span class="p">:</span><span class="s2">"Ricarica i dati salvati prima di riprovare."</span><span class="p">}}</span>
+</span></code></pre></div>
+<p>Use the user's language, not silently the server language. Normalize tags and try
+exact tag, primary language, then English; fill missing keys from English and show
+the key if no text exists. Validate module/language identifiers before file access.
+Cache per language/module for the integration lifetime and invalidate on reload.
+Use text interpolation, not trusted HTML from translations or entity names.</p>
+<p>The existing bundled strings can remain until this service is ready; migrate one
+section at a time. The fork's <code>options</code>, <code>selector</code>, <code>exceptions</code> and <code>panel</code> blocks need
+an explicit mapping to agreed namespaced keys, not wholesale copying into the shell.</p>
+<h3 id="3-cover-read-model-and-configuration-changes">3. Cover read model and configuration changes<a class="headerlink" href="#3-cover-read-model-and-configuration-changes" title="Permanent link">&para;</a></h3>
+<p>Proposed <code>myhome/covers/read</code> returns a gateway-wide full snapshot; an optional
+cover selector can request detail. Initial implementation may adapt our per-cover
+snapshot, but it must not expose unsupported calibrated properties as zero values.
+Suggested core fields:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>entry_id</code>, <code>revision</code></td>
+<td>Exact gateway and current persisted cover-configuration revision</td>
+</tr>
+<tr>
+<td><code>model</code>, <code>operations</code></td>
+<td>Supported motion model and actions for this gateway/cover</td>
+</tr>
+<tr>
+<td><code>profiles</code></td>
+<td>Stable ID, display name, stored values, source/editability and explicit followers</td>
+</tr>
+<tr>
+<td><code>covers</code></td>
+<td>Unique ID, nullable native entity ID, name/area, availability and support reason</td>
+</tr>
+<tr>
+<td><code>covers[].effective</code></td>
+<td>Backend-resolved runtime values; never calculated by the browser</td>
+</tr>
+<tr>
+<td><code>covers[].configured</code></td>
+<td>Latest saved/resolved target values, which may still be pending</td>
+</tr>
+<tr>
+<td><code>covers[].pending</code></td>
+<td>Saved changes not yet applied to the current movement</td>
+</tr>
+<tr>
+<td><code>busy</code></td>
+<td>Null or active calibration identity/state; distinct from ordinary cover motion</td>
+</tr>
+</tbody>
+</table>
+<p>Both backends must distinguish saved values from the model currently used in a
+movement. A saved profile is not evidence of a physical measurement. Measurement
+provenance, height and roll are optional model-specific data, not invented defaults.</p>
+<p>Proposed mutations use <code>myhome/covers/write</code> with explicit action, target and
+<code>expected_revision</code>. Agree action schemas individually; begin with our existing
+save/copy/assign/delete-unused semantics. Validate all data and effects before
+persisting; publish a new revision only after successful persistence. Revalidate
+a preview against the same revision at apply time. A conflict preserves the draft
+and requires another read/preview; the client must not merely replace its revision
+and retry. Accepted no-ops initially retain our current revision-increment behavior.</p>
+<p>A legacy name-to-ID mapping must be stable and unambiguous across reloads; our
+profiles can have duplicate display names. Do not derive identity from the current
+display label or rename a YAML reference implicitly. Importing either store into
+the other is a separate migration requiring explicit conflict handling.</p>
+<p>The fork's more powerful shared edit, rename, delete and assignment/order operations
+need adapters plus persistence-failure tests. A command containing several awaited
+store writes is not automatically an atomic disk transaction just because it is
+one WebSocket call. Verify the entire proposed mutation on the destination store.</p>
+<h3 id="4-refresh-subscriptions">4. Refresh subscriptions<a class="headerlink" href="#4-refresh-subscriptions" title="Permanent link">&para;</a></h3>
+<p>Proposed request:</p>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="p">{</span><span class="nt">"id"</span><span class="p">:</span><span class="mi">11</span><span class="p">,</span><span class="nt">"type"</span><span class="p">:</span><span class="s2">"myhome/covers/subscribe"</span><span class="p">,</span><span class="nt">"entry_id"</span><span class="p">:</span><span class="s2">"ENTRY"</span><span class="p">}</span>
+</span></code></pre></div>
+<p>Proposed event in HA's ordinary subscription envelope:</p>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="p">{</span><span class="nt">"id"</span><span class="p">:</span><span class="mi">11</span><span class="p">,</span><span class="nt">"type"</span><span class="p">:</span><span class="s2">"event"</span><span class="p">,</span><span class="nt">"event"</span><span class="p">:{</span><span class="nt">"type"</span><span class="p">:</span><span class="s2">"changed"</span><span class="p">,</span><span class="nt">"entry_id"</span><span class="p">:</span><span class="s2">"ENTRY"</span><span class="p">,</span><span class="nt">"revision"</span><span class="p">:</span><span class="mi">9</span><span class="p">,</span><span class="nt">"reason"</span><span class="p">:</span><span class="s2">"configuration"</span><span class="p">}}</span>
+</span></code></pre></div>
+<p><strong>Recommended first implementation:</strong> invalidation events followed by a fresh read.
+This adds one read after a change, but avoids introducing a second snapshot-ordering
+model while adapting the two stores. The fork's existing full <code>overview</code> pushes
+could be adapted to invalidations. Whether to retain full snapshots instead is an
+explicit review decision, not an assumption of compatibility.</p>
+<p>Required behavior for the invalidation option:</p>
+<ol>
+<li>Register the listener, acknowledge the subscription, then send an initial
+   invalidation so the client reads after registration without a lost-update gap.</li>
+<li>Emit after persisted changes from every writer, including guided-calibration saves,
+   and on runtime pending-to-applied, busy, registry and availability changes.
+   Use reasons <code>configuration</code>, <code>runtime</code>, <code>busy</code>, <code>registry</code>, <code>availability</code>.
+   Runtime/registry events do not increment the configuration revision.</li>
+<li>Coalesce events while reading but remember a refresh is pending. Re-read after
+   the in-flight read completes; never drop the final invalidation. Replace the
+   authoritative snapshot, retaining an independent user draft and stale indicator.</li>
+<li>Do not rely on the relative arrival order of a write response and an event.
+   Serialize refresh reads per module/generation and reject older configuration
+   revisions. Treat successful write responses as another reason to refresh;
+   they must not overwrite a newer runtime view with an older snapshot.</li>
+<li>Unsubscribe on unmount/gateway change and server-side socket closure. After
+   reconnect or visible-tab resume, fetch fresh data; events are not durable replay.
+   If subscription fails, use a visible-only fallback poll for the module snapshot.</li>
+</ol>
+<p>Bus frames remain a separate high-volume stream and do not increment profile
+revisions. The shell's existing inventory poll is not a substitute for cover refresh.</p>
+<h3 id="5-errors">5. Errors<a class="headerlink" href="#5-errors" title="Permanent link">&para;</a></h3>
+<p>Use HA's normal <code>success:false</code> envelope with a stable machine <code>code</code>, a useful
+English <code>message</code>, and <code>translation_domain</code>, <code>translation_key</code> and safe
+<code>translation_placeholders</code> where supported by the target HA version. The frontend
+uses keys to choose behavior and translated text for presentation.</p>
+<p>Preserve our refusal semantics through adapters. Distinguish missing entry,
+unloaded/disconnected gateway, unknown cover, advanced cover, revision conflict,
+profile in use, calibration busy, invalid input and persistence failure. The
+exact mapping of existing <code>profile_*</code> codes to the fork's <code>not_allowed</code> /
+<code>service_validation_error</code> vocabulary remains a review item. Invalid transport
+schemas and unauthorized callers remain HA errors.</p>
+<p>Do not report a storage success when only a command was queued. Do not describe
+an unavailable device as having disappeared from the registry. Never include
+credentials, unfiltered store objects or raw configuration in error placeholders.</p>
+<h2 id="migration-sequence-and-review-decisions">Migration sequence and review decisions<a class="headerlink" href="#migration-sequence-and-review-decisions" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Step</th>
+<th>Concrete result</th>
+<th>Decision needed before implementation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1. Compare</td>
+<td>Existing comparison, current panel and pinned #349 delta</td>
+<td>Explicit gateway scope, stable cover/profile identity, supported models</td>
+</tr>
+<tr>
+<td>2. Agree refresh/texts</td>
+<td>Small request/result/event schemas and error map</td>
+<td>Namespaces, invalidation vs snapshot push, language blocks, revision rules</td>
+</tr>
+<tr>
+<td>3. Implement adapters</td>
+<td>Existing profiles, guided session and subscriptions through the agreed interface</td>
+<td>One session/controller, duration semantics, persistence ownership and explicit #349 migration</td>
+</tr>
+<tr>
+<td>4. Extend calibration</td>
+<td>Adapt implemented guided/automatic panel modes and provenance/export to agreed service/backend boundaries</td>
+<td>Capability-gated height/slat/roll scope; runtime parity and mutation atomicity</td>
+</tr>
+<tr>
+<td>5. Retire standalone card (separate future PR)</td>
+<td>Existing native monitor validated for full parity; compatibility retained until then</td>
+<td>Explicit removal decision, keyboard/mobile checks and migration notice</td>
+</tr>
+</tbody>
+</table>
+<p>The first two steps can proceed while Interstellar0verdrive is unavailable. This
+proposal does not assign him a deadline or treat his implementation as approved
+for import. Resolve identity/model and API differences together before extending
+the calibration UI against a second competing contract.</p>
+<h2 id="acceptance-cases-for-the-agreed-contract">Acceptance cases for the agreed contract<a class="headerlink" href="#acceptance-cases-for-the-agreed-contract" title="Permanent link">&para;</a></h2>
+<p>Use small shared request/result/error fixtures to exercise the actual backend
+handlers and frontend consumer. Include malformed payloads and denied users, not
+only happy-path JSON. Reuse runtime-parity tests in the spirit of the fork's suite:
+assert the API describes what the cover actually runs, including pending changes.</p>
+<p>The required cases are:</p>
+<ul>
+<li>Two gateways with identical bus addresses: reads, writes, previews and subscriptions
+  never cross entries; a removed/disabled gateway does not trigger fallback.</li>
+<li>Native rename, missing registry row, unload/rebind and restart preserve stable
+  identities and make unsupported/offline state visible.</li>
+<li>Legacy profile migration, asymmetric timing and an in-flight scheduled stop agree
+  between persistence, API and cover runtime; do not fabricate calibration provenance.</li>
+<li>Two tabs: stale edit/delete/undo fails, an assignment/delete race is consistent,
+  notifications refresh the other tab and a dirty editor retains its draft.</li>
+<li>Initial subscription, event-during-read, late read/subscribe, reconnect with the
+  same gateway and hidden-tab resume leave exactly one current subscription/view.</li>
+<li>Language change/fallback and missing keys work without mixing data or carrying
+  executable HTML from names/translations.</li>
+<li>Failed persistence leaves the entire configuration/revision unchanged, including
+  batch assignment+order and profile rename if those operations are introduced.</li>
+<li>Per-direction provenance survives rename, assignment, copy and restart; changing
+  one time affects only its evidence. Legacy data never gains fabricated dates,
+  and assignment to a different cover never implies a fresh measurement.</li>
+<li>Export contains one committed gateway revision, retains orphan references and
+  unused profiles, excludes drafts/session values, and neither mutates storage
+  nor sends bus commands. Unauthorized requests fail before storage access;
+  frontend retries and late responses preserve the current editor/navigation.</li>
+<li>Automatic mode performs exactly open/close/open without a save until review,
+  rejects cutoff runs immediately, discards all provisional values on failure,
+  and never starts a later run after Stop, cancellation, lease expiry or unload.</li>
+<li>A guided measurement makes the appropriate configuration scope busy; ordinary
+  motion instead defers application. Stop/cancel outcomes remain explicit.</li>
+</ul>
+<p>Several cases already have regressions in our panel (profile migration/failure,
+revision races, subscription lifecycle, guided-session cleanup, gateway scoping,
+per-direction provenance, saved calibration export and the automatic cycle).
+The future gate is to run them through the <strong>agreed common adapters</strong>, plus add the
+new migration, automatic/manual timing and optional nonlinear cases. Existing tests
+do not yet establish interoperability with #349 or the calibration fork.</p>
+<h2 id="next-review-step-and-verification-scope">Next review step and verification scope<a class="headerlink" href="#next-review-step-and-verification-scope" title="Permanent link">&para;</a></h2>
+<p>Use this existing document as the starting point in #270. The immediate work is
+agreement on the #349 differences above and adapting the already implemented
+session/profile backend, not recreating the sidepanel or repeating the entire
+original fork audit. Keep unrelated inventory and monitor improvements moving
+while the common calibration boundary is discussed. No reviewer deadline is
+assumed.</p>
+<p>Panel 0.20.0 extends the existing profile/calibration tests with both one-leg
+paths, retained manual/automatic/unknown evidence, shared-profile isolation,
+restart persistence, cancellation, storage errors and stale revisions.
+All <strong>79 frontend tests passed</strong>, including direction selection, endpoint
+instructions and distinct measured/retained labels. Existing coverage includes explicit gateway selection,
+sequential targets, whole-group interruption, queue tokens, atomic failure cases,
+restart persistence and preservation of review names. It covers automatic run ordering, cutoff boundaries,
+missing start/stop feedback, cancellation during pauses/queued dispatch, shared
+ownership, persistence failure, source migration, UI confirmation and explicit Save.
+The full local suite passed <strong>1,551 Python tests (1 skipped), with 100% line
+coverage</strong> on the base aligned to <code>db95d1f</code>. Ruff and HA architectural checks
+passed. CI results are recorded with the implementation in the panel PR.
+These checks are not proof of interoperability with upstream services or of
+physical actuator feedback accuracy. The user confirmed the preceding 0.16.0
+provenance, 0.18.0 single-cover automatic and 0.19.0 selected-cover automatic
+behavior in their installation. Single-direction physical testing is pending.
+Real-browser visual validation and the guided-calibration reference's remaining
+physical-gateway/feedback cases retain their separate scope.</p>
+<p>This document accompanies the panel 0.20.0 single-direction implementation; storage
+v4 and export v2 remain unchanged from 0.18.0.
+The calibration-fork assessment remains pinned to <code>229b1eb</code> and the #349 backend
+comparison to <code>e807e99</code>; neither external implementation was freshly audited for
+this documentation update. Newer changes require a focused delta review.</p>
+<h2 id="keeping-this-document-current">Keeping this document current<a class="headerlink" href="#keeping-this-document-current" title="Permanent link">&para;</a></h2>
+<p>Update this document in the same PR as each relevant panel/backend change. Keep
+the current implementation version and pinned SHA, implemented-feature history,
+API/storage/export versions, remaining convergence decisions and verification
+scope aligned with the actual code. Separate implemented local behavior from
+proposed shared behavior. Retain external baseline pins unless their code was
+reviewed again, and keep standalone-card removal in its separate future PR.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; 2020–2026 OpenWebNet-HA Community &mdash; Licensed under Apache-2.0
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.instant", "navigation.tracking", "navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.suggest", "search.highlight", "content.code.copy", "content.code.annotate"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

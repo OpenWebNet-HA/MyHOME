@@ -1,0 +1,3791 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Modern async Home Assistant integration for Legrand & BTicino MyHOME SCS bus systems via OpenWebNet.">
+      
+      
+        <meta name="author" content="OpenWebNet-HA Community">
+      
+      
+        <link rel="canonical" href="https://openwebnet-ha.github.io/MyHOME/dev/configuration/intercom/">
+      
+      
+        <link rel="prev" href="../media_player/">
+      
+      
+        <link rel="next" href="../cen_cenplus/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Intercom & Door Entry - MyHOME for Home Assistant</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="light-blue" data-md-color-accent="blue">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#intercom-door-entry-audio-announcements-who-6-8-16-22" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="MyHOME for Home Assistant" class="md-header__button md-logo" aria-label="MyHOME for Home Assistant" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            MyHOME for Home Assistant
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Intercom & Door Entry
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="light-blue" data-md-color-accent="blue"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="light-blue" data-md-color-accent="blue"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/OpenWebNet-HA/MyHOME" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    OpenWebNet-HA/MyHOME
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../" class="md-tabs__link">
+          
+  
+  
+  Getting Started
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../gateways/" class="md-tabs__link">
+          
+  
+  
+  Device Configuration
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../sidepanel/" class="md-tabs__link">
+          
+  
+  
+  Diagnostics & Monitoring
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../architecture/anti-drift-safeguards/" class="md-tabs__link">
+          
+  
+  
+  Architecture
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../panel-status/" class="md-tabs__link">
+          
+  
+  
+  Panel Architecture & Specs
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../migration/upgrade-from-094/" class="md-tabs__link">
+          
+  
+  
+  Migration & Legacy
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../roadmap/" class="md-tabs__link">
+          
+  
+  
+  Roadmap
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="MyHOME for Home Assistant" class="md-nav__button md-logo" aria-label="MyHOME for Home Assistant" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    MyHOME for Home Assistant
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/OpenWebNet-HA/MyHOME" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    OpenWebNet-HA/MyHOME
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started/installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started/hardware-compatibility/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware Compatibility
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started/removal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Removal & Clean Uninstall
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Device Configuration
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Device Configuration
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../gateways/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateways & Connection
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../gateway-identification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Identification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../openzigbee/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenZigBee USB Gateways (3578)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lights/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lights & Dimmers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../covers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Covers & Shutters
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../climate/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Climate & Heating
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../media_player/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sound System (Diffusione Sonora)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Intercom & Door Entry
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Intercom & Door Entry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#part-1-2-wire-door-entry-video-intercom-who-6-who-8" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 1: 2-Wire Door Entry &amp; Video Intercom (WHO = 6 / WHO = 8)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Part 1: 2-Wire Door Entry &amp; Video Intercom (WHO = 6 / WHO = 8)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#physical-bus-architecture-mh-bus-vs-av-riser-f422-and-hometouch-3488" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Physical Bus Architecture: MH Bus vs. AV Riser, F422, and HomeTouch 3488
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gateway-compatibility-matrix-who-6-who-8" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gateway Compatibility Matrix (WHO = 6 &amp; WHO = 8)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#doorbell-events-myhome_doorbell_event" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Doorbell Events (myhome_doorbell_event)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Doorbell Events (myhome_doorbell_event)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#event-payload-reference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Event Payload Reference
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#who-8-entrance-panel-filtering-pe1pe4" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        WHO = 8 Entrance Panel Filtering (PE1–PE4)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#minimal-custom-automation-trigger" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Minimal Custom Automation Trigger
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#door-strike-locks-lock-on-who-6-vs-motorized-gates-cover-on-who-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Door Strike Locks (lock on WHO = 6) vs. Motorized Gates (cover on WHO = 1)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Door Strike Locks (lock on WHO = 6) vs. Motorized Gates (cover on WHO = 1)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#security-first-design-never-auto-discovered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Security-First Design: Never Auto-Discovered
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#configuring-a-who-6-pedestrian-door-strike-lock" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Configuring a WHO = 6 Pedestrian Door Strike Lock
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unlock-confirmation-auto-relock-nack-error-handling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unlock Confirmation, Auto-Relock &amp; NACK Error Handling
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#motorized-gates-garage-doors-belong-on-cover-who-1-never-lock" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Motorized Gates &amp; Garage Doors Belong on cover (WHO = 1), Never lock
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#hardware-intercom-audio-ducking-pairing-an-entrance-camera" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Hardware Intercom Audio Ducking &amp; Pairing an Entrance Camera
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Hardware Intercom Audio Ducking &amp; Pairing an Entrance Camera">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#hardware-intercom-audio-ducking-who-16-who-22-dimension-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Hardware Intercom Audio Ducking (WHO = 16 / WHO = 22 Dimension 1)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pairing-an-entrance-camera-entity" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pairing an Entrance Camera Entity
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#part-2-whole-house-room-to-room-audio-intercom-doorbell-chimes-who-16-who-22" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 2: Whole-House Room-to-Room Audio Intercom &amp; Doorbell Chimes (WHO = 16 / WHO = 22)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Part 2: Whole-House Room-to-Room Audio Intercom &amp; Doorbell Chimes (WHO = 16 / WHO = 22)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#prerequisites" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Prerequisites
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#three-supported-entry-points" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Three Supported Entry Points
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#practical-myhomeannounce-examples" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Practical myhome.announce Examples
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Practical myhome.announce Examples">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#spoken-room-to-room-announcement-with-pre-announce-chime" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Spoken Room-to-Room Announcement with Pre-Announce Chime
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#chime-only-doorbell-alert-no-tts-required" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Chime-Only Doorbell Alert (No TTS Required)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#deep-dive-cross-links" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Deep-Dive Cross-Links
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#part-3-ready-to-use-intercom-blueprints" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 3: Ready-to-Use Intercom Blueprints
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Part 3: Ready-to-Use Intercom Blueprints">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#blueprint-1-intercom-doorbell-press-notification" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Blueprint 1: Intercom &amp; Doorbell Press Notification
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Blueprint 1: Intercom &amp; Doorbell Press Notification">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#example-automation-configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example Automation Configuration
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#blueprint-2-doorbell-audio-announcement" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Blueprint 2: Doorbell Audio Announcement
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Blueprint 2: Doorbell Audio Announcement">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#example-automation-configuration_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example Automation Configuration
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#troubleshooting-protocol-quick-reference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Troubleshooting &amp; Protocol Quick Reference
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Troubleshooting &amp; Protocol Quick Reference">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#verified-who-6-who-8-openwebnet-frame-reference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Verified WHO = 6 &amp; WHO = 8 OpenWebNet Frame Reference
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#quick-diagnostic-checklist" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quick Diagnostic Checklist
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cen_cenplus/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenario Buttons (CEN / CEN+)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../switches/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Switches & Relays
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sensors & Energy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../binary-sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Binary Sensors & Contacts
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../alarm/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Burglar Alarm
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../expose/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Expose to SCS Bus
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../services/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Integration Services
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Diagnostics & Monitoring
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Diagnostics & Monitoring
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../sidepanel/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Administration Sidepanel
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../bus_monitor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lovelace Bus Monitor Card
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../diagnostics/repair-issues/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home Assistant Repairs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lovelace_recipes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard Recipes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../recipes/adaptive_lighting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Adaptive Lighting Recipe
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../guides/hardware-coupled-sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware-Coupled Sensors & Curfew
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../known_limitations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known Limitations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../use_cases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Use Cases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../architecture/anti-drift-safeguards/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Anti-Drift Sentinel System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../runtime_behaviour/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime Behaviour
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../supported_functions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Supported Functions Matrix
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../openwebnet-who-specifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenWebNet Protocol & WHO Archive
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../protocol_conformance_matrix/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Protocol Conformance Matrix
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../trace-availability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware Trace Availability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../quality_scale_plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quality Scale Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Panel Architecture & Specs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Panel Architecture & Specs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panel-status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Implementation Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panel-shared-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Shared Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panel-websocket-api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    WebSocket API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-flow-review/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Flow Review
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-calibration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Calibration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-calibration-reservation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Calibration Reservation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-guided-geometry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guided Geometry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panel-calibration-screens/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Calibration Screens
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panel-calibration-open-cover/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Open a Calibration Card
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-nonlinear-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Nonlinear Model
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-nonlinear-runtime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Nonlinear Runtime
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-settings-backend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Settings Backend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-travel-scaling/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Travel Scaling
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migration & Legacy
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Migration & Legacy
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration/upgrade-from-094/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrade from v0.9.4 to v2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration/sdomotica_to_myhome/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migrating from SDomotica
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration/legacy-yaml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Legacy YAML Configuration (< v0.9)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Roadmap
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Project Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#part-1-2-wire-door-entry-video-intercom-who-6-who-8" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 1: 2-Wire Door Entry &amp; Video Intercom (WHO = 6 / WHO = 8)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Part 1: 2-Wire Door Entry &amp; Video Intercom (WHO = 6 / WHO = 8)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#physical-bus-architecture-mh-bus-vs-av-riser-f422-and-hometouch-3488" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Physical Bus Architecture: MH Bus vs. AV Riser, F422, and HomeTouch 3488
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gateway-compatibility-matrix-who-6-who-8" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gateway Compatibility Matrix (WHO = 6 &amp; WHO = 8)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#doorbell-events-myhome_doorbell_event" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Doorbell Events (myhome_doorbell_event)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Doorbell Events (myhome_doorbell_event)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#event-payload-reference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Event Payload Reference
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#who-8-entrance-panel-filtering-pe1pe4" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        WHO = 8 Entrance Panel Filtering (PE1–PE4)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#minimal-custom-automation-trigger" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Minimal Custom Automation Trigger
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#door-strike-locks-lock-on-who-6-vs-motorized-gates-cover-on-who-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Door Strike Locks (lock on WHO = 6) vs. Motorized Gates (cover on WHO = 1)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Door Strike Locks (lock on WHO = 6) vs. Motorized Gates (cover on WHO = 1)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#security-first-design-never-auto-discovered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Security-First Design: Never Auto-Discovered
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#configuring-a-who-6-pedestrian-door-strike-lock" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Configuring a WHO = 6 Pedestrian Door Strike Lock
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unlock-confirmation-auto-relock-nack-error-handling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unlock Confirmation, Auto-Relock &amp; NACK Error Handling
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#motorized-gates-garage-doors-belong-on-cover-who-1-never-lock" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Motorized Gates &amp; Garage Doors Belong on cover (WHO = 1), Never lock
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#hardware-intercom-audio-ducking-pairing-an-entrance-camera" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Hardware Intercom Audio Ducking &amp; Pairing an Entrance Camera
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Hardware Intercom Audio Ducking &amp; Pairing an Entrance Camera">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#hardware-intercom-audio-ducking-who-16-who-22-dimension-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Hardware Intercom Audio Ducking (WHO = 16 / WHO = 22 Dimension 1)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pairing-an-entrance-camera-entity" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pairing an Entrance Camera Entity
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#part-2-whole-house-room-to-room-audio-intercom-doorbell-chimes-who-16-who-22" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 2: Whole-House Room-to-Room Audio Intercom &amp; Doorbell Chimes (WHO = 16 / WHO = 22)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Part 2: Whole-House Room-to-Room Audio Intercom &amp; Doorbell Chimes (WHO = 16 / WHO = 22)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#prerequisites" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Prerequisites
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#three-supported-entry-points" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Three Supported Entry Points
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#practical-myhomeannounce-examples" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Practical myhome.announce Examples
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Practical myhome.announce Examples">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#spoken-room-to-room-announcement-with-pre-announce-chime" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Spoken Room-to-Room Announcement with Pre-Announce Chime
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#chime-only-doorbell-alert-no-tts-required" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Chime-Only Doorbell Alert (No TTS Required)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#deep-dive-cross-links" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Deep-Dive Cross-Links
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#part-3-ready-to-use-intercom-blueprints" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 3: Ready-to-Use Intercom Blueprints
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Part 3: Ready-to-Use Intercom Blueprints">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#blueprint-1-intercom-doorbell-press-notification" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Blueprint 1: Intercom &amp; Doorbell Press Notification
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Blueprint 1: Intercom &amp; Doorbell Press Notification">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#example-automation-configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example Automation Configuration
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#blueprint-2-doorbell-audio-announcement" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Blueprint 2: Doorbell Audio Announcement
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Blueprint 2: Doorbell Audio Announcement">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#example-automation-configuration_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example Automation Configuration
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#troubleshooting-protocol-quick-reference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Troubleshooting &amp; Protocol Quick Reference
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Troubleshooting &amp; Protocol Quick Reference">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#verified-who-6-who-8-openwebnet-frame-reference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Verified WHO = 6 &amp; WHO = 8 OpenWebNet Frame Reference
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#quick-diagnostic-checklist" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quick Diagnostic Checklist
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="intercom-door-entry-audio-announcements-who-6-8-16-22">Intercom, Door Entry &amp; Audio Announcements (WHO = 6 / 8 / 16 / 22)<a class="headerlink" href="#intercom-door-entry-audio-announcements-who-6-8-16-22" title="Permanent link">&para;</a></h1>
+<p>In a BTicino / Legrand MyHOME installation, "intercom" spans two distinct but complementary subsystems — both supported natively by this integration:</p>
+<ol>
+<li><strong><a href="#part-1-2-wire-door-entry-video-intercom">2-Wire Door Entry &amp; Video Intercom (<code>WHO = 6</code> / <code>WHO = 8</code>)</a></strong>: Entrance-panel doorbell events (<code>myhome_doorbell_event</code>), pedestrian electric door strikes (<code>lock</code> entities), hardware intercom audio ducking protection, and entrance camera pairing.</li>
+<li><strong><a href="#part-2-whole-house-room-to-room-audio-intercom-doorbell-chimes">Whole-House Room-to-Room Audio Intercom &amp; Doorbell Chimes (<code>WHO = 16</code> / <code>WHO = 22</code>)</a></strong>: Native announcements (<code>MediaPlayerEntityFeature.MEDIA_ANNOUNCE</code> and <code>myhome.announce</code>) across <code>F441</code> / <code>F441M</code> room amplifiers with single-stream <code>ffmpeg</code> chime merging, automatic DAC lead-in silence, and atomic hardware restore.</li>
+<li><strong><a href="#part-3-ready-to-use-intercom-blueprints">Ready-to-Use Intercom Blueprints</a></strong>: One-click importable Home Assistant blueprints for actionable mobile doorbell notifications (with camera snapshot and biometric door-strike release) and multi-room spoken/chime doorbell alerts.</li>
+<li><strong><a href="#troubleshooting-protocol-quick-reference">Troubleshooting &amp; Protocol Quick Reference</a></strong>: Verified <code>WHO = 6</code> / <code>WHO = 8</code> OpenWebNet frames and quick diagnostics.</li>
+</ol>
+<hr />
+<p><a id="part-1-2-wire-door-entry-video-intercom"></a></p>
+<h2 id="part-1-2-wire-door-entry-video-intercom-who-6-who-8">Part 1: 2-Wire Door Entry &amp; Video Intercom (<code>WHO = 6</code> / <code>WHO = 8</code>)<a class="headerlink" href="#part-1-2-wire-door-entry-video-intercom-who-6-who-8" title="Permanent link">&para;</a></h2>
+<h3 id="physical-bus-architecture-mh-bus-vs-av-riser-f422-and-hometouch-3488">Physical Bus Architecture: <code>MH</code> Bus vs. <code>AV</code> Riser, <code>F422</code>, and <code>HomeTouch 3488</code><a class="headerlink" href="#physical-bus-architecture-mh-bus-vs-av-riser-f422-and-hometouch-3488" title="Permanent link">&para;</a></h3>
+<p>BTicino 2-wire door entry (<strong><code>AV</code> SCS riser</strong>) and home automation (<strong><code>MH</code> SCS bus</strong>) are <strong>physically separate 2-wire buses</strong> unless explicitly bridged:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>  [ MH SCS BUS (Automation) ]                    [ AV SCS RISER (Door Entry) ]
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>  Lights, Shutters, Climate,                     Entrance Panels (PE1..PE4),
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>  Audio (F441/F441M), F411 Relays                Electric Strike (S+/S-), Handsets
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>               │                                               │
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>               ├──► MH Gateways (MyHomeServer1, F461,          ├──► A/V Gateways
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>               │    F455, MH201) — NO bt_vct / NO WHO 6/8      │    - F454 / F459 (WHO 8 only)
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>               │                                               │    - F453AV (WHO 6 + 8)
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>               │                                               │
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>               ├──► [ HomeTouch 3488 (067259) — Dual-Bus ] ◄───┤
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>               │      MH SCS BUS  ║ (isolated) ║  AV SCS BUS   │
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>               │      TCP 20000 HMAC: MH + WHO 22 + WHO 8 RX   │
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>               │      (does NOT bridge WHO 6 onto MH)          │
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>               │                                               │
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>               └─────────────[ F422 SCS/SCS Bridge ]───────────┘
+</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>                                       │
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>                                       ▼
+</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>                        Bridged MH Gateways with bt_vct
+</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>                        (MH200, MH202, H4684, F453, MH200N)
+</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>                        — WHO 6 locks + WHO 8 doorbell events
+</span></code></pre></div>
+<p>Key hardware realities to verify before configuring door entry:</p>
+<ul>
+<li><strong>Physical separation</strong>: Connecting an IP gateway only to the <code>MH</code> automation bus lets it control lights, shutters, climate, and audio, but it will <strong>not</strong> see <code>AV</code> door-entry telegrams unless the <code>AV</code> riser is bridged to that bus (for example through an <strong><code>F422</code></strong> SCS/SCS interface) or the gateway itself connects directly to the <code>AV</code> riser (<code>F454</code>, <code>F459</code>, <code>F453AV</code>, <code>3488</code>).</li>
+<li><strong><code>HomeTouch 3488</code> (<code>067259</code>, <code>SMARTDES</code> firmware)</strong>: The <code>3488</code> indoor video display has physically isolated <code>MH SCS BUS</code> and <code>AV SCS BUS</code> terminals and <strong>never</strong> bridges <code>AV</code> door-entry <code>WHO = 6</code> unlock frames onto the <code>MH</code> bus. Its local HMAC-authenticated OpenWebNet server on TCP port <code>20000</code> (<code>IsGateway=1</code>, <code>ForceHMAC=1</code>, verified live on firmware <code>3.2.5</code>) controls <code>MH</code> lights, shutters, climate, energy, and <code>WHO = 22</code> audio, while its <code>bt_vct</code> translator emits <code>WHO = 8</code> monitor doorbell events only and NACKs <code>*6*10*&lt;WHERE&gt;##</code> with <code>*#*0##</code> — identical to <code>F454</code> and <code>F459</code>.</li>
+<li><strong>Gateways without <code>bt_vct</code></strong>: Modern automation-only gateways (<code>MyHomeServer1</code>, <code>F461</code>, <code>F455</code>, <code>MH201</code>, <code>F450</code>, <code>F460</code>) ship no <code>bt_vct</code> door-entry translator at all, so they neither emit <code>WHO = 6 / 8</code> doorbell events nor accept <code>*6*10*&lt;WHERE&gt;##</code> unlock commands.</li>
+</ul>
+<hr />
+<p><a id="gateway-compatibility-who-6-8"></a></p>
+<h3 id="gateway-compatibility-matrix-who-6-who-8">Gateway Compatibility Matrix (<code>WHO = 6</code> &amp; <code>WHO = 8</code>)<a class="headerlink" href="#gateway-compatibility-matrix-who-6-who-8" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Gateway Models</th>
+<th style="text-align: center;"><code>WHO = 6</code> Door Strikes (<code>*6*10*&lt;WHERE&gt;##</code>)</th>
+<th style="text-align: center;"><code>WHO = 8</code> Doorbell Events (<code>myhome_doorbell_event</code>)</th>
+<th style="text-align: left;">Verification &amp; Bus Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong><code>MH200</code></strong>, <strong><code>MH202</code></strong>, <strong><code>H4684</code></strong> (<code>H/L4684</code>)</td>
+<td style="text-align: center;">✅ Supported</td>
+<td style="text-align: center;">✅ Supported</td>
+<td style="text-align: left;"><strong>Firmware-verified &amp; live-capture confirmed.</strong> Routes <code>&lt;chi&gt;6.7&lt;/chi&gt;</code> via <code>bt_vct</code> and emits <code>WHO = 8</code> monitor calls when the door-entry riser reaches its bus (e.g. via an <code>F422</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>F453</code></strong>, <strong><code>MH200N</code></strong>, <strong><code>F453AV</code></strong></td>
+<td style="text-align: center;">✅ Supported</td>
+<td style="text-align: center;">✅ Supported</td>
+<td style="text-align: left;"><strong>Firmware-verified</strong> (<code>own-firmware-oracle</code>: <code>*6*10*4001##</code> → <code>ACK</code>/<code>OUT</code>, <code>WHO = 8</code> monitor RX; live physical lock-release captures still welcomed). <code>F453AV</code> attaches to the <code>AV</code> riser directly; <code>F453</code> and <code>MH200N</code> need riser bridging (e.g. <code>F422</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>F452</code></strong>, <strong><code>F452V</code></strong></td>
+<td style="text-align: center;">⚠️ Unverified</td>
+<td style="text-align: center;">⚠️ Unverified</td>
+<td style="text-align: left;">Dedicated A/V product line; no firmware oracle image or live bus capture yet.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>L4686SDK</code></strong></td>
+<td style="text-align: center;">✅ Supported</td>
+<td style="text-align: center;">❌ No</td>
+<td style="text-align: left;"><strong>Firmware-verified</strong> (<code>012001</code> native <code>WHO = 6</code> TX/RX, zero <code>WHO = 8</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>H4890</code> / <code>AM4890</code></strong></td>
+<td style="text-align: center;">⚠️ Unverified</td>
+<td style="text-align: center;">❌ No</td>
+<td style="text-align: left;">Unverified firmware; profile stays permissive for <code>WHO = 6</code> locks without raising false warnings.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>F454</code></strong>, <strong><code>F459</code></strong>, <strong><code>HomeTouch 3488</code></strong> (<code>067259</code>)</td>
+<td style="text-align: center;">❌ NACK (<code>*#*0##</code>)</td>
+<td style="text-align: center;">✅ Supported</td>
+<td style="text-align: left;"><strong><code>WHO = 8</code>-only.</strong> <code>bt_vct</code> handles <code>WHO = 8</code> (doorbell calls) with no <code>WHO = 6</code> program, so <code>*6*10*&lt;WHERE&gt;##</code> is always NACKed. (<code>3488</code> emits <code>WHO = 8</code> monitor events only; inbound <code>*8*...##</code> command TX is NACKed.)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>MyHomeServer1</code></strong>, <strong><code>F461</code></strong>, <strong><code>F455</code></strong>, <strong><code>MH201</code></strong>, <strong><code>F450</code></strong>, <strong><code>F460</code></strong></td>
+<td style="text-align: center;">❌ NACK (<code>*#*0##</code>)</td>
+<td style="text-align: center;">❌ No</td>
+<td style="text-align: left;"><strong>No <code>bt_vct</code> door-entry support.</strong> (<code>F455</code> bare-metal <code>010102</code> omits <code>WHO = 8</code> and NACKs <code>WHO = 6</code> <code>WHAT 10/11/12</code>; <code>MH201</code> <code>030644</code> has zero <code>WHO = 6/8</code> handlers; <code>F460</code> is unsupported over LAN via stock <code>BlockWho</code> — see <a href="../known_limitations/#door-entry-and-intercom-who-6-who-8">Known Limitations</a>.)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>BTicino 3578</code> / <code>Legrand 088328</code></strong> <em>(USB OpenZigBee)</em></td>
+<td style="text-align: center;">❌ No</td>
+<td style="text-align: center;">❌ No</td>
+<td style="text-align: left;">OpenZigBee USB coordinator covers <code>WHO = 1, 2, 13</code> only.</td>
+</tr>
+</tbody>
+</table>
+<div class="admonition tip">
+<p class="admonition-title">Tip</p>
+<p><strong>Shared-Bus Secondary Delegation (<code>WHO = 6</code> / <code>WHO = 8</code>)</strong>:
+If your primary automation gateway lacks door-entry support (for example a <strong><code>MyHomeServer1</code></strong> or <strong><code>F461</code></strong> primary on the <code>MH</code> bus, or an <strong><code>F454</code></strong> that only supports <code>WHO = 8</code>), you can add a capable gateway wired to the bridged bus (such as an <strong><code>MH202</code></strong>, <strong><code>MH200</code></strong>, or <strong><code>F453</code></strong>) in <strong>Configure → Bus Topology: Shared → Gateway Role: Secondary</strong> and delegate <strong><code>WHO = 6</code></strong> and <strong><code>WHO = 8</code></strong> to it.</p>
+<ul>
+<li>Outbound <code>lock.unlock</code> commands automatically route through the delegated <code>WHO = 6</code> secondary.</li>
+<li>On a shared bus, <strong>only the active gateway owning <code>WHO = 6</code> / <code>WHO = 8</code></strong> emits <code>myhome_doorbell_event</code>, preventing duplicate rings when multiple gateways see the same frame.</li>
+<li>During warm-standby failover, the standby gateway bridges <code>myhome_doorbell_event</code> with the primary gateway's <code>gateway_mac</code> and <code>entry_id</code> only if the standby gateway's own profile supports that <code>WHO</code>.</li>
+<li>See <a href="../gateways/#multi-gateway-shared-bus-support">Multi-Gateway &amp; Shared Bus Support</a> for step-by-step topology setup.</li>
+</ul>
+</div>
+<hr />
+<p><a id="doorbell-events-myhome_doorbell_event"></a></p>
+<h3 id="doorbell-events-myhome_doorbell_event">Doorbell Events (<code>myhome_doorbell_event</code>)<a class="headerlink" href="#doorbell-events-myhome_doorbell_event" title="Permanent link">&para;</a></h3>
+<p>Whenever an entrance panel rings on a <code>WHO = 6</code> or <code>WHO = 8</code>-capable gateway, MyHOME fires a Home Assistant event of type <strong><code>myhome_doorbell_event</code></strong> on the event bus.</p>
+<h4 id="event-payload-reference">Event Payload Reference<a class="headerlink" href="#event-payload-reference" title="Permanent link">&para;</a></h4>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Field</th>
+<th style="text-align: center;">Type</th>
+<th style="text-align: left;">Description</th>
+<th style="text-align: left;">Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>where</code></td>
+<td style="text-align: center;">string</td>
+<td style="text-align: left;">Target indoor station / handset or entrance address carried in the frame (<code>4100</code> for a <code>WHO = 6</code> broadcast call).</td>
+<td style="text-align: left;"><code>"11"</code>, <code>"74"</code>, <code>"4100"</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>event</code></td>
+<td style="text-align: center;">string</td>
+<td style="text-align: left;">Call category: <code>"call"</code> (standard <code>WHO = 8</code> entrance panel call or <code>WHO = 6</code> <code>WHAT = 6</code> incoming call), <code>"broadcast_call"</code> (<code>*6*6*4100##</code>), or <code>"chime"</code> (<code>*6*20*&lt;WHERE&gt;##</code> — <strong>unverified</strong>, see note below).</td>
+<td style="text-align: left;"><code>"call"</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>is_broadcast</code></td>
+<td style="text-align: center;">boolean</td>
+<td style="text-align: left;"><code>true</code> for a <code>WHO = 6</code> broadcast call (<code>*6*6*4100##</code>), <code>false</code> otherwise.</td>
+<td style="text-align: left;"><code>false</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>gateway_mac</code></td>
+<td style="text-align: center;">string</td>
+<td style="text-align: left;">Normalized MAC address of the owning gateway (or primary gateway MAC during standby failover).</td>
+<td style="text-align: left;"><code>"00:03:50:11:22:33"</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>entry_id</code></td>
+<td style="text-align: center;">string</td>
+<td style="text-align: left;">Home Assistant config entry ID of the owning gateway (included when available).</td>
+<td style="text-align: left;"><code>"01J..."</code></td>
+</tr>
+</tbody>
+</table>
+<h4 id="who-8-entrance-panel-filtering-pe1pe4"><code>WHO = 8</code> Entrance Panel Filtering (<code>PE1</code>–<code>PE4</code>)<a class="headerlink" href="#who-8-entrance-panel-filtering-pe1pe4" title="Permanent link">&para;</a></h4>
+<p>In <code>WHO = 8</code>, <code>WHAT = 1</code> starts <em>every</em> intercom session (<code>*8*1#&lt;kind&gt;#&lt;mm&gt;[#&lt;caller&gt;]*&lt;callee&gt;##</code>), including internal room-to-room handset calls. To prevent internal conversations from triggering doorbell automations, MyHOME inspects <code>&lt;kind&gt;</code> strictly and fails closed when unreadable:</p>
+<ul>
+<li><strong>Fires <code>myhome_doorbell_event</code> (<code>event: "call"</code>)</strong>: Entrance panel call kinds <strong><code>1</code>, <code>2</code>, <code>3</code>, and <code>4</code></strong> (<code>PE1</code>–<code>PE4</code>), such as <code>*8*1#1#4*74##</code> (audio+video call from <code>PE1</code> to <code>74</code>) or <code>*8*1#1#4#20*11##</code> (<code>PE1</code> panel <code>20</code> calling indoor unit <code>11</code>).</li>
+<li><strong>Filtered out (never fire <code>myhome_doorbell_event</code>)</strong>:</li>
+<li>Internal handset-to-handset intercom calls (<code>kind = 6</code>, e.g. <code>*8*1#6#2#11*16##</code>)</li>
+<li>External intercom calls across SCS interfaces (<code>kind = 7</code>, e.g. <code>*8*1#7#2#11*16##</code>)</li>
+<li>Pager broadcasts (<code>kind = 14</code>, e.g. <code>*8*1#14#2#11*4##</code>)</li>
+<li>Follow-up caller-address notifications (<code>*8*9#1#4*20##</code>) and command translation frames (<code>is_translation = true</code>), so a single doorbell press fires <strong>exactly one</strong> event.</li>
+</ul>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p><strong><code>WHO = 6</code> Chime (<code>WHAT = 20</code>) Is Unverified</strong>: Although <code>OWNd</code> parses <code>*6*20*&lt;WHERE&gt;##</code> as <code>event: "chime"</code>, <code>WHAT = 20</code> is absent from the published BTicino <code>WHO = 6</code> command table (<code>WHAT = 0, 6, 9, 10, 11, 12, 18, 22</code>) and no live plant capture of it exists in this repository. Real-world 2-wire entrance panels typically emit <code>WHO = 8</code> (<code>*8*1#&lt;1..4&gt;#&lt;mm&gt;...##</code>) or <code>WHO = 6</code> <code>WHAT = 6</code> (<code>*6*6*&lt;WHERE&gt;##</code> / <code>*6*6*4100##</code>).</p>
+</div>
+<h4 id="minimal-custom-automation-trigger">Minimal Custom Automation Trigger<a class="headerlink" href="#minimal-custom-automation-trigger" title="Permanent link">&para;</a></h4>
+<p>If you prefer writing your own automation instead of using the <a href="#part-3-ready-to-use-intercom-blueprints">bundled blueprints</a>, trigger directly on <code>myhome_doorbell_event</code> (optionally filtering by <code>where</code>):</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nt">alias</span><span class="p">:</span><span class="w"> </span><span class="s">"Front</span><span class="nv"> </span><span class="s">Doorbell</span><span class="nv"> </span><span class="s">Logbook</span><span class="nv"> </span><span class="s">Alert"</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nt">mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">single</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="nt">triggers</span><span class="p">:</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">trigger</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">event</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">    </span><span class="nt">event_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome_doorbell_event</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">    </span><span class="nt">event_data</span><span class="p">:</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">      </span><span class="nt">where</span><span class="p">:</span><span class="w"> </span><span class="s">"11"</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="nt">actions</span><span class="p">:</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">logbook.log</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">    </span><span class="nt">data</span><span class="p">:</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="s">"Intercom"</span>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">      </span><span class="nt">message</span><span class="p">:</span><span class="w"> </span><span class="s">"Visitor</span><span class="nv"> </span><span class="s">ringing</span><span class="nv"> </span><span class="s">entrance</span><span class="nv"> </span><span class="s">panel</span><span class="nv"> </span><span class="s">(target</span><span class="nv"> </span><span class="s">{{</span><span class="nv"> </span><span class="s">trigger.event.data.where</span><span class="nv"> </span><span class="s">}})"</span>
+</span></code></pre></div>
+<hr />
+<p><a id="door-strike-locks-vs-motorized-gates"></a></p>
+<h3 id="door-strike-locks-lock-on-who-6-vs-motorized-gates-cover-on-who-1">Door Strike Locks (<code>lock</code> on <code>WHO = 6</code>) vs. Motorized Gates (<code>cover</code> on <code>WHO = 1</code>)<a class="headerlink" href="#door-strike-locks-lock-on-who-6-vs-motorized-gates-cover-on-who-1" title="Permanent link">&para;</a></h3>
+<h4 id="security-first-design-never-auto-discovered">Security-First Design: Never Auto-Discovered<a class="headerlink" href="#security-first-design-never-auto-discovered" title="Permanent link">&para;</a></h4>
+<p><code>WHO = 6</code> door-entry locks are <strong>never auto-discovered from bus traffic</strong>, and stale entity-registry entries removed from <code>/config/myhome.yaml</code> are never resurrected. Creating a lock entity automatically whenever someone presses an indoor door-release button would expose a code-less <code>lock</code> entity that anyone with dashboard access could unlock.</p>
+<h4 id="configuring-a-who-6-pedestrian-door-strike-lock">Configuring a <code>WHO = 6</code> Pedestrian Door Strike Lock<a class="headerlink" href="#configuring-a-who-6-pedestrian-door-strike-lock" title="Permanent link">&para;</a></h4>
+<p>Declare pedestrian electric door strikes (<em>elettroserrature</em>) explicitly under <code>lock:</code> in <code>/config/myhome.yaml</code> (flat top-level on single-gateway installs, or nested under the gateway MAC address on multi-gateway installs):</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="c1"># /config/myhome.yaml</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="s">"00:03:50:01:02:03"</span><span class="p p-Indicator">:</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span><span class="nt">lock</span><span class="p">:</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="w">    </span><span class="nt">front_door_strike</span><span class="p">:</span>
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="w">      </span><span class="nt">who</span><span class="p">:</span><span class="w"> </span><span class="s">"6"</span><span class="w">                  </span><span class="c1"># Only "6" is accepted; WHO 1 relays must be impulse covers</span>
+</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="w">      </span><span class="nt">where</span><span class="p">:</span><span class="w"> </span><span class="s">"4001"</span><span class="w">             </span><span class="c1"># 1-99 or 4000-4099; append #2 on riser setups (e.g. "4001#2")</span>
+</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="s">"Front</span><span class="nv"> </span><span class="s">Door</span><span class="nv"> </span><span class="s">Strike"</span>
+</span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="w">      </span><span class="nt">code</span><span class="p">:</span><span class="w"> </span><span class="s">"1234"</span><span class="w">              </span><span class="c1"># Optional digit-only PIN checked in constant time on every unlock</span>
+</span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="w">      </span><span class="nt">pulse_duration</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5.0</span><span class="w">       </span><span class="c1"># Optional: seconds before auto-relock in HA (0.1-10.0, default 5.0)</span>
+</span></code></pre></div>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Key</th>
+<th style="text-align: center;">Required</th>
+<th style="text-align: center;">Default</th>
+<th style="text-align: left;">Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>who</code></td>
+<td style="text-align: center;">No</td>
+<td style="text-align: center;"><code>"6"</code></td>
+<td style="text-align: left;">Must be <code>"6"</code> (unquoted <code>6</code> is coerced to <code>"6"</code>). <code>who: "1"</code> is strictly rejected so motorized gates cannot bypass cover safety policies.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>where</code></td>
+<td style="text-align: center;"><strong>Yes</strong></td>
+<td style="text-align: center;">—</td>
+<td style="text-align: left;">Entrance panel or lock address: <code>1</code>–<code>99</code> or <code>4000</code>–<code>4099</code>, optionally suffixed with <code>#2</code> on riser installations (<code>"4001#2"</code>). General (<code>"0"</code>) and broadcast (<code>"4100"</code>) addresses are rejected.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>interface</code></td>
+<td style="text-align: center;">No</td>
+<td style="text-align: center;">—</td>
+<td style="text-align: left;">Optional <code>F422</code> local-bus interface ID (<code>"01"</code>–<code>"09"</code> or <code>"11"</code>–<code>"15"</code>) when the lock sits behind a routed interface (sends <code>*6*10*&lt;WHERE&gt;#4#&lt;interface&gt;##</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>name</code></td>
+<td style="text-align: center;"><strong>Yes</strong></td>
+<td style="text-align: center;">—</td>
+<td style="text-align: left;">Friendly device/entity name shown in Home Assistant.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>code</code></td>
+<td style="text-align: center;">No</td>
+<td style="text-align: center;">—</td>
+<td style="text-align: left;">Optional digit-only PIN (<code>^\d+$</code>). Validated on every <code>lock.unlock</code> / <code>lock.open</code> call using constant-time comparison (<code>hmac.compare_digest</code>); an incorrect or missing code raises <code>ServiceValidationError</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>pulse_duration</code></td>
+<td style="text-align: center;">No</td>
+<td style="text-align: center;"><code>5.0</code></td>
+<td style="text-align: left;">Seconds (<code>0.1</code>–<code>10.0</code>) that the entity remains <code>unlocked</code> after an unlock command or inbound <code>*6*10*&lt;WHERE&gt;##</code> / <code>*6*22*&lt;WHERE&gt;##</code> release frame before automatically returning to <code>locked</code>.</td>
+</tr>
+</tbody>
+</table>
+<h4 id="unlock-confirmation-auto-relock-nack-error-handling">Unlock Confirmation, Auto-Relock &amp; NACK Error Handling<a class="headerlink" href="#unlock-confirmation-auto-relock-nack-error-handling" title="Permanent link">&para;</a></h4>
+<ul>
+<li><strong>Supported actions</strong>: <code>MyHOMELock</code> supports <code>lock.unlock</code>, <code>lock.open</code> (<code>LockEntityFeature.OPEN</code>, which delegates to <code>lock.unlock</code>), and <code>lock.lock</code> (which immediately cancels the auto-relock timer and resets state to <code>locked</code>).</li>
+<li><strong>Gateway confirmation (<code>15 s</code> timeout)</strong>: Calling <code>lock.unlock</code> transmits <code>*6*10*&lt;WHERE&gt;##</code> and waits up to <code>15 s</code> for gateway delivery confirmation before flipping state to <code>unlocked</code> and starting the <code>pulse_duration</code> auto-relock timer.</li>
+<li><strong>Explicit error reporting on NACK or unsupported gateway</strong>:</li>
+<li>If the effective gateway does not support <code>WHO = 6</code> (such as <code>F454</code>, <code>F459</code>, <code>3488</code>, <code>MyHomeServer1</code>, <code>F461</code>, <code>F455</code>, <code>MH201</code>, <code>F450</code>, or <code>F460</code> without a delegated <code>WHO = 6</code> secondary), MyHOME logs a startup warning once and raises <code>HomeAssistantError</code> (<code>lock_gateway_who6_unsupported</code>) on unlock while leaving the lock <code>locked</code>.</li>
+<li>If the gateway NACKs or drops the frame (<code>lock_command_rejected</code>) or fails to confirm delivery within <code>15 s</code> (<code>lock_command_timeout</code>, withdrawing any unsent queued frame so the door never buzzes open unexpectedly later), <code>lock.unlock</code> raises <code>HomeAssistantError</code> and keeps the entity <code>locked</code>.</li>
+</ul>
+<h4 id="motorized-gates-garage-doors-belong-on-cover-who-1-never-lock">Motorized Gates &amp; Garage Doors Belong on <code>cover</code> (<code>WHO = 1</code>), Never <code>lock</code><a class="headerlink" href="#motorized-gates-garage-doors-belong-on-cover-who-1-never-lock" title="Permanent link">&para;</a></h4>
+<div class="admonition danger">
+<p class="admonition-title">Caution</p>
+<p><strong>Never model a motorized sliding/swing gate or garage door as a <code>lock</code> entity.</strong>
+Heavy kinetic machinery requires ground-truth position feedback (<code>state_sensor</code>), deadband protection (<code>min_cycle_time</code>), and — where remote supervision is desired — human-in-the-loop phone approval, pre-warning lights, and anti-stuck fault latching.</p>
+<p>Wire motorized gates and garage doors via an <strong><code>MH</code>-bus dry-contact relay</strong> (<code>F411/2</code>, <code>F411/1N</code>, or <code>F411/4</code> with interposing relays since <code>F411/4</code> shares a common <code>C</code> terminal across all four channels) configured as a <code>WHO = 1</code> <code>type: impulse_relay</code> <code>cover</code>. See:</p>
+<ul>
+<li><a href="../covers/#impulse-covers-motorized-gates-garage-doors-who-1">Impulse Covers: Motorized Gates &amp; Garage Doors (<code>WHO = 1</code>)</a></li>
+<li><a href="../covers/#optional-human-in-the-loop-access-policy-access">Optional Human-in-the-Loop Access Policy (<code>access:</code>)</a></li>
+<li><a href="../covers/#strict-distinction-covers-vs-locks">Strict Distinction: Covers vs. Locks</a></li>
+</ul>
+</div>
+<hr />
+<p><a id="intercom-ducking-and-entrance-camera"></a></p>
+<h3 id="hardware-intercom-audio-ducking-pairing-an-entrance-camera">Hardware Intercom Audio Ducking &amp; Pairing an Entrance Camera<a class="headerlink" href="#hardware-intercom-audio-ducking-pairing-an-entrance-camera" title="Permanent link">&para;</a></h3>
+<h4 id="hardware-intercom-audio-ducking-who-16-who-22-dimension-1">Hardware Intercom Audio Ducking (<code>WHO = 16</code> / <code>WHO = 22</code> Dimension 1)<a class="headerlink" href="#hardware-intercom-audio-ducking-who-16-who-22-dimension-1" title="Permanent link">&para;</a></h4>
+<p>On installations equipped with both 2-wire video door entry and BTicino Sound Diffusion (<code>F441</code> / <code>F441M</code>), an incoming door call triggers hardware audio ducking so the chime and voice call remain audible over music. The gateway broadcasts Dimension 1 volume status frames (<code>*#16*&lt;WHERE&gt;*1*&lt;LEVEL&gt;##</code>, alongside <code>WHO = 22</code> mirrors <code>*#22*3#A#P*1*&lt;LEVEL&gt;##</code>) across the SCS bus — including to <strong>OFF</strong> amplifiers whose non-volatile volume registers receive the broadcast.</p>
+<p>MyHOME strictly classifies Dimension 1 volume reports as <code>PowerTransition.NO_CHANGE</code>, guaranteeing that:</p>
+<ul>
+<li><strong>OFF room amplifiers stay OFF</strong> — ringing the doorbell never falsely wakes silent rooms across the house.</li>
+<li><strong>Active rooms duck and restore seamlessly</strong> with accurate volume synchronization in Home Assistant.</li>
+</ul>
+<p>For the complete power-transition table and golden trace details, see <a href="../media_player/#video-door-entry-intercom-ducking-sound-diffusion-interaction">Video Door Entry (Intercom Ducking) &amp; Sound Diffusion Interaction</a>.</p>
+<h4 id="pairing-an-entrance-camera-entity">Pairing an Entrance Camera Entity<a class="headerlink" href="#pairing-an-entrance-camera-entity" title="Permanent link">&para;</a></h4>
+<p>OpenWebNet <code>WHO = 6</code> (<code>*6*0*&lt;WHERE&gt;##</code> / <code>*6*9##</code>) and <code>WHO = 7</code> do not expose an IP/RTSP video stream inside Home Assistant (<code>WHO = 7</code> is not implemented). To include live video or snapshots when the doorbell rings:</p>
+<ol>
+<li>Add any IP camera pointing at your entrance to Home Assistant (ONVIF, Generic Camera/RTSP, Frigate, UniFi Protect, Reolink, SIP/IP door station, etc.) so it exposes a <code>camera.*</code> entity.</li>
+<li>Select that <code>camera.*</code> entity in the <a href="#blueprint-1-intercom-doorbell-press-notification">Intercom &amp; Doorbell Press Notification Blueprint</a> — every doorbell push notification automatically attaches a live snapshot via <code>/api/camera_proxy/&lt;camera_entity&gt;</code>.</li>
+</ol>
+<hr />
+<p><a id="part-2-whole-house-room-to-room-audio-intercom-doorbell-chimes"></a></p>
+<h2 id="part-2-whole-house-room-to-room-audio-intercom-doorbell-chimes-who-16-who-22">Part 2: Whole-House Room-to-Room Audio Intercom &amp; Doorbell Chimes (<code>WHO = 16</code> / <code>WHO = 22</code>)<a class="headerlink" href="#part-2-whole-house-room-to-room-audio-intercom-doorbell-chimes-who-16-who-22" title="Permanent link">&para;</a></h2>
+<p>You can turn your BTicino <code>F441</code> / <code>F441M</code> ceiling and wall speakers into a synchronized whole-home intercom and doorbell chime system — <strong>without writing hundreds of lines of custom snapshot/restore YAML scripts</strong>.</p>
+<h3 id="prerequisites">Prerequisites<a class="headerlink" href="#prerequisites" title="Permanent link">&para;</a></h3>
+<ol>
+<li><strong>Map at least one streaming backend decoder</strong> in <strong>Settings → Devices &amp; Services → MyHOME → Configure → Decoders</strong> (for example WiiM, Squeezelite, DLNA DMR, Google Cast, or Cambridge Audio paired with a Google Cast / DLNA DMR <strong>Streaming companion</strong> — never select a <code>music_assistant</code> shadow player; see <a href="../media_player/#backend-stream-compatibility-dlna-dmr-cambridge-audio-wiim-squeezelite">Backend Stream Compatibility</a>).</li>
+<li><strong>Supported gateways</strong>: Works identically on both <strong><code>WHO = 16</code> / dual-stack gateways</strong> (<code>MH200</code>, <code>MH200N</code>, <code>MH202</code>, <code>F454</code>, <code>F459</code>, <code>H4684</code>, etc.) and <strong><code>WHO = 22</code>-only gateways</strong> (<code>MyHomeServer1</code>, <code>F461</code>, <code>HomeTouch 3488</code>; stock <code>F460</code> blocks <code>WHO = 22</code> over LAN via <code>BlockWho</code>) using immediate-ACK <code>WHO = 22</code> power, volume, and 2-frame matrix routing (<code>*22*0#4#&lt;E&gt;*6##</code> → <code>*22*1#4#&lt;E&gt;*2#&lt;S&gt;##</code>).</li>
+<li><strong>Optional <code>ffmpeg</code></strong>: Installed automatically on Home Assistant OS / Container images; used asynchronously to merge lead-in silence, an optional chime, and spoken TTS into a single gapless MP3 stream (if <code>ffmpeg</code> is absent, MyHOME logs a warning and falls back to sequential playback).</li>
+</ol>
+<h3 id="three-supported-entry-points">Three Supported Entry Points<a class="headerlink" href="#three-supported-entry-points" title="Permanent link">&para;</a></h3>
+<p>Once a streaming decoder is mapped, every MyHOME room amplifier entity automatically advertises <code>MediaPlayerEntityFeature.MEDIA_ANNOUNCE</code>:</p>
+<ol>
+<li><strong>Standard Home Assistant <code>MEDIA_ANNOUNCE</code> (<code>tts.speak</code>, Assist, <code>media_player.play_media(..., announce=True)</code>)</strong>: Concurrent calls targeting multiple MyHOME rooms from the same context are automatically coalesced within a <code>50 ms</code> window into <strong>one</strong> synchronized multi-room broadcast.</li>
+<li><strong>Music Assistant (<code>play_announcement</code>)</strong>: Targeting an active MyHOME group leader expands the broadcast to all active group members. For native single-bus MyHOME restore, set <strong><code>announce_volume_strategy: "none"</code></strong> on your MyHOME player in Music Assistant, and target MyHOME room entities directly rather than a Music Assistant Sync Group (see <a href="../media_player/#music-assistant-announcement-behavior-recommended-settings">Music Assistant Announcement Behavior &amp; Recommended Settings</a>).</li>
+<li><strong><code>myhome.announce</code> Action</strong>: Purpose-built multi-zone intercom action supporting:</li>
+<li><strong>Single-stream <code>ffmpeg</code> chime merging</strong>: Concatenates <code>[lead_in_ms silence] + [pre_announce_url chime] + [200 ms gap] + [TTS speech] + [400 ms trail]</code> into one gapless 192 kbps 44.1 kHz stereo MP3 served over an ephemeral cryptographic token (<code>/api/myhome/announce/&lt;token&gt;.mp3</code>).</li>
+<li><strong>Automatic <code>lead_in_ms</code> DAC wake padding</strong>: Defaults to <code>500 ms</code> (warm decoder) or <code>1800 ms</code> (cold decoder) when omitted, or accepts an explicit <code>0</code>–<code>2000 ms</code> value so Cast and network DAC output unmuting never clips the opening chime.</li>
+<li><strong>Temporary volume override &amp; atomic silent-first restore</strong>: Applies <code>volume</code> (<code>0.0</code>–<code>1.0</code>) for the announcement and guarantees restore in strict silent order inside a <code>finally:</code> block (<strong>Restore original hardware volumes including previously-OFF amps → Power OFF rooms that belong OFF/parked → Restore matrix environment routing → Wake active silenced listeners</strong>), pausing and resuming Music Assistant <code>sync_group</code> queues without dissolution and never waking parked, paused, or stray silent rooms back ON.</li>
+</ol>
+<h3 id="practical-myhomeannounce-examples">Practical <code>myhome.announce</code> Examples<a class="headerlink" href="#practical-myhomeannounce-examples" title="Permanent link">&para;</a></h3>
+<h4 id="spoken-room-to-room-announcement-with-pre-announce-chime">Spoken Room-to-Room Announcement with Pre-Announce Chime<a class="headerlink" href="#spoken-room-to-room-announcement-with-pre-announce-chime" title="Permanent link">&para;</a></h4>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome.announce</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="nt">target</span><span class="p">:</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">  </span><span class="nt">entity_id</span><span class="p">:</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">media_player.living_room_sound</span>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">media_player.kitchen_sound</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="nt">data</span><span class="p">:</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="w">  </span><span class="nt">message</span><span class="p">:</span><span class="w"> </span><span class="s">"Dinner</span><span class="nv"> </span><span class="s">is</span><span class="nv"> </span><span class="s">ready!"</span>
+</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="w">  </span><span class="nt">tts_entity</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">tts.piper</span>
+</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="w">  </span><span class="nt">language</span><span class="p">:</span><span class="w"> </span><span class="s">"en-US"</span>
+</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="w">  </span><span class="nt">pre_announce_url</span><span class="p">:</span><span class="w"> </span><span class="s">"/local/sounds/chime.mp3"</span>
+</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="w">  </span><span class="nt">volume</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.65</span>
+</span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="w">  </span><span class="nt">restore</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span></code></pre></div>
+<h4 id="chime-only-doorbell-alert-no-tts-required">Chime-Only Doorbell Alert (No TTS Required)<a class="headerlink" href="#chime-only-doorbell-alert-no-tts-required" title="Permanent link">&para;</a></h4>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome.announce</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="nt">target</span><span class="p">:</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span><span class="nt">entity_id</span><span class="p">:</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">media_player.living_room_sound</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">media_player.hallway_sound</span>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="nt">data</span><span class="p">:</span>
+</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="w">  </span><span class="nt">media_content_id</span><span class="p">:</span><span class="w"> </span><span class="s">"media-source://media_source/local/alerts/doorbell.mp3"</span>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="w">  </span><span class="nt">volume</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.7</span>
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="w">  </span><span class="nt">lead_in_ms</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">500</span>
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a><span class="w">  </span><span class="nt">restore</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span></code></pre></div>
+<h3 id="deep-dive-cross-links">Deep-Dive Cross-Links<a class="headerlink" href="#deep-dive-cross-links" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Architecture, state machine &amp; resume boundaries</strong>: <a href="../media_player/#native-announcements-intercom">Native Announcements &amp; Intercom</a> and <a href="../media_player/#platform-resume-boundaries">Platform Resume Boundaries</a></li>
+<li><strong>Full <code>myhome.announce</code> parameter schema</strong>: <a href="../services/#21-myhomeannounce"><code>myhome.announce</code> Service Reference</a></li>
+<li><strong>Ready-made Lovelace intercom dashboard (stock cards only)</strong>: <a href="../lovelace_recipes/#recipe-8-house-intercom-panel">Recipe 8: House Intercom Panel</a></li>
+<li><strong><code>WHO = 22</code>-only plants (<code>MyHomeServer1</code>, <code>F461</code>, <code>3488</code>)</strong>: <a href="../media_player/#who-22-room-amplifier-zones-myhomeserver1-f461-3488">WHO = 22 Room Amplifier Zones</a></li>
+</ul>
+<hr />
+<p><a id="part-3-ready-to-use-intercom-blueprints"></a></p>
+<h2 id="part-3-ready-to-use-intercom-blueprints">Part 3: Ready-to-Use Intercom Blueprints<a class="headerlink" href="#part-3-ready-to-use-intercom-blueprints" title="Permanent link">&para;</a></h2>
+<p>Two official automation blueprints are bundled with the integration so you can wire up mobile notifications, entrance camera snapshots, pedestrian door-strike release, and whole-house speaker chimes in minutes.</p>
+<div class="admonition tip">
+<p class="admonition-title">Tip</p>
+<p>Click either badge below, or copy the blueprint GitHub URL into <strong>Settings → Automations &amp; Scenes → Blueprints → Import Blueprint</strong>.</p>
+</div>
+<hr />
+<p><a id="blueprint-1-intercom-doorbell-press-notification"></a></p>
+<h3 id="blueprint-1-intercom-doorbell-press-notification">Blueprint 1: Intercom &amp; Doorbell Press Notification<a class="headerlink" href="#blueprint-1-intercom-doorbell-press-notification" title="Permanent link">&para;</a></h3>
+<p><a href="https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FOpenWebNet-HA%2FMyHOME%2Fblob%2Fchore%2Frelease-2.1.0%2Fblueprints%2Fautomation%2Fmyhome%2Fdoorbell_intercom_notification.yaml"><img alt="Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled." src="https://my.home-assistant.io/badges/blueprint_import.svg" /></a></p>
+<ul>
+<li><strong>Source File</strong>: <code>blueprints/automation/myhome/doorbell_intercom_notification.yaml</code></li>
+<li><strong>Trigger</strong>: <code>myhome_doorbell_event</code> (<code>WHO = 6</code> or <code>WHO = 8</code>, <code>mode: restart</code>)</li>
+<li><strong>What it does</strong>:</li>
+<li>Sends an actionable mobile app push notification (<code>notify_service</code>) with a chime sound (<code>chime.caf</code>) and built-in translations in <strong>English, Italiano, Nederlands, Deutsch, and Français</strong> (or custom title/message overrides).</li>
+<li>Optionally attaches a live snapshot from your entrance <code>camera.*</code> entity (<code>/api/camera_proxy/&lt;camera_entity&gt;</code>).</li>
+<li>Optionally adds a biometric-gated one-tap <strong>Release Lock</strong> action button (<code>authenticationRequired: true</code>, randomized per-ring action nonce, 60-second response window) calling <code>lock.unlock</code> on a <code>lock.*</code> entity with optional <code>lock_code</code> PIN.</li>
+<li><strong>Safety boundary</strong>: The target entity selector is intentionally restricted to <code>domain: lock</code> (pedestrian electric door strikes). <strong>Motorized gates and garage doors (<code>cover.*</code>) are explicitly excluded</strong> so heavy kinetic machinery cannot bypass Home Assistant's interactive <code>access:</code> approval and sensor-validation policy.</li>
+</ul>
+<h4 id="example-automation-configuration">Example Automation Configuration<a class="headerlink" href="#example-automation-configuration" title="Permanent link">&para;</a></h4>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nt">alias</span><span class="p">:</span><span class="w"> </span><span class="s">"Front</span><span class="nv"> </span><span class="s">Doorbell</span><span class="nv"> </span><span class="s">-</span><span class="nv"> </span><span class="s">Mobile</span><span class="nv"> </span><span class="s">Notification</span><span class="nv"> </span><span class="s">&amp;</span><span class="nv"> </span><span class="s">Strike</span><span class="nv"> </span><span class="s">Release"</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="nt">use_blueprint</span><span class="p">:</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">  </span><span class="nt">path</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome/doorbell_intercom_notification.yaml</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="w">  </span><span class="nt">input</span><span class="p">:</span>
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="w">    </span><span class="nt">notify_service</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">notify.mobile_app_phone</span>
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="w">    </span><span class="nt">camera_entity</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">camera.front_entrance</span>
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="w">    </span><span class="nt">door_entity</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">lock.front_door_strike</span>
+</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="w">    </span><span class="nt">lock_code</span><span class="p">:</span><span class="w"> </span><span class="s">"1234"</span>
+</span><span id="__span-5-9"><a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a><span class="w">    </span><span class="nt">language</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">en</span>
+</span></code></pre></div>
+<hr />
+<p><a id="blueprint-2-doorbell-audio-announcement"></a></p>
+<h3 id="blueprint-2-doorbell-audio-announcement">Blueprint 2: Doorbell Audio Announcement<a class="headerlink" href="#blueprint-2-doorbell-audio-announcement" title="Permanent link">&para;</a></h3>
+<p><a href="https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FOpenWebNet-HA%2FMyHOME%2Fblob%2Fchore%2Frelease-2.1.0%2Fblueprints%2Fautomation%2Fmyhome%2Fdoorbell_audio_announcement.yaml"><img alt="Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled." src="https://my.home-assistant.io/badges/blueprint_import.svg" /></a></p>
+<ul>
+<li><strong>Source File</strong>: <code>blueprints/automation/myhome/doorbell_audio_announcement.yaml</code></li>
+<li><strong>Trigger</strong>: <code>myhome_doorbell_event</code> (<code>WHO = 6</code> or <code>WHO = 8</code>, <code>mode: single</code> — ignores rapid repeat bell presses while an announcement is already playing)</li>
+<li><strong>What it does</strong>:</li>
+<li>Optionally filters by entrance panel / indoor target <code>WHERE</code> address (<code>entrance_where</code>, e.g. <code>"4000"</code> or <code>"74"</code>), or triggers on any entrance panel when left blank.</li>
+<li>Supports <strong>Spoken TTS mode</strong> (<code>announcement_mode: tts</code>, with built-in phrases in <code>en</code>/<code>it</code>/<code>nl</code>/<code>de</code>/<code>fr</code> or <code>custom_message</code>, optional <code>tts_entity</code>, <code>tts_language</code>, and gapless <code>pre_announce_url</code> chime) or <strong>Audio clip / chime-only mode</strong> (<code>announcement_mode: media</code> via <code>media_content_id</code>).</li>
+<li>Broadcasts over any selected MyHOME <code>WHO = 16</code> / <code>WHO = 22</code> room amplifier <code>media_player</code> entities (or Home Assistant areas/labels) advertising <code>MEDIA_ANNOUNCE</code> using <code>myhome.announce</code>, with configurable <code>volume</code> (default <code>0.65</code>), <code>lead_in_ms</code> (default <code>500</code> ms), <code>restore</code> (default <code>true</code>), and <code>timeout</code> (default <code>60</code> s).</li>
+</ul>
+<h4 id="example-automation-configuration_1">Example Automation Configuration<a class="headerlink" href="#example-automation-configuration_1" title="Permanent link">&para;</a></h4>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nt">alias</span><span class="p">:</span><span class="w"> </span><span class="s">"Front</span><span class="nv"> </span><span class="s">Doorbell</span><span class="nv"> </span><span class="s">-</span><span class="nv"> </span><span class="s">Whole-House</span><span class="nv"> </span><span class="s">Speaker</span><span class="nv"> </span><span class="s">Chime</span><span class="nv"> </span><span class="s">&amp;</span><span class="nv"> </span><span class="s">TTS"</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="nt">use_blueprint</span><span class="p">:</span>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="w">  </span><span class="nt">path</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome/doorbell_audio_announcement.yaml</span>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="w">  </span><span class="nt">input</span><span class="p">:</span>
+</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a><span class="w">    </span><span class="nt">target_zones</span><span class="p">:</span>
+</span><span id="__span-6-6"><a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a><span class="w">      </span><span class="nt">entity_id</span><span class="p">:</span>
+</span><span id="__span-6-7"><a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">media_player.living_room_sound</span>
+</span><span id="__span-6-8"><a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">media_player.kitchen_sound</span>
+</span><span id="__span-6-9"><a id="__codelineno-6-9" name="__codelineno-6-9" href="#__codelineno-6-9"></a><span class="w">    </span><span class="nt">entrance_where</span><span class="p">:</span><span class="w"> </span><span class="s">""</span>
+</span><span id="__span-6-10"><a id="__codelineno-6-10" name="__codelineno-6-10" href="#__codelineno-6-10"></a><span class="w">    </span><span class="nt">announcement_mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">tts</span>
+</span><span id="__span-6-11"><a id="__codelineno-6-11" name="__codelineno-6-11" href="#__codelineno-6-11"></a><span class="w">    </span><span class="nt">tts_entity</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">tts.piper</span>
+</span><span id="__span-6-12"><a id="__codelineno-6-12" name="__codelineno-6-12" href="#__codelineno-6-12"></a><span class="w">    </span><span class="nt">language</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">en</span>
+</span><span id="__span-6-13"><a id="__codelineno-6-13" name="__codelineno-6-13" href="#__codelineno-6-13"></a><span class="w">    </span><span class="nt">pre_announce_url</span><span class="p">:</span><span class="w"> </span><span class="s">"/local/sounds/chime.mp3"</span>
+</span><span id="__span-6-14"><a id="__codelineno-6-14" name="__codelineno-6-14" href="#__codelineno-6-14"></a><span class="w">    </span><span class="nt">volume</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.65</span>
+</span><span id="__span-6-15"><a id="__codelineno-6-15" name="__codelineno-6-15" href="#__codelineno-6-15"></a><span class="w">    </span><span class="nt">lead_in_ms</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">500</span>
+</span><span id="__span-6-16"><a id="__codelineno-6-16" name="__codelineno-6-16" href="#__codelineno-6-16"></a><span class="w">    </span><span class="nt">restore</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-6-17"><a id="__codelineno-6-17" name="__codelineno-6-17" href="#__codelineno-6-17"></a><span class="w">    </span><span class="nt">timeout</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">60</span>
+</span></code></pre></div>
+<hr />
+<p><a id="troubleshooting-protocol-quick-reference"></a></p>
+<h2 id="troubleshooting-protocol-quick-reference">Troubleshooting &amp; Protocol Quick Reference<a class="headerlink" href="#troubleshooting-protocol-quick-reference" title="Permanent link">&para;</a></h2>
+<h3 id="verified-who-6-who-8-openwebnet-frame-reference">Verified <code>WHO = 6</code> &amp; <code>WHO = 8</code> OpenWebNet Frame Reference<a class="headerlink" href="#verified-who-6-who-8-openwebnet-frame-reference" title="Permanent link">&para;</a></h3>
+<p>Every frame below has been verified against <code>OWNd</code>, <code>tests/golden/frames/</code> (<code>who06_door_entry.yaml</code>, <code>who08_intercom.yaml</code>), and <code>own-firmware-oracle</code>:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Frame Pattern</th>
+<th style="text-align: center;">Direction</th>
+<th style="text-align: left;">Meaning</th>
+<th style="text-align: left;">Home Assistant Handling</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>*6*10*&lt;WHERE&gt;##</code><br><em>(e.g. <code>*6*10*4000##</code>, <code>*6*10*4001#2##</code>)</em></td>
+<td style="text-align: center;">TX / RX</td>
+<td style="text-align: left;">Release door strike lock at <code>&lt;WHERE&gt;</code> (<code>WHO = 6</code>, <code>WHAT = 10</code>).</td>
+<td style="text-align: left;">Sent by <code>lock.unlock</code> / <code>lock.open</code>. On RX, sets matching configured <code>lock</code> to <code>unlocked</code> for <code>pulse_duration</code> seconds (never creates a new lock entity).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>*6*22*&lt;WHERE&gt;##</code><br><em>(e.g. <code>*6*22*1##</code>)</em></td>
+<td style="text-align: center;">RX</td>
+<td style="text-align: left;">Door lock released during active conversation (<code>WHO = 6</code>, <code>WHAT = 22</code>).</td>
+<td style="text-align: left;">Sets matching configured <code>lock</code> to <code>unlocked</code> for <code>pulse_duration</code> seconds.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>*6*6*&lt;WHERE&gt;##</code></td>
+<td style="text-align: center;">RX</td>
+<td style="text-align: left;">Incoming <code>WHO = 6</code> door-entry call to handset <code>&lt;WHERE&gt;</code>.</td>
+<td style="text-align: left;">Fires <code>myhome_doorbell_event</code> (<code>event: "call"</code>, <code>is_broadcast: false</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>*6*6*4100##</code></td>
+<td style="text-align: center;">RX</td>
+<td style="text-align: left;">Incoming <code>WHO = 6</code> broadcast call (<code>WHERE = 4100</code>).</td>
+<td style="text-align: left;">Fires <code>myhome_doorbell_event</code> (<code>event: "broadcast_call"</code>, <code>is_broadcast: true</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>*6*20*&lt;WHERE&gt;##</code></td>
+<td style="text-align: center;">RX</td>
+<td style="text-align: left;"><code>WHO = 6</code> chime <em>(unverified — absent from published WHO 6 table; no capture)</em>.</td>
+<td style="text-align: left;">Parsed as <code>myhome_doorbell_event</code> (<code>event: "chime"</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>*6*0*&lt;WHERE&gt;##</code> / <code>*6*9##</code> / <code>*6*9**##</code></td>
+<td style="text-align: center;">TX / RX</td>
+<td style="text-align: left;">Entrance camera ON (<code>WHAT = 0</code>) / free audio-video channel (<code>WHAT = 9</code>).</td>
+<td style="text-align: left;">Logged on bus monitor; no HA video stream entity.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>*6*12*&lt;WHERE&gt;##</code> / <code>*6*11*&lt;WHERE&gt;##</code></td>
+<td style="text-align: center;">TX / RX</td>
+<td style="text-align: left;">Door-entry staircase light ON (<code>WHAT = 12</code>) / OFF (<code>WHAT = 11</code>).</td>
+<td style="text-align: left;">Logged on bus monitor.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>*8*1#&lt;1..4&gt;#&lt;mm&gt;[#&lt;caller&gt;]*&lt;callee&gt;##</code><br><em>(e.g. <code>*8*1#1#4*74##</code>, <code>*8*1#1#4#20*11##</code>)</em></td>
+<td style="text-align: center;">RX</td>
+<td style="text-align: left;">Entrance panel (<code>PE1</code>–<code>PE4</code>) call start (<code>&lt;mm&gt;</code>: <code>2</code> audio, <code>3</code> video, <code>4</code> audio+video).</td>
+<td style="text-align: left;">Fires <code>myhome_doorbell_event</code> (<code>event: "call"</code>, <code>where: "&lt;callee&gt;"</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>*8*1#6#...##</code>, <code>*8*1#7#...##</code>, <code>*8*1#14#2#&lt;caller&gt;*4##</code></td>
+<td style="text-align: center;">RX</td>
+<td style="text-align: left;">Internal handset call (<code>kind = 6</code>), external SCS intercom (<code>kind = 7</code>), pager (<code>kind = 14</code>).</td>
+<td style="text-align: left;"><strong>Filtered out</strong> — never fires <code>myhome_doorbell_event</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>*8*9#&lt;kind&gt;#&lt;mm&gt;*&lt;caller&gt;##</code><br><em>(e.g. <code>*8*9#1#4*20##</code>)</em></td>
+<td style="text-align: center;">RX</td>
+<td style="text-align: left;">Caller-address / session notification following a <code>WHO = 8</code> call.</td>
+<td style="text-align: left;">Logged; <strong>does not</strong> fire a second <code>myhome_doorbell_event</code>.</td>
+</tr>
+</tbody>
+</table>
+<p>For <code>WHO = 16</code> and <code>WHO = 22</code> amplifier power, volume (<code>Dimension 1</code> ducking), and 2-frame matrix routing frames, see <a href="../media_player/#openwebnet-who-16-who-22-reference-frames">OpenWebNet WHO = 16 &amp; WHO = 22 Reference Frames</a>.</p>
+<h3 id="quick-diagnostic-checklist">Quick Diagnostic Checklist<a class="headerlink" href="#quick-diagnostic-checklist" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Ringing the doorbell fires no <code>myhome_doorbell_event</code></strong>:</li>
+<li>Open the <a href="../bus_monitor/">Bus Monitor</a> (or <strong>Developer Tools → Events → Listen to events</strong> for <code>myhome_doorbell_event</code>) and press the outdoor bell button.</li>
+<li>If zero <code>WHO = 6</code> or <code>WHO = 8</code> frames appear, check the <a href="#gateway-compatibility-who-6-8">Gateway Compatibility Matrix</a> and verify that your gateway is connected to the <code>AV</code> riser (or bridged to it via an <code>F422</code>).</li>
+<li>On a multi-gateway shared bus, confirm that <code>WHO = 6</code> / <code>WHO = 8</code> is delegated to the gateway that actually sees the door-entry frames.</li>
+<li><strong><code>lock.unlock</code> fails with <em>"gateway rejected WHO=6 door-entry unlock"</em> or NACK (<code>*#*0##</code>)</strong>:</li>
+<li><code>F454</code>, <code>F459</code>, <code>HomeTouch 3488</code>, <code>MyHomeServer1</code>, <code>F461</code>, <code>F455</code>, <code>MH201</code>, <code>F450</code>, and <code>F460</code> all reject <code>*6*10*&lt;WHERE&gt;##</code> with <code>*#*0##</code>. Either delegate <code>WHO = 6</code> to a capable shared-bus secondary (<code>MH202</code>, <code>MH200</code>, <code>F453</code>, <code>H4684</code>, <code>MH200N</code>, <code>F453AV</code>) on the door-entry bus, or wire an <code>MH</code>-bus dry-contact relay (<code>F411/2</code> / <code>F411/1N</code>) as a <code>WHO = 1</code> impulse <code>cover</code>.</li>
+<li>If your gateway <em>does</em> support <code>WHO = 6</code>, verify the panel address (<code>4000</code>–<code>4099</code> vs <code>1</code>–<code>99</code>), whether a <code>#2</code> riser suffix is required (<code>"4001#2"</code>), or whether the lock sits behind an <code>F422</code> (<code>interface: "01"</code>).</li>
+<li><strong>Configured <code>lock:</code> entity does not appear in Home Assistant</strong>:</li>
+<li>Verify <code>myhome.yaml</code> formatting (nested under the gateway MAC address on multi-gateway installs), confirm <code>who: "6"</code> and a single-endpoint <code>where</code> (never <code>"0"</code> or <code>"4100"</code>), reload the integration, and check <strong>Settings → System → Logs</strong> for validation messages.</li>
+<li><strong>Doorbell fires two notifications on a multi-gateway installation</strong>:</li>
+<li>Two gateways wired to the same bus are still configured as <code>standalone</code>. Switch them to <a href="../gateways/#multi-gateway-shared-bus-support">Shared Bus topology</a> so only the active subsystem owner emits <code>myhome_doorbell_event</code>.</li>
+<li><strong><code>myhome.announce</code> fails with <code>announce_no_decoders</code> or clips the start of the chime</strong>:</li>
+<li>Ensure at least one streaming backend decoder is mapped in <strong>Configure → Decoders</strong>.</li>
+<li>Increase <code>lead_in_ms</code> (or omit it to use the automatic <code>500 ms</code> warm / <code>1800 ms</code> cold padding).</li>
+<li>On <strong>Cambridge Audio / StreamMagic</strong> players that drop short DLNA DMR clips, select the player's <strong>Google Cast (<code>cast</code>)</strong> entity in <strong>Streaming companion</strong> (see <a href="../media_player/#native-announcements-intercom">Native Announcements &amp; Intercom</a>).</li>
+<li><strong>Further help</strong>: See <a href="../troubleshooting/">Troubleshooting</a>, <a href="../known_limitations/#door-entry-and-intercom-who-6-who-8">Known Limitations — Door Entry &amp; Intercom</a>, and <a href="../../getting-started/hardware-compatibility/#supported-bus-subsystems-who">Hardware Compatibility Matrix</a>.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; 2020–2026 OpenWebNet-HA Community &mdash; Licensed under Apache-2.0
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.instant", "navigation.tracking", "navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.suggest", "search.highlight", "content.code.copy", "content.code.annotate"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
