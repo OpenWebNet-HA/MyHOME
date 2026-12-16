@@ -273,9 +273,9 @@ _GATEWAY_RULE_CATALOG: tuple[_GatewayRuleDescriptor, ...] = (
     _GatewayRuleDescriptor(
         rule_id="l4686sdk_who13_clock_reset",
         summary=(
-            "WHO 13 empty-WHERE time/date reads (*#13**0## / *#13**1##) "
-            "ignore the '#' write flag on L4686SDK and broadcast 00:00:00 / 00/00/0000 "
-            "onto the SCS bus."
+            "WHO 13 empty-WHERE time/date reads (*#13**0## / *#13**1##) and non-'#' "
+            "value-bearing frames (*#13**<DIM>*<VAL...>##) ignore the '#' write flag on "
+            "L4686SDK and broadcast 00:00:00 / 00/00/0000 onto the SCS bus."
         ),
         affected_models=_L4686SDK_MODELS,
         oracle_ref="own-firmware-oracle/4686SDK_012001",
@@ -283,9 +283,10 @@ _GATEWAY_RULE_CATALOG: tuple[_GatewayRuleDescriptor, ...] = (
     _GatewayRuleDescriptor(
         rule_id="who13_where0_clock_reset",
         summary=(
-            "WHO 13 WHERE=0 time/date reads (*#13*0*0## / *#13*0*1##) and bare-metal "
-            "mod-256 WHO > 255 aliases (*#269**0## / *#269*0*0##) "
-            "broadcast zeroed clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus."
+            "WHO 13 WHERE=0/#0 time/date reads (*#13*0*0## / *#13*#0*0## / *#13*0*1##), "
+            "non-'#' value-bearing frames, and bare-metal mod-256 WHO > 255 aliases "
+            "(*#269**0## / *#269*0*0## / *#269*#0*0##) broadcast zeroed clock/date "
+            "frames (00:00:00 / 00/00/0000) onto the SCS bus."
         ),
         affected_models=_WHO13_WHERE0_CLOCK_RESET_MODELS,
         oracle_ref="own-firmware-oracle/ownd-audit-frames",
@@ -373,8 +374,9 @@ def _is_token_int(token: str, target: int) -> bool:
 def _is_baremetal_mod256_who_alias(who: int | None, target_who: int) -> bool:
     """True when non-diagnostic ``who > 255`` aliases ``target_who`` mod 256 on F455 / L4686SDK.
 
-    Both F455 (``0x080176b8: uxtb r0, r0``) and L4686SDK (``0x6E3C``) match the
-    8 diagnostic WHOs (``1000, 1001, 1004, 1005, 1008, 1013, 1018, 1022``) first
+    Both F455 (``0x080176b8..0x080176bc``, ``0x080176bc: uxtb r0, r0`` after ``0x08010e70: uxth``)
+    and L4686SDK (32-bit diagnostic check ``0x6D66..0x6E38`` then low-byte copy ``0x6E3C``)
+    match the 8 diagnostic WHOs (``1000, 1001, 1004, 1005, 1008, 1013, 1018, 1022``) first
     and truncate every other ``WHO`` mod 256 before subsystem dispatch.
     """
     return (
@@ -382,6 +384,30 @@ def _is_baremetal_mod256_who_alias(who: int | None, target_who: int) -> bool:
         and who > 255
         and who not in _BAREMETAL_DIAGNOSTIC_WHOS
         and (who & 0xFF) == target_who
+    )
+
+
+def _is_who13_zero_where(raw_where: str) -> bool:
+    """True when ``raw_where`` is a single numeric zero token with optional leading ``#``.
+
+    Both F455 (``0x08027046..0x08027054``) and L4686SDK (``0xA934``) check
+    ``WHERE.count == 1 && WHERE.val[0] == 0`` without inspecting the ``#`` group
+    prefix, so ``0``, ``00``, ``#0``, and ``#00`` all enter Bus/EZ WHO 13
+    (whereas 2-subfield ``0#0`` NACKs cleanly).
+    """
+    token = raw_where[1:] if raw_where.startswith("#") else raw_where
+    return _is_token_int(token, 0)
+
+
+def _is_truncated_who13_clock_write(
+    raw_dim_token: str, dim: int | None, dim_values: tuple[str, ...]
+) -> bool:
+    """True when a ``#0`` / ``#1`` write lacks full numeric ``H*M*S`` or ``DOW*D*M*Y`` values."""
+    if not raw_dim_token.startswith("#") or dim not in (0, 1):
+        return False
+    required = 3 if dim == 0 else 4
+    return len(dim_values) < required or not all(
+        v.isascii() and v.isdigit() for v in dim_values[:required]
     )
 
 
@@ -1303,45 +1329,58 @@ def _match_per_gateway_crash_rule(
     is_aliased_who13 = _is_baremetal_mod256_who_alias(who, 13)
     if (
         is_dim_frame
+        and not isinstance(parsed, _RawFrameStub)
         and (who == 13 or is_aliased_who13)
-        and dim in (0, 1)
         and raw_dim_token is not None
-        and not raw_dim_token.startswith("#")
-        and (not any(dim_values) if is_aliased_who13 else not dim_values)
     ):
-        if is_aliased_who13 and (raw_where == "" or _is_token_int(raw_where, 0)):
-            return (
-                "who13_where0_clock_reset",
-                (
-                    f"WHO {who} aliases WHO 13 mod 256 in bare-metal firmware "
-                    "(F455 0x080176b8 uxtb / L4686SDK 0x6E3C) and time/date read "
-                    f"({clean}) broadcasts zeroed clock/date frames (00:00:00 / 00/00/0000) "
-                    "onto the SCS bus"
-                ),
-                _WHO13_WHERE0_CLOCK_RESET_MODELS,
-                "own-firmware-oracle/ownd-audit-frames",
-            )
-        if raw_where == "":
-            return (
-                "l4686sdk_who13_clock_reset",
-                (
-                    "WHO 13 empty-WHERE time/date read (*#13**0## / *#13**1##) "
-                    "ignores the '#' write flag (4686SDK_012001.HEX 0xA92C..0xAB58) and "
-                    "broadcasts 00:00:00 / 00/00/0000 onto the SCS bus"
-                ),
-                _L4686SDK_MODELS,
-                "own-firmware-oracle/4686SDK_012001",
-            )
-        if _is_token_int(raw_where, 0):
-            return (
-                "who13_where0_clock_reset",
-                (
-                    "WHO 13 WHERE=0 time/date read (*#13*0*0## / *#13*0*1##) "
-                    "broadcasts zeroed clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus"
-                ),
-                _WHO13_WHERE0_CLOCK_RESET_MODELS,
-                "own-firmware-oracle/ownd-audit-frames",
-            )
+        # In the shared bare-metal tokenizer (F455 0x08018ee4 / L4686SDK 0x802C),
+        # any frame with trailing '*VAL...' without a leading '#' on DIMENSION leaves
+        # both the write dimension (0) and payload zeroed, so Bus/EZ WHO 13
+        # (F455 0x08026ff4 -> 0x080272b4 / L4686SDK 0xA8D4 -> 0xAAE2) broadcasts
+        # midnight 00:00:00 onto the SCS bus alongside bare DIM 0/1 reads and
+        # truncated aliased #0/#1 writes accepted as valid=True by OWNCommand.
+        is_non_hash_clock_reset = not raw_dim_token.startswith("#") and (
+            dim in (0, 1) or bool(dim_values)
+        )
+        is_truncated_clock_write = is_aliased_who13 and _is_truncated_who13_clock_write(
+            raw_dim_token, dim, dim_values
+        )
+        if is_non_hash_clock_reset or is_truncated_clock_write:
+            if is_aliased_who13 and (
+                raw_where == "" or _is_who13_zero_where(raw_where)
+            ):
+                return (
+                    "who13_where0_clock_reset",
+                    (
+                        f"WHO {who} aliases WHO 13 mod 256 in bare-metal firmware "
+                        "(F455 0x080176bc uxtb / L4686SDK 0x6E3C) and clock-resetting "
+                        f"frame ({clean}) broadcasts zeroed clock/date frames "
+                        "(00:00:00 / 00/00/0000) onto the SCS bus"
+                    ),
+                    _WHO13_WHERE0_CLOCK_RESET_MODELS,
+                    "own-firmware-oracle/ownd-audit-frames",
+                )
+            if raw_where == "":
+                return (
+                    "l4686sdk_who13_clock_reset",
+                    (
+                        f"WHO 13 empty-WHERE read/report frame ({clean}) "
+                        "ignores the '#' write flag (4686SDK_012001.HEX 0xA92C..0xAB58) and "
+                        "broadcasts 00:00:00 / 00/00/0000 onto the SCS bus"
+                    ),
+                    _L4686SDK_MODELS,
+                    "own-firmware-oracle/4686SDK_012001",
+                )
+            if _is_who13_zero_where(raw_where):
+                return (
+                    "who13_where0_clock_reset",
+                    (
+                        f"WHO 13 WHERE=0/#0 read/report frame ({clean}) "
+                        "broadcasts zeroed clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus"
+                    ),
+                    _WHO13_WHERE0_CLOCK_RESET_MODELS,
+                    "own-firmware-oracle/ownd-audit-frames",
+                )
 
     if is_dim_frame and who == 4:
         if _MH202_ALL_PROBES_WHERE_RE.fullmatch(raw_where) is not None:

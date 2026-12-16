@@ -2319,7 +2319,16 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
     assert len(ALL_EMULATED_GATEWAYS) == 16
     assert {"F455", "MH201", "L4686SDK"}.issubset(ALL_EMULATED_GATEWAYS)
 
-    empty_where_frames = ("*#13**0##", "*#13**1##", "*#013**00##", "*#013**01##")
+    empty_where_frames = (
+        "*#13**0##",
+        "*#13**1##",
+        "*#013**00##",
+        "*#013**01##",
+        "*#13**0*12*30*00*001##",
+        "*#13**1*04*25*12*2025##",
+        "*#13**15*200##",
+        "*#13**15*##",
+    )
     where0_frames = (
         "*#13*0*0##",
         "*#13*0*1##",
@@ -2327,6 +2336,14 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
         "*#013*0*01##",
         "*#13*0*0#1##",
         "*#13*0*1#1##",
+        "*#13*#0*0##",
+        "*#13*#00*0##",
+        "*#13*#0*1##",
+        "*#13*0*0*12*30*00*001##",
+        "*#13*0*1*04*25*12*2025##",
+        "*#13*0*15*200##",
+        "*#13*#0*15*200##",
+        "*#13*0*15*##",
     )
 
     for alias in ("L4686SDK", "3559", "03559", "003559", "088230", "N4686SDK", "0 882 30", "0 035 59"):
@@ -2357,21 +2374,32 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
             assert v_bad.blocked is True, (alias, malformed)
             assert v_bad.severity == "invalid", (alias, malformed)
 
-        # Explicit writes, non-clock reads, and clock reports remain allowed
+        # Explicit writes and non-clock reads (plus 2-subfield 0#0 WHERE) remain allowed
         for safe_frame in (
             "*#13*0*#0*12*30*00*001##",
+            "*#13*#0*#0*12*30*00*001##",
             "*#13**#0*12*30*00*001##",
             "*#13*0*#1*00*01*01*2026##",
+            "*#13*#0*#1*00*01*01*2026##",
             "*#13**#1*00*01*01*2026##",
             "*#13*0*16##",
+            "*#13*#0*16##",
+            "*#13*0#0*0##",
             "*#13**15##",
             "*#13**16##",
-            "*#13*0*0*12*30*00*001##",
-            "*#13**0*12*30*00*001##",
         ):
             v_safe = evaluate_frame_safety(h, safe_frame)
             assert v_safe.blocked is False, (alias, safe_frame)
             assert v_safe.rule_id is None, (alias, safe_frame)
+
+    # OpenZigBee 3578 product-info query (*#13**66*0##) remains allowed with no warning on 3578,
+    # while blocked on L4686SDK where non-'#' value-bearing frames broadcast midnight 00:00:00.
+    v_zb = evaluate_frame_safety(_make_handler("3578"), "*#13**66*0##")
+    assert v_zb.blocked is False
+    assert v_zb.severity is None
+    v_sdk_66 = evaluate_frame_safety(_make_handler("L4686SDK"), "*#13**66*0##")
+    assert v_sdk_66.blocked is True
+    assert v_sdk_66.rule_id == "l4686sdk_who13_clock_reset"
 
     # F455: explicit WHERE=0 clock/date reads are hard-blocked (bus write 00:00:00),
     # while empty-WHERE local RTC reads (*#13**0## / *#13**1##) remain safe with no warning.
@@ -2551,14 +2579,16 @@ def test_topology_tx_only_routing_parity_and_trigger_ownd_hook(
 
 
 def test_baremetal_who_gt_255_mod256_who13_aliasing_in_frame_safety() -> None:
-    """F455 (0x080176b8 uxtb) and L4686SDK (0x6E3C) truncate non-diagnostic WHO > 255 mod 256."""
+    """F455 (0x080176bc uxtb) and L4686SDK (0x6E3C) truncate non-diagnostic WHO > 255 mod 256."""
     from custom_components.myhome.frame_safety import (
         _BAREMETAL_DIAGNOSTIC_WHOS,
         _GATEWAY_RULE_CATALOG,
         _is_baremetal_mod256_who_alias,
+        _is_truncated_who13_clock_write,
+        _is_who13_zero_where,
     )
 
-    # Unit checks for helper predicate across diagnostic, canonical, and wrapped WHO IDs
+    # Unit checks for helper predicates across diagnostic, canonical, and wrapped WHO IDs
     assert _is_baremetal_mod256_who_alias(None, 13) is False
     assert _is_baremetal_mod256_who_alias(13, 13) is False
     assert _is_baremetal_mod256_who_alias(255, 255) is False
@@ -2570,24 +2600,74 @@ def test_baremetal_who_gt_255_mod256_who13_aliasing_in_frame_safety() -> None:
     for diag_who in _BAREMETAL_DIAGNOSTIC_WHOS:
         assert _is_baremetal_mod256_who_alias(diag_who, diag_who & 0xFF) is False
 
+    assert _is_who13_zero_where("0") is True
+    assert _is_who13_zero_where("00") is True
+    assert _is_who13_zero_where("#0") is True
+    assert _is_who13_zero_where("#00") is True
+    assert _is_who13_zero_where("") is False
+    assert _is_who13_zero_where("#") is False
+    assert _is_who13_zero_where("##0") is False
+    assert _is_who13_zero_where("0#0") is False
+    assert _is_who13_zero_where("#0#0") is False
+    assert _is_who13_zero_where("1") is False
+    assert _is_who13_zero_where("#1") is False
+
+    assert _is_truncated_who13_clock_write("0", 0, ()) is False
+    assert _is_truncated_who13_clock_write("#15", 15, ("",)) is False
+    assert _is_truncated_who13_clock_write("#0", 0, ("",)) is True
+    assert _is_truncated_who13_clock_write("#0", 0, ("12", "30")) is True
+    assert _is_truncated_who13_clock_write("#0", 0, ("", "", "", "")) is True
+    assert _is_truncated_who13_clock_write("#0", 0, ("12", "30", "00")) is False
+    assert _is_truncated_who13_clock_write("#0", 0, ("12", "30", "00", "")) is False
+    assert _is_truncated_who13_clock_write("#1", 1, ("04", "25", "12")) is True
+    assert _is_truncated_who13_clock_write("#1", 1, ("", "", "", "")) is True
+    assert _is_truncated_who13_clock_write("#1", 1, ("04", "25", "12", "2025")) is False
+
     aliased_clock_reads = (
         "*#269**0##",
         "*#269**1##",
         "*#0269**00##",
         "*#269**0#1##",
         "*#269**0*##",
+        "*#269**0*0##",
+        "*#269**0*12*30*00*001##",
+        "*#269**1*04*25*12*2025##",
+        "*#269**15*200##",
         "*#269*0*0##",
         "*#269*0*1##",
         "*#0269*00*00##",
         "*#269*0*0#1##",
         "*#269*0*0*##",
+        "*#269*0*0*0##",
+        "*#269*0*0*12*30*00*001##",
+        "*#269*0*1*04*25*12*2025##",
+        "*#269*0*15*200##",
+        "*#269*#0*0##",
+        "*#269*#00*0##",
+        "*#269*#0*1##",
+        "*#269*#0*0*12*30*00*001##",
+        "*#269*#0*15*200##",
+        "*#269**#0*##",
+        "*#269**#0*0##",
+        "*#269**#0*12*30##",
+        "*#269**#0****##",
+        "*#269*0*#0*0##",
+        "*#269*#0*#0*0##",
+        "*#269**#1*##",
+        "*#269**#1*0##",
+        "*#269**#1*04*25*12##",
+        "*#269**#1*****##",
         "*#525**0##",
         "*#1037*0*1##",
         "*#65549**0##",
+        "*#65549*0*0##",
     )
 
-    # Both F455 (bypasses local WHO == 13 check at 0x08010f78 even on empty WHERE, then uxtb -> 13 ->
-    # Bus/EZ 0x08026ff4) and L4686SDK (0x6E3C low-byte -> 13) hard-block all mod-256 WHO 13 clock reads.
+    # F455 (256..65535 and WHERE=0/#0 bypass local 0x08010f78, then 0x080176bc: uxtb -> 13 ->
+    # Bus/EZ 0x08026ff4; *#65549**0## wraps to 13 at 0x08010e70: uxth on F455 while broadcasting
+    # midnight on L4686SDK 32-bit 0x6E3C, and is defensively blocked on both) and L4686SDK
+    # hard-block all mod-256 WHO 13 clock-resetting reads, non-'#' value-bearing frames, and
+    # truncated aliased #0/#1 writes.
     for model_alias, expected_target in (
         ("F455", "F455"),
         ("L4686SDK", "L4686SDK"),
@@ -2606,17 +2686,23 @@ def test_baremetal_who_gt_255_mod256_who13_aliasing_in_frame_safety() -> None:
             assert verdict.affected_models == ("F455", "L4686SDK"), (model_alias, frame)
             assert "aliases WHO 13 mod 256" in (verdict.reason or ""), (model_alias, frame)
 
-        # Explicit writes, non-zero WHERE, non-clock dims, reports, and diagnostic WHOs remain unblocked
+        # Complete explicit writes, non-zero/multi-subfield WHERE, non-clock single reads, and diagnostic WHOs stay unblocked
         for safe_frame in (
             "*#269**#0*12*30*00*001##",
+            "*#269**#0*12*30*00*##",
+            "*#269**#0*12*30*00##",
             "*#269*0*#0*12*30*00*001##",
+            "*#269*#0*#0*12*30*00*001##",
             "*#269**#1*00*01*01*2026##",
             "*#269*0*#1*00*01*01*2026##",
+            "*#269*#0*#1*00*01*01*2026##",
+            "*#269**#15*##",
             "*#269*1*0##",
+            "*#269*#1*0##",
+            "*#269*0#0*0##",
             "*#269**15##",
             "*#269*0*16##",
-            "*#269**0*12*30*00*001##",
-            "*#269*0*0*12*30*00*001##",
+            "*#269*#0*16##",
             "*#1013**0##",
             "*#1013*0*0##",
             "*#1001**0##",
@@ -2651,3 +2737,5 @@ def test_baremetal_who_gt_255_mod256_who13_aliasing_in_frame_safety() -> None:
 
     summaries = {r.rule_id: r.summary for r in _GATEWAY_RULE_CATALOG}
     assert "*#269**0##" in summaries["who13_where0_clock_reset"]
+    assert gateway_crash_frame_reason(_make_handler("F455"), "*#269**0##") is not None
+    assert gateway_crash_frame_reason(_make_handler("F461"), "*#269**0##") is None
