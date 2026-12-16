@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { after, afterEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 import { createFakeBackend } from "./fake-calibration.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   url: "http://localhost/myhome",
@@ -118,7 +123,7 @@ function overviewFor(entryId) {
 }
 
 async function mountAt(urlPath, options = {}) {
-  window.history.replaceState(null, "", urlPath);
+  if (!options.preserveHistory) window.history.replaceState(null, "", urlPath);
   const data = baseInventory();
   options.prepare?.(data);
   const calls = [];
@@ -486,8 +491,8 @@ test("_guardedLocation protects an active calibration guard across deep-link URL
   assert.equal(panel._coverView, "calibration");
 });
 
-async function mountRealWizardAt(urlPath) {
-  window.history.replaceState(null, "", urlPath);
+async function mountRealWizardAt(urlPath, { preserveHistory = false } = {}) {
+  if (!preserveHistory) window.history.replaceState(null, "", urlPath);
   const data = baseInventory();
   const oneOverview = {
     entry_id: "one", revision: 1,
@@ -1136,6 +1141,374 @@ test("Mid-run live wizard (stop-drop) with animations enabled and removed-gatewa
     tab._pendingWizard = { entryId: "one", entityId: "cover.cucina" };
     assert.equal(tab._openPendingWizard(), false);
     assert.equal(tab._pendingWizard, null);
+  } finally {
+    globalThis.matchMedia = prevGlobalMM;
+    window.matchMedia = prevWindowMM;
+  }
+});
+
+/**
+ * Mirrors Home Assistant frontend's js-xss `safeAttrValue("a", "href", ...)` + `isNavigationClick` +
+ * `dialog-data-entry-flow` / `make-dialog-manager` / `navigate()` flow when clicking a Markdown link
+ * inside a Repairs fix-flow dialog (`step-flow-menu` -> `ha-markdown` -> `<a href="/myhome?...">`).
+ */
+function haMarkdownSafeHref(rawHref) {
+  const value = String(rawHref).trim();
+  if (value === "#") return "#";
+  if (
+    value.startsWith("http://") ||
+    value.startsWith("https://") ||
+    value.startsWith("mailto:") ||
+    value.startsWith("tel:") ||
+    value.startsWith("data:image/") ||
+    value.startsWith("ftp://") ||
+    value.startsWith("./") ||
+    value.startsWith("../") ||
+    value.startsWith("#") ||
+    value.startsWith("/")
+  ) {
+    return value;
+  }
+  return "";
+}
+
+function haIsNavigationClick(ev) {
+  if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey) return undefined;
+  const anchor = ev.composedPath().find((node) => node?.tagName === "A");
+  if (!anchor || anchor.target || anchor.hasAttribute("download") || anchor.getAttribute("rel") === "external") {
+    return undefined;
+  }
+  let url;
+  try {
+    url = new URL(anchor.href);
+  } catch {
+    return undefined;
+  }
+  if (url.origin !== window.location.origin) return undefined;
+  ev.preventDefault();
+  return url.pathname + url.search + url.hash;
+}
+
+function renderRepairsInitMarkdown(template, placeholders) {
+  const localized = template.replace(/\{([a-z_]+)\}/g, (match, key) =>
+    Object.prototype.hasOwnProperty.call(placeholders, key) ? String(placeholders[key]) : match,
+  );
+  assert.equal(/\{[a-z_]+\}/.test(localized), false, `Unresolved placeholder in: ${localized}`);
+  const match = localized.match(/\[([^\]]+)\]\(([^)]+)\)/);
+  assert.ok(match, `Expected Markdown link in: ${localized}`);
+  return { localized, label: match[1], rawHref: match[2], safeHref: haMarkdownSafeHref(match[2]) };
+}
+
+function buildHaRepairsDialogHarness({ href, label, onDeleteFlow, mountPanel }) {
+  // Mirrors Home Assistant's history stack when opening `dialog-data-entry-flow` from `/config/repairs`
+  window.history.replaceState({ root: true }, "", "/lovelace/0");
+  window.history.pushState({ from: "/lovelace/0" }, "", "/config/repairs");
+  window.history.replaceState({ ...window.history.state, opensDialog: true }, "", "/config/repairs");
+  window.history.pushState({ dialog: "dialog-data-entry-flow" }, "", "/config/repairs");
+
+  const dialog = document.createElement("div");
+  dialog.id = "dialog-data-entry-flow";
+  const dialogShadow = dialog.attachShadow({ mode: "open" });
+  const stepMenu = document.createElement("div");
+  const stepShadow = stepMenu.attachShadow({ mode: "open" });
+  const md = document.createElement("div");
+  const mdShadow = md.attachShadow({ mode: "open" });
+  const anchor = document.createElement("a");
+  anchor.setAttribute("href", href);
+  anchor.textContent = label;
+  // Mirrors ha-markdown-element TreeWalker: only external hosts get target="_blank"
+  if (anchor.host !== document.location.host) {
+    anchor.target = "_blank";
+    anchor.rel = "noreferrer noopener";
+  }
+  mdShadow.append(anchor);
+  stepShadow.append(md);
+  dialogShadow.append(stepMenu);
+  document.body.append(dialog);
+
+  let dialogOpen = true;
+  let dialogClosed = false;
+  let mountedPanel = null;
+
+  const closeDialog = () => {
+    if (dialogClosed) return;
+    if (dialogOpen) {
+      dialogOpen = false;
+      return;
+    }
+    dialogClosed = true;
+    onDeleteFlow();
+    dialog.remove();
+    if (window.history.state?.dialog === "dialog-data-entry-flow") {
+      window.history.back();
+    }
+  };
+
+  const ensureDialogsClosed = async () => {
+    while (window.history.state?.dialog) {
+      closeDialog();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  };
+
+  let navPromise = Promise.resolve();
+  const onClick = (ev) => {
+    const targetPath = haIsNavigationClick(ev);
+    if (!targetPath) return;
+    navPromise = (async () => {
+      await ensureDialogsClosed();
+      const fromPath = window.location.pathname + window.location.search + window.location.hash;
+      window.history.pushState({ from: fromPath }, "", targetPath);
+      window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+      if (targetPath.startsWith("/myhome")) {
+        mountedPanel = await mountPanel();
+      }
+    })();
+  };
+  window.addEventListener("click", onClick);
+
+  return {
+    anchor,
+    isDialogClosed: () => dialogClosed,
+    getPanel: () => mountedPanel,
+    waitForNavigation: () => navPromise,
+    cleanup: () => {
+      window.removeEventListener("click", onClick);
+      dialog.remove();
+    },
+  };
+}
+
+test("Cutoff Repairs dialog Markdown deep-link click-through (runtime & legacy, all locales) closes dialog, pops history entry, opens cover Calibration view, and returns cleanly to /config/repairs", async () => {
+  // Verify js-xss rejects homeassistant:// in Markdown while permitting root-relative /myhome?...
+  assert.equal(haMarkdownSafeHref("homeassistant://myhome?entry_id=one&tab=calibration&cover=cover.cucina"), "");
+  assert.equal(
+    haMarkdownSafeHref("/myhome?entry_id=one&tab=calibration&cover=cover.cucina"),
+    "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+  );
+
+  const localePaths = [
+    "custom_components/myhome/strings.json",
+    "custom_components/myhome/translations/en.json",
+    "custom_components/myhome/translations/fr.json",
+    "custom_components/myhome/translations/it.json",
+    "custom_components/myhome/translations/nl.json",
+  ];
+  const panelUrl = "/myhome?entry_id=one&tab=calibration&cover=cover.cucina";
+  const renderedByIssue = {};
+  for (const relPath of localePaths) {
+    const data = JSON.parse(readFileSync(resolve(REPO_ROOT, relPath), "utf8"));
+    for (const [issueKey, placeholders] of [
+      ["cover_calibration_cutoff", { name: "Tapparella cucina", seconds: "60.9", limit: "60", panel_url: panelUrl }],
+      ["cover_legacy_calibration_cutoff", { name: "Tapparella cucina", down: "60.9", up: "61.0", panel_url: panelUrl }],
+    ]) {
+      const template = data.issues[issueKey].fix_flow.step.init.description;
+      const parsed = renderRepairsInitMarkdown(template, placeholders);
+      assert.equal(parsed.rawHref, panelUrl, `${relPath} (${issueKey}) href`);
+      assert.equal(parsed.safeHref, panelUrl, `${relPath} (${issueKey}) passes HA Markdown XSS filter`);
+      if (relPath.endsWith("strings.json")) renderedByIssue[issueKey] = parsed;
+    }
+  }
+
+  for (const issueKey of ["cover_calibration_cutoff", "cover_legacy_calibration_cutoff"]) {
+    // Saved single-WHO mode on WHO 1 must not hide the WHO 2 Calibration view when arriving from Repairs
+    window.localStorage.setItem(
+      "myhome-panel-category-view-v1",
+      JSON.stringify({ mode: "single", who: "1" }),
+    );
+    let deleteFlowCalls = 0;
+    const harness = buildHaRepairsDialogHarness({
+      href: renderedByIssue[issueKey].safeHref,
+      label: renderedByIssue[issueKey].label,
+      onDeleteFlow: () => { deleteFlowCalls += 1; },
+      mountPanel: async () => {
+        const mounted = await mountAt(window.location.pathname + window.location.search, { preserveHistory: true });
+        return mounted;
+      },
+    });
+    try {
+      assert.equal(harness.anchor.target, "", `${issueKey} link must open in-app without target="_blank"`);
+
+      const clickEvent = new window.MouseEvent("click", {
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+        button: 0,
+      });
+      harness.anchor.dispatchEvent(clickEvent);
+      assert.equal(clickEvent.defaultPrevented, true, `${issueKey} click intercepted by HA navigation`);
+      await harness.waitForNavigation();
+      await tick(8);
+
+      assert.equal(harness.isDialogClosed(), true, `${issueKey} Repairs dialog closed before navigation`);
+      assert.equal(deleteFlowCalls, 1, `${issueKey} ephemeral backend repair flow deleted once`);
+
+      const { panel, root } = harness.getPanel();
+      assert.equal(panel._entryId, "one");
+      assert.equal(panel._view, "entities");
+      assert.equal(panel._coverView, "calibration");
+      assert.equal(panel._selectedWho, "2");
+      assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+      assert.equal(window.history.state?.from, "/config/repairs");
+      assert.ok(window.history.state?.myhomeCalibration != null);
+
+      // Closing the cover card leaves Calibration list and strips &cover= while preserving history.state.from
+      root.querySelector(".cal-page-close").click();
+      await tick(10);
+      assert.equal(openCard(root), null);
+      assert.equal(window.location.pathname, "/myhome");
+      assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+      assert.equal(window.history.state?.myhomeCalibration, undefined);
+      assert.equal(window.history.state?.from, "/config/repairs");
+
+      // Single Browser Back returns straight to /config/repairs (never reopening the closed Repairs dialog)
+      window.history.back();
+      await tick(6);
+      assert.equal(window.location.pathname, "/config/repairs");
+      assert.equal(window.history.state?.dialog, undefined);
+      panel.remove();
+    } finally {
+      harness.cleanup();
+      document.body.replaceChildren();
+      await tick(4);
+    }
+  }
+});
+
+test("Cutoff Repairs dialog click-through handles direct Browser Back with animations enabled, multi-gateway legacy cutoff target, and wizard exit back to list", async () => {
+  const prevGlobalMM = globalThis.matchMedia;
+  const prevWindowMM = window.matchMedia;
+  const animatedMM = (query) => ({
+    matches: query === "(min-width: 0px)",
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  globalThis.matchMedia = animatedMM;
+  window.matchMedia = animatedMM;
+  try {
+    // 1. Direct Browser Back while deep-linked cover card is open (with fade animation) -> closes card, strips &cover=, 2nd Back returns to /config/repairs
+    let mountedPanel = null;
+    const h1 = buildHaRepairsDialogHarness({
+      href: "/myhome?entry_id=two&tab=calibration&cover=cover.garage",
+      label: "open the MyHOME panel",
+      onDeleteFlow: () => {},
+      mountPanel: async () => {
+        const data = baseInventory();
+        const hass = {
+          language: "en",
+          states: {
+            "cover.garage": { state: "open", attributes: { friendly_name: "Basculante garage" } },
+          },
+          connection: {
+            subscribeMessage: async () => () => {},
+            subscribeEvents: async () => () => {},
+          },
+          callWS: async (message) => {
+            if (message.type === "myhome/panel/inventory") return structuredClone(data);
+            if (message.type === "myhome/cover_profiles/overview" && message.entry_id === "two") {
+              return {
+                entry_id: "two",
+                revision: 1,
+                capabilities: { profile_management: true, profile_assignment: true },
+                profiles: [],
+                covers: [{
+                  entity_id: "cover.garage",
+                  name: "Basculante garage",
+                  available: true,
+                  advanced: false,
+                  overrides: {},
+                  effective: {
+                    opening: { value: 61.0, origin: "native", provenance: { source: "automatic" } },
+                    closing: { value: 60.9, origin: "native", provenance: { source: "automatic" } },
+                  },
+                }],
+              };
+            }
+            if (message.type === "myhome/cover_calibration/session_status") return { session: null };
+            if (message.type === "myhome/cover_calibration/active_session") return { session: null };
+            if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+            return {};
+          },
+        };
+        const panel = document.createElement("myhome-panel");
+        panel.panel = { url_path: "myhome" };
+        panel.hass = hass;
+        document.body.append(panel);
+        await tick(8);
+        mountedPanel = { panel, root: panel.shadowRoot };
+        return mountedPanel;
+      },
+    });
+    try {
+      h1.anchor.dispatchEvent(new window.MouseEvent("click", { bubbles: true, composed: true, cancelable: true, button: 0 }));
+      await h1.waitForNavigation();
+      await tick(8);
+      assert.equal(mountedPanel.panel._entryId, "two");
+      assert.equal(openCard(mountedPanel.root)?.dataset.entity, "cover.garage");
+
+      // 1st Back pops myhomeCalibration layer and closes cover card after 160 ms fade, stripping &cover=
+      window.history.back();
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      await tick(6);
+      assert.equal(openCard(mountedPanel.root), null);
+      assert.equal(window.location.pathname, "/myhome");
+      assert.equal(window.location.search, "?entry_id=two&tab=calibration");
+      assert.equal(window.history.state?.myhomeCalibration, undefined);
+      assert.equal(window.history.state?.from, "/config/repairs");
+
+      // 2nd Back leaves /myhome straight back to /config/repairs
+      window.history.back();
+      await tick(6);
+      assert.equal(window.location.pathname, "/config/repairs");
+      mountedPanel.panel.remove();
+    } finally {
+      h1.cleanup();
+      document.body.replaceChildren();
+      await tick(4);
+    }
+
+    // 2. Launching the real Calibration Wizard from a Repairs deep-linked cover card and closing back to list strips &cover= and preserves Back -> /config/repairs
+    let mountedWiz = null;
+    const h2 = buildHaRepairsDialogHarness({
+      href: "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+      label: "open the MyHOME panel",
+      onDeleteFlow: () => {},
+      mountPanel: async () => {
+        mountedWiz = await mountRealWizardAt(window.location.pathname + window.location.search, { preserveHistory: true });
+        return mountedWiz;
+      },
+    });
+    try {
+      h2.anchor.dispatchEvent(new window.MouseEvent("click", { bubbles: true, composed: true, cancelable: true, button: 0 }));
+      await h2.waitForNavigation();
+      await tick(8);
+      assert.equal(openCard(mountedWiz.root)?.dataset.entity, "cover.cucina");
+
+      // Open wizard from the deep-linked cover card, then close the wizard back to the Calibration list
+      const item = mountedWiz.panel._calibrationTab._covers().find((e) => e.cover.entity_id === "cover.cucina");
+      assert.ok(item);
+      mountedWiz.panel._calibrationTab._openWizard({ start: "path", item });
+      await tick(6);
+      assert.equal(mountedWiz.panel._calibrationTab._mode.kind, "wizard");
+
+      mountedWiz.panel._calibrationTab._backToList();
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      await tick(8);
+      assert.equal(mountedWiz.panel._calibrationTab._mode.kind, "list");
+      assert.equal(openCard(mountedWiz.root), null);
+      assert.equal(window.location.pathname, "/myhome");
+      assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+      assert.equal(window.history.state?.myhomeCalibration, undefined);
+      assert.equal(window.history.state?.from, "/config/repairs");
+
+      window.history.back();
+      await tick(6);
+      assert.equal(window.location.pathname, "/config/repairs");
+      mountedWiz.panel.remove();
+    } finally {
+      h2.cleanup();
+    }
   } finally {
     globalThis.matchMedia = prevGlobalMM;
     window.matchMedia = prevWindowMM;
