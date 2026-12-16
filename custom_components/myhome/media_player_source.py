@@ -8,7 +8,7 @@ from typing import Any
 
 from homeassistant.components.media_player.const import MediaPlayerState
 from homeassistant.exceptions import HomeAssistantError
-from OWNd.message import OWNSoundCommand
+from OWNd.message import OWNSoundCommand, OWNSoundDiffusionCommand
 
 from .const import (
     CONF_SOURCE_DEFAULTS,
@@ -173,7 +173,14 @@ class ZoneSourceLayer(ZoneBase):
             env = self._matrix_environment()
             if env is None or env == "0":
                 return None
-            return [f"*22*0#4#{env}*6##", f"*22*1#4#{env}*2#{source_num}##"]
+            return [
+                str(OWNSoundDiffusionCommand.turn_off_area("6", int(env))),
+                str(
+                    OWNSoundDiffusionCommand.turn_on_with_source(
+                        OWNSoundDiffusionCommand.source_address(source_num), int(env)
+                    )
+                ),
+            ]
         route = routing_address(self._where, source_num)
         if route is None:
             return None

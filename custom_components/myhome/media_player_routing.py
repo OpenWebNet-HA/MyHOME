@@ -420,7 +420,7 @@ async def async_send_who22_route(
     """
     # Area-scoped all-sources disconnect; OWNd.turn_off_atomic("6") hardcodes
     # area 0 (*22*0#4#0*6##, house-wide disconnect) and cannot target one env.
-    disconnect_frame = f"*22*0#4#{env}*6##"
+    disconnect_cmd = OWNSoundDiffusionCommand.turn_off_area("6", int(env))
     route_cmd = OWNSoundDiffusionCommand.turn_on_with_source(
         OWNSoundDiffusionCommand.source_address(source_num), int(env)
     )
@@ -445,7 +445,7 @@ async def async_send_who22_route(
         pending_echo = record_who22_disconnect_echo(who22_disconnect_echoes, env, now)
 
     try:
-        written = await send_command(OWNSoundDiffusionCommand(disconnect_frame))
+        written = await send_command(disconnect_cmd)
         if pending_echo is not None and who22_disconnect_echoes is not None:
             refresh_who22_echo_when_written(
                 who22_disconnect_echoes, env, pending_echo, written

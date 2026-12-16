@@ -9,7 +9,6 @@ import os
 import re
 import typing
 
-import serialx
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigSubentryFlow
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PORT
@@ -21,8 +20,11 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from OWNd.connection import OWNGateway, OWNSession
 from OWNd.discovery import find_gateways, get_gateway
 from OWNd.profiles import Legrand3578Profile
-from OWNd.transport.serial import AsyncSerialTransport
-from serialx import SerialException
+from OWNd.transport.serial import (
+    AsyncSerialTransport,
+    SerialException,
+    list_serial_ports,
+)
 from voluptuous import In, Required
 
 from .config_flow_discovery import (
@@ -123,7 +125,7 @@ async def _async_ports_match(
 
 def _fallback_list_serial_ports_sync() -> list[selector.SelectOptionDict]:
     options: list[selector.SelectOptionDict] = []
-    for port_info in serialx.list_serial_ports():
+    for port_info in list_serial_ports():
         dev = str(port_info.device)
         by_id = _fallback_get_serial_by_id(dev) if dev.startswith("/dev/") else dev
         desc = getattr(port_info, "description", None)
@@ -135,7 +137,7 @@ def _fallback_list_serial_ports_sync() -> list[selector.SelectOptionDict]:
 async def _async_list_serial_options(
     hass: HomeAssistant,
 ) -> list[selector.SelectOptionDict]:
-    """List serial ports using HA's ``usb`` integration when loaded, else ``serialx``."""
+    """List serial ports using HA's ``usb`` integration when loaded, else ``OWNd``."""
     if "usb" in hass.config.components:
         try:
             usb = importlib.import_module("homeassistant.components.usb")

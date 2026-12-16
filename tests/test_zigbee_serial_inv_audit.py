@@ -21,11 +21,11 @@ from OWNd.message import (
     OWNMessage,
 )
 from OWNd.profiles import Legrand3578Profile
+from OWNd.transport.serial import SerialException
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
 )
-from serialx import SerialException
 
 from custom_components.myhome.config_flow import _async_probe_zigbee_serial
 from custom_components.myhome.const import (

@@ -1035,28 +1035,12 @@ class ZigbeeInventoryManager:
             effective_epoch = self._active_scan_epoch
 
         ev_idx = getattr(ev, "zigbee_product_index", None)
-        dim_vals = getattr(ev, "dimension_value", None)
-        if (
-            not (isinstance(ev_idx, int) and not isinstance(ev_idx, bool))
-            and getattr(ev, "zigbee_device_type_code", None) is None
-            and isinstance(dim_vals, (list, tuple))
-            and dim_vals
-            and str(dim_vals[0]).isascii()
-            and str(dim_vals[0]).isdigit()
-        ):
-            ev_idx = int(str(dim_vals[0]))
         index = (
             ev_idx
             if isinstance(ev_idx, int) and not isinstance(ev_idx, bool)
             else fallback_index
         )
-        is_spec_empty_offline = (
-            not effective_message_where(ev, address_family="zigbee")
-            and isinstance(dim_vals, (list, tuple))
-            and len(dim_vals) >= 2
-            and str(dim_vals[-1]) == ""
-        )
-        if getattr(ev, "is_zigbee_product_unreachable", False) or is_spec_empty_offline:
+        if getattr(ev, "is_zigbee_product_unreachable", False) is True:
             addr = self._extract_zigbee_addr(ev)
             if isinstance(addr, str) and addr:
                 if self._is_stale_for_forgotten(addr, effective_epoch):

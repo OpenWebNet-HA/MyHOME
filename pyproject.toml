@@ -35,7 +35,7 @@ test = [
     "check-wheel-contents>=0.6.0",
     "validate-pyproject[all]>=0.16",
     "ruff==0.16.7",
-    "OWNd==2.1.0b3",
+    "OWNd==2.1.0b4",
 ]
 
 [project.urls]
