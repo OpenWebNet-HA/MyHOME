@@ -266,7 +266,8 @@ NATIVE = vol.Any(_TIMED_NATIVE, vol.Schema({
 
 def native_provenance(native: dict[str, Any], direction: str) -> dict[str, Any]:
     """Keep per-key evidence when available, otherwise report the original record."""
-    return copy.deepcopy(native.get("provenance", {}).get(direction, {
+    provenance: dict[str, dict[str, Any]] = native.get("provenance", {})
+    return copy.deepcopy(provenance.get(direction, {
         "source": native.get("source", "unknown"), "recorded_at": native.get("measured_at"),
         "origin_unique_id": None,
     }))

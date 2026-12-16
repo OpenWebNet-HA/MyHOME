@@ -691,7 +691,7 @@ class ZigbeeInventoryManager:
         self._ensure_subscribed()
         if self._refresh_task is not None and not self._refresh_task.done():
             return self._refresh_task
-        hass = getattr(self.handler, "hass", None)
+        hass: HomeAssistant | None = getattr(self.handler, "hass", None)
         if hass is None or not hasattr(hass, "async_create_background_task"):
             return None
         self._refresh_task = hass.async_create_background_task(

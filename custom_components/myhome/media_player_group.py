@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Collection, Coroutine, Iterable
 from contextlib import AsyncExitStack
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from homeassistant.components.media_player.const import MediaPlayerState
 from homeassistant.core import callback
@@ -680,7 +680,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             self._pending_off_task.cancel()
             self._pending_off_task = None
 
-    def _group_entities(self, pool: DecoderPool) -> list[MyHOMEMediaPlayer]:
+    def _group_entities(self, pool: DecoderPool) -> list[Self]:
         """Return this room and the entities of its group members."""
         runtime = self._runtime_data
         members = [
@@ -819,7 +819,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
 
     async def _async_wake_parked_members(
         self,
-        members: list[MyHOMEMediaPlayer],
+        members: list[Self],
         source_num: int | None,
         sent: set[str],
         *,
