@@ -40,7 +40,7 @@ panel._openCalibrationCover(entity, options) // → boolean
 
 The twin of `_openCalibrationWizard`: it switches to the Calibration tab of WHO 2 (the single-category view included),
 calls `requestCover(entity.entry_id, entity.entity_id, options)` and scrolls the tab into view. `entity` is an entity of
-the panel's inventory; `options` is passed through (`{ returnTo }`). It returns what `requestCover` returned.
+the panel's inventory; `options` is passed through (`{ returnTo, replace }`). It returns what `requestCover` returned.
 
 ## What it does not do
 

@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
+from homeassistant.components import repairs as ha_repairs
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.entity_platform import EntityPlatform
+from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome import cover as cover_platform
@@ -21,6 +31,7 @@ from custom_components.myhome.button import (
 )
 from custom_components.myhome.const import DOMAIN
 from custom_components.myhome.cover import MyHOMECover, MyHOMEImpulseCover
+from custom_components.myhome.cover_profiles import bind_cover, write_profile
 from custom_components.myhome.cover_scope import CoverScope, MyHOMEScopeCover
 from custom_components.myhome.data import MyHOMERuntimeData
 from custom_components.myhome.migrate import (
@@ -37,7 +48,9 @@ from custom_components.myhome.panel import (
 from custom_components.myhome.repairs import (
     ISSUE_COVER_CALIBRATION_CUTOFF,
     ISSUE_COVER_LEGACY_CUTOFF,
+    async_create_cover_cutoff_issue,
     async_create_fix_flow,
+    async_sync_legacy_cover_cutoff_issues,
 )
 from custom_components.myhome.typing_compat import device_info_to_dict
 
@@ -817,6 +830,482 @@ async def test_repairs_cutoff_flows_deep_link_to_cover_and_fallback_when_entity_
     flow_fallback.hass = hass
     res_fallback = await flow_fallback.async_step_init()
     assert res_fallback["description_placeholders"]["panel_url"] == panel_gateway_path(entry.entry_id)
+
+
+def _repairs_flow_manager(hass: HomeAssistant) -> Any:
+    """Return HA's RepairsFlowManager across HA <=2026.10 (dict) and >=2026.12 (RepairsData / helper)."""
+    helper = getattr(ha_repairs, "repairs_flow_manager", None)
+    if callable(helper):
+        return helper(hass)
+    repairs_data = hass.data["repairs"]
+    if isinstance(repairs_data, dict):
+        return repairs_data["flow_manager"]
+    return repairs_data.flow_manager
+
+
+async def test_repairs_flow_manager_cutoff_and_legacy_deep_links_end_to_end(
+    hass: HomeAssistant,
+) -> None:
+    """Real HA RepairsFlowManager serves Markdown-safe /myhome?... cutoff deep-links across all locales and clears on panel save."""
+    hass.config.components.add(DOMAIN)
+    assert await async_setup_component(hass, "repairs", {})
+    flow_mgr = _repairs_flow_manager(hass)
+    issue_reg = ir.async_get(hass)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: MAC},
+        unique_id=MAC,
+        state=ConfigEntryState.LOADED,
+    )
+    entry.add_to_hass(hass)
+    eui64 = "00:03:50:00:00:01:02:bb"
+    entry_zb = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: eui64},
+        unique_id=eui64,
+        state=ConfigEntryState.LOADED,
+    )
+    entry_zb.add_to_hass(hass)
+    try:
+        dev_reg = dr.async_get(hass)
+        ent_reg = er.async_get(hass)
+        gw_dev = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, MAC)},
+            name="F454",
+        )
+        gw = _make_gateway(entry, via_device_id=gw_dev.id)
+
+        gw_zb = _make_gateway(entry_zb, mac=eui64, via_device_id=None)
+        gw_zb.is_zigbee_address_family = True
+        gw_zb.address_family = "zigbee"
+        gw_zb.zigbee_inventory = None
+
+        # Standard SCS cover (runtime cutoff), routed SCS cover (legacy cutoff), and multi-unit OpenZigBee shutter
+        cover_scs = _make_cover(hass, gw, device_id="21", where="21", name="Living Shutter")
+        cover_routed = _make_cover(
+            hass, gw, device_id="22#4#02", where="22", interface="02", name="Kitchen Shutter"
+        )
+        cover_zb_u1 = _make_cover(
+            hass, gw_zb, device_id="700080201#9", where="700080201#9", name="ZigBee Unit 1"
+        )
+        cover_zb_u2 = _make_cover(
+            hass, gw_zb, device_id="700080202#9", where="700080202#9", name="ZigBee Unit 2"
+        )
+        runtime = MyHOMERuntimeData(gateway=gw)
+        runtime.entities["cover"] = {
+            "21": cover_scs,
+            "22#4#02": cover_routed,
+        }
+        entry.runtime_data = runtime
+        runtime_zb = MyHOMERuntimeData(gateway=gw_zb)
+        runtime_zb.entities["cover"] = {
+            "700080201#9": cover_zb_u1,
+            "700080202#9": cover_zb_u2,
+        }
+        entry_zb.runtime_data = runtime_zb
+
+        reg_scs = ent_reg.async_get_or_create(
+            "cover", DOMAIN, f"{MAC}-2-21", suggested_object_id="living_shutter", config_entry=entry
+        )
+        reg_routed = ent_reg.async_get_or_create(
+            "cover", DOMAIN, f"{MAC}-2-22#4#02", suggested_object_id="kitchen_shutter", config_entry=entry
+        )
+        zb_dev = dev_reg.async_get_or_create(
+            config_entry_id=entry_zb.entry_id,
+            identifiers={(DOMAIN, f"{eui64}-zigbee-7000802")},
+            name="ZigBee Shutter",
+        )
+        reg_zb_u1 = ent_reg.async_get_or_create(
+            "cover",
+            DOMAIN,
+            f"{eui64}-2-700080201#9",
+            suggested_object_id="zigbee_unit_1",
+            config_entry=entry_zb,
+            device_id=zb_dev.id,
+        )
+        reg_zb_u2 = ent_reg.async_get_or_create(
+            "cover",
+            DOMAIN,
+            f"{eui64}-2-700080202#9",
+            suggested_object_id="zigbee_unit_2",
+            config_entry=entry_zb,
+            device_id=zb_dev.id,
+        )
+        cover_scs.entity_id = reg_scs.entity_id
+        cover_routed.entity_id = reg_routed.entity_id
+        cover_zb_u1.entity_id = reg_zb_u1.entity_id
+        cover_zb_u1.device_entry = zb_dev
+        cover_zb_u2.entity_id = reg_zb_u2.entity_id
+        cover_zb_u2.device_entry = zb_dev
+        cover_zb_u1._sync_device_configuration_url()
+        # Multi-unit ZigBee device Visit links to Calibration list, whereas per-unit Repair deep-links directly to that unit
+        assert dev_reg.async_get(zb_dev.id).configuration_url == panel_calibration_url(
+            entry_zb.entry_id
+        )
+
+        async_create_cover_cutoff_issue(
+            hass, entry.entry_id, "21", reg_scs.entity_id, "Living Shutter", 60.0, 60.9
+        )
+        async_sync_legacy_cover_cutoff_issues(
+            hass,
+            entry.entry_id,
+            [
+                {
+                    "device_id": "22#4#02",
+                    "entity_id": reg_routed.entity_id,
+                    "name": "Kitchen Shutter",
+                    "down": 60.9,
+                    "up": 61.0,
+                },
+            ],
+        )
+        async_sync_legacy_cover_cutoff_issues(
+            hass,
+            entry_zb.entry_id,
+            [
+                {
+                    "device_id": "700080201#9",
+                    "entity_id": reg_zb_u1.entity_id,
+                    "name": "ZigBee Unit 1",
+                    "down": 60.8,
+                    "up": 61.1,
+                },
+            ],
+        )
+
+        comp_root = Path(__file__).resolve().parent.parent / "custom_components" / "myhome"
+        locale_files = [
+            comp_root / "strings.json",
+            comp_root / "translations" / "en.json",
+            comp_root / "translations" / "fr.json",
+            comp_root / "translations" / "it.json",
+            comp_root / "translations" / "nl.json",
+        ]
+        locale_data = {p.name: json.loads(p.read_text(encoding="utf-8")) for p in locale_files}
+
+        cases = [
+            (
+                entry.entry_id,
+                f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_21",
+                ISSUE_COVER_CALIBRATION_CUTOFF,
+                reg_scs.entity_id,
+                cover_scs,
+                0,
+            ),
+            (
+                entry.entry_id,
+                f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_22_4_02",
+                ISSUE_COVER_LEGACY_CUTOFF,
+                reg_routed.entity_id,
+                cover_routed,
+                1,
+            ),
+            (
+                entry_zb.entry_id,
+                f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry_zb.entry_id}_700080201_9",
+                ISSUE_COVER_LEGACY_CUTOFF,
+                reg_zb_u1.entity_id,
+                cover_zb_u1,
+                0,
+            ),
+        ]
+
+        for target_entry_id, issue_id, translation_key, expected_entity_id, cover, _rev in cases:
+            issue = issue_reg.async_get_issue(DOMAIN, issue_id)
+            assert issue is not None and issue.is_fixable
+
+            # Run through the real HA RepairsFlowManager (injects {"issue_id": issue_id} into async_step_init)
+            step = await flow_mgr.async_init(DOMAIN, context={"issue_id": issue_id})
+            assert step["type"] == FlowResultType.MENU
+            assert step["step_id"] == "init"
+            flow_id = step["flow_id"]
+            assert isinstance(flow_id, str) and flow_id
+
+            panel_url = step["description_placeholders"]["panel_url"]
+            assert panel_url == panel_cover_calibration_path(target_entry_id, expected_entity_id)
+            # Must be root-relative /myhome?... (HA ha-markdown filterXSS strips homeassistant:// schemes)
+            assert panel_url.startswith("/myhome?")
+            assert not panel_url.startswith("homeassistant://")
+
+            parsed = urlsplit(panel_url)
+            assert parsed.path == "/myhome"
+            assert parse_qs(parsed.query) == {
+                "entry_id": [target_entry_id],
+                "tab": ["calibration"],
+                "cover": [expected_entity_id],
+            }
+
+            # Verify real HA frontend mergePlaceholders(issue, step) interpolation across strings.json + all translations
+            merged = {
+                **(issue.translation_placeholders or {}),
+                **(step["description_placeholders"] or {}),
+            }
+            for locale_name, payload in locale_data.items():
+                template = payload["issues"][translation_key]["fix_flow"]["step"]["init"]["description"]
+                rendered = template.format(**merged)
+                assert not re.search(r"\{[a-z_]+\}", rendered), f"Unresolved placeholder in {locale_name}: {rendered}"
+                links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", rendered)
+                assert links == [panel_url], f"Unexpected Markdown link in {locale_name}: {links}"
+
+            # Simulate HA dialog-data-entry-flow._dialogClosed() DELETE /api/repairs/issues/fix/{flow_id} on link click
+            flow_mgr.async_abort(flow_id)
+            assert not any(p["flow_id"] == flow_id for p in flow_mgr.async_progress())
+            assert getattr(cover, "_manual_timing_owner", None) is None
+            # Clicking away to the panel leaves the issue active until calibration is saved
+            assert issue_reg.async_get_issue(DOMAIN, issue_id) is not None
+
+        # Completing calibration via the MyHOME panel backend auto-clears both runtime and legacy cutoff issues
+        for cover in (cover_scs, cover_routed, cover_zb_u1):
+            cover.async_write_ha_state = MagicMock()
+            await bind_cover(hass, cover)
+
+        for idx, (target_entry_id, issue_id, _tkey, entity_id, _cover, rev) in enumerate(cases):
+            await write_profile(
+                hass,
+                {
+                    "entry_id": target_entry_id,
+                    "entity_id": entity_id,
+                    "revision": rev,
+                    "action": "save",
+                    "profile": {
+                        "name": f"Calibrated {idx}",
+                        "opening_time": 24.0,
+                        "closing_time": 22.0,
+                    },
+                },
+            )
+            assert issue_reg.async_get_issue(DOMAIN, issue_id) is None
+    finally:
+        entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+        entry_zb.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+async def test_repairs_cutoff_deep_link_tracks_renamed_cover_entity_id(
+    hass: HomeAssistant,
+) -> None:
+    """Renaming a cover entity after cutoff issue creation updates the Repairs panel_url to the live entity_id."""
+    hass.config.components.add(DOMAIN)
+    assert await async_setup_component(hass, "repairs", {})
+    flow_mgr = _repairs_flow_manager(hass)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: MAC},
+        unique_id=MAC,
+        state=ConfigEntryState.LOADED,
+    )
+    entry.add_to_hass(hass)
+    try:
+        gw_dev = dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, MAC)},
+            name="F454",
+        )
+        gw = _make_gateway(entry, via_device_id=gw_dev.id)
+        cover = _make_cover(hass, gw, device_id="21", where="21", name="Old Shutter")
+        runtime = MyHOMERuntimeData(gateway=gw)
+        runtime.entities["cover"] = {"21": cover}
+        entry.runtime_data = runtime
+
+        ent_reg = er.async_get(hass)
+        cov_reg = ent_reg.async_get_or_create(
+            "cover", DOMAIN, f"{MAC}-2-21", suggested_object_id="old_shutter", config_entry=entry
+        )
+        cover.entity_id = cov_reg.entity_id
+
+        # Cutoff issue records the original entity_id at creation time
+        async_create_cover_cutoff_issue(
+            hass, entry.entry_id, "21", cov_reg.entity_id, "Old Shutter", 60.0, 60.8
+        )
+        issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_21"
+
+        # User renames the cover entity in Home Assistant before opening the Repair dialog
+        renamed = ent_reg.async_update_entity(cov_reg.entity_id, new_entity_id="cover.renamed_shutter")
+        cover.entity_id = renamed.entity_id
+
+        step = await flow_mgr.async_init(DOMAIN, context={"issue_id": issue_id})
+        try:
+            assert step["type"] == FlowResultType.MENU
+            assert step["description_placeholders"]["panel_url"] == panel_cover_calibration_path(
+                entry.entry_id, "cover.renamed_shutter"
+            )
+        finally:
+            flow_mgr.async_abort(step["flow_id"])
+    finally:
+        entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+async def test_repairs_cutoff_deep_link_edge_cases_and_panel_clear_paths(
+    hass: HomeAssistant,
+) -> None:
+    """Verify zero-padded legacy cutoff resolution, unavailable cover init menu link, and overrides/assign clear paths."""
+    hass.config.components.add(DOMAIN)
+    assert await async_setup_component(hass, "repairs", {})
+    flow_mgr = _repairs_flow_manager(hass)
+    issue_reg = ir.async_get(hass)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: MAC},
+        unique_id=MAC,
+        state=ConfigEntryState.LOADED,
+    )
+    entry.add_to_hass(hass)
+    try:
+        gw_dev = dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, MAC)},
+            name="F454",
+        )
+        gw = _make_gateway(entry, via_device_id=gw_dev.id)
+        cover_padded = _make_cover(hass, gw, device_id="05", where="05", name="Padded Shutter")
+        cover_offline = _make_cover(hass, gw, device_id="23", where="23", name="Offline Shutter")
+        cover_follower = _make_cover(hass, gw, device_id="24", where="24", name="Follower Shutter")
+
+        runtime = MyHOMERuntimeData(gateway=gw)
+        runtime.entities["cover"] = {
+            "05": cover_padded,
+            "23": cover_offline,
+            "24": cover_follower,
+        }
+        entry.runtime_data = runtime
+
+        ent_reg = er.async_get(hass)
+        reg_padded = ent_reg.async_get_or_create(
+            "cover", DOMAIN, f"{MAC}-2-05", suggested_object_id="padded_shutter", config_entry=entry
+        )
+        reg_offline = ent_reg.async_get_or_create(
+            "cover", DOMAIN, f"{MAC}-2-23", suggested_object_id="offline_shutter", config_entry=entry
+        )
+        reg_follower = ent_reg.async_get_or_create(
+            "cover", DOMAIN, f"{MAC}-2-24", suggested_object_id="follower_shutter", config_entry=entry
+        )
+        cover_padded.entity_id = reg_padded.entity_id
+        cover_offline.entity_id = reg_offline.entity_id
+        cover_follower.entity_id = reg_follower.entity_id
+
+        # 1. Zero-padded legacy cutoff ("0005") resolves live canonical cover ("05")
+        async_sync_legacy_cover_cutoff_issues(
+            hass,
+            entry.entry_id,
+            [
+                {
+                    "device_id": "0005",
+                    "entity_id": None,
+                    "name": "Padded Shutter",
+                    "down": 60.9,
+                    "up": 61.0,
+                }
+            ],
+        )
+        padded_issue_id = f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_0005"
+        assert issue_reg.async_get_issue(DOMAIN, padded_issue_id) is not None
+
+        step_padded = await flow_mgr.async_init(DOMAIN, context={"issue_id": padded_issue_id})
+        try:
+            assert step_padded["type"] == FlowResultType.MENU
+            assert step_padded["description_placeholders"]["panel_url"] == panel_cover_calibration_path(
+                entry.entry_id, reg_padded.entity_id
+            )
+        finally:
+            flow_mgr.async_abort(step_padded["flow_id"])
+
+        # 2. Temporarily unavailable cover still exposes the init menu panel_url; only live motion aborts
+        gw.is_who_available = MagicMock(return_value=False)
+        assert cover_offline.available is False
+        async_create_cover_cutoff_issue(
+            hass, entry.entry_id, "23", reg_offline.entity_id, "Offline Shutter", 60.0, 60.9
+        )
+        offline_issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_23"
+        step_offline = await flow_mgr.async_init(DOMAIN, context={"issue_id": offline_issue_id})
+        try:
+            assert step_offline["type"] == FlowResultType.MENU
+            assert step_offline["description_placeholders"]["panel_url"] == panel_cover_calibration_path(
+                entry.entry_id, reg_offline.entity_id
+            )
+            ready = await flow_mgr.async_configure(
+                step_offline["flow_id"], {"next_step_id": "timed_close_ready"}
+            )
+            assert ready["type"] == FlowResultType.FORM
+            aborted = await flow_mgr.async_configure(step_offline["flow_id"], {})
+            assert aborted["type"] == FlowResultType.ABORT
+            assert aborted["reason"] == "cover_unavailable"
+            assert issue_reg.async_get_issue(DOMAIN, offline_issue_id) is not None
+        finally:
+            gw.is_who_available = MagicMock(return_value=True)
+            if any(p["flow_id"] == step_offline["flow_id"] for p in flow_mgr.async_progress()):
+                flow_mgr.async_abort(step_offline["flow_id"])
+
+        # 3. Bind covers and verify partial override keeps cutoff issue open, complete overrides clear it,
+        #    and assigning an existing shared profile clears a second cutoff-flagged cover
+        async_create_cover_cutoff_issue(
+            hass, entry.entry_id, "24", reg_follower.entity_id, "Follower Shutter", 60.0, 60.8
+        )
+        follower_issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_24"
+        for cover in (cover_padded, cover_offline, cover_follower):
+            cover.async_write_ha_state = MagicMock()
+            await bind_cover(hass, cover)
+
+        # Partial single-direction override must NOT clear the cutoff issue
+        snap1 = await write_profile(
+            hass,
+            {
+                "entry_id": entry.entry_id,
+                "entity_id": reg_offline.entity_id,
+                "revision": 0,
+                "action": "overrides",
+                "overrides": {"opening": 24.0},
+            },
+        )
+        assert issue_reg.async_get_issue(DOMAIN, offline_issue_id) is not None
+
+        # Completing the opposite directional override auto-clears the cutoff issue
+        snap2 = await write_profile(
+            hass,
+            {
+                "entry_id": entry.entry_id,
+                "entity_id": reg_offline.entity_id,
+                "revision": snap1["revision"],
+                "action": "overrides",
+                "overrides": {"closing": 22.0},
+            },
+        )
+        assert issue_reg.async_get_issue(DOMAIN, offline_issue_id) is None
+
+        # Saving a profile on the zero-padded cover auto-clears the legacy 0005 cutoff issue
+        snap3 = await write_profile(
+            hass,
+            {
+                "entry_id": entry.entry_id,
+                "entity_id": reg_padded.entity_id,
+                "revision": snap2["revision"],
+                "action": "save",
+                "profile": {
+                    "name": "Shared Standard",
+                    "opening_time": 25.0,
+                    "closing_time": 23.0,
+                },
+            },
+        )
+        assert issue_reg.async_get_issue(DOMAIN, padded_issue_id) is None
+        shared_profile_id = snap3["profiles"][0]["id"]
+
+        # Assigning the existing shared profile to cover_follower auto-clears its cutoff issue
+        await write_profile(
+            hass,
+            {
+                "entry_id": entry.entry_id,
+                "entity_id": reg_follower.entity_id,
+                "revision": snap3["revision"],
+                "action": "assign",
+                "profile_id": shared_profile_id,
+            },
+        )
+        assert issue_reg.async_get_issue(DOMAIN, follower_issue_id) is None
+    finally:
+        entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
 
 async def test_config_entry_setup_prunes_legacy_buttons_and_creates_only_who14(

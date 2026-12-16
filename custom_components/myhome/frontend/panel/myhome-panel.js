@@ -80,7 +80,7 @@ class MyHomePanel extends HTMLElement {
     this._hass = value;
     if (!this.isConnected || !value) return;
     if (!previous || previous.connection !== value.connection) {
-      this._stop();
+      this._stop({ deferLayerPop: Boolean(previous) });
       this._start();
     } else if (previous.language !== value.language) {
       this._buildShell(true);
@@ -93,7 +93,7 @@ class MyHomePanel extends HTMLElement {
   }
 
   get hass() { return this._hass; }
-  set route(value) { this._route = value; this._syncGatewayFromUrl(); }
+  set route(value) { this._route = value; if (this._started) this._syncGatewayFromUrl(); }
   set panel(value) { this._panel = value; this._renderVersions(); }
   set narrow(value) { this._narrow = value; this._updateMenu(); }
 
@@ -121,11 +121,11 @@ class MyHomePanel extends HTMLElement {
     if (this._started) return;
     this._started = true;
     this._busMonitor.hass = this._hass;
-    this._syncGatewayFromUrl();
+    this._buildShell();
     window.addEventListener("popstate", this._popped);
     window.addEventListener("location-changed", this._locationChanged);
-    this._buildShell();
-    this._renderInventory();
+    const rendered = this._syncGatewayFromUrl();
+    if (!rendered) this._renderInventory();
     document.addEventListener("visibilitychange", this._visibilityChanged);
     this._updatePolling();
     const session = this._session;
@@ -151,9 +151,9 @@ class MyHomePanel extends HTMLElement {
     this._timer = setInterval(() => this._refresh(), 15000);
   }
 
-  _stop() {
+  _stop({ deferLayerPop = false } = {}) {
     this._profileEditor.close(); this._catalogueEditor.close();
-    this._profileList.clear(); this._calibrationTab.clear();
+    this._profileList.clear(); this._calibrationTab.clear({ deferLayerPop });
     this._started = false;
     this._cancelPendingCoverClear();
     this._locationAsking = null;
@@ -423,20 +423,20 @@ class MyHomePanel extends HTMLElement {
   }
 
   _syncGatewayFromUrl({ explicit = false } = {}) {
-    if (!this.isConnected) return;
+    if (!this.isConnected) return false;
     const url = new URL(window.location.href);
     if (!this._isPanelUrl(url)) {
       this._leftPanel = true;
-      return;
+      return false;
     }
     const parts = this._readUrlQuery(url);
     const returningFromOtherPage = this._leftPanel;
     const sameQuery = this._urlQuery === parts.key;
     if (sameQuery && !returningFromOtherPage) {
-      if (!explicit) return;
-      if (parts.tab === null && this._view === "entities" && this._coverView === "devices") return;
+      if (!explicit) return false;
+      if (parts.tab === null && this._view === "entities" && this._coverView === "devices") return false;
       if (parts.tab === "calibration" && !parts.cover && this._view === "entities" && this._coverView === "calibration"
-        && !this._calibrationTab.hasOpenOverlay()) return;
+        && !this._calibrationTab.hasOpenOverlay()) return false;
     }
     this._cancelPendingCoverClear();
     this._leftPanel = false;
@@ -472,7 +472,12 @@ class MyHomePanel extends HTMLElement {
         this._applyCalibrationDeepLink(deepLink);
         this.shadowRoot.getElementById("cover-calibration-tab")?.scrollIntoView?.({ block: "start" });
       }
+      return true;
     }
+    for (const button of this.shadowRoot.querySelectorAll("[data-view]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.view === this._view));
+    }
+    return false;
   }
 
   _setBusy(busy) {

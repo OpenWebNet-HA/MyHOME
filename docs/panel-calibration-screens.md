@@ -14,12 +14,14 @@ Merged on **`chore/release-2.1.0`** (`v2.1.0` integration line:
 [#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118)). See
 [panel status](panel-status.md) for integration history, validation and remaining work.
 
-- **Direct deep-links (`#1109`)**: Timed WHO 2 cover devices and cutoff Repair
-  dialogs deep-link to
+- **Direct deep-links (`#1109`)**: Timed WHO 2 cover devices expose
   `homeassistant://myhome?entry_id=<config_entry_id>&tab=calibration&cover=<entity_id>`
-  (or `/myhome?entry_id=...&tab=calibration&cover=...`), opening straight into
-  that cover's Overview/Details frame (multi-unit OpenZigBee shutter devices
-  with multiple enabled timed units link to
+  as their Home Assistant `configuration_url`, while cutoff Repair dialogs emit
+  the root-relative
+  `/myhome?entry_id=<config_entry_id>&tab=calibration&cover=<entity_id>` path
+  (required by Home Assistant's `ha-markdown` sanitizer); both open straight
+  into that cover's Overview/Details frame (multi-unit OpenZigBee shutter
+  devices with multiple enabled timed units link to
   `homeassistant://myhome?entry_id=<config_entry_id>&tab=calibration`). Closing
   or replacing a deep-linked overlay cleans up the `?cover=` parameter and its
   synthetic history layer cleanly.

@@ -1682,3 +1682,232 @@ def test_media_player_who22_yaml_doc_example_validates() -> None:
     assert mp_cfg["where"] == "75"
     assert mp_cfg["name"] == "Living Room Sound"
     assert mp_cfg[CONF_OUTPUT_AREA] == 1
+
+
+def _workflow_path_matches(rel_path: str, patterns: list[str]) -> bool:
+    """Return True if a repo-relative POSIX path matches any GitHub Actions path glob."""
+    for pat in patterns:
+        regex = re.escape(pat)
+        regex = regex.replace(r"/\*\*", r"(?:/.*)?").replace(r"\*\*", r".*").replace(r"\*", r"[^/]*")
+        if re.fullmatch(regex, rel_path):
+            return True
+    return False
+
+
+def _extract_frontend_external_file_refs(frontend_files: dict[str, str]) -> set[str]:
+    """Return repo-relative non-frontend file paths read by tests/frontend/*.*js.
+
+    Python files scanned by calibration-hygiene.test.mjs are excluded because
+    tests/test_frontend_card.py::test_calibration_hygiene_node_suite executes
+    calibration-hygiene.test.mjs on every PR under pytest without needing jsdom.
+    """
+    frontend_dir = REPO_ROOT / "tests" / "frontend"
+    card_path = REPO_ROOT / "custom_components" / "myhome" / "frontend" / "myhome-bus-card.js"
+    external_refs: set[str] = set()
+    literal_re = re.compile(
+        r"""['"`]((?:\.\./)+[^'"`$]+|custom_components/[^'"`$]+|docs/[^'"`$]+|tests/[^'"`$]+)['"`]"""
+    )
+    for filename, content in frontend_files.items():
+        for match in literal_re.finditer(content):
+            raw = match.group(1)
+            candidate: Path | None = None
+            if raw.startswith("../"):
+                for base in (frontend_dir, card_path, card_path.parent):
+                    resolved = (base / raw).resolve()
+                    try:
+                        resolved.relative_to(REPO_ROOT)
+                    except ValueError:
+                        continue
+                    if resolved.is_file():
+                        candidate = resolved
+                        break
+            else:
+                resolved = (REPO_ROOT / raw).resolve()
+                if resolved.is_file():
+                    candidate = resolved
+            if candidate is None:
+                continue
+            rel = candidate.relative_to(REPO_ROOT).as_posix()
+            if rel.startswith(("custom_components/myhome/frontend/", "tests/frontend/")):
+                continue
+            if filename == "calibration-hygiene.test.mjs" and rel.endswith(".py"):
+                continue
+            external_refs.add(rel)
+    return external_refs
+
+
+def _assert_panel_calibration_doc_and_ci_contract(
+    *,
+    tab_source: str,
+    doc_text: str,
+    shell_test_text: str,
+    panel_wf_text: str,
+    frontend_files: dict[str, str],
+    frontend_card_test_text: str,
+) -> None:
+    """Validate 3-way CalibrationTab.requestCover parity and panel-tests.yml path coverage."""
+    matches = re.findall(r"^[ \t]+(requestCover\([^()]*\))\s*\{", tab_source, re.MULTILINE)
+    assert len(matches) == 1, (
+        f"Expected 1 CalibrationTab.requestCover declaration in panel-calibration-tab.js, found {matches!r}"
+    )
+    signature = " ".join(matches[0].split())
+
+    assert f"calibrationTab.{signature}" in " ".join(doc_text.split()), (
+        "docs/panel-calibration-open-cover.md is out of sync with panel-calibration-tab.js: "
+        f"expected 'calibrationTab.{signature}'"
+    )
+
+    assert f'"{signature}"' in shell_test_text or f"'{signature}'" in shell_test_text, (
+        "tests/frontend/calibration-shell.test.mjs is out of sync with panel-calibration-tab.js: "
+        f"expected {signature!r}"
+    )
+
+    assert "calibration-hygiene.test.mjs" in frontend_card_test_text, (
+        "tests/test_frontend_card.py must execute calibration-hygiene.test.mjs on every PR"
+    )
+
+    panel_wf = yaml.safe_load(panel_wf_text)
+    on_block = panel_wf.get("on", panel_wf.get(True, {}))
+    required_paths = {
+        "custom_components/myhome/frontend/**",
+        "custom_components/myhome/manifest.json",
+        "custom_components/myhome/strings.json",
+        "custom_components/myhome/translations/*.json",
+        "docs/cover-travel-scaling.md",
+        "docs/panel-calibration-open-cover.md",
+        "tests/frontend/**",
+        "package*.json",
+        ".github/workflows/panel-tests.yml",
+    }
+    external_refs = _extract_frontend_external_file_refs(frontend_files)
+    assert external_refs >= {
+        "custom_components/myhome/manifest.json",
+        "custom_components/myhome/strings.json",
+        "docs/cover-travel-scaling.md",
+        "docs/panel-calibration-open-cover.md",
+    }, f"Dynamic external file scan unexpectedly missed known refs: {sorted(external_refs)}"
+
+    for trigger in ("push", "pull_request"):
+        patterns = list(on_block[trigger]["paths"])
+        configured = set(patterns)
+        missing_entries = sorted(required_paths - configured)
+        assert not missing_entries, (
+            f".github/workflows/panel-tests.yml {trigger}.paths missing {missing_entries}"
+        )
+        uncovered = sorted(
+            rel for rel in external_refs if not _workflow_path_matches(rel, patterns)
+        )
+        assert not uncovered, (
+            f".github/workflows/panel-tests.yml {trigger}.paths does not cover external files "
+            f"read by tests/frontend/*: {uncovered}"
+        )
+
+
+def test_panel_calibration_open_cover_doc_signature_matches_source() -> None:
+    """Keep CalibrationTab.requestCover synced across JS source, docs, panel tests, and CI paths."""
+    tab_source = (
+        REPO_ROOT
+        / "custom_components"
+        / "myhome"
+        / "frontend"
+        / "panel"
+        / "panel-calibration-tab.js"
+    ).read_text(encoding="utf-8")
+    doc_text = (DOCS_DIR / "panel-calibration-open-cover.md").read_text(encoding="utf-8")
+    shell_test_text = (
+        REPO_ROOT / "tests" / "frontend" / "calibration-shell.test.mjs"
+    ).read_text(encoding="utf-8")
+    panel_wf_text = (REPO_ROOT / ".github" / "workflows" / "panel-tests.yml").read_text(
+        encoding="utf-8"
+    )
+    frontend_card_test_text = (REPO_ROOT / "tests" / "test_frontend_card.py").read_text(
+        encoding="utf-8"
+    )
+    frontend_files = {
+        p.name: p.read_text(encoding="utf-8")
+        for p in sorted((REPO_ROOT / "tests" / "frontend").glob("*.*js"))
+    }
+
+    # Positive check against the live repository
+    _assert_panel_calibration_doc_and_ci_contract(
+        tab_source=tab_source,
+        doc_text=doc_text,
+        shell_test_text=shell_test_text,
+        panel_wf_text=panel_wf_text,
+        frontend_files=frontend_files,
+        frontend_card_test_text=frontend_card_test_text,
+    )
+
+    # Negative mutation 1: JS source signature drifts from docs/tests
+    with pytest.raises(AssertionError, match=r"docs/panel-calibration-open-cover\.md"):
+        _assert_panel_calibration_doc_and_ci_contract(
+            tab_source=tab_source.replace(
+                "requestCover(entryId, entityId, { returnTo = null, replace = false } = {})",
+                "requestCover(entryId, entityId, { returnTo = null, replace = false, focus = true } = {})",
+                1,
+            ),
+            doc_text=doc_text,
+            shell_test_text=shell_test_text,
+            panel_wf_text=panel_wf_text,
+            frontend_files=frontend_files,
+            frontend_card_test_text=frontend_card_test_text,
+        )
+
+    # Negative mutation 2: docs/panel-calibration-open-cover.md drifts from JS source
+    with pytest.raises(AssertionError, match=r"docs/panel-calibration-open-cover\.md"):
+        _assert_panel_calibration_doc_and_ci_contract(
+            tab_source=tab_source,
+            doc_text=doc_text.replace(
+                "{ returnTo = null, replace = false } = {}",
+                "{ returnTo } = {}",
+                1,
+            ),
+            shell_test_text=shell_test_text,
+            panel_wf_text=panel_wf_text,
+            frontend_files=frontend_files,
+            frontend_card_test_text=frontend_card_test_text,
+        )
+
+    # Negative mutation 3: calibration-shell.test.mjs asserts stale signature (job 153550379036)
+    with pytest.raises(AssertionError, match=r"calibration-shell\.test\.mjs"):
+        _assert_panel_calibration_doc_and_ci_contract(
+            tab_source=tab_source,
+            doc_text=doc_text,
+            shell_test_text=shell_test_text.replace(
+                "{ returnTo = null, replace = false } = {}",
+                "{ returnTo } = {}",
+                1,
+            ),
+            panel_wf_text=panel_wf_text,
+            frontend_files=frontend_files,
+            frontend_card_test_text=frontend_card_test_text,
+        )
+
+    # Negative mutation 4: panel-tests.yml drops docs/panel-calibration-open-cover.md trigger
+    with pytest.raises(AssertionError, match=r"panel-tests\.yml .*missing"):
+        _assert_panel_calibration_doc_and_ci_contract(
+            tab_source=tab_source,
+            doc_text=doc_text,
+            shell_test_text=shell_test_text,
+            panel_wf_text=panel_wf_text.replace(
+                '      - "docs/panel-calibration-open-cover.md"\n',
+                "",
+                1,
+            ),
+            frontend_files=frontend_files,
+            frontend_card_test_text=frontend_card_test_text,
+        )
+
+    # Negative mutation 5: a frontend test reads a new uncovered non-frontend file
+    with pytest.raises(AssertionError, match=r"docs/sidepanel\.md"):
+        _assert_panel_calibration_doc_and_ci_contract(
+            tab_source=tab_source,
+            doc_text=doc_text,
+            shell_test_text=shell_test_text,
+            panel_wf_text=panel_wf_text,
+            frontend_files={
+                **frontend_files,
+                "future-check.test.mjs": 'readFileSync(new URL("../../docs/sidepanel.md", import.meta.url));',
+            },
+            frontend_card_test_text=frontend_card_test_text,
+        )

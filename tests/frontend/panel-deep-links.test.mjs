@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { after, afterEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 import { createFakeBackend } from "./fake-calibration.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   url: "http://localhost/myhome",
@@ -118,7 +123,7 @@ function overviewFor(entryId) {
 }
 
 async function mountAt(urlPath, options = {}) {
-  window.history.replaceState(null, "", urlPath);
+  if (!options.preserveHistory) window.history.replaceState(null, "", urlPath);
   const data = baseInventory();
   options.prepare?.(data);
   const calls = [];
@@ -486,8 +491,8 @@ test("_guardedLocation protects an active calibration guard across deep-link URL
   assert.equal(panel._coverView, "calibration");
 });
 
-async function mountRealWizardAt(urlPath) {
-  window.history.replaceState(null, "", urlPath);
+async function mountRealWizardAt(urlPath, { preserveHistory = false } = {}) {
+  if (!preserveHistory) window.history.replaceState(null, "", urlPath);
   const data = baseInventory();
   const oneOverview = {
     entry_id: "one", revision: 1,
@@ -1139,5 +1144,964 @@ test("Mid-run live wizard (stop-drop) with animations enabled and removed-gatewa
   } finally {
     globalThis.matchMedia = prevGlobalMM;
     window.matchMedia = prevWindowMM;
+  }
+});
+
+/**
+ * Mirrors Home Assistant frontend's marked + js-xss (`friendlyAttrValue` / `safeAttrValue("a", "href", ...)` /
+ * `escapeAttrValue`) + Shadow DOM `innerHTML` + `isNavigationClick` + `dialog-data-entry-flow` /
+ * `make-dialog-manager` / `url-sync-mixin` / `navigate()` flow when clicking a Markdown link inside a Repairs
+ * fix-flow dialog (`step-flow-menu` -> `ha-markdown` -> `<a href="/myhome?...">`).
+ */
+function haFriendlyAttrValue(value) {
+  return String(value)
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#x([a-fA-F0-9]+);?/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&#([0-9]+);?/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/[\x00-\x20\x7f]/g, "")
+    .trim();
+}
+
+function haMarkdownSafeHref(rawHref) {
+  const friendly = haFriendlyAttrValue(rawHref);
+  if (friendly === "#") return "#";
+  if (
+    friendly.startsWith("http://") ||
+    friendly.startsWith("https://") ||
+    friendly.startsWith("mailto:") ||
+    friendly.startsWith("tel:") ||
+    friendly.startsWith("data:image/") ||
+    friendly.startsWith("ftp://") ||
+    friendly.startsWith("./") ||
+    friendly.startsWith("../") ||
+    friendly.startsWith("#") ||
+    friendly.startsWith("/")
+  ) {
+    return friendly.replace(/"/g, "&quot;");
+  }
+  return "";
+}
+
+function haMarkedAnchorHtml(label, rawHref) {
+  // Mirrors marked's HTML attribute escaping (`&` -> `&amp;`) passed into js-xss filterXSS
+  const encodedHref = String(rawHref)
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  const safeHref = haMarkdownSafeHref(encodedHref);
+  const encodedLabel = String(label)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return `<a href="${safeHref}">${encodedLabel}</a>`;
+}
+
+function haIsNavigationClick(ev) {
+  if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey) return undefined;
+  const anchor = ev.composedPath().find((node) => node?.tagName === "A");
+  if (!anchor || anchor.target || anchor.hasAttribute("download") || anchor.getAttribute("rel") === "external") {
+    return undefined;
+  }
+  let url;
+  try {
+    url = new URL(anchor.href);
+  } catch {
+    return undefined;
+  }
+  if (url.origin !== window.location.origin) return undefined;
+  ev.preventDefault();
+  return url.pathname + url.search + url.hash;
+}
+
+function renderRepairsInitMarkdown(template, placeholders) {
+  const localized = template.replace(/\{([a-z_]+)\}/g, (match, key) =>
+    Object.prototype.hasOwnProperty.call(placeholders, key) ? String(placeholders[key]) : match,
+  );
+  assert.equal(/\{[a-z_]+\}/.test(localized), false, `Unresolved placeholder in: ${localized}`);
+  const match = localized.match(/\[([^\]]+)\]\(([^)]+)\)/);
+  assert.ok(match, `Expected Markdown link in: ${localized}`);
+  const anchorHtml = haMarkedAnchorHtml(match[1], match[2]);
+  return { localized, label: match[1], rawHref: match[2], safeHref: haMarkdownSafeHref(match[2]), anchorHtml };
+}
+
+function buildHaRepairsDialogHarness({ href, label, onDeleteFlow, mountPanel, historyMode = "from" }) {
+  // Mirrors Home Assistant's history stack when opening `dialog-data-entry-flow` from `/config/repairs`
+  if (historyMode === "null") {
+    window.history.replaceState(null, "", "/lovelace/0");
+    window.history.pushState(null, "", "/config/repairs");
+  } else {
+    window.history.replaceState({ root: true }, "", "/lovelace/0");
+    window.history.pushState({ from: "/lovelace/0" }, "", "/config/repairs");
+  }
+  window.history.replaceState({ ...(window.history.state || {}), opensDialog: true }, "", "/config/repairs");
+  window.history.pushState({ dialog: "dialog-data-entry-flow" }, "", "/config/repairs");
+
+  const dialog = document.createElement("div");
+  dialog.id = "dialog-data-entry-flow";
+  const dialogShadow = dialog.attachShadow({ mode: "open" });
+  const stepMenu = document.createElement("div");
+  const stepShadow = stepMenu.attachShadow({ mode: "open" });
+  const md = document.createElement("div");
+  const mdShadow = md.attachShadow({ mode: "open" });
+  // Assign sanitized marked HTML through innerHTML just like ha-markdown-element
+  mdShadow.innerHTML = `<p>${haMarkedAnchorHtml(label, href)}</p>`;
+  const anchor = mdShadow.querySelector("a");
+  assert.ok(anchor, "ha-markdown rendered <a> element");
+  // Mirrors ha-markdown-element TreeWalker: only external hosts get target="_blank"
+  if (anchor.host !== document.location.host) {
+    anchor.target = "_blank";
+    anchor.rel = "noreferrer noopener";
+  }
+  stepShadow.append(md);
+  dialogShadow.append(stepMenu);
+  document.body.append(dialog);
+
+  let dialogOpen = true;
+  let dialogClosed = false;
+  let dialogReopenedOnPop = false;
+  let mountedPanel = null;
+
+  const closeDialog = () => {
+    if (dialogClosed) return;
+    if (dialogOpen) {
+      dialogOpen = false;
+      return;
+    }
+    dialogClosed = true;
+    onDeleteFlow();
+    dialog.remove();
+    if (window.history.state?.dialog === "dialog-data-entry-flow") {
+      window.history.back();
+    }
+  };
+
+  const ensureDialogsClosed = async () => {
+    while (window.history.state?.dialog) {
+      closeDialog();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  };
+
+  // Mirrors HA url-sync-mixin popstate behavior: stale { dialog } after close would reopen/cleanup,
+  // whereas returning to { opensDialog: true } on /config/repairs must NEVER reopen a closed dialog.
+  const onPopState = (ev) => {
+    if (dialogClosed && ev.state?.dialog === "dialog-data-entry-flow") {
+      dialogReopenedOnPop = true;
+    }
+  };
+  window.addEventListener("popstate", onPopState);
+
+  let navPromise = Promise.resolve();
+  const onClick = (ev) => {
+    const targetPath = haIsNavigationClick(ev);
+    if (!targetPath) return;
+    navPromise = (async () => {
+      await ensureDialogsClosed();
+      const fromPath = window.location.pathname + window.location.search + window.location.hash;
+      window.history.pushState(historyMode === "null" ? null : { from: fromPath }, "", targetPath);
+      window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+      if (targetPath.startsWith("/myhome")) {
+        mountedPanel = await mountPanel();
+      }
+    })();
+  };
+  window.addEventListener("click", onClick);
+
+  return {
+    anchor,
+    isDialogClosed: () => dialogClosed,
+    didReopenDialogOnPop: () => dialogReopenedOnPop,
+    getPanel: () => mountedPanel,
+    waitForNavigation: () => navPromise,
+    cleanup: () => {
+      window.removeEventListener("click", onClick);
+      window.removeEventListener("popstate", onPopState);
+      dialog.remove();
+    },
+  };
+}
+
+test("Cutoff Repairs dialog Markdown deep-link click-through (runtime & legacy, all locales) closes dialog, pops history entry, opens cover Calibration view, and returns cleanly to /config/repairs", async () => {
+  // Verify js-xss rejects homeassistant://, javascript:, and data:text/html in Markdown while permitting root-relative /myhome?... (including HTML &amp; encoding)
+  assert.equal(haMarkdownSafeHref("homeassistant://myhome?entry_id=one&amp;tab=calibration&amp;cover=cover.cucina"), "");
+  assert.equal(haMarkdownSafeHref("javascript:alert(1)"), "");
+  assert.equal(haMarkdownSafeHref("data:text/html,<script>alert(1)</script>"), "");
+  assert.equal(
+    haMarkdownSafeHref("/myhome?entry_id=one&amp;tab=calibration&amp;cover=cover.cucina"),
+    "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+  );
+  assert.equal(
+    haMarkedAnchorHtml("open", "homeassistant://myhome?entry_id=one&tab=calibration&cover=cover.cucina"),
+    '<a href="">open</a>',
+  );
+
+  const localePaths = [
+    "custom_components/myhome/strings.json",
+    "custom_components/myhome/translations/en.json",
+    "custom_components/myhome/translations/fr.json",
+    "custom_components/myhome/translations/it.json",
+    "custom_components/myhome/translations/nl.json",
+  ];
+  const panelUrl = "/myhome?entry_id=one&tab=calibration&cover=cover.cucina";
+  const renderedByIssue = {};
+  for (const relPath of localePaths) {
+    const data = JSON.parse(readFileSync(resolve(REPO_ROOT, relPath), "utf8"));
+    for (const [issueKey, placeholders] of [
+      ["cover_calibration_cutoff", { name: "Tapparella cucina", seconds: "60.9", limit: "60", panel_url: panelUrl }],
+      ["cover_legacy_calibration_cutoff", { name: "Tapparella cucina", down: "60.9", up: "61.0", panel_url: panelUrl }],
+    ]) {
+      const template = data.issues[issueKey].fix_flow.step.init.description;
+      const parsed = renderRepairsInitMarkdown(template, placeholders);
+      assert.equal(parsed.rawHref, panelUrl, `${relPath} (${issueKey}) href`);
+      assert.equal(parsed.safeHref, panelUrl, `${relPath} (${issueKey}) passes HA Markdown XSS filter`);
+      if (relPath.endsWith("strings.json")) renderedByIssue[issueKey] = parsed;
+    }
+  }
+
+  for (const [issueKey, historyMode] of [
+    ["cover_calibration_cutoff", "from"],
+    ["cover_legacy_calibration_cutoff", "null"],
+  ]) {
+    // Saved single-WHO mode on WHO 1 must not hide the WHO 2 Calibration view when arriving from Repairs
+    window.localStorage.setItem(
+      "myhome-panel-category-view-v1",
+      JSON.stringify({ mode: "single", who: "1" }),
+    );
+    let deleteFlowCalls = 0;
+    const harness = buildHaRepairsDialogHarness({
+      href: renderedByIssue[issueKey].rawHref,
+      label: renderedByIssue[issueKey].label,
+      historyMode,
+      onDeleteFlow: () => { deleteFlowCalls += 1; },
+      mountPanel: async () => {
+        const mounted = await mountAt(window.location.pathname + window.location.search, { preserveHistory: true });
+        return mounted;
+      },
+    });
+    try {
+      assert.equal(harness.anchor.getAttribute("href"), panelUrl, `${issueKey} &amp; decoded cleanly in DOM`);
+      assert.equal(harness.anchor.target, "", `${issueKey} link must open in-app without target="_blank"`);
+
+      const clickEvent = new window.MouseEvent("click", {
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+        button: 0,
+      });
+      harness.anchor.dispatchEvent(clickEvent);
+      assert.equal(clickEvent.defaultPrevented, true, `${issueKey} click intercepted by HA navigation`);
+      await harness.waitForNavigation();
+      await tick(8);
+
+      assert.equal(harness.isDialogClosed(), true, `${issueKey} Repairs dialog closed before navigation`);
+      assert.equal(deleteFlowCalls, 1, `${issueKey} ephemeral backend repair flow deleted once`);
+
+      const { panel, root } = harness.getPanel();
+      assert.equal(panel._entryId, "one");
+      assert.equal(panel._view, "entities");
+      assert.equal(panel._coverView, "calibration");
+      assert.equal(panel._selectedWho, "2");
+      assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+      assert.equal(window.history.state?.from, historyMode === "from" ? "/config/repairs" : undefined);
+      assert.ok(window.history.state?.myhomeCalibration != null);
+
+      // Closing the cover card leaves Calibration list and strips &cover= while preserving history.state.from
+      root.querySelector(".cal-page-close").click();
+      await tick(10);
+      assert.equal(openCard(root), null);
+      assert.equal(window.location.pathname, "/myhome");
+      assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+      assert.equal(window.history.state?.myhomeCalibration, undefined);
+      assert.equal(window.history.state?.from, historyMode === "from" ? "/config/repairs" : undefined);
+
+      // Single Browser Back returns straight to /config/repairs (never reopening the closed Repairs dialog)
+      window.history.back();
+      await tick(6);
+      assert.equal(window.location.pathname, "/config/repairs");
+      assert.equal(window.history.state?.dialog, undefined);
+      assert.equal(harness.didReopenDialogOnPop(), false);
+      panel.remove();
+    } finally {
+      harness.cleanup();
+      document.body.replaceChildren();
+      await tick(4);
+    }
+  }
+});
+
+test("Warm re-attach of cached <myhome-panel> from Repairs deep-link and hass.connection reconnect render once into live DOM and preserve #error", async () => {
+  // 1. User first visits /myhome, switches to Bus Monitor and types a search query, then leaves to /config/repairs
+  const data = baseInventory();
+  let holdRefresh = null;
+  let resolveRefresh = null;
+  const makeHass = (connection) => ({
+    language: "en",
+    states: {
+      "cover.cucina": { state: "open", attributes: { friendly_name: "Tapparella cucina" } },
+      "cover.salotto": { state: "closed", attributes: { friendly_name: "Tapparella salotto" } },
+    },
+    connection,
+    callWS: async (message) => {
+      if (message.type === "myhome/panel/inventory") {
+        if (holdRefresh) await holdRefresh;
+        return structuredClone(data);
+      }
+      if (message.type === "myhome/cover_profiles/overview") {
+        return {
+          entry_id: message.entry_id,
+          revision: 1,
+          capabilities: { profile_management: true, profile_assignment: true },
+          profiles: [],
+          covers: [{
+            entity_id: "cover.cucina",
+            name: "Tapparella cucina",
+            available: true,
+            advanced: false,
+            overrides: {},
+            effective: {
+              opening: { value: 24, origin: "native", provenance: { source: "automatic" } },
+              closing: { value: 23, origin: "native", provenance: { source: "automatic" } },
+            },
+          }],
+        };
+      }
+      if (message.type === "myhome/cover_calibration/session_status") return { session: null };
+      if (message.type === "myhome/cover_calibration/active_session") return { session: null };
+      if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+      return {};
+    },
+  });
+  const conn1 = { subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} };
+  window.history.replaceState(null, "", "/myhome?entry_id=one");
+  const panel = document.createElement("myhome-panel");
+  panel.panel = { url_path: "myhome" };
+  panel.hass = makeHass(conn1);
+  document.body.append(panel);
+  await tick(8);
+  const root = panel.shadowRoot;
+  root.querySelector('[data-view="bus"]').click();
+  panel._filters.query = "lamp";
+  await tick(4);
+  assert.equal(panel._view, "bus");
+
+  // Navigate away to /config/repairs and detach cached panel
+  window.history.pushState({ from: "/myhome?entry_id=one" }, "", "/config/repairs");
+  panel.remove();
+  assert.equal(panel._leftPanel, true);
+
+  // Track CalibrationTab.show calls and scrollIntoView targets during warm re-attach
+  const origShow = panel._calibrationTab.show.bind(panel._calibrationTab);
+  const showHosts = [];
+  panel._calibrationTab.show = (ctx) => {
+    showHosts.push(ctx.host);
+    return origShow(ctx);
+  };
+  const origScroll = window.HTMLElement.prototype.scrollIntoView;
+  const scrollTargets = [];
+  window.HTMLElement.prototype.scrollIntoView = function scrollSpy(...args) {
+    scrollTargets.push(this);
+    return origScroll?.apply(this, args);
+  };
+  const harness = buildHaRepairsDialogHarness({
+    href: "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+    label: "open the MyHOME panel",
+    onDeleteFlow: () => {},
+    mountPanel: async () => {
+      // Simulate HA passing updated route before re-attaching cached element
+      panel.route = { path: "/myhome" };
+      document.body.append(panel);
+      await tick(8);
+      return { panel, root: panel.shadowRoot };
+    },
+  });
+  try {
+    harness.anchor.dispatchEvent(new window.MouseEvent("click", { bubbles: true, composed: true, cancelable: true, button: 0 }));
+    await harness.waitForNavigation();
+    await tick(8);
+
+    const liveHost = root.getElementById("cover-calibration-tab");
+    assert.ok(liveHost, "live Calibration tab host mounted");
+    assert.equal(showHosts.length, 1, "warm re-attach must mount CalibrationTab.show once (not on stale pre-shell host)");
+    assert.equal(showHosts[0], liveHost, "CalibrationTab.show mounted into live shadow DOM host");
+    assert.equal(scrollTargets.length, 1, "scrollIntoView called once during warm re-attach");
+    assert.equal(scrollTargets[0], liveHost, "scrollIntoView called on live host, not a destroyed pre-shell host");
+    assert.equal(scrollTargets[0].isConnected, true);
+    assert.equal(root.querySelector('[data-view="entities"]')?.getAttribute("aria-pressed"), "true");
+    assert.equal(root.querySelector('[data-view="bus"]')?.getAttribute("aria-pressed"), "false");
+    assert.equal(root.getElementById("search")?.value, "");
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+
+    // 2. Reconnect hass.connection while deep-link is active -> single live mount and live scrollIntoView
+    showHosts.length = 0;
+    scrollTargets.length = 0;
+    const conn2 = { subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} };
+    panel.hass = makeHass(conn2);
+    await tick(8);
+    const liveAfterReconnect = root.getElementById("cover-calibration-tab");
+    assert.equal(showHosts.length, 1, "connection reconnect mounts CalibrationTab.show once");
+    assert.equal(showHosts[0], liveAfterReconnect);
+    assert.equal(scrollTargets.length, 1);
+    assert.equal(scrollTargets[0], liveAfterReconnect);
+    assert.equal(scrollTargets[0].isConnected, true);
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+
+    // Closing cover card strips &cover= and single Back returns cleanly to /config/repairs
+    root.querySelector(".cal-page-close").click();
+    await tick(10);
+    assert.equal(openCard(root), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/config/repairs");
+    assert.equal(harness.didReopenDialogOnPop(), false);
+
+    // 3. Warm re-attach to unknown entry_id must show #error immediately BEFORE async _refresh() completes
+    panel.remove();
+    holdRefresh = new Promise((resolve) => { resolveRefresh = resolve; });
+    window.history.pushState({ from: "/config/repairs" }, "", "/myhome?entry_id=unknown_gw&tab=calibration&cover=cover.cucina");
+    document.body.append(panel);
+    const errEl = root.getElementById("error");
+    assert.equal(errEl.hidden, false, "unknown gateway #error must survive _start() shell build immediately");
+    assert.ok(errEl.textContent.length > 0, "unknown gateway #error text populated immediately");
+    resolveRefresh();
+    holdRefresh = null;
+    await tick(6);
+    assert.equal(root.getElementById("error").hidden, false);
+  } finally {
+    if (resolveRefresh) resolveRefresh();
+    window.HTMLElement.prototype.scrollIntoView = origScroll;
+    panel._calibrationTab.show = origShow;
+    harness.cleanup();
+    panel.remove();
+    document.body.replaceChildren();
+    await tick(4);
+  }
+});
+
+test("Cutoff Repairs dialog click-through targets specific multi-unit OpenZigBee cover and handles temporarily unavailable cover", async () => {
+  const zbInventory = {
+    version: "2.1.0b1",
+    panel_version: "0.43.0",
+    gateways: [
+      { entry_id: "zb", title: "ZigBee 3578", model: "3578", serial_port: "/dev/ttyUSB0", state: "loaded", connected: true, monitor_available: true, has_cover_profiles: true },
+    ],
+    areas: [],
+    devices: [
+      { id: "dev-zigbee-1", entry_ids: ["zb"], name: "Dual ZigBee Shutter", area_id: null, model: "067726" },
+    ],
+    entities: [
+      { entity_id: "cover.zigbee_u1", unique_id: "00:03:50:00:00:01:02:bb-2-700080201#9", entry_id: "zb", device_id: "dev-zigbee-1", domain: "cover", who: "2", where: "700080201#9", name: "ZigBee Unit 1", available: true },
+      { entity_id: "cover.zigbee_u2", unique_id: "00:03:50:00:00:01:02:bb-2-700080202#9", entry_id: "zb", device_id: "dev-zigbee-1", domain: "cover", who: "2", where: "700080202#9", name: "ZigBee Unit 2", available: true },
+      { entity_id: "cover.zigbee_offline", unique_id: "00:03:50:00:00:01:02:bb-2-700080203#9", entry_id: "zb", device_id: "dev-zigbee-1", domain: "cover", who: "2", where: "700080203#9", name: "ZigBee Offline", available: false },
+    ],
+  };
+  const mountZbPanel = async () => {
+    const hass = {
+      language: "en",
+      states: {
+        "cover.zigbee_u1": { state: "open", attributes: { friendly_name: "ZigBee Unit 1" } },
+        "cover.zigbee_u2": { state: "closed", attributes: { friendly_name: "ZigBee Unit 2" } },
+        "cover.zigbee_offline": { state: "unavailable", attributes: { friendly_name: "ZigBee Offline" } },
+      },
+      connection: {
+        subscribeMessage: async () => () => {},
+        subscribeEvents: async () => () => {},
+      },
+      callWS: async (message) => {
+        if (message.type === "myhome/panel/inventory") return structuredClone(zbInventory);
+        if (message.type === "myhome/cover_profiles/overview" && message.entry_id === "zb") {
+          return {
+            entry_id: "zb",
+            revision: 1,
+            capabilities: { profile_management: true, profile_assignment: true },
+            profiles: [],
+            covers: [
+              {
+                entity_id: "cover.zigbee_u1",
+                name: "ZigBee Unit 1",
+                available: true,
+                advanced: false,
+                overrides: {},
+                effective: {
+                  opening: { value: 24.0, origin: "native", provenance: { source: "automatic" } },
+                  closing: { value: 22.0, origin: "native", provenance: { source: "automatic" } },
+                },
+              },
+              {
+                entity_id: "cover.zigbee_u2",
+                name: "ZigBee Unit 2",
+                available: true,
+                advanced: false,
+                overrides: {},
+                effective: {
+                  opening: { value: 60.9, origin: "native", provenance: { source: "automatic" } },
+                  closing: { value: 61.0, origin: "native", provenance: { source: "automatic" } },
+                },
+              },
+              {
+                entity_id: "cover.zigbee_offline",
+                name: "ZigBee Offline",
+                available: false,
+                advanced: false,
+                overrides: {},
+                effective: {
+                  opening: { value: 60.8, origin: "native", provenance: { source: "automatic" } },
+                  closing: { value: 60.7, origin: "native", provenance: { source: "automatic" } },
+                },
+              },
+            ],
+          };
+        }
+        if (message.type === "myhome/cover_calibration/session_status") return { session: null };
+        if (message.type === "myhome/cover_calibration/active_session") return { session: null };
+        if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+        return {};
+      },
+    };
+    const panel = document.createElement("myhome-panel");
+    panel.panel = { url_path: "myhome" };
+    panel.hass = hass;
+    document.body.append(panel);
+    await tick(8);
+    return { panel, root: panel.shadowRoot };
+  };
+
+  for (const [targetEntity, historyMode] of [
+    ["cover.zigbee_u2", "null"],
+    ["cover.zigbee_offline", "from"],
+  ]) {
+    const harness = buildHaRepairsDialogHarness({
+      href: `/myhome?entry_id=zb&tab=calibration&cover=${targetEntity}`,
+      label: "open the MyHOME panel",
+      historyMode,
+      onDeleteFlow: () => {},
+      mountPanel: mountZbPanel,
+    });
+    try {
+      harness.anchor.dispatchEvent(new window.MouseEvent("click", { bubbles: true, composed: true, cancelable: true, button: 0 }));
+      await harness.waitForNavigation();
+      await tick(8);
+      const { panel, root } = harness.getPanel();
+      assert.equal(panel._entryId, "zb");
+      assert.equal(panel._coverView, "calibration");
+      assert.equal(openCard(root)?.dataset.entity, targetEntity, `Repairs click-through opens ${targetEntity}`);
+
+      root.querySelector(".cal-page-close").click();
+      await tick(10);
+      assert.equal(openCard(root), null);
+      assert.equal(window.location.search, "?entry_id=zb&tab=calibration");
+      window.history.back();
+      await tick(6);
+      assert.equal(window.location.pathname, "/config/repairs");
+      assert.equal(harness.didReopenDialogOnPop(), false);
+      panel.remove();
+    } finally {
+      harness.cleanup();
+      document.body.replaceChildren();
+      await tick(4);
+    }
+  }
+});
+
+test("Cutoff Repairs dialog click-through handles direct Browser Back with animations enabled, multi-gateway legacy cutoff target, and wizard exit back to list", async () => {
+  const prevGlobalMM = globalThis.matchMedia;
+  const prevWindowMM = window.matchMedia;
+  const animatedMM = (query) => ({
+    matches: query === "(min-width: 0px)",
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  globalThis.matchMedia = animatedMM;
+  window.matchMedia = animatedMM;
+  try {
+    // 1. Direct Browser Back while deep-linked cover card is open (with fade animation) -> closes card, strips &cover=, 2nd Back returns to /config/repairs
+    let mountedPanel = null;
+    const h1 = buildHaRepairsDialogHarness({
+      href: "/myhome?entry_id=two&tab=calibration&cover=cover.garage",
+      label: "open the MyHOME panel",
+      onDeleteFlow: () => {},
+      mountPanel: async () => {
+        const data = baseInventory();
+        const hass = {
+          language: "en",
+          states: {
+            "cover.garage": { state: "open", attributes: { friendly_name: "Basculante garage" } },
+          },
+          connection: {
+            subscribeMessage: async () => () => {},
+            subscribeEvents: async () => () => {},
+          },
+          callWS: async (message) => {
+            if (message.type === "myhome/panel/inventory") return structuredClone(data);
+            if (message.type === "myhome/cover_profiles/overview" && message.entry_id === "two") {
+              return {
+                entry_id: "two",
+                revision: 1,
+                capabilities: { profile_management: true, profile_assignment: true },
+                profiles: [],
+                covers: [{
+                  entity_id: "cover.garage",
+                  name: "Basculante garage",
+                  available: true,
+                  advanced: false,
+                  overrides: {},
+                  effective: {
+                    opening: { value: 61.0, origin: "native", provenance: { source: "automatic" } },
+                    closing: { value: 60.9, origin: "native", provenance: { source: "automatic" } },
+                  },
+                }],
+              };
+            }
+            if (message.type === "myhome/cover_calibration/session_status") return { session: null };
+            if (message.type === "myhome/cover_calibration/active_session") return { session: null };
+            if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+            return {};
+          },
+        };
+        const panel = document.createElement("myhome-panel");
+        panel.panel = { url_path: "myhome" };
+        panel.hass = hass;
+        document.body.append(panel);
+        await tick(8);
+        mountedPanel = { panel, root: panel.shadowRoot };
+        return mountedPanel;
+      },
+    });
+    try {
+      h1.anchor.dispatchEvent(new window.MouseEvent("click", { bubbles: true, composed: true, cancelable: true, button: 0 }));
+      await h1.waitForNavigation();
+      await tick(8);
+      assert.equal(mountedPanel.panel._entryId, "two");
+      assert.equal(openCard(mountedPanel.root)?.dataset.entity, "cover.garage");
+
+      // 1st Back pops myhomeCalibration layer and closes cover card after 160 ms fade, stripping &cover=
+      window.history.back();
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      await tick(6);
+      assert.equal(openCard(mountedPanel.root), null);
+      assert.equal(window.location.pathname, "/myhome");
+      assert.equal(window.location.search, "?entry_id=two&tab=calibration");
+      assert.equal(window.history.state?.myhomeCalibration, undefined);
+      assert.equal(window.history.state?.from, "/config/repairs");
+
+      // 2nd Back leaves /myhome straight back to /config/repairs
+      window.history.back();
+      await tick(6);
+      assert.equal(window.location.pathname, "/config/repairs");
+      mountedPanel.panel.remove();
+    } finally {
+      h1.cleanup();
+      document.body.replaceChildren();
+      await tick(4);
+    }
+
+    // 2. Launching the real Calibration Wizard from a Repairs deep-linked cover card and closing back to list strips &cover= and preserves Back -> /config/repairs
+    let mountedWiz = null;
+    const h2 = buildHaRepairsDialogHarness({
+      href: "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+      label: "open the MyHOME panel",
+      onDeleteFlow: () => {},
+      mountPanel: async () => {
+        mountedWiz = await mountRealWizardAt(window.location.pathname + window.location.search, { preserveHistory: true });
+        return mountedWiz;
+      },
+    });
+    try {
+      h2.anchor.dispatchEvent(new window.MouseEvent("click", { bubbles: true, composed: true, cancelable: true, button: 0 }));
+      await h2.waitForNavigation();
+      await tick(8);
+      assert.equal(openCard(mountedWiz.root)?.dataset.entity, "cover.cucina");
+
+      // Open wizard from the deep-linked cover card, then close the wizard back to the Calibration list
+      const item = mountedWiz.panel._calibrationTab._covers().find((e) => e.cover.entity_id === "cover.cucina");
+      assert.ok(item);
+      mountedWiz.panel._calibrationTab._openWizard({ start: "path", item });
+      await tick(6);
+      assert.equal(mountedWiz.panel._calibrationTab._mode.kind, "wizard");
+
+      mountedWiz.panel._calibrationTab._backToList();
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      await tick(8);
+      assert.equal(mountedWiz.panel._calibrationTab._mode.kind, "list");
+      assert.equal(openCard(mountedWiz.root), null);
+      assert.equal(window.location.pathname, "/myhome");
+      assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+      assert.equal(window.history.state?.myhomeCalibration, undefined);
+      assert.equal(window.history.state?.from, "/config/repairs");
+
+      window.history.back();
+      await tick(6);
+      assert.equal(window.location.pathname, "/config/repairs");
+      mountedWiz.panel.remove();
+    } finally {
+      h2.cleanup();
+    }
+  } finally {
+    globalThis.matchMedia = prevGlobalMM;
+    window.matchMedia = prevWindowMM;
+  }
+});
+
+test("In-flight _layerPop timeout adopts existing layer without stacking duplicates, and slow WS reconnect preserves Back to /config/repairs", async () => {
+  // 1. In-flight history.back() that does not fire popstate within 500 ms adopts existing layer in place on same URL
+  const { panel, root } = await mountAt("/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  const tab = panel._calibrationTab;
+  const origBack = window.history.back.bind(window.history);
+  try {
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    const initialLayer = tab._layer;
+    assert.ok(initialLayer != null);
+    assert.equal(window.history.state?.myhomeCalibration, initialLayer);
+    const lenBefore = window.history.length;
+
+    // Suppress history.back() so popstate never fires before the 500 ms fallback timer
+    window.history.back = () => {};
+    tab._layerPop();
+    assert.equal(tab._layer, null);
+    tab._layerPush();
+    await new Promise((resolve) => setTimeout(resolve, 560));
+
+    assert.equal(window.history.length, lenBefore, "timeout must adopt existing layer rather than push a duplicate");
+    assert.equal(tab._layer, initialLayer);
+    assert.equal(window.history.state?.myhomeCalibration, initialLayer);
+
+    // If the URL changed before timeout fired, strip stale myhomeCalibration via replaceState before pushing cleanly
+    tab._layerPop();
+    window.history.replaceState(window.history.state, "", "/myhome?entry_id=one&tab=calibration&cover=cover.salotto");
+    tab._layerPush();
+    await new Promise((resolve) => setTimeout(resolve, 560));
+
+    assert.equal(window.history.length, lenBefore + 1);
+    assert.notEqual(tab._layer, initialLayer);
+    assert.equal(window.history.state?.myhomeCalibration, tab._layer);
+    window.history.back = origBack;
+    window.history.back();
+    await tick(6);
+    assert.equal(window.history.state?.myhomeCalibration, undefined, "previous entry was unmarked via replaceState");
+  } finally {
+    window.history.back = origBack;
+    panel.remove();
+    document.body.replaceChildren();
+    await tick(4);
+  }
+
+  // 2. Slow WebSocket overview (> setTimeout(pop, 0)) during hass.connection reconnect still keeps a single Back to /config/repairs
+  const data = baseInventory();
+  const makeSlowHass = (connection, overviewDelayMs = 0) => ({
+    language: "en",
+    states: {
+      "cover.cucina": { state: "open", attributes: { friendly_name: "Tapparella cucina" } },
+    },
+    connection,
+    callWS: async (message) => {
+      if (message.type === "myhome/panel/inventory") return structuredClone(data);
+      if (message.type === "myhome/cover_profiles/overview") {
+        if (overviewDelayMs) await new Promise((resolve) => setTimeout(resolve, overviewDelayMs));
+        return {
+          entry_id: message.entry_id,
+          revision: 1,
+          capabilities: { profile_management: true, profile_assignment: true },
+          profiles: [],
+          covers: [{
+            entity_id: "cover.cucina",
+            name: "Tapparella cucina",
+            available: true,
+            advanced: false,
+            overrides: {},
+            effective: {
+              opening: { value: 24, origin: "native", provenance: { source: "automatic" } },
+              closing: { value: 23, origin: "native", provenance: { source: "automatic" } },
+            },
+          }],
+        };
+      }
+      if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+      return { session: null };
+    },
+  });
+  window.history.replaceState(null, "", "/config/repairs");
+  window.history.pushState({ from: "/config/repairs" }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  const reconnectPanel = document.createElement("myhome-panel");
+  reconnectPanel.panel = { url_path: "myhome" };
+  reconnectPanel.hass = makeSlowHass({ subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} }, 0);
+  document.body.append(reconnectPanel);
+  try {
+    await tick(8);
+    assert.equal(openCard(reconnectPanel.shadowRoot)?.dataset.entity, "cover.cucina");
+
+    // Reconnect with realistic 30 ms WS overview delay (after deferred pop's 0 ms timer fires)
+    reconnectPanel.hass = makeSlowHass({ subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} }, 30);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await tick(6);
+    assert.equal(openCard(reconnectPanel.shadowRoot)?.dataset.entity, "cover.cucina");
+
+    reconnectPanel.shadowRoot.querySelector(".cal-page-close").click();
+    await tick(10);
+    assert.equal(openCard(reconnectPanel.shadowRoot), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/config/repairs");
+  } finally {
+    reconnectPanel.remove();
+    document.body.replaceChildren();
+    await tick(4);
+  }
+});
+
+test("In-flight history.back() popstate defers _deferredLayerPush out of active popstate dispatch across detach/re-attach, close+reconnect, and synchronous cancel", async () => {
+  const data = baseInventory();
+  const makeHass = (connection) => ({
+    language: "en",
+    states: {
+      "cover.cucina": { state: "open", attributes: { friendly_name: "Tapparella cucina" } },
+    },
+    connection,
+    callWS: async (message) => {
+      if (message.type === "myhome/panel/inventory") return structuredClone(data);
+      if (message.type === "myhome/cover_profiles/overview") {
+        return {
+          entry_id: message.entry_id,
+          revision: 1,
+          capabilities: { profile_management: true, profile_assignment: true },
+          profiles: [],
+          covers: [{
+            entity_id: "cover.cucina",
+            name: "Tapparella cucina",
+            available: true,
+            advanced: false,
+            overrides: {},
+            effective: {
+              opening: { value: 24, origin: "native", provenance: { source: "automatic" } },
+              closing: { value: 23, origin: "native", provenance: { source: "automatic" } },
+            },
+          }],
+        };
+      }
+      if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+      return { session: null };
+    },
+  });
+  const makeConn = () => ({ subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} });
+
+  // 1. Detach + immediate re-attach while history.back() from disconnectedCallback is still in flight
+  window.history.replaceState(null, "", "/config/repairs");
+  window.history.pushState({ from: "/config/repairs" }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  const panel = document.createElement("myhome-panel");
+  panel.panel = { url_path: "myhome" };
+  panel.hass = makeHass(makeConn());
+  document.body.append(panel);
+  try {
+    await tick(8);
+    const root = panel.shadowRoot;
+    const tab = panel._calibrationTab;
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    assert.ok(tab._layer != null && window.history.state?.myhomeCalibration === tab._layer);
+
+    // Detach triggers _layerPop() -> async history.back(); immediate re-attach re-registers CalibrationTab._popped after onPop
+    panel.remove();
+    assert.ok(tab._inflightLayerPop != null, "detach started in-flight history.back()");
+    document.body.append(panel);
+    await tick(10);
+
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina", "reopened cover card must not be killed by settled popstate");
+    assert.ok(tab._layer != null, "reopened cover card must hold an active layer id");
+    assert.equal(window.history.state?.myhomeCalibration, tab._layer, "history state must match active layer without orphan");
+    assert.equal(window.history.state?.from, "/config/repairs");
+    assert.equal(tab._inflightLayerPop, null);
+    assert.equal(tab._deferredLayerPush, null);
+
+    // Direct Browser Back from the reopened card closes it and strips &cover=, and a 2nd Back returns to /config/repairs
+    window.history.back();
+    await tick(10);
+    assert.equal(openCard(root), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+    assert.equal(window.history.state?.from, "/config/repairs");
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/config/repairs");
+
+    // 2. Closing the cover card immediately followed by hass.connection reconnect before popstate settles
+    window.history.pushState({ from: "/config/repairs" }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(8);
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    assert.ok(tab._layer != null && window.history.state?.myhomeCalibration === tab._layer);
+
+    root.querySelector(".cal-page-close").click();
+    assert.ok(tab._inflightLayerPop != null, "close started in-flight history.back()");
+    // Reconnect synchronously before history.back()'s popstate settles
+    panel.hass = makeHass(makeConn());
+    await tick(10);
+
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina", "reconnected cover card must stay open without orphaning layer");
+    assert.ok(tab._layer != null);
+    assert.equal(window.history.state?.myhomeCalibration, tab._layer);
+    assert.equal(window.history.state?.from, "/config/repairs");
+
+    // Closing cleanly strips &cover=, then a single Back returns straight to /config/repairs (never reopening the closed card)
+    root.querySelector(".cal-page-close").click();
+    await tick(10);
+    assert.equal(openCard(root), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/config/repairs");
+    assert.equal(openCard(root), null);
+
+    // 3. Synchronous cancellation during popstate aborts the microtask-deferred push cleanly via identity guard
+    window.history.pushState({ from: "/config/repairs" }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(8);
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    assert.ok(tab._layer != null);
+
+    const origPushState = window.history.pushState.bind(window.history);
+    let pushCalls = 0;
+    let layerDuringPop = "unset";
+    let pushCallsDuringPop = -1;
+    window.history.pushState = (...args) => {
+      pushCalls += 1;
+      return origPushState(...args);
+    };
+    const cancelDuringPop = () => {
+      window.removeEventListener("popstate", cancelDuringPop);
+      layerDuringPop = tab._layer;
+      pushCallsDuringPop = pushCalls;
+      tab.clear();
+    };
+    try {
+      tab._layerPop();
+      assert.ok(tab._inflightLayerPop != null);
+      tab._layerPush();
+      assert.ok(tab._deferredLayerPush != null);
+      window.addEventListener("popstate", cancelDuringPop);
+      await tick(8);
+    } finally {
+      window.removeEventListener("popstate", cancelDuringPop);
+      window.history.pushState = origPushState;
+    }
+
+    assert.equal(layerDuringPop, null, "deferred push must not run synchronously during popstate dispatch");
+    assert.equal(pushCallsDuringPop, 0, "history.pushState must not fire synchronously during popstate dispatch");
+    assert.equal(pushCalls, 0, "cancelled microtask-deferred push must never call history.pushState");
+    assert.equal(tab._layer, null);
+    assert.equal(tab._deferredLayerPush, null);
+    assert.equal(tab._inflightLayerPop, null);
+    assert.equal(window.history.state?.myhomeCalibration, undefined, "cancelled deferred push must not leave an orphaned history layer");
+  } finally {
+    panel.remove();
+    document.body.replaceChildren();
+    await tick(4);
   }
 });

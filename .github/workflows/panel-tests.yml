@@ -5,12 +5,22 @@ on:
     branches: [main, master, "v2-*", "release/*", "chore/release-*"]
     paths:
       - "custom_components/myhome/frontend/**"
+      - "custom_components/myhome/manifest.json"
+      - "custom_components/myhome/strings.json"
+      - "custom_components/myhome/translations/*.json"
+      - "docs/cover-travel-scaling.md"
+      - "docs/panel-calibration-open-cover.md"
       - "tests/frontend/**"
       - "package*.json"
       - ".github/workflows/panel-tests.yml"
   pull_request:
     paths:
       - "custom_components/myhome/frontend/**"
+      - "custom_components/myhome/manifest.json"
+      - "custom_components/myhome/strings.json"
+      - "custom_components/myhome/translations/*.json"
+      - "docs/cover-travel-scaling.md"
+      - "docs/panel-calibration-open-cover.md"
       - "tests/frontend/**"
       - "package*.json"
       - ".github/workflows/panel-tests.yml"

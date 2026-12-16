@@ -440,7 +440,7 @@ export class CalibrationTab {
   }
 
   /** The tab emptied (the panel moved away, or shows it again from scratch: `cause`, otherwise told here). */
-  clear({ cause = this._cause() } = {}) {
+  clear({ cause = this._cause(), deferLayerPop = false } = {}) {
     this._context?.setBeforeLeave?.(null);
     // The tab cleared: the panel's navigation is done (another tab keeps the address; another page has its own entry),
     // so the flow's entry goes now, as always (`_layerPop`). Unless the user already left under the question («Esci senza
@@ -456,7 +456,8 @@ export class CalibrationTab {
     // Nor a card asked for by another tab; its way back is dropped, never called.
     this._pendingCover = null;
     this._coverReturn = null;
-    this._leaveFlow({ after: answering });
+    this._cancelDeferredLayerPush();
+    this._leaveFlow({ after: answering, defer: deferLayerPop });
     this._generation++;
     this._closeDialog();
     for (const unsubscribe of this._unsubs.splice(0)) Promise.resolve(unsubscribe()).catch(() => {});
@@ -2456,11 +2457,11 @@ export class CalibrationTab {
   _closeFlowDialog() { if (this._flow) this._dropOverlay(); }
 
   /** The flow is over: its dialog and its history entry go (unless what opens next keeps it), the list is the tab's view again. */
-  _leaveFlow({ keepLayer = false, keepFrame = false, after = null } = {}) {
+  _leaveFlow({ keepLayer = false, keepFrame = false, after = null, defer = false } = {}) {
     // A session's news queued for the wizard goes with it (the way back to the list reads everything again).
     if (this._mode.kind === "wizard") for (const row of this._rows.values()) { clearTimeout(row.sessionTimer); row.sessionTimer = null; }
     this._mode = { kind: "list" };
-    if (!keepLayer) this._layerPop(after);
+    if (!keepLayer) this._layerPop(after, { defer });
     if (keepFrame) this._flow = null; else this._closeFlowDialog();
   }
 
@@ -2499,6 +2500,15 @@ export class CalibrationTab {
     else if (!event.shiftKey && active === last) { event.preventDefault(); first.focus(); }
   }
 
+  _cancelDeferredLayerPush() {
+    this._deferredLayerPush = null;
+  }
+
+  _clearInflightLayerPop() {
+    this._inflightLayerPop?.cleanup();
+    this._inflightLayerPop = null;
+  }
+
   /**
    * What is open over the list (a flow, the phone's page) has one entry in the browser's history, so that its
    * Back is that view's ✕; the entry goes when the view closes by itself.
@@ -2506,6 +2516,7 @@ export class CalibrationTab {
   _layerPush() {
     const view = this._context?.host?.ownerDocument?.defaultView;
     if (this._layer || !view?.history) return;
+    this._cancelDeferredLayerPush();
     if (this._pendingLayerPop) {
       const pending = this._pendingLayerPop;
       if (view.history.state?.myhomeCalibration === pending.id) {
@@ -2520,6 +2531,14 @@ export class CalibrationTab {
         try { view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href); } catch { /* no history */ }
       }
     }
+    if (this._inflightLayerPop && view.history.state?.myhomeCalibration === this._inflightLayerPop.id) {
+      this._deferredLayerPush = () => {
+        if (!this._layer && this._context && (this._page || this._assign || this._mode.kind !== "list")) {
+          this._layerPush();
+        }
+      };
+      return;
+    }
     this._layer = ++layerCount;
     try { view.history.pushState({ ...(view.history.state || {}), myhomeCalibration: this._layer }, "", view.location.href); this._layerAt = view.location.href; } catch { this._layer = null; }
   }
@@ -2530,9 +2549,10 @@ export class CalibrationTab {
    * away (its guard asked, `_guard`: the cause `answered` on its way) this waits a tick, for the panel's own navigation to
    * be done; with the panel's question still to be answered (`after`), a tick after its answer.
    */
-  _layerPop(after = null) {
+  _layerPop(after = null, { defer = false } = {}) {
     const id = this._layer, at = this._layerAt, view = this._context?.host?.ownerDocument?.defaultView;
     this._layer = null;
+    this._cancelDeferredLayerPush();
     if (!id || !view?.history) return;
     let cancelled = false;
     let timer = null;
@@ -2543,7 +2563,57 @@ export class CalibrationTab {
       try {
         const state = view.history.state;
         if (state?.myhomeCalibration !== id) return;
-        if (view.location.href === at) { view.history.back(); return; }
+        if (view.location.href === at) {
+          this._clearInflightLayerPop();
+          const finishInflight = (timedOut = false) => {
+            if (this._inflightLayerPop !== inflight) return;
+            this._clearInflightLayerPop();
+            const deferred = this._deferredLayerPush;
+            if (!deferred) return;
+            if (timedOut) {
+              this._deferredLayerPush = null;
+              if (view.history.state?.myhomeCalibration === id) {
+                if (!this._layer && this._context && (this._page || this._assign || this._mode.kind !== "list")) {
+                  if (view.location.href === at) {
+                    this._layer = id;
+                    this._layerAt = at;
+                    return;
+                  }
+                  const { myhomeCalibration, ...rest } = view.history.state;
+                  void myhomeCalibration;
+                  try { view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href); } catch { /* no history */ }
+                } else {
+                  return;
+                }
+              }
+              deferred();
+              return;
+            }
+            // Defer out of the active popstate dispatch so any _popped listener registered after onPop still sees _layer === null.
+            queueMicrotask(() => {
+              if (this._deferredLayerPush !== deferred) return;
+              this._deferredLayerPush = null;
+              deferred();
+            });
+          };
+          const onPop = () => {
+            if (view.history.state?.myhomeCalibration === id) return;
+            finishInflight(false);
+          };
+          const inflightTimer = setTimeout(() => finishInflight(true), 500);
+          const inflight = {
+            id,
+            at,
+            cleanup: () => {
+              view.removeEventListener("popstate", onPop);
+              clearTimeout(inflightTimer);
+            },
+          };
+          this._inflightLayerPop = inflight;
+          view.addEventListener("popstate", onPop);
+          view.history.back();
+          return;
+        }
         const { myhomeCalibration, ...rest } = state;
         void myhomeCalibration;
         view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href);
@@ -2563,7 +2633,7 @@ export class CalibrationTab {
       timer = setTimeout(pop, 0);
     };
     if (after) { this._pendingLayerPop = pending; Promise.resolve(after).then(later, later); }
-    else if (this._guard) { this._pendingLayerPop = pending; later(); }
+    else if (this._guard || defer) { this._pendingLayerPop = pending; later(); }
     else pop();
   }
 
