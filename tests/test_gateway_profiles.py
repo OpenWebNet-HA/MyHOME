@@ -199,6 +199,7 @@ def test_generate_gateway_discovery_table_and_verify_oracle():
     # Rows whose profile has not changed between OWNd releases: the literal cells.
     assert "| **F454** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
     assert "| **F459** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **L4686SDK** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 16, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
     assert "| **F452 / F452V** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 4, 16, 18 |" in block
     assert "| **F453 / F453AV** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
     assert "| **3488 / 067259** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
@@ -238,7 +239,7 @@ def test_discovery_whos_follow_the_runtime_gate():
     """``discovery_whos_for`` follows ``_profile_supports_who`` for real profiles; without ``supports_who`` it yields no rows (the runtime gate assumes everything)."""
     from OWNd.profiles import get_gateway_profile
 
-    for name in ("F454", "F455", "F461", "MH200N", "MH202", "MyHomeServer1"):
+    for name in ("F454", "F455", "F461", "L4686SDK", "MH200N", "MH202", "MyHomeServer1"):
         prof = get_gateway_profile(name)
         assert ugp.discovery_whos_for(prof) == [w for w in ugp.STARTUP_DISCOVERY_WHOS if prof.supports_who(w)]
     assert ugp.discovery_whos_for(None) == []
@@ -507,6 +508,8 @@ def test_discovery_table_without_ownd_follows_the_pinned_rows_at_the_pin_bump(mo
         assert calibrated[model]["queried_whos"] == [1, 2, 4, 18]
         assert calibrated[model]["sweep_omits"] == ["*#4*0##"]
         assert "WHO 22 only" in str(calibrated[model]["notes"])
+    assert calibrated["**L4686SDK**"]["queried_whos"] == [1, 2, 4, 16, 18]
+    assert calibrated["**L4686SDK**"]["sweep_replaces"] == ["*#4*#0##", "*#4*0#0*20##"]
     assert calibrated["**MH202**"]["queried_whos"] == [1, 2, 4, 5, 16, 18]
     assert calibrated["**MH202**"]["sweep_omits"] == ["*#4*0##"]
     monkeypatch.setattr(ugp, "GATEWAY_DISCOVERY_METADATA", rows)

@@ -1147,6 +1147,15 @@
     "central_turn_on_season_conflict": {
       "message": "{name} staat in het seizoen {season}, dat in de configuratie is uitgeschakeld"
     },
+    "gateway_direct_zone_write_unsupported": {
+      "message": "De gateway kan de ingestelde temperatuur, modus of het seizoen van {name} niet rechtstreeks wijzigen. Gebruik een compatibele gateway of pas de instellingen op de thermostaat aan."
+    },
+    "gateway_fan_speed_write_unsupported": {
+      "message": "De gateway kan de ventilatorsnelheid van {name} niet instellen. Stel de snelheid op de thermostaat in."
+    },
+    "central_discovery_pending": {
+      "message": "De gateway zoekt nog naar een centrale. Wacht tot het zoeken is voltooid en probeer het opnieuw."
+    },
     "central_address_collapsed": {
       "message": "{name} kan niet veilig worden aangestuurd. De firmware van deze gateway vervangt #0#N door #0 op de SCS-bus. Gebruik een gateway die het adres van de centrale behoudt."
     },

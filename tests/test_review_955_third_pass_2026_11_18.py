@@ -458,11 +458,12 @@ def test_the_models_whose_valve_only_zones_are_read(hass: HomeAssistant, model: 
     assert _handler(hass, model).asks_every_actuator_at_start is True
 
 
+@pytest.mark.parametrize("model", ["F461", "L4686SDK"])
 async def test_the_central_unit_s_status_is_not_asked_again_right_after_the_sweep(
-    hass: HomeAssistant, fast_bus_pacing: None, no_entity_base: None, monkeypatch: pytest.MonkeyPatch
+    model: str, hass: HomeAssistant, fast_bus_pacing: None, no_entity_base: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Live F461, 2026-11-18: `*#4*#0##` at 16:00:58.889 (the sweep) and at 16:01:08.227 (the new entity's poll)."""
-    handler = _acknowledged(_handler(hass, "F461"))
+    handler = _acknowledged(_handler(hass, model))
     assert handler.central_status_just_asked is False
     await handler.initial_discovery()
     await hass.async_block_till_done(wait_background_tasks=True)

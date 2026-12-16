@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import math
+import re
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
@@ -286,6 +287,13 @@ FAN_COIL_SIDES_WAIT = 30.0
 # codes (90/91/92 for a zone, C1 12/22/02 for the central unit). Writing generic
 # mode 3 in async_set_temperature keeps the plant's existing season.
 SETPOINT_WRITE_MODE = CLIMATE_MODE_AUTO
+
+# Restrict the measured refusal to plain zone addresses. Fan speed (#11) always
+# uses Z and AUTO (311) always uses #Z, regardless of the standalone argument.
+_PLAIN_ZONE = r"(?:0?[1-9]|[1-9][0-9])"
+_DIRECT_ZONE_OVERRIDE = re.compile(
+    rf"\*#4\*{_PLAIN_ZONE}\*#14\*.+##|\*4\*(?:303|102|202|302|0|1)\*{_PLAIN_ZONE}##"
+)
 
 # How long a zone setpoint written in the ``#Z`` form (``*#4*#Z*#14*T*M##``, zone via the
 # central unit, WHO 4 p. 6) waits for the plant to confirm it, and the direct form after it.
@@ -1950,8 +1958,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and (not skip_reported or not self._temperature_reported())
         )
         ask_fan = (
-            self._fan
-            and self._season_has_fan_coil()
+            self._can_request_fan_speed()
             and (not skip_reported or not self._fan_mode_reported)
         )
         humidity_where = self._request_where
@@ -2028,7 +2035,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 OWNHeatingCommand.get_temperature(master_where),
                 pace=pace,
             )
-        if ask_fan and self._season_has_fan_coil():
+        if ask_fan and self._can_request_fan_speed():
             await self._send_zone_poll_frame(
                 cast(OWNCommand, OWNHeatingCommand.parse(f"*#4*{self._request_where}*11##")),
                 pace=pace,
@@ -2109,7 +2116,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             core_ok = self._temperature_reported()
         else:
             core_ok = True
-        fan_ok = not (self._fan and self._season_has_fan_coil()) or self._fan_mode_reported
+        fan_ok = not self._can_request_fan_speed() or self._fan_mode_reported
         wants_humidity = (
             self._humidity
             and getattr(self._gateway_handler, "humidity_request_refused", False) is not True
@@ -2178,6 +2185,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 pace=True,
             )
 
+    def _can_request_fan_speed(self) -> bool:
+        """Check the current transmitter again after any earlier poll has yielded."""
+        return (
+            self._fan
+            and self._season_has_fan_coil()
+            and getattr(self._gateway_handler, "fan_speed_request_refused", None) is not True
+        )
+
     def _season_has_fan_coil(self) -> bool:
         """Whether the fan speed request makes sense right now.
 
@@ -2222,7 +2237,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         side = self._season_side(self._season)
         if side is None or self._season_side(previous) in (None, side):
             return
-        if self._fan and self._fan_coil_sides and self._season_has_fan_coil():
+        if self._fan_coil_sides and self._can_request_fan_speed():
             self._request_zone_dimension(11)
 
     def _ask_fan_coil_sides(self) -> None:
@@ -3452,6 +3467,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # Or the gateway has just refused that form for this zone.
             self._clear_pending_dim12_echo(echo_op_id)
             raise self._not_taken_via_central(frame, nominal, reported)
+        if getattr(handler, "direct_zone_write_refused", None) is True:
+            self._clear_pending_dim12_echo(echo_op_id)
+            if holds_it:
+                return  # A sleeping thermostat already holds the requested target.
+            raise self._direct_zone_write_unsupported()
         direct_command = OWNHeatingCommand.set_temperature(
             where=self._bus_where, temperature=nominal, mode=SETPOINT_WRITE_MODE, standalone=True
         )
@@ -3575,6 +3595,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         the next setpoint write (``_confirm_setpoint_write``). A configured zone keeps its form,
         and so does any zone after a frame that was merely not acknowledged in time.
         """
+        return getattr(written, "_gateway_nack", False) is True and self._retry_via_central(frame)
+
+    def _retry_via_central(self, frame: str) -> bool:
+        """Drop a learned address only when the local 3550 can take over."""
         if (
             not self._standalone_detected
             or self._slave_controller is not None
@@ -3583,11 +3607,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             or getattr(self._gateway_handler, "has_central_unit", False) is not True
         ):
             return False
-        if getattr(written, "_gateway_nack", False) is not True:
-            return False
         self._set_standalone_detected(False)
         LOGGER.info(
-            "%s %s: the gateway refused `%s`; the zone is written through the central unit again",
+            "%s %s: the gateway cannot write `%s`; the zone is written through the central unit again",
             self._gateway_handler.log_id,
             self._display_name,
             frame,
@@ -4048,6 +4070,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         if side == "heating"
                         else "fan_speed_no_fancoil_in_cooling_season"
                     ),
+                    translation_placeholders={"name": self._display_name},
+                )
+            if getattr(self._gateway_handler, "fan_speed_write_refused", None) is True:
+                raise ServiceValidationError(
+                    f"The gateway cannot set the fan speed for {self._display_name}",
+                    translation_domain=DOMAIN,
+                    translation_key="gateway_fan_speed_write_unsupported",
                     translation_placeholders={"name": self._display_name},
                 )
             written: Any = await self._gateway_handler.send(command)
@@ -5010,6 +5039,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 setpoint_nominal=nominal,
             )
 
+    def _direct_zone_write_unsupported(self) -> HomeAssistantError:
+        """Explain why the selected gateway cannot address this thermostat directly."""
+        return HomeAssistantError(
+            f"The gateway cannot write directly to {self._display_name}",
+            translation_domain=DOMAIN,
+            translation_key="gateway_direct_zone_write_unsupported",
+            translation_placeholders={"name": self._display_name},
+        )
+
     async def _send_in_zone_form(
         self,
         build: Callable[[bool], Any],
@@ -5025,6 +5063,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         direct = self._standalone
         allow_direct = not direct
         while (command := build(direct)) is not None:
+            if (
+                direct
+                and _DIRECT_ZONE_OVERRIDE.fullmatch(str(command))
+                and getattr(self._gateway_handler, "direct_zone_write_refused", None) is True
+            ):
+                if self._retry_via_central(str(command)):
+                    direct = False
+                    continue
+                raise self._direct_zone_write_unsupported()
             self._cancel_external_setpoint_reconcile()
             self._cancel_generic_zone_frame()
             if setpoint_nominal is not None:
@@ -7434,8 +7481,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
             if (
                 (sides_resolved or (fan_enabled_now and self._fan_coil_sides))
-                and self._fan
-                and self._season_has_fan_coil()
+                and self._can_request_fan_speed()
                 and not mixed_season_pending_poll
             ):
                 # The entity is not polled after add (``should_poll`` is False) and the poll on

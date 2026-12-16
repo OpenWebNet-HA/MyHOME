@@ -107,16 +107,20 @@ def _polls(entity: MyHOMEClimate) -> list[str]:
 def test_real_profiles_and_delegated_tx(
     model: str, firmware: str | None, supported: bool | None, quirk: bool | None
 ) -> None:
-    """The flags come from the OWNd profile alone, and stock 2.0.3 profiles have none."""
+    """Only the address guard has a Gen A fallback on profiles without central flags."""
     target = object.__new__(MyHOMEGatewayHandler)
-    target.gateway = SimpleNamespace(profile=get_gateway_profile(model, firmware))
+    target.gateway = SimpleNamespace(
+        model_name=model, firmware=firmware, profile=get_gateway_profile(model, firmware)
+    )
     primary = object.__new__(MyHOMEGatewayHandler)
     primary.gateway = SimpleNamespace(profile=get_gateway_profile("Unknown"))
+    four_zone = supported
     if not hasattr(get_gateway_profile("MH200"), "supports_four_zone_central"):
+        four_zone = False if supported is False else None
         supported = quirk = None
     with patch.object(primary, "_who4_target", return_value=target):
         assert primary.supports_central_season_commands is supported
-        assert primary.supports_four_zone_central is supported
+        assert primary.supports_four_zone_central is four_zone
         assert primary.has_four_zone_c1_program_offset_quirk is None
         assert target.has_four_zone_c1_program_offset_quirk is quirk
 
@@ -558,6 +562,16 @@ async def test_holiday_deactivation_does_not_invent_a_program_or_target(param: s
     _replay(entity, ["*#4*1*12*0190*3##"])
     _report(entity, "3000#" + param)
     assert entity.target_temperature == 19.0
+
+
+def test_legacy_holiday_program_suffix_is_not_a_valid_return_program() -> None:
+    """Reproduce the 2.1.0b3 decoder even when newer OWNd rejects 4101 itself."""
+    entity = _central()
+    message = OWNEvent.parse("*4*3000#4101*#0#1##")
+    message._program = 1  # The legacy decoder keeps only the last two digits.
+    entity.handle_event(message)
+    assert entity._program is None
+    assert entity._central_schedule_what == "3000"
 
 
 @pytest.mark.parametrize("where", ["#0", "#0#1"])

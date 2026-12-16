@@ -9,7 +9,7 @@ import re
 import time
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from weakref import WeakMethod
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -169,6 +169,19 @@ __all__ = [
 ]
 
 
+def _who4_firmware(version: object) -> tuple[int, int, int] | None:
+    """Parse a reported V.R.B or a six-digit firmware image identifier."""
+    if not isinstance(version, str):
+        return None
+    version = version.strip()
+    if re.fullmatch(r"[0-9]{6}", version):
+        return int(version[:2]), int(version[2:4]), int(version[4:])
+    if re.fullmatch(r"[0-9]{1,3}(?:[.][0-9]{1,3}){2}", version):
+        major, release, build = version.split(".")
+        return int(major), int(release), int(build)
+    return None
+
+
 def _call_get_gateway_profile(
     model: str | None, firmware: str | None = None, *, lookup: Any = None
 ) -> Any:
@@ -318,12 +331,14 @@ WHO22_GENERAL_STATUS_REQUEST = "*#22*5#3#0#0*12##"
 GENERAL_ZONE_REQUEST_REFUSED = frozenset(
     {
         "3488", "F450", "F453", "F453AV", "F454", "F455", "F459",
-        "F460", "F461", "H4684", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
+        "F460", "F461", "H4684", "L4686SDK", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )  # *#4*0## (trace-corpus.tsv); Gen B (F453, F453AV, MH200N) forwards *#4*0## only because
 # its zone check omits zone > 0, emitting point-to-point $04 99 00 30 {00,12,0E,0D} to
 # non-existent zone 0 (thermo-four-zone-central.tsv:41, findings/bt-termo.md QUIRK-15) and
 # stalling 1.3-8.8 s with 0 replies on physical plants (discussion_856, issue_466, issue_619).
+# L4686SDK (PIC18 012001) also unicasts to absent zone 0. Its per-zone status returns
+# temperature alone, so request dimension 0 explicitly.
 # The MH201 is not in the oracle: a physical MH201 3.3.6 sent *#4*0## and got no zone frame
 # back although zones 2, 3 and 4 report on that plant (tests/fixtures/traces/issue_466,
 # sweep 19-11-35 frame 11 against trace 19-05-42 frames 0-10). The F455 is not in the oracle
@@ -347,7 +362,7 @@ SOUND_STATUS_REQUEST_REFUSED = frozenset(
 # $0499013000 in trace-corpus.tsv and answer all five frames on the SCS bus in ~1.3-1.9 s,
 # #649 / #714 / #886), so their zones keep the zone status poll and are not listed here.
 ZONE_TEMPERATURE_POLL = frozenset(
-    {"F450", "F453", "F453AV", "F459", "H4684", "MH200", "MH200N", "MH201"}
+    {"F450", "F453", "F453AV", "F459", "H4684", "L4686SDK", "MH200", "MH200N", "MH201"}
 )
 # The silent-zone poll (#466, #932), on every gateway. Whether a gateway answers the general
 # request (*#4*0##) or the zone status request (*#4*Z##) with the state of a zone is known for
@@ -433,7 +448,8 @@ PUMP_ACTUATOR_REQUEST_REFUSED = frozenset({"F450", "F454", "F459", "H4684", "MH2
 # Gateways that refuse the zone form of that request at once (``*#4*Z*20##`` requires 2 `#`-parts)
 # while answering ``*#4*Z#N*20##`` and ``*#4*0#0*20##``: physical F455 1.0.76 + 1.1.2 (0x08023814)
 # and bare-metal MH201 3.6.44 (0x08044eb2: cmp r1, #2 -> B9 00 30 10 for 0#0, 99 for Z#N).
-ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "MH201"})
+# PIC18 L4686SDK also requires an explicit actuator or the all-actuator form.
+ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "L4686SDK", "MH201"})
 # One request for every zone, by dimension.
 # Actuators (dimension 20): the published form, ``*#4*0#0*20##`` ("All the actuators [0#0]",
 # WHO 4 p. 22 and p. 62). 2.0.0 asked the F461 and the MyHomeServer1 with ``*#4*#0*20##``,
@@ -465,6 +481,7 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
     "F459": {60: "*#4*0*60##"},
     "F460": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
     "F461": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "L4686SDK": {20: ALL_ACTUATORS_REQUEST},
     "MH201": {20: ALL_ACTUATORS_REQUEST},
     "MYHOMESERVER1": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
 }
@@ -482,7 +499,7 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   sent where the oracle shows it dropped (H4684, MH200, MH202). Every actuator answers as
 #   ``Z#N``: a fan coil creates its zone at once, a plain valve is kept until the zone is known
 #   to be a thermostat (#785), see ``climate._ask_actuator_only_zones``.
-# - The central unit's status, ``*#4*#0##``, where an unanswered request is cheap: the F461
+# - The central unit's status, ``*#4*#0##``, on the PIC18 and selected IP gateways. The F461
 #   answered it in 0.16 s with the 3550's state, and a MyHomeServer1 with no central unit
 #   NACKed it after 2.09 s. Not on the F455: it answered in 1.07 s on a plant with a 3550, but
 #   it holds a WHO 4 read that nothing answers for about 9 s (``*#4*9*0##``: NACK after
@@ -495,14 +512,20 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 # for this one-shot startup sweep (actuators `1..99` arrive on `evt:` and `send_paced()` drains
 # late replies), but Gen B must NOT be added to `ALL_ZONE_REQUESTS[20]`.
 STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
-    {"3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "MH200N", "MH201", "MYHOMESERVER1"}
+    {
+        "3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
+        "L4686SDK", "MH200N", "MH201", "MYHOMESERVER1",
+    }
 )
 # Gen B gateways execute ``*#4*0#0*20##`` in Mode 0, stalling ``cmd:`` for ~8 s -> NACK when
 # no zone-0 pump is present (Phase 0.5 MH200N 010108: 8.02 s). Defer it behind critical startup
 # readiness so platforms and status polls unblock immediately while actuator-only discovery
 # still awaits its completion (``wait_for_actuator_sweep``).
 DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST = frozenset({"F453", "F453AV", "MH200N"})
-STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"3488", "F460", "F461", "MYHOMESERVER1"})
+# Startup coverage says nothing about the cost of an unanswered per-zone read.
+UNANSWERED_ZONE_READ_CHEAP = frozenset({"3488", "F460", "F461", "MYHOMESERVER1"})
+# L4686SDK forwards both startup reads. C0 does not imply support for central writes.
+STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"3488", "F460", "F461", "L4686SDK", "MYHOMESERVER1"})
 # A zone created from the answers to the sweep's all-actuator request asks for its actuators as
 # it is added (``watch_zone_actuators``). For this long after the sweep sent that request the
 # zone is taken as served: on a live F461 the zones found that way put the same request on the
@@ -635,6 +658,43 @@ _NETWORK_ADDR_RE = re.compile(
     r"|[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]+)?",
     re.ASCII,
 )
+
+
+# These models pass fan speed reads and writes even when they reject direct
+# thermostat overrides. Unmeasured capabilities must remain unknown.
+_DIRECT_ZONE_REFUSED = frozenset({"F453", "F453AV", "MH200N", "L4686SDK"})
+_DIRECT_ZONE_SUPPORTED = frozenset(
+    {"3488", "F450", "F455", "F459", "F460", "F461", "MH201", "MH202", "MYHOMESERVER1"}
+)
+
+
+def who4_capability(
+    handler: MyHOMEGatewayHandler,
+    flag: Literal[
+        "supports_four_zone_central", "direct_zone_write_refused",
+        "fan_speed_read_refused", "fan_speed_write_refused",
+    ],
+) -> bool | None:
+    """Resolve one flag on this physical receiver or transmitter, without re-routing."""
+    profile = getattr(handler, "profile", None)
+    value = getattr(profile, flag, None)
+    if type(value) is bool:
+        return value
+    model = _resolve_model_key(getattr(handler, "model", None), profile=profile)
+    version = _who4_firmware(getattr(handler, "firmware", None) or getattr(profile, "firmware_version", None))
+    gen_a = model == "MH200" or (model == "H4684" and version is not None and version < (6, 0, 0))
+    if flag == "supports_four_zone_central":
+        return False if gen_a else None
+    if gen_a:
+        return True
+    if flag == "direct_zone_write_refused":
+        if model == "F454" and version is not None:
+            return version < (2, 0, 0)
+        if model in _DIRECT_ZONE_REFUSED:
+            return True
+    elif model in _DIRECT_ZONE_REFUSED or (model == "H4684" and version is not None):
+        return False
+    return False if model in _DIRECT_ZONE_SUPPORTED else None
 
 
 def _alnum(name: object) -> str:
@@ -1150,7 +1210,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Whether ``handler`` itself supports point-to-point zone status queries (*#4*Z##)."""
         profile = getattr(getattr(handler, "gateway", None), "profile", None)
         supported = getattr(profile, "supports_heating_zone_status", None)
-        if isinstance(supported, bool):
+        if type(supported) is bool:
             return supported
         # Check the configured model string, its alphanumeric form (so "BTicino H/L4684" matches
         # "HL4684"), and the profile model _profile_for_model resolves it to (L4684, NT4684,
@@ -1174,6 +1234,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 "F458",
                 "F459",
                 "H4684",
+                "L4686SDK",
             )
         )
 
@@ -1227,9 +1288,22 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @property
     def supports_four_zone_central(self) -> bool | None:
         """Whether the transmitter preserves #0#N on the SCS bus."""
-        profile = self._who4_target().profile
-        supported = getattr(profile, "supports_four_zone_central", None)
-        return supported if isinstance(supported, bool) else None
+        return who4_capability(self._who4_target(), "supports_four_zone_central")
+
+    @property
+    def fan_speed_request_refused(self) -> bool | None:
+        """Whether the serving gateway drops dimension 11 reads."""
+        return who4_capability(self._who4_target(), "fan_speed_read_refused")
+
+    @property
+    def fan_speed_write_refused(self) -> bool | None:
+        """Whether the serving gateway drops dimension #11 writes."""
+        return who4_capability(self._who4_target(), "fan_speed_write_refused")
+
+    @property
+    def direct_zone_write_refused(self) -> bool | None:
+        """Whether the transmitter rejects direct setpoint, mode and season changes."""
+        return who4_capability(self._who4_target(), "direct_zone_write_refused")
 
     @property
     def has_four_zone_c1_program_offset_quirk(self) -> bool | None:
@@ -1391,6 +1465,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     if not asked:
                         continue
                     wheres = asked
+                if dimension == 11 and self.fan_speed_request_refused is True:
+                    continue
                 if dimension == 60 and target.humidity_request_refused:
                     LOGGER.debug(
                         "%s Zones %s: %s refuses the humidity request; not asking", self.log_id, wheres, target.model
@@ -2271,6 +2347,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 cmd = OWNCommand.parse(frame, gateway=self.profile)
                 if cmd is None:
                     continue
+                # Earlier requests may have yielded long enough for the firmware or route to change.
+                if cmd.who == 4 and cmd.dimension == 11 and cmd.is_request and self.fan_speed_request_refused is True:
+                    continue
                 written: object = await (self.send_status_request(cmd) if status_request else self.send(cmd))
                 if hold_sweep:
                     await self._wait_for_write(written, cmd)
@@ -2303,12 +2382,12 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     @property
     def unanswered_zone_read_is_cheap(self) -> bool:
-        """Whether a WHO 4 read nothing answers costs about 2 s here (``STARTUP_CENTRAL_STATUS_REQUEST``).
+        """Whether a WHO 4 read nothing answers costs about 2 s here.
 
         An F461 and a MyHomeServer1 NACK it after 2.1 s; an F455 holds the command session for
         about 9 s; the other models were not measured.
         """
-        return self._model_key in STARTUP_CENTRAL_STATUS_REQUEST
+        return self._who4_target()._model_key in UNANSWERED_ZONE_READ_CHEAP
 
     @property
     def asks_every_actuator_at_start(self) -> bool:

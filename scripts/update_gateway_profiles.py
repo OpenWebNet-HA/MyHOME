@@ -378,6 +378,14 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "notes": "Lighting, cover, climate, burglar alarm (`bt_alarm` firmware-verified), and sound queries (`bt_multi` WHO 22 also enabled on firmware >= `6.0.0`). Both `020054` (own-firmware-oracle) and live `6.0.11` (`tests/fixtures/traces/issue_466`) drop `*#4*0##`, so each climate zone asks `*#4*<WHERE>*0##` itself; the SSDP spellings `H/L4684` and `HL4684` resolve to `H4684Profile`. Energy (WHO 18) is absent (`bt_supervisione` not shipped).",
     },
     {
+        "model": "**L4686SDK**",
+        "profile_name": "L4686SDK",
+        "pinned_whos": [1, 2, 4, 16, 18],
+        "sweep_omits": [GENERAL_ZONE_STATUS],
+        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
+        "notes": "Serial SCS interface (PIC18 `012001`). The general query targets nonexistent zone 0. Startup reads central status and all actuators. Each zone requests temperature (`*#4*Z*0##`) because `*#4*Z##` returns temperature alone. Local pumps, individually addressed actuators and fan speeds are supported. Central status does not establish support for central writes.",
+    },
+    {
         "model": "**Legrand 3578 / BTicino 3578**",
         "profile_name": "3578",
         "pinned_whos": [1, 2],

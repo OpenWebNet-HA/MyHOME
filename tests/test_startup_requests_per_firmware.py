@@ -84,7 +84,7 @@ def _zone(hass, handler, where="3", fan=False, **kwargs) -> MyHOMEClimate:
     [
         ("F461", False, False), ("MyHomeServer1", False, False), ("3488", False, False),
         ("F460", False, False), ("F450", False, False), ("MH201", False, False),
-        ("MH202", False, True), ("F459", False, True),
+        ("MH202", False, True), ("F459", False, True), ("L4686SDK", False, True),
         ("F454", False, True), ("MH200", False, True),
         ("H4684", False, True), ("HL4684", False, True), ("H/L4684", False, True),
         ("F453", False, True), ("F453AV", False, True), ("MH200N", False, True), ("Generic", True, True),
@@ -120,7 +120,7 @@ def test_hardware_compatibility_table_matches_the_sweep(hass):
 
     from custom_components.myhome.gateway import DISCOVERY_REQUESTS
 
-    assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 17
+    assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 18
     for row in ugp.calibrate_discovery_with_ownd():
         # F460's shipped translator table corresponds to loopback (127.0.0.1), where
         # openserver skips BlockWho; non-localhost LAN sweeps are explicitly tested above.
@@ -235,7 +235,7 @@ def test_profile_without_who_16_skips_the_sound_request(hass):
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
-        ("MH201", True), ("F450", True), ("MH200", True), ("H4684", True),
+        ("L4686SDK", True), ("MH201", True), ("F450", True), ("MH200", True), ("H4684", True),
         ("HL4684", True), ("H/L4684", True), ("F459", True),
         ("F453", True), ("F453AV", True), ("MH200N", True),
         ("F455", False),  # F455 defers to silent-zone poll
@@ -246,7 +246,7 @@ def test_which_gateways_need_a_zone_temperature_poll(hass, model, expected):
     assert _handler(hass, model).zone_temperature_poll_needed is expected
 
 
-@pytest.mark.parametrize("model", ["MH201", "MH200"])
+@pytest.mark.parametrize("model", ["MH201", "MH200", "L4686SDK"])
 async def test_scs_only_zone_asks_for_its_temperature(hass, model):
     handler = _handler(hass, model)
     handler.send_status_request = AsyncMock()
@@ -388,6 +388,7 @@ async def test_a_malformed_restored_temperature_is_ignored(hass):
     ("model", "flag", "expected"),
     [
         ("MH200", True, False),  # listed in the fallback table, but the profile says the sweep is answered
+        ("L4686SDK", True, False),
         ("MH201", True, False),  # the #185 field-report entry yields to a stated profile flag too
         ("F452", False, True),  # not in the table; the profile says the sweep is refused
         ("F461", False, False),  # polled with *#4*Z##: never a temperature poll

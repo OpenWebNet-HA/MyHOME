@@ -78,12 +78,13 @@ def ambiguous_central_report(handler: Any, message: Any) -> bool:
     if central_unit_where(message) is None:
         return False
     source = getattr(message, "_source_gateway", None) or handler
-    if getattr(getattr(source, "profile", None), "supports_four_zone_central", None) is not False:
-        return False
     from .gateway import (  # frenck-ignore: FRENCK-STY-04 - breaks circular import with gateway.py
         four_zone_topology,
+        who4_capability,
     )
 
+    if who4_capability(source, "supports_four_zone_central") is not False:
+        return False
     interface = thermo_event_interface(message)
     return any(bus == interface for bus, _ in four_zone_topology(handler).masters)
 

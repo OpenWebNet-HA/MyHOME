@@ -1144,6 +1144,15 @@
     "central_turn_on_season_conflict": {
       "message": "{name} is in the {season} season, which is disabled in its configuration"
     },
+    "gateway_direct_zone_write_unsupported": {
+      "message": "The gateway cannot send setpoint, mode or season changes directly to {name}. Use a compatible gateway or adjust the thermostat locally."
+    },
+    "gateway_fan_speed_write_unsupported": {
+      "message": "The gateway cannot set the fan speed for {name}. Adjust it on the thermostat."
+    },
+    "central_discovery_pending": {
+      "message": "The gateway is still checking for a central unit. Wait for discovery to finish and try again."
+    },
     "central_address_collapsed": {
       "message": "{name} cannot be addressed safely. This gateway firmware rewrites #0#N to #0 on the SCS bus. Use a gateway that preserves the central unit address."
     },

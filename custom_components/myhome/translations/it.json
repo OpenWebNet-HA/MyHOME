@@ -1147,6 +1147,15 @@
     "central_turn_on_season_conflict": {
       "message": "{name} è nella stagione {season}, che è disabilitata nella sua configurazione"
     },
+    "gateway_direct_zone_write_unsupported": {
+      "message": "Il gateway non può modificare direttamente la temperatura impostata, la modalità o la stagione di {name}. Usa un gateway compatibile o regola il termostato sul posto."
+    },
+    "gateway_fan_speed_write_unsupported": {
+      "message": "Il gateway non può impostare la velocità della ventola di {name}. Regolala sul termostato."
+    },
+    "central_discovery_pending": {
+      "message": "Il gateway sta ancora cercando una centrale. Attendi il termine del rilevamento e riprova."
+    },
     "central_address_collapsed": {
       "message": "Impossibile controllare {name} in sicurezza. Il firmware di questo gateway sostituisce #0#N con #0 sul bus SCS. Usa un gateway che mantenga l’indirizzo della centrale."
     },
