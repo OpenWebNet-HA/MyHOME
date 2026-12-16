@@ -1558,6 +1558,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     def _finish_zone_requests(self, task: asyncio.Task[None]) -> None:
         """Wake scoped waiters even on cancellation before the first batch."""
         if self._zone_request_task is task:
+            if task.cancelled():
+                # A cancelled run may never have taken its first snapshot.
+                # Retire queued pairs without dropping unrelated pending reads.
+                for where, dim in tuple(self._zone_requests):
+                    if dim in (12, 14) and (guard := self._zone_guards.pop(f"*#4*{where}*{dim}##", None)):
+                        self._zone_requests.remove((where, dim))
+                        self._zone_requests_again.discard((where, dim))
+                        guard.finish(False)
             self._zone_bootstrap_idle.set()
             self._zone_batch_done.set()
 
@@ -1578,7 +1586,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         core = {key for key in self._zone_requests if key[1] in (12, 14)}
         if core:
             where, _ = min(core)
-            return {key for key in core if key[0] == where}
+            batch = {key for key in core if key[0] == where}
+            # WHAT 40 asks for the dial first. Match the entire routed WHERE.
+            if len(batch) == 2 and (where, 13) in self._zone_requests:
+                batch.add((where, 13))
+            return batch
         followups = {key for key in self._zone_requests if key[0] in self._zone_followups}
         # If both are pending for one zone, its side probe precedes speed.
         extras = sorted(followups or self._zone_requests, key=lambda key: (key[0], key[1] == 11, key[1]))
@@ -1618,7 +1630,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Apply the serving gateway's coalescing and refusal rules to this batch."""
         frames: list[str] = []
         target = self._who4_target()
-        for dimension in sorted({dim for _where, dim in pending}):
+        dimensions = {dim for _where, dim in pending}
+        for dimension in ([13, 12, 14] if dimensions == {12, 13, 14} else sorted(dimensions)):
             # Recheck at snapshot time, before Gen C rewrites local pumps into a
             # broadcast. The serving gateway may have swept since enqueue.
             wheres = sorted(
@@ -2561,9 +2574,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             hold_sweep = False
         epoch = self._begin_sweep() if hold_sweep else None
         delivered: list[str] = []
-        # _next_zone_batch groups only one WHERE's 12+14. Keep this core
-        # pair contiguous without taking the startup lock or waiting for a sender.
-        pair = zone_batch and {dim for _, dim in self._zone_batch} == {12, 14}
+        # _next_zone_batch groups one WHERE's 12+14 and optional leading
+        # dial read. Hold the serving gateway through the entire group.
+        pair = zone_batch and {12, 14} <= {dim for _, dim in self._zone_batch}
         try:
             async with who4_read_turn(self, extra=True) if pair else contextlib.nullcontext(self) as owner:
                 for frame in frames:

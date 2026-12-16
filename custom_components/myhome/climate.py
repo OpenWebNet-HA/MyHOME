@@ -319,8 +319,10 @@ SETPOINT_CENTRAL_REPORT_GRACE = 0.5
 # How long the read ``*#4*Z*14##`` that settles an unconfirmed write may take (a zone answered it
 # in 0.09-0.51 s on the F461 and the F455; a dead zone of a MyHomeServer1 was NACKed after ~6.4 s).
 SETPOINT_READ_TIMEOUT = 10.0
-# Short wait for active Dim 12 + Dim 14 reconciliation on a first write after a non-numeric Dim 13.
-LOCAL_OFFSET_RECONCILE_TIMEOUT = 1.5
+# A writer may wait through a slow pair. Only independently dispatched
+# replies share the longer window, never unsolicited status bursts.
+LOCAL_OFFSET_RECONCILE_TIMEOUT = 4.0
+_ACTIVE_OFFSET_PAIR_WINDOW = 4.0
 # Window (anchored at send/ACK) for matching the zone's own Dim 12 write echo so a subsequent
 # sub-second physical dial turn is not misclassified as the Dim 13 tail of that status burst.
 PENDING_DIM12_ECHO_WINDOW = 4.0
@@ -493,6 +495,20 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
         del runtime.platforms[PLATFORM][_climate_device]
     runtime.entities.pop(PLATFORM, None)
     return True
+
+
+@dataclass(slots=True)
+class _OffsetPair:
+    """One attempt to read a dial's effective and nominal setpoints."""
+
+    session: tuple[Any, int]
+    attempt_id: int
+    mode: tuple[HVACMode | None, str | None, str | None]
+    dim12_dispatched_at: float | None = None
+    dim14_dispatched_at: float | None = None
+    dim12_seen_at: float | None = None
+    dim14_seen_at: float | None = None
+    timer: asyncio.TimerHandle | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -834,6 +850,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._local_offset_numeric_known = False
         self._local_offset_reconcile_needed = False
         self._local_offset_reconcile_sent = False
+        self._offset_pair: _OffsetPair | None = None
+        self._offset_attempt_id = 0
+        self._offset_exhausted: _OffsetPair | None = None
         self._last_non_numeric_dim13: tuple[str, float] | None = None
         self._local_offset_reconcile_event = asyncio.Event()
         self._local_offset_reconcile_event.set()
@@ -2417,7 +2436,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if not callable(request):
             return False
         if guard is not None and "guard" in inspect.signature(request).parameters:
-            request(target_where, dimension, guard=guard)
+            if again:
+                request(target_where, dimension, again=True, guard=guard)
+            else:
+                request(target_where, dimension, guard=guard)
         elif again:
             request(target_where, dimension, again=True)
         else:
@@ -3481,6 +3503,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     def _arm_pending_dim12_echo(self, nominal: float, *, direct: bool) -> int:
         """Pre-arm matching of the zone's own Dim 12 echo BEFORE transmitting a setpoint write."""
+        self._cancel_offset_pair()
         self._write_op_seq += 1
         op_id = self._write_op_seq
         now = time.monotonic()
@@ -3548,28 +3571,121 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         for dimension in sorted(reads):
             self._request_zone_dimension(dimension, again=True)
 
-    def _schedule_local_offset_reconcile(self) -> None:
-        """Request one fresh Dim 12 + Dim 14 pair after a non-numeric Dim 13 while active."""
+    def _offset_mode(self) -> tuple[HVACMode | None, str | None, str | None]:
+        return self._attr_hvac_mode, self._season_side(self._season), self._zone_operation
+
+    def _cancel_offset_pair(self, *, keep_code: bool = False) -> None:
+        """Withdraw queued guards and prevent evidence crossing attempts or sessions."""
+        pair, self._offset_pair = self._offset_pair, None
+        self._offset_exhausted = None
+        self._local_offset_reconcile_sent = False
+        if pair is not None:
+            if pair.timer is not None:
+                pair.timer.cancel()
+            if (cleanup := getattr(pair.session[0], "_who4_session_cleanup", None)) is not None:
+                cleanup.discard(self._cancel_offset_pair)
+            self._dim12_at = self._dim14_at = None
+            if not keep_code:
+                self._last_non_numeric_dim13 = None
+
+    def _current_offset_pair(self) -> _OffsetPair | None:
+        pair = self._offset_pair or self._offset_exhausted
+        if pair is not None and (
+            pair.session != who4_session(self._gateway_handler)
+            or who4_stopped(pair.session)
+            or pair.mode != self._offset_mode()
+        ):
+            self._cancel_offset_pair()
+        return self._offset_pair
+
+    def _offset_read_guard(self, pair: _OffsetPair, dimension: int, retry: bool) -> ZoneReadGuard:
+        """Anchor each dimension at the sender's final pre-wire check."""
+        def eligible() -> bool:
+            return self._current_offset_pair() is pair
+
+        def expire() -> None:
+            if eligible():
+                self._cancel_offset_pair(keep_code=True)
+                if retry:
+                    self._offset_exhausted = pair
+                else:
+                    self._schedule_local_offset_reconcile(retry=True)
+
+        def dispatch() -> None:
+            if dimension == 12:
+                pair.dim12_dispatched_at = time.monotonic()
+                pair.timer = asyncio.get_running_loop().call_later(_ACTIVE_OFFSET_PAIR_WINDOW, expire)
+            else:
+                pair.dim14_dispatched_at = time.monotonic()
+
+        def finish(delivered: bool) -> None:
+            if not delivered and eligible():
+                self._cancel_offset_pair()
+
+        return ZoneReadGuard(eligible, dispatch, finish)
+
+    def _offset_reply(self, message: OWNHeatingEvent, now: float) -> bool:
+        """Allow a slow pair only when both reports followed their own dispatch."""
+        pair = self._current_offset_pair()
+        if pair is None:
+            return False
+        matches = (
+            who4_session(self._gateway_handler, message) == pair.session
+            and not self._is_central_setpoint_zone(message)
+        )
+        local = message.dimension == 12
+        dispatched = pair.dim12_dispatched_at if local else pair.dim14_dispatched_at
+        seen = now if matches and dispatched is not None and now >= dispatched else None
+        if local:
+            pair.dim12_seen_at = seen
+        else:
+            pair.dim14_seen_at = seen
+        return (
+            pair.dim12_dispatched_at is not None
+            and now - pair.dim12_dispatched_at <= _ACTIVE_OFFSET_PAIR_WINDOW
+            and pair.dim12_seen_at is not None
+            and pair.dim14_seen_at is not None
+        )
+
+    def _schedule_local_offset_reconcile(self, *, retry: bool = False, release: bool = False) -> None:
+        """Request a fresh Dim 12 + Dim 14 pair after a non-numeric Dim 13."""
+        self._current_offset_pair()
         if (
             self._central
             or self._zone_unloading
             or not self._local_offset_reconcile_needed
             or self._local_offset_numeric_known
             or self._local_offset_reconcile_sent
-            or self._zone_operation in (*_ZONE_PROTECTION_OPERATIONS, "comfort", "eco")
-            or self._attr_hvac_mode in (None, HVACMode.OFF)
-            or self._central_operation is not None
+            or self._offset_exhausted is not None
+            or (
+                not release
+                and (
+                    self._zone_operation in (*_ZONE_PROTECTION_OPERATIONS, "comfort", "eco")
+                    or self._attr_hvac_mode in (None, HVACMode.OFF)
+                    or self._central_operation is not None
+                )
+            )
         ):
             return
-        if self._request_zone_dimension(12, again=True):
+        session = who4_session(self._gateway_handler)
+        if who4_stopped(session):
+            return
+        self._offset_attempt_id += 1
+        pair = self._offset_pair = _OffsetPair(session, self._offset_attempt_id, self._offset_mode())
+        if (cleanup := getattr(session[0], "_who4_session_cleanup", None)) is not None:
+            cleanup.add(self._cancel_offset_pair)
+        if self._request_zone_dimension(12, again=True, guard=self._offset_read_guard(pair, 12, retry)):
             self._cancel_external_setpoint_reconcile()
             self._local_offset_reconcile_sent = True
-            self._request_zone_dimension(14, again=True)
+            self._request_zone_dimension(14, again=True, guard=self._offset_read_guard(pair, 14, retry))
+        else:
+            self._cancel_offset_pair()
 
     @callback
     def _on_zone_remove(self) -> None:
         """Clean up pending zone write echo, reconcile timers, and offset waiters on unload."""
         self._zone_unloading = True
+        self._cancel_offset_pair()
         self._cancel_sides_timer()
         self._sides_guard = self._fan_guard = None
         self._sides_session = self._fan_visit = self._fan_mode_session = None
@@ -4179,7 +4295,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         unconfirmed_topology = not self._central_zone_seen and self._standalone_config is None
         if master_mode == HVACMode.OFF:
             self._cancel_external_setpoint_reconcile()
-            self._local_offset_reconcile_sent = False
+            self._cancel_offset_pair()
             self._attr_hvac_mode = HVACMode.OFF
             self._generic_central_mode_active = False
             if mode_was_unconfirmed or (
@@ -4710,7 +4826,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._local_target_base = round(local_target - offset, 1)
         self._local_offset_numeric_known = True
         self._local_offset_reconcile_needed = False
-        self._local_offset_reconcile_sent = False
+        self._cancel_offset_pair()
         self._local_offset_reconcile_event.set()
         if offset == 0 and self._local_offset_reported:
             self._knob_pos = "0"
@@ -4720,7 +4836,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._knob_pos = "0" if offset == 0 else f"{offset:+d}"
         return True
 
-    def _reconcile_local_target(self, *, matched_pending_echo: bool = False) -> bool:
+    def _reconcile_local_target(self, *, matched_pending_echo: bool = False, active_pair: bool = False) -> bool:
         """Update nominal setpoint and derived knob offset from a Dimension 12 report (#466).
 
         Returns True when this Dimension 12 reconciled Home Assistant's own manual write echo.
@@ -4741,9 +4857,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._attr_hvac_mode is not None
             and self._pending_dim12_echo is None
             and self._dim12_at is not None
-            and now - self._dim12_at <= _PROTECTION_FRAME_WINDOW
             and self._dim14_at is not None
-            and now - self._dim14_at <= _PROTECTION_FRAME_WINDOW
+            and (active_pair or now - min(self._dim12_at, self._dim14_at) <= _PROTECTION_FRAME_WINDOW)
         ):
             reconciling = self._local_offset_reconcile_needed
             self._derive_local_offset(self._local_target_temperature, self._last_dim14_temperature)
@@ -5262,6 +5377,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 check = self._begin_setpoint_check(nominal)
                 op_id = self._arm_pending_dim12_echo(nominal, direct=direct)
             else:
+                self._cancel_offset_pair()
                 self._clear_pending_dim12_echo(self._write_op_seq)
                 self._write_op_seq += 1
                 op_id = self._write_op_seq
@@ -5458,6 +5574,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and self._local_offset_reconcile_needed
             and not self._local_offset_numeric_known
         ):
+            self._offset_exhausted = None
             self._schedule_local_offset_reconcile()
             try:
                 await asyncio.wait_for(
@@ -5572,7 +5689,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._unpaired_dim12_at = None
         self._paired_burst = None
         self._dim14_at = None
-        self._local_offset_reconcile_sent = False
+        self._cancel_offset_pair()
         window = _FOUR_ZONE_BURST_WINDOW if self._is_four_zone_central else _PROTECTION_FRAME_WINDOW
         if remembered is not None and time.monotonic() - remembered[2] <= window:
             self._target_temperature = remembered[0]
@@ -5719,6 +5836,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._seasonless_auto = seasonless_fallback
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
+        if state == "setpoint" and message.set_temperature is not None:
+            self._cancel_offset_pair()
         if not self._central:
             self._schedule_local_offset_reconcile()
         temperature = message.set_temperature if state == "setpoint" else None
@@ -6344,6 +6463,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
             return
+        if self._local_offset_reconcile_needed and message.message_type in (
+            MESSAGE_TYPE_TARGET_TEMPERATURE, MESSAGE_TYPE_LOCAL_TARGET_TEMPERATURE, MESSAGE_TYPE_LOCAL_OFFSET,
+        ):
+            # A collected command reply can be delivered after a reconnect.
+            self._current_offset_pair()
+            if who4_stopped(who4_session(self._gateway_handler, message)):
+                return
         if (
             self._where.removeprefix("4-") in ("#0", "0") and central_unit_where(message) is None
         ) or (
@@ -6548,6 +6674,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if getattr(message, "is_dimension_writing", False) is True:
                 # A gateway can replay the write itself. Keep legacy initial display,
                 # but it is neither a fresh nominal report nor proof of delivery.
+                self._cancel_offset_pair()
                 if self._target_temperature is None and not self._local_target_reported:
                     self._target_temperature = new_dim14
                     self._show_nominal()
@@ -6595,10 +6722,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 and abs(new_dim14 - prev_dim14) >= 0.05
             )
             pending_echo = self._pending_dim12_echo
+            active_pair = self._offset_reply(message, now)
             recent_dim12_burst = (
                 self._dim12_at is not None
                 and (pending_echo is None or pending_echo[3])
-                and now - self._dim12_at <= _PROTECTION_FRAME_WINDOW
+                and (active_pair or now - self._dim12_at <= _PROTECTION_FRAME_WINDOW)
             )
             reconciling = self._local_offset_reconcile_needed
             central_dim14_updated_ui = False
@@ -6641,6 +6769,16 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # (F461: 14 = 21.0 while 12 = 23.5), so a dimension 12 report stays what is shown;
             # on a changed plain Dim 14 we schedule a coalesced Dim 12 poll (D1) instead of
             # auto-promoting Dim 14, preserving KW4691 presets and #809.
+            # The first plain Dim 14 may just have established the dial offset
+            # (including a confirmed zero). Compare again with that evidence.
+            if prev_dim14 is None and self._local_offset_numeric_known and new_dim14 is not None:
+                dim14_differs_from_shown = (
+                    self._local_target_temperature is None
+                    or abs(
+                        round(new_dim14 + self._applied_local_offset, 1)
+                        - round(self._local_target_temperature, 1)
+                    ) > 0.05
+                )
             if not is_protection_or_off and not self._local_target_reported and not central_dim14_updated_ui:
                 self._local_target_temperature = (
                     round(self._target_temperature + self._applied_local_offset, 1)
@@ -6714,10 +6852,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 not is_numeric_offset
                 and self._last_non_numeric_dim13 is not None
                 and self._last_non_numeric_dim13[0] == report_key
-                and now - self._last_non_numeric_dim13[1] <= _PROTECTION_FRAME_WINDOW
+                and (
+                    self._offset_pair is not None
+                    or self._offset_exhausted is not None
+                    or now - self._last_non_numeric_dim13[1] <= _PROTECTION_FRAME_WINDOW
+                )
                 and self._local_offset_reconcile_needed
             ):
                 return
+            self._cancel_offset_pair()
             self._last_non_numeric_dim13 = None if is_numeric_offset else (report_key, now)
             self._local_offset_reported = True
             if is_numeric_offset:
@@ -6725,7 +6868,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._local_offset_dim13_numeric = True
                 self._local_offset_numeric_known = True
                 self._local_offset_reconcile_needed = False
-                self._local_offset_reconcile_sent = False
                 self._local_offset_reconcile_event.set()
             else:
                 self._local_offset_dim13_numeric = False
@@ -6738,7 +6880,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # numeric offset to 0; schedule one fresh Dim 12 + Dim 14 reconciliation.
                 if not self._central:
                     self._local_offset_reconcile_needed = True
-                    self._local_offset_reconcile_sent = False
                     self._local_offset_reconcile_event.clear()
                     self._clear_pending_dim12_echo(self._write_op_seq)
             self._dim12_at = None
@@ -6922,7 +7063,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._unpaired_dim12_at = self._dim12_at
             if not is_protection_or_off:
                 self._remember_nominal(saved_nominal)
-                if self._reconcile_local_target(matched_pending_echo=pending_matched):
+                if self._reconcile_local_target(
+                    matched_pending_echo=pending_matched, active_pair=self._offset_reply(message, now)
+                ):
                     self._paired_burst = (raw_msg, now)
         elif message.message_type == MESSAGE_TYPE_SEASON:
             if (
@@ -7411,6 +7554,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._attr_hvac_mode,
                 )
         elif message.message_type == MESSAGE_TYPE_MODE_TARGET:
+            self._cancel_offset_pair()
             if self._is_four_zone_central and four_zone_central_where(message) is None:
                 # On a unified 4-zone central unit (#0#N), only #0#N carries the central
                 # manual target; non-#0#N WHAT#PARAM frames routed under master zone N
@@ -7863,10 +8007,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 or self._knob_pos not in (None, "0")
             ):
                 self._request_zone_dimension(13, again=True)
-                self._request_zone_dimension(12, again=True)
                 if not self._central and self._local_offset_reconcile_needed:
+                    self._cancel_offset_pair(keep_code=True)
                     self._dim12_at = self._dim14_at = None
-                    self._request_zone_dimension(14, again=True)
+                    self._schedule_local_offset_reconcile(release=True)
+                else:
+                    self._request_zone_dimension(12, again=True)
 
         self._settle_action_of_active_actuators()
         self._ask_actuators_assumed_off()
