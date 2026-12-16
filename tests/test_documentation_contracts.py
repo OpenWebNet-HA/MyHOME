@@ -1682,3 +1682,50 @@ def test_media_player_who22_yaml_doc_example_validates() -> None:
     assert mp_cfg["where"] == "75"
     assert mp_cfg["name"] == "Living Room Sound"
     assert mp_cfg[CONF_OUTPUT_AREA] == 1
+
+
+def test_panel_calibration_open_cover_doc_signature_matches_source() -> None:
+    """Keep CalibrationTab.requestCover synced across JS source, docs, panel tests, and CI paths."""
+    tab_source = (
+        REPO_ROOT
+        / "custom_components"
+        / "myhome"
+        / "frontend"
+        / "panel"
+        / "panel-calibration-tab.js"
+    ).read_text(encoding="utf-8")
+    matches = re.findall(r"^\s{2}(requestCover\([^\n]*\))\s*\{", tab_source, re.MULTILINE)
+    assert len(matches) == 1, (
+        f"Expected 1 CalibrationTab.requestCover declaration in panel-calibration-tab.js, found {matches!r}"
+    )
+    signature = matches[0]
+
+    doc_text = (DOCS_DIR / "panel-calibration-open-cover.md").read_text(encoding="utf-8")
+    assert f"calibrationTab.{signature}" in doc_text, (
+        "docs/panel-calibration-open-cover.md is out of sync with panel-calibration-tab.js: "
+        f"expected 'calibrationTab.{signature}'"
+    )
+
+    shell_test_text = (
+        REPO_ROOT / "tests" / "frontend" / "calibration-shell.test.mjs"
+    ).read_text(encoding="utf-8")
+    assert f'"{signature}"' in shell_test_text or f"'{signature}'" in shell_test_text, (
+        "tests/frontend/calibration-shell.test.mjs is out of sync with panel-calibration-tab.js: "
+        f"expected {signature!r}"
+    )
+
+    panel_wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "panel-tests.yml").read_text(encoding="utf-8")
+    )
+    on_block = panel_wf.get("on", panel_wf.get(True, {}))
+    required_paths = {
+        "custom_components/myhome/manifest.json",
+        "custom_components/myhome/strings.json",
+        "custom_components/myhome/translations/*.json",
+        "docs/cover-travel-scaling.md",
+        "docs/panel-calibration-open-cover.md",
+    }
+    for trigger in ("push", "pull_request"):
+        configured = set(on_block[trigger]["paths"])
+        missing = sorted(required_paths - configured)
+        assert not missing, f".github/workflows/panel-tests.yml {trigger}.paths missing {missing}"
