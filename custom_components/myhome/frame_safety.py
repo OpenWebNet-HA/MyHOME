@@ -128,6 +128,12 @@ _WHO13_NET_DIM_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _WHO13_DIM50_MODELS: tuple[str, ...] = ("F453", "F453AV", "MH200N")
 _L4686SDK_MODELS: tuple[str, ...] = ("L4686SDK",)
 _WHO13_WHERE0_CLOCK_RESET_MODELS: tuple[str, ...] = ("F455", "L4686SDK")
+# Dimensions handled locally (or safely without SCS bus output) by F455 0x08010f78
+# on canonical WHO 13 empty-WHERE frames; all other dimensions fall through into
+# Bus/EZ 0x08026ff4 and broadcast 00:00:00 on non-'#' value-bearing frames.
+_F455_WHO13_LOCAL_SAFE_DIMS: frozenset[int] = frozenset(
+    {0, 1, 10, 11, 12, 15, 16, 17, 19, 22, 27}
+)
 _BAREMETAL_DIAGNOSTIC_WHOS: frozenset[int] = frozenset(
     {1000, 1001, 1004, 1005, 1008, 1013, 1018, 1022}
 )
@@ -283,10 +289,11 @@ _GATEWAY_RULE_CATALOG: tuple[_GatewayRuleDescriptor, ...] = (
     _GatewayRuleDescriptor(
         rule_id="who13_where0_clock_reset",
         summary=(
-            "WHO 13 WHERE=0/#0 time/date reads (*#13*0*0## / *#13*#0*0## / *#13*0*1##), "
-            "non-'#' value-bearing frames, and bare-metal mod-256 WHO > 255 aliases "
-            "(*#269**0## / *#269*0*0## / *#269*#0*0##) broadcast zeroed clock/date "
-            "frames (00:00:00 / 00/00/0000) onto the SCS bus."
+            "WHO 13 WHERE=0/#0 clock reads (*#13*0*0## / *#13*#0*0## / *#13*0*1##), "
+            "non-local empty-WHERE non-'#' value-bearing frames (*#13**<DIM>*<VAL...>##), "
+            "bare-metal mod-256 WHO > 255 aliases (*#269**0## / *#269*0*0## / *#269*#0*0##), "
+            "and mod-256 DIMENSION aliases (*#13**256## / *#13**#256*##) broadcast zeroed "
+            "clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus."
         ),
         affected_models=_WHO13_WHERE0_CLOCK_RESET_MODELS,
         oracle_ref="own-firmware-oracle/ownd-audit-frames",
@@ -402,10 +409,16 @@ def _is_who13_zero_where(raw_where: str) -> bool:
 def _is_truncated_who13_clock_write(
     raw_dim_token: str, dim: int | None, dim_values: tuple[str, ...]
 ) -> bool:
-    """True when a ``#0`` / ``#1`` write lacks full numeric ``H*M*S`` or ``DOW*D*M*Y`` values."""
-    if not raw_dim_token.startswith("#") or dim not in (0, 1):
+    """True when a ``#0`` / ``#1`` (or mod-256 alias) write lacks full numeric ``H*M*S`` or ``DOW*D*M*Y`` values.
+
+    Both F455 (``0x08027056: uxtb r1, r1`` before table ``0x08048230``) and L4686SDK
+    (low-byte lookup in ``0xE910`` via ``0xB242 -> 0x7B6A``) truncate ``DIMENSION``
+    modulo 256, so truncated ``#256`` / ``#257`` / ``#65536`` writes (accepted as
+    ``valid=True`` by ``OWNd``) broadcast zeroed clock/date telegrams.
+    """
+    if not raw_dim_token.startswith("#") or dim is None or (dim & 0xFF) not in (0, 1):
         return False
-    required = 3 if dim == 0 else 4
+    required = 3 if (dim & 0xFF) == 0 else 4
     return len(dim_values) < required or not all(
         v.isascii() and v.isdigit() for v in dim_values[:required]
     )
@@ -1279,10 +1292,10 @@ def _evaluate_blanket_rules(
     return None
 
 
-def _match_per_gateway_crash_rule(
+def _match_per_gateway_crash_rules(
     clean: str, parsed: Any
-) -> tuple[str, str, tuple[str, ...], str] | None:
-    """Return ``(rule_id, reason_template, affected_models, oracle_ref)`` if a per-gateway crash rule matches."""
+) -> tuple[tuple[str, str, tuple[str, ...], str], ...]:
+    """Return all matching ``(rule_id, reason_template, affected_models, oracle_ref)`` per-gateway crash rules."""
     (
         is_dim_frame,
         who,
@@ -1295,6 +1308,8 @@ def _match_per_gateway_crash_rule(
         raw_dim_token,
     ) = _extract_frame_fields(clean, parsed)
 
+    matches: list[tuple[str, str, tuple[str, ...], str]] = []
+
     if (
         not is_dim_frame
         and who == 22
@@ -1303,27 +1318,33 @@ def _match_per_gateway_crash_rule(
         and not what_params
         and what in _WHO22_BARE_WHAT_PER_GATEWAY
     ):
-        return (
-            "who22_bare_what_33_44_45",
-            f"WHO 22 bare WHAT {what} without #parameters crashes the sound daemon",
-            _WHO22_BARE_33_44_45_MODELS,
-            "own-firmware-oracle/sound-who22-what",
+        matches.append(
+            (
+                "who22_bare_what_33_44_45",
+                f"WHO 22 bare WHAT {what} without #parameters crashes the sound daemon",
+                _WHO22_BARE_33_44_45_MODELS,
+                "own-firmware-oracle/sound-who22-what",
+            )
         )
 
     if is_dim_frame and who == 13 and dim in (10, 11, 12):
-        return (
-            "who13_network_dims_10_11_12",
-            "WHO 13 network dimensions 10, 11 and 12 crash the gateway daemon",
-            _WHO13_NET_DIM_MODELS,
-            "own-firmware-oracle/who13-identification",
+        matches.append(
+            (
+                "who13_network_dims_10_11_12",
+                "WHO 13 network dimensions 10, 11 and 12 crash the gateway daemon",
+                _WHO13_NET_DIM_MODELS,
+                "own-firmware-oracle/who13-identification",
+            )
         )
 
     if is_dim_frame and who == 13 and dim == 50:
-        return (
-            "who13_dim50",
-            "WHO 13 dimension 50 crashes the gateway daemon",
-            _WHO13_DIM50_MODELS,
-            "own-firmware-oracle/gateway-who13-dimension-range",
+        matches.append(
+            (
+                "who13_dim50",
+                "WHO 13 dimension 50 crashes the gateway daemon",
+                _WHO13_DIM50_MODELS,
+                "own-firmware-oracle/gateway-who13-dimension-range",
+            )
         )
 
     is_aliased_who13 = _is_baremetal_mod256_who_alias(who, 13)
@@ -1335,85 +1356,121 @@ def _match_per_gateway_crash_rule(
     ):
         # In the shared bare-metal tokenizer (F455 0x08018ee4 / L4686SDK 0x802C),
         # any frame with trailing '*VAL...' without a leading '#' on DIMENSION leaves
-        # both the write dimension (0) and payload zeroed, so Bus/EZ WHO 13
-        # (F455 0x08026ff4 -> 0x080272b4 / L4686SDK 0xA8D4 -> 0xAAE2) broadcasts
-        # midnight 00:00:00 onto the SCS bus alongside bare DIM 0/1 reads and
-        # truncated aliased #0/#1 writes accepted as valid=True by OWNCommand.
+        # both the write dimension (0) and payload zeroed, and both Bus/EZ WHO 13
+        # dispatchers truncate DIMENSION mod 256 (F455 0x08027056 uxtb r1, r1 ->
+        # 0x08048230; L4686SDK low-byte lookup in 0xE910 via 0xB242 -> 0x7B6A).
+        # Thus bare DIM 0/1 (or mod-256 aliases like 256/257/512/65536), non-'#'
+        # value-bearing report forms, and truncated #0/#1/#256/#257 writes broadcast
+        # zeroed 00:00:00 / 00/00/0000 telegrams onto the SCS bus.
+        is_mod256_clock_dim = dim is not None and (dim & 0xFF) in (0, 1)
         is_non_hash_clock_reset = not raw_dim_token.startswith("#") and (
-            dim in (0, 1) or bool(dim_values)
+            is_mod256_clock_dim or bool(dim_values)
         )
-        is_truncated_clock_write = is_aliased_who13 and _is_truncated_who13_clock_write(
+        is_truncated_clock_write = _is_truncated_who13_clock_write(
             raw_dim_token, dim, dim_values
         )
         if is_non_hash_clock_reset or is_truncated_clock_write:
             if is_aliased_who13 and (
                 raw_where == "" or _is_who13_zero_where(raw_where)
             ):
-                return (
-                    "who13_where0_clock_reset",
+                matches.append(
                     (
-                        f"WHO {who} aliases WHO 13 mod 256 in bare-metal firmware "
-                        "(F455 0x080176bc uxtb / L4686SDK 0x6E3C) and clock-resetting "
-                        f"frame ({clean}) broadcasts zeroed clock/date frames "
-                        "(00:00:00 / 00/00/0000) onto the SCS bus"
-                    ),
-                    _WHO13_WHERE0_CLOCK_RESET_MODELS,
-                    "own-firmware-oracle/ownd-audit-frames",
+                        "who13_where0_clock_reset",
+                        (
+                            f"WHO {who} aliases WHO 13 mod 256 in bare-metal firmware "
+                            "(F455 0x080176bc uxtb / L4686SDK 0x6E3C) and clock-resetting "
+                            f"frame ({clean}) broadcasts zeroed clock/date frames "
+                            "(00:00:00 / 00/00/0000) onto the SCS bus"
+                        ),
+                        _WHO13_WHERE0_CLOCK_RESET_MODELS,
+                        "own-firmware-oracle/ownd-audit-frames",
+                    )
                 )
-            if raw_where == "":
-                return (
-                    "l4686sdk_who13_clock_reset",
+            elif raw_where == "":
+                if (
+                    not is_truncated_clock_write
+                    and dim in _F455_WHO13_LOCAL_SAFE_DIMS
+                    and "#" not in raw_dim_token
+                ):
+                    matches.append(
+                        (
+                            "l4686sdk_who13_clock_reset",
+                            (
+                                f"WHO 13 empty-WHERE read/report frame ({clean}) "
+                                "ignores the '#' write flag (4686SDK_012001.HEX 0xA92C..0xAB58) and "
+                                "broadcasts 00:00:00 / 00/00/0000 onto the SCS bus"
+                            ),
+                            _L4686SDK_MODELS,
+                            "own-firmware-oracle/4686SDK_012001",
+                        )
+                    )
+                else:
+                    matches.append(
+                        (
+                            "who13_where0_clock_reset",
+                            (
+                                f"WHO 13 empty-WHERE frame ({clean}) bypasses F455 local handling "
+                                "(0x08010f78 -> Bus/EZ 0x08026ff4 / 0x08027056 uxtb) and L4686SDK "
+                                "(0xA8D4 / 0xE910) and broadcasts zeroed clock/date frames "
+                                "(00:00:00 / 00/00/0000) onto the SCS bus"
+                            ),
+                            _WHO13_WHERE0_CLOCK_RESET_MODELS,
+                            "own-firmware-oracle/ownd-audit-frames",
+                        )
+                    )
+            elif _is_who13_zero_where(raw_where):
+                matches.append(
                     (
-                        f"WHO 13 empty-WHERE read/report frame ({clean}) "
-                        "ignores the '#' write flag (4686SDK_012001.HEX 0xA92C..0xAB58) and "
-                        "broadcasts 00:00:00 / 00/00/0000 onto the SCS bus"
-                    ),
-                    _L4686SDK_MODELS,
-                    "own-firmware-oracle/4686SDK_012001",
-                )
-            if _is_who13_zero_where(raw_where):
-                return (
-                    "who13_where0_clock_reset",
-                    (
-                        f"WHO 13 WHERE=0/#0 read/report frame ({clean}) "
-                        "broadcasts zeroed clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus"
-                    ),
-                    _WHO13_WHERE0_CLOCK_RESET_MODELS,
-                    "own-firmware-oracle/ownd-audit-frames",
+                        "who13_where0_clock_reset",
+                        (
+                            f"WHO 13 WHERE=0/#0 read/report frame ({clean}) "
+                            "broadcasts zeroed clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus"
+                        ),
+                        _WHO13_WHERE0_CLOCK_RESET_MODELS,
+                        "own-firmware-oracle/ownd-audit-frames",
+                    )
                 )
 
     if is_dim_frame and who == 4:
         if _MH202_ALL_PROBES_WHERE_RE.fullmatch(raw_where) is not None:
-            return (
-                "mh202_who4_all_probes_001_099",
-                "WHO 4 3-digit all-probes WHERE (001..099) crashes the thermostat daemon",
-                _MH202_MODELS,
-                "own-firmware-oracle/ownd-audit-frames",
+            matches.append(
+                (
+                    "mh202_who4_all_probes_001_099",
+                    "WHO 4 3-digit all-probes WHERE (001..099) crashes the thermostat daemon",
+                    _MH202_MODELS,
+                    "own-firmware-oracle/ownd-audit-frames",
+                )
             )
-        if dim is None and _is_mh202_who4_status_numeric_invalid(raw_where):
-            return (
-                "mh202_who4_status_numeric_invalid",
-                f"WHO 4 dimensionless status WHERE '{raw_where}' crashes the thermostat daemon",
-                _MH202_MODELS,
-                "own-firmware-oracle/thermo-where-forms",
+        elif dim is None and _is_mh202_who4_status_numeric_invalid(raw_where):
+            matches.append(
+                (
+                    "mh202_who4_status_numeric_invalid",
+                    f"WHO 4 dimensionless status WHERE '{raw_where}' crashes the thermostat daemon",
+                    _MH202_MODELS,
+                    "own-firmware-oracle/thermo-where-forms",
+                )
             )
-        if dim is None and _is_mh202_who4_status_actuator_hash(raw_where):
-            return (
-                "mh202_who4_status_actuator_hash",
-                f"WHO 4 dimensionless status actuator WHERE '{raw_where}' crashes the thermostat daemon",
-                _MH202_MODELS,
-                "own-firmware-oracle/thermo-where-forms",
+        elif dim is None and _is_mh202_who4_status_actuator_hash(raw_where):
+            matches.append(
+                (
+                    "mh202_who4_status_actuator_hash",
+                    f"WHO 4 dimensionless status actuator WHERE '{raw_where}' crashes the thermostat daemon",
+                    _MH202_MODELS,
+                    "own-firmware-oracle/thermo-where-forms",
+                )
             )
 
     if is_dim_frame and who == 1 and dim is None and _is_mh202_who1_status_where_crash(raw_where):
-        return (
-            "mh202_who1_status_where",
-            f"WHO 1 dimensionless status WHERE '{raw_where}' crashes the gateway daemon",
-            _MH202_MODELS,
-            "own-firmware-oracle/lights-where-extended",
+        matches.append(
+            (
+                "mh202_who1_status_where",
+                f"WHO 1 dimensionless status WHERE '{raw_where}' crashes the gateway daemon",
+                _MH202_MODELS,
+                "own-firmware-oracle/lights-where-extended",
+            )
         )
 
-    return None
+    return tuple(matches)
 
 
 def _evaluate_noreply_warnings(
@@ -1836,9 +1893,8 @@ def evaluate_frame_safety(
     if blanket is not None:
         return blanket
 
-    gw_match = _match_per_gateway_crash_rule(clean, parsed)
-    if gw_match is not None:
-        rule_id, base_reason, affected_models, oracle_ref = gw_match
+    gw_matches = _match_per_gateway_crash_rules(clean, parsed)
+    for rule_id, base_reason, affected_models, oracle_ref in gw_matches:
         if target_model in affected_models:
             return FrameSafetyVerdict(
                 valid=is_valid,
@@ -1853,29 +1909,36 @@ def evaluate_frame_safety(
                 affected_models=affected_models,
                 oracle_ref=oracle_ref,
             )
-        if (
-            is_valid
-            and target_model not in ALL_EMULATED_GATEWAYS
-            and target_model not in _ZIGBEE_SERIAL_GATEWAYS
-        ):
-            model_desc = format_gateway_model(target_model) or "unknown"
-            affected_desc = ", ".join(format_gateway_model(m) for m in affected_models)
-            return FrameSafetyVerdict(
-                valid=True,
-                blocked=False,
-                severity="warning",
-                rule_id="unknown_gateway_model_specific",
-                reason=(
-                    f"{base_reason} on {affected_desc}; target gateway model "
-                    f"({model_desc}) is not emulated in the Firmware Oracle."
-                ),
-                scope="gateway",
-                target_model=target_model,
-                target_mac=target_mac,
-                delegated_from=delegated_from,
-                affected_models=affected_models,
-                oracle_ref=oracle_ref,
-            )
+    if (
+        gw_matches
+        and is_valid
+        and target_model not in ALL_EMULATED_GATEWAYS
+        and target_model not in _ZIGBEE_SERIAL_GATEWAYS
+    ):
+        model_desc = format_gateway_model(target_model) or "unknown"
+        all_affected = tuple(
+            dict.fromkeys(m for _, _, models, _ in gw_matches for m in models)
+        )
+        details = "; ".join(
+            f"{base_reason} on {', '.join(format_gateway_model(m) for m in models)}"
+            for _, base_reason, models, _ in gw_matches
+        )
+        return FrameSafetyVerdict(
+            valid=True,
+            blocked=False,
+            severity="warning",
+            rule_id="unknown_gateway_model_specific",
+            reason=(
+                f"{details}; target gateway model "
+                f"({model_desc}) is not emulated in the Firmware Oracle."
+            ),
+            scope="gateway",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=all_affected,
+            oracle_ref=gw_matches[0][3],
+        )
 
     if not is_valid:
         return _invalid_format_verdict(clean, base_model=base_model, base_mac=base_mac)
