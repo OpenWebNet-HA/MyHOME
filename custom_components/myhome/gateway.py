@@ -672,7 +672,8 @@ _DIRECT_ZONE_SUPPORTED = frozenset(
 def who4_capability(
     handler: MyHOMEGatewayHandler,
     flag: Literal[
-        "supports_four_zone_central", "direct_zone_write_refused",
+        "supports_central_season_commands", "supports_four_zone_central",
+        "direct_zone_write_refused",
         "fan_speed_read_refused", "fan_speed_write_refused",
     ],
 ) -> bool | None:
@@ -684,7 +685,7 @@ def who4_capability(
     model = _resolve_model_key(getattr(handler, "model", None), profile=profile)
     version = _who4_firmware(getattr(handler, "firmware", None) or getattr(profile, "firmware_version", None))
     gen_a = model == "MH200" or (model == "H4684" and version is not None and version < (6, 0, 0))
-    if flag == "supports_four_zone_central":
+    if flag in ("supports_central_season_commands", "supports_four_zone_central"):
         return False if gen_a else None
     if gen_a:
         return True
@@ -1440,9 +1441,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @property
     def supports_central_season_commands(self) -> bool | None:
         """Season selectors on the actual WHO 4 transmitter, if verified."""
-        profile = self._who4_target().profile
-        supported = getattr(profile, "supports_central_season_commands", None)
-        return supported if isinstance(supported, bool) else None
+        return who4_capability(self._who4_target(), "supports_central_season_commands")
 
     @property
     def supports_four_zone_central(self) -> bool | None:
@@ -1607,10 +1606,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if guard is not None:
             self._zone_guards[_zone_request_frame(where, dimension)] = guard
         self._zone_requests.add((where, dimension))
-        if self._bootstrap_read(where, dimension):
-            self._zone_bootstrap_idle.clear()
         if again:
             self._zone_requests_again.add((where, dimension))
+        if self._bootstrap_read(where, dimension):
+            self._zone_bootstrap_idle.clear()
         if self._zone_request_task is None or self._zone_request_task.done():
             self._zone_batch_done = asyncio.Event()
             self._zone_request_task = self.hass.async_create_background_task(
@@ -1632,16 +1631,23 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self._zone_bootstrap_idle.set()
             self._zone_batch_done.set()
 
-    def _bootstrap_read(self, where: str, dimension: int) -> bool:
-        """Only local all-zone reads hold back point-to-point hydration (#886)."""
+    def _all_zone_coalesced(self, where: str, dimension: int) -> bool:
+        """Whether one broadcast can serve this local zone read."""
         return (
             dimension in (20, 60) and BUS_ROUTING not in where
             and (dimension == 60 or _is_zone_level_where(where))
             and self._who4_target().all_zone_request(dimension) is not None
         )
 
+    def _bootstrap_read(self, where: str, dimension: int) -> bool:
+        """Only startup sweeps hold back point-to-point hydration (#886)."""
+        return (
+            (where, dimension) not in self._zone_requests_again
+            and self._all_zone_coalesced(where, dimension)
+        )
+
     def _next_zone_batch(self) -> set[tuple[str, int]]:
-        """Choose the bootstrap sweeps, a reconcile pair or a bounded slice of extras."""
+        """Prioritize startup sweeps, dial pairs, runtime sweeps, then bounded extras."""
         bootstrap = {key for key in self._zone_requests if self._bootstrap_read(*key)}
         if bootstrap:
             return bootstrap
@@ -1654,6 +1660,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if len(batch) == 2 and (where, 13) in self._zone_requests:
                 batch.add((where, 13))
             return batch
+        coalesced = {key for key in self._zone_requests if self._all_zone_coalesced(*key)}
+        if coalesced:
+            return coalesced
         followups = {key for key in self._zone_requests if key[0] in self._zone_followups}
         # If both are pending for one zone, its side probe precedes speed.
         extras = sorted(followups or self._zone_requests, key=lambda key: (key[0], key[1] == 11, key[1]))

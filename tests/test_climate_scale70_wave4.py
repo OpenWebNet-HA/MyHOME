@@ -149,6 +149,47 @@ async def test_what40_and_pairs_share_the_wire_by_full_address(hass, monkeypatch
     zone._on_zone_remove()
 
 
+async def test_short_off_refreshes_share_one_sweep_after_dial_pairs(hass):
+    handler = _ready(hass)
+    # More zones than the four-read extras batch must still share a broadcast.
+    for i in range(1, 7):
+        zone = _zone(hass, str(i), gateway=handler)
+        heat = f"*4*1*{i}##"
+        _feed(zone, heat, f"*#4*{i}#1*20*1##", f"*4*303*{i}##", heat)
+    assert handler._zone_requests_again == {(str(i), 20) for i in range(1, 7)}
+    handler.request_zone_dimension("1", 60, again=True)
+    handler.request_zone_dimension("1", 19)
+    assert handler._zone_bootstrap_idle.is_set()
+    for i, dial in ((16, 4), (17, 5)):
+        zone = _zone(hass, str(i), gateway=handler)
+        _feed(zone, f"*4*1*{i}##", f"*#4*{i}*13*{dial}##")
+    await handler.wait_for_zone_requests()
+    handler._reset_who4_session()
+    assert _wire(handler) == [
+        "*#4*16*12##", "*#4*16*14##", "*#4*17*12##", "*#4*17*14##",
+        "*#4*0#0*20##", "*#4*0*60##", "*#4*1*19##",
+    ]
+
+
+async def test_startup_sweeps_hold_bootstrap_and_precede_dial_pair(hass):
+    handler = _ready(hass)
+    idle = []
+
+    async def send(command):
+        idle.append(handler._zone_bootstrap_idle.is_set())
+
+    handler.send_status_request.side_effect = send
+    zone = _zone(hass, gateway=handler)
+    _feed(zone, HEAT, DIAL)
+    handler.request_zone_dimension("1", 20)
+    handler.request_zone_dimension("1", 60)
+    assert not handler._zone_bootstrap_idle.is_set()
+    await handler.wait_for_zone_requests()
+    zone._on_zone_remove()
+    assert _wire(handler) == ["*#4*0#0*20##", "*#4*0*60##", "*#4*2*12##", "*#4*2*14##"]
+    assert idle == [False, False, True, True]
+
+
 async def test_batch_cancelled_before_snapshot_can_be_requested_again(hass):
     handler = _ready(hass)
     zone = _zone(hass, gateway=handler)

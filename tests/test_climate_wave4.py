@@ -22,6 +22,7 @@ from custom_components.myhome.const import DOMAIN
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.gateway_events import GatewayEventDispatcher, note_central_unit_report
 from custom_components.myhome.gateway_sessions import CommandWorkerPool
+from tests.test_climate_actuator_status import _handler
 from tests.test_climate_wave2b import _connected_gateway, _make_zone
 from tests.test_crew_central_season_restore import (
     _entity_base_init as _entity_base_init,
@@ -98,6 +99,7 @@ def _polls(entity: MyHOMEClimate) -> list[str]:
         ("F455", "1.0.76", True, None),
         ("MH201", "3.6.43", True, None),
         # No evidence about the central unit.
+        ("H4684", "6.0.0", None, None),
         ("H4684", "6.0.11", None, None),
         ("H4890", "4.0.15", None, None),
         ("F452", None, None, None),
@@ -107,22 +109,47 @@ def _polls(entity: MyHOMEClimate) -> list[str]:
 def test_real_profiles_and_delegated_tx(
     model: str, firmware: str | None, supported: bool | None, quirk: bool | None
 ) -> None:
-    """Only the address guard has a Gen A fallback on profiles without central flags."""
+    """Both central flags fall back to False only on Gen A with older OWNd profiles."""
     target = object.__new__(MyHOMEGatewayHandler)
     target.gateway = SimpleNamespace(
         model_name=model, firmware=firmware, profile=get_gateway_profile(model, firmware)
     )
     primary = object.__new__(MyHOMEGatewayHandler)
     primary.gateway = SimpleNamespace(profile=get_gateway_profile("Unknown"))
-    four_zone = supported
-    if not hasattr(get_gateway_profile("MH200"), "supports_four_zone_central"):
-        four_zone = False if supported is False else None
-        supported = quirk = None
+    fallback = False if supported is False else None
+    profile = target.profile
     with patch.object(primary, "_who4_target", return_value=target):
-        assert primary.supports_central_season_commands is supported
-        assert primary.supports_four_zone_central is four_zone
+        assert primary.supports_central_season_commands is (
+            supported if hasattr(profile, "supports_central_season_commands") else fallback
+        )
+        assert primary.supports_four_zone_central is (
+            supported if hasattr(profile, "supports_four_zone_central") else fallback
+        )
         assert primary.has_four_zone_c1_program_offset_quirk is None
-        assert target.has_four_zone_c1_program_offset_quirk is quirk
+        assert target.has_four_zone_c1_program_offset_quirk is (
+            quirk if hasattr(profile, "has_four_zone_c1_program_offset_quirk") else None
+        )
+
+
+@pytest.mark.parametrize(("model", "firmware"), [("MH200", "020102"), ("H4684", "5.99.99")])
+async def test_gen_a_without_central_flags_resumes_only_current_season(
+    hass: HomeAssistant, model: str, firmware: str
+) -> None:
+    gw = _handler(hass, model)
+    gw.gateway.firmware = firmware
+    gw.gateway.profile = SimpleNamespace(model_name=model)
+    gw.is_connected = gw.has_central_unit = True
+    gw.send = AsyncMock()
+    entity = _make_zone(gw, "#0", central=True)
+    _report(entity, "103")
+    await entity.async_turn_on()
+    assert _sent(gw) == ["*4*3100*#0##"]
+    with pytest.raises(ServiceValidationError) as err:
+        await entity.async_set_hvac_mode(HVACMode.COOL)
+    assert err.value.translation_key == "central_season_unsupported"
+    assert _sent(gw) == ["*4*3100*#0##"]
+    gw.profile.supports_central_season_commands = True
+    assert gw.supports_central_season_commands is True
 
 
 @pytest.mark.parametrize("what", ["103", "102", "203", "202", "110#0220", "2101"])
