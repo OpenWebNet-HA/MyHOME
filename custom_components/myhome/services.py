@@ -834,7 +834,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         def _cancel_probe_on_unload() -> None:
             probe_task.cancel()
 
-        if callable(on_unload):
+        if not probe_task.done() and callable(on_unload):
             on_unload(_cancel_probe_on_unload)
         try:
             await probe_task

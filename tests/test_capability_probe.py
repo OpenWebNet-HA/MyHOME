@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import json
 import logging
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
@@ -118,6 +120,12 @@ def _written(*flags, replies=True, latency=17.3):
     else:
         written.set_result(1.0)
     return written
+
+
+def test_probe_parses_on_docs_python():
+    """The documentation workflow reads the integration with Python 3.12's AST parser."""
+    source = Path(probe.__file__)
+    ast.parse(source.read_text(encoding="utf-8"), filename=str(source), feature_version=(3, 12))
 
 
 def test_probe_defaults_and_profile_detection():
@@ -238,7 +246,7 @@ async def test_sweep_matrix_before_energy_queries(hass, model, data, monkeypatch
         assert "*#13**0##" not in sent
     handler.send_paced.assert_awaited_once()
     assert handler.profile is profile
-    assert handler.config_entry._on_unload == []  # registered for the probe, then removed
+    assert not handler.config_entry._on_unload  # No callback remains after the probe.
     snapshot = handler.last_capability_probe
     assert list(snapshot["frames"]) == expected
     assert snapshot["sample_zone"] == "7"
@@ -281,7 +289,7 @@ async def test_probe_wire_outcomes_and_diagnostics(hass, monkeypatch):
         "who4_humidity_supported": None,
         "who4_zone_dim20_supported": None,
         "who4_actuator_sweep_supported": None,
-        "who4_sub_actuator_sweep_supported": False,
+        "who4_pump_actuator_read_supported": False,
         "who4_fan_read_supported": True,
         "who4_central_probe_slow": True,
         "who18_energy_supported": False,
@@ -377,6 +385,24 @@ async def test_only_a_written_request_times_out(hass, monkeypatch, marks, outcom
     reading, _ = await probe._probe_frame(handler, "identity", IDENTITY[0], ())
     assert reading["outcome"] == outcome
     assert hung.cancelled()
+    assert getattr(hung, "_command_timeout", False) is (outcome == "timeout")
+
+
+async def test_outer_timeout_after_write_waits_for_who4_recovery(hass, monkeypatch):
+    """A written request may still have replies on the bus when the probe gives up."""
+    handler = _gateway(hass)
+    handler._last_event_frame_at = time.monotonic() + 3600
+    pending = asyncio.get_running_loop().create_future()
+    pending._queued_in_pool = True
+    pending._written_under = object()
+    handler.send_status_request.return_value = pending
+    monkeypatch.setattr(probe, "_PROBE_TIMEOUT", 0)
+
+    reading, written = await probe._probe_frame(handler, "who4_zone", "*#4*1*0##", ())
+    assert reading["outcome"] == "timeout"
+    assert written is pending and pending._command_timeout is True
+    await probe._let_bus_settle(handler, reading, written, multi_reply=False)
+    assert handler._wait_for_bus_quiet.await_count == WHO4_RECOVERY_QUIET_WINDOWS
 
 
 async def test_real_worker_tells_a_starved_request_from_an_unanswered_one(hass, monkeypatch):
@@ -544,6 +570,44 @@ async def test_unload_stops_the_probe_and_not_the_service_call(hass, no_delays, 
     staying.send_paced.assert_awaited_once()
 
 
+async def test_full_queue_shutdown_stops_only_one_gateway(hass, no_delays):
+    """Shutdown wakes a blocked put before the entry's unload callbacks run."""
+    await async_setup_services(hass)
+    leaving = _gateway(hass)
+    staying = _gateway(hass, "F454", mac="00:03:50:00:00:02")
+    leaving.last_capability_probe = previous = {"completed_at": "previous"}
+    queue = leaving.send_buffer = FrameScheduler(maxsize=1)
+    queue.put_nowait(None)
+
+    async def send(msg):
+        if not leaving._capability_probe_in_flight:
+            return None
+        asyncio.get_running_loop().call_soon(queue.shutdown, True)
+        return await leaving._send_status_request(msg)
+
+    leaving.send_status_request.side_effect = send
+    with patch.object(probe, "_let_bus_settle", wraps=probe._let_bus_settle) as settle:
+        await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
+    settle.assert_awaited_once()
+    _, reading, written = settle.await_args.args
+    assert (reading["outcome"], written) == ("not_sent", None)
+    assert probe._is_handler_stopping(leaving)
+    assert _sent(leaving) == [*IDENTITY, IDENTITY[0]]
+    assert leaving.last_capability_probe is previous
+    staying.send_paced.assert_awaited_once()
+
+
+async def test_already_finished_probe_skips_unload_registration(hass, no_delays):
+    """An eager probe can return immediately if a sweep is already running."""
+    await async_setup_services(hass)
+    handler = _gateway(hass)
+    handler._capability_probe_in_flight = True
+    with patch.object(MockConfigEntry, "async_on_unload") as register:
+        await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
+    register.assert_not_called()
+    assert _sent(handler)[:5] == IDENTITY
+
+
 async def test_cancelled_service_call_stops_the_probe(hass, no_delays):
     """A script that is stopped still takes the probe with it."""
     await async_setup_services(hass)
@@ -591,7 +655,8 @@ async def test_probe_is_paced_like_a_sweep(hass, monkeypatch):
     assert not handler.sweep_active
 
 
-async def test_pacing_stays_out_of_the_latency(hass, monkeypatch):
+@pytest.mark.parametrize("latency", [None, True, False])
+async def test_pacing_stays_out_of_the_latency(hass, monkeypatch, latency):
     """The quiet wait comes after the reading, also where the worker measured no latency."""
     handler = _gateway(hass)
     clock = SimpleNamespace(now=100.0)
@@ -600,7 +665,7 @@ async def test_pacing_stays_out_of_the_latency(hass, monkeypatch):
 
     def answer(_msg):
         clock.now += 0.25
-        return _written(latency=None)
+        return _written(latency=latency)
 
     def quiet(since):
         assert since == clock.now
@@ -691,6 +756,30 @@ async def test_probe_ends_after_a_quiet_wait_the_handler_did_not_survive(hass, m
     await probe.async_probe_capabilities(handler)
     assert _sent(handler) == [*IDENTITY, "*#4*0##"]
     assert handler.last_capability_probe is None
+
+
+@pytest.mark.parametrize("reason", ["connection_refused", "negotiation_refused"])
+async def test_probe_skips_gateway_after_all_workers_exit(hass, reason):
+    """A refused connection leaves an open queue that nobody will drain."""
+    handler = _gateway(hass)
+    handler.last_capability_probe = previous = {"completed_at": "previous"}
+    handler._event_session_ready.set()
+    session = MagicMock(
+        connect=AsyncMock(return_value={"Success": False, "Message": reason}), close=AsyncMock()
+    )
+    with patch("custom_components.myhome.gateway.OWNCommandSession", return_value=session):
+        handler.sending_workers = [asyncio.create_task(handler.sending_loop(i)) for i in range(2)]
+        await asyncio.gather(*handler.sending_workers)
+
+    assert probe._is_handler_stopping(handler)
+    async with asyncio.timeout(0):
+        await probe.async_probe_capabilities(handler)
+    handler.send_status_request.assert_not_awaited()
+    assert handler.last_capability_probe is previous
+    for other in (asyncio.current_task(), MagicMock()):
+        assert not probe._is_handler_stopping(
+            SimpleNamespace(sending_workers=[*handler.sending_workers, other])
+        )
 
 
 @pytest.mark.parametrize("refused", [False, True])

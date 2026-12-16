@@ -170,11 +170,19 @@ def _multi_reply_requests(zone: str) -> frozenset[str]:
 
 
 def _is_handler_stopping(handler: MyHOMEGatewayHandler) -> bool:
-    """Whether the entry unloads or the gateway refused the password: no worker sends any more."""
+    """Whether the gateway has stopped accepting or sending requests."""
+    workers = getattr(handler, "sending_workers", None)
     return (
         getattr(handler, "_terminate_listener", False) is True
         or getattr(handler, "_auth_refused", False) is True
         or getattr(getattr(handler, "_command_pool", None), "_terminate_sender", False) is True
+        or getattr(getattr(handler, "send_buffer", None), "_is_shutdown", False) is True
+        # A connection or negotiation refusal can end every worker with the queue still open.
+        or (
+            isinstance(workers, list)
+            and bool(workers)
+            and all(isinstance(worker, asyncio.Task) and worker.done() for worker in workers)
+        )
     )
 
 
@@ -259,15 +267,18 @@ async def _probe_frame(
                         replies = collected
                     outcome = _outcome(written, replies)
     except TimeoutError:
-        outcome = "timeout" if _reached_gateway(written) else "not_sent"
-    except OSError, ValueError:
+        if _reached_gateway(written):
+            outcome = "timeout"
+            if isinstance(written, asyncio.Future):
+                setattr(written, "_command_timeout", True)
+    except (OSError, ValueError, asyncio.QueueShutDown):
         outcome = "not_sent"
     latency = getattr(written, "_cmd_latency_ms", None)
     reading: _Reading = {
         "group": group,
         "outcome": outcome,
         "latency_ms": latency
-        if isinstance(latency, (int, float))
+        if isinstance(latency, (int, float)) and not isinstance(latency, bool)
         else round((time.monotonic() - started) * 1000, 1),
         "reply_count": len(replies),
         "sample_replies": [scrub_probe_reply(reply, secrets) for reply in replies[:3]],
@@ -309,7 +320,7 @@ def _infer_hints(frames: Mapping[str, _Reading], zone: str) -> dict[str, bool | 
         "who4_humidity_supported": accepted("*#4*0*60##", f"*#4*{zone}*60##"),
         "who4_zone_dim20_supported": accepted(f"*#4*{zone}*20##"),
         "who4_actuator_sweep_supported": accepted("*#4*0#0*20##"),
-        "who4_sub_actuator_sweep_supported": accepted("*#4*0#1*20##"),
+        "who4_pump_actuator_read_supported": accepted("*#4*0#1*20##"),
         "who4_fan_read_supported": accepted(f"*#4*{zone}*11##"),
         "who4_central_probe_slow": (
             frames[central]["latency_ms"] >= 3000.0 if accepted(central) is not None else None
