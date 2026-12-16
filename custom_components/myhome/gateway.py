@@ -82,6 +82,7 @@ from .identity import (
     read_who1013,
     resolve_gateway_identity,
 )
+from .lighting_discovery import async_sweep_who1_areas, observe_who1_scopes
 from .repairs import (
     async_create_identity_corrected_issue,
     async_create_identity_issue,
@@ -1291,6 +1292,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._zone_requests_again: set[tuple[str, int]] = set()
         self._zone_request_task: asyncio.Task[None] | None = None
         self._central_status_task: asyncio.Task[None] | None = None
+        self._who1_area_followup_task: asyncio.Task[None] | None = None
         self._who4_startup_poll_lock: asyncio.Lock = asyncio.Lock()
         self._who4_paced_read_lock = asyncio.Lock()
         self._who4_probe: tuple[str, Who4Session, asyncio.Event] | None = None
@@ -2477,6 +2479,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._reset_who4_session()
         self._startup_catchup_abort.set()
         self._cancel_deferred_actuator_sweep()
+        self._cancel_who1_area_followup()
         if was_connected and self._startup_sweep_in_progress:
             self._startup_sweep_disconnected = True
         lock_resync_task = getattr(self, "_lock_resync_task", None)
@@ -3284,6 +3287,50 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if frame == CENTRAL_STATUS_REQUEST:
                     self._finish_central_discovery(task)
 
+    def _cancel_who1_area_followup(self) -> None:
+        """Cancel any active background WHO=1 per-area discovery follow-up task."""
+        task = self._who1_area_followup_task
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            self._who1_area_followup_task = None
+
+    def _schedule_who1_area_followup(self, observed_scopes: set[str]) -> None:
+        """Schedule single-flight background WHO=1 area probes when lights answered or F422 scopes exist."""
+        if not observed_scopes and not any(
+            BUS_ROUTING in scope for scope in self._known_light_areas()
+        ):
+            return
+        self._cancel_who1_area_followup()
+        snapshot = frozenset(observed_scopes)
+
+        async def _run_followup() -> None:
+            await async_sweep_who1_areas(self, observed_scopes=snapshot, force=False)
+
+        run = _run_followup()
+        task: object = self.hass.async_create_background_task(
+            run,
+            name=f"myhome_{self.mac}_who1_area_followup",
+        )
+        if isinstance(task, asyncio.Task):
+            self._who1_area_followup_task = task
+        else:
+            run.close()  # a hass double that schedules nothing
+
+    async def async_sweep_who1_areas(
+        self,
+        *,
+        observed_scopes: Iterable[str] = (),
+        force: bool = False,
+    ) -> list[str]:
+        """Run the WHO=1 per-area follow-up sweep on demand (cancelling any startup copy)."""
+        self._cancel_who1_area_followup()
+        return await async_sweep_who1_areas(
+            self,
+            observed_scopes=observed_scopes,
+            force=force,
+        )
+
     async def initial_discovery(self) -> None:
         """Send the startup sweep that discovers devices missing from the config."""
         if self.zigbee_inventory is not None:
@@ -3297,6 +3344,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self.zigbee_inventory.schedule_background_refresh()
             return
         self._cancel_deferred_actuator_sweep()
+        self._cancel_who1_area_followup()
         if self._central_status_in_flight is self._deferred_actuator_sweep_task:
             self._central_status_in_flight = None
             self._central_status_in_flight_session = None
@@ -3308,9 +3356,16 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._startup_reapplied_keys.clear()
         current = asyncio.current_task()
         defer_actuators = False
+        unsub_who1: CALLBACK_TYPE | None = None
         try:
             await self._run_startup_lock_reapply()
             frames = self._discovery_frames()
+            observed_who1_scopes: set[str] = set()
+            unsub_who1 = (
+                observe_who1_scopes(self.hass, self.mac, observed_who1_scopes)
+                if "*#1*0##" in frames
+                else None
+            )
             deferred: list[str] = []
             if CENTRAL_STATUS_REQUEST in frames:
                 self._central_status_in_flight = current
@@ -3337,6 +3392,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if deferred:
                     self._start_deferred_sweep(deferred)
         finally:
+            if unsub_who1 is not None:
+                unsub_who1()
             self._startup_sweep_in_progress = False
             self._startup_sweep_disconnected = False
             self._finish_central_discovery(current)
@@ -3345,6 +3402,13 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if not defer_actuators or self._deferred_actuator_sweep_task is None:
                 self._actuator_sweep_done.set()
             self._initial_discovery_done.set()
+        if (
+            "*#1*0##" in frames
+            and not self._terminate_listener
+            and isinstance(delivered, list)
+            and ("*#1*0##" in delivered or bool(observed_who1_scopes))
+        ):
+            self._schedule_who1_area_followup(observed_who1_scopes)
         runtime = getattr(self.config_entry, "runtime_data", None)
         expose_mgr = getattr(runtime, "expose_manager", None)
         sync_fn = getattr(expose_mgr, "async_sync_all", None)
@@ -3840,6 +3904,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self._central_status_task = None
         pending_actuators = self._deferred_actuator_sweep_task
         self._cancel_deferred_actuator_sweep()
+        self._cancel_who1_area_followup()
         lock_resync_task = getattr(self, "_lock_resync_task", None)
         if lock_resync_task is not None:
             lock_resync_task.cancel()

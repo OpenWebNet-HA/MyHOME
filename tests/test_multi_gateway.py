@@ -359,10 +359,11 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
     # 3. sweep_bus filters queries: WHO=2/4/5/16/18 are delegated, so only the secondary sweeps them
     await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
     # Primary sends Model (*#13**15##), FW (*#13**16##), RTC (*#13**0##), Kernel (*#13**23##), Distro (*#13**24##), WHO 1013 (*#1013**1##);
-    # covers/climate/audio/energy are delegated away, so its only general request is Lighting (*#1*0##). All are status requests.
+    # covers/climate/audio/energy are delegated away, so it runs Lighting (*#1*0##) plus the per-area WHO=1 follow-up. All are status requests.
     gw_a.send.assert_not_called()
     assert [str(c.args[0]) for c in gw_a.send_status_request.call_args_list] == [
         "*#13**15##", "*#13**16##", "*#13**0##", "*#13**23##", "*#13**24##", "*#1013**1##", "*#1*0##",
+        "*#1*00##", "*#1*1##", "*#1*2##", "*#1*3##", "*#1*4##", "*#1*5##", "*#1*6##", "*#1*7##", "*#1*8##", "*#1*9##", "*#1*100##",
     ]
     gw_b.send.assert_not_called()
     gw_b.send_status_request.assert_not_called()

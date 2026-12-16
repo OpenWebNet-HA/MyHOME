@@ -17,6 +17,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import ATTR_ENTITY_ID, CONF_MAC, ENTITY_MATCH_ALL
 from homeassistant.core import (
+    CALLBACK_TYPE,
     HomeAssistant,
     ServiceCall,
     ServiceResponse,
@@ -83,6 +84,7 @@ from .frame_safety import (
 from .frame_safety import (
     is_valid_ascii_own_frame as is_valid_ascii_own_frame,
 )
+from .lighting_discovery import observe_who1_scopes
 from .media_player_announce import AnnouncementRequest
 from .sound_source import uses_who22_commands, who22_zones_enabled
 from .topology import defined_callable
@@ -1252,11 +1254,22 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     last_written, last_msg = await _send_query(handler, query)
                 # A general request is answered by every device on the bus over seconds;
                 # the next request has to wait for the last reply or it truncates it (#578).
-                await handler.send_paced(
-                    _standby_general_queries(handler, general)
-                    if general and _is_handler_stopping(handler)
-                    else general
+                who1_sweep = defined_callable(handler, "async_sweep_who1_areas")
+                who1_observed: set[str] = set()
+                unsub_who1: CALLBACK_TYPE | None = (
+                    observe_who1_scopes(hass, handler.mac, who1_observed)
+                    if "*#1*0##" in general and who1_sweep is not None
+                    else None
                 )
+                try:
+                    delivered_general: object = await handler.send_paced(
+                        _standby_general_queries(handler, general)
+                        if general and _is_handler_stopping(handler)
+                        else general
+                    )
+                finally:
+                    if unsub_who1 is not None:
+                        unsub_who1()
                 # Probe before a potentially long energy scan. Its WHO 18 replies also
                 # count as evidence that a device is present when pruning that scan.
                 if probe:
@@ -1277,6 +1290,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                             sweep_log_id(handler),
                         )
                         return
+                if (
+                    "*#1*0##" in general
+                    and who1_sweep is not None
+                    and isinstance(delivered_general, list)
+                    and ("*#1*0##" in delivered_general or bool(who1_observed))
+                ):
+                    await who1_sweep(observed_scopes=who1_observed, force=force)
                 # Identity and probe replies can reveal the model and new energy devices.
                 if not sweep_energy:
                     return

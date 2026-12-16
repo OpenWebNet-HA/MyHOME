@@ -681,6 +681,34 @@ class LightingResyncManager:
 
     _schedule_resync = schedule_resync
 
+    def register_own_sweep(
+        self,
+        where: str,
+        written: Any,
+        *,
+        expected_on: bool | None = None,
+        started: float | None = None,
+    ) -> None:
+        """Mark ``where`` as an active status read so its scope echo is not re-swept."""
+        if not isinstance(written, asyncio.Future):
+            return
+        queued_at = float(self._time.monotonic()) if started is None else started
+        # From here until the request is closed, a frame for this scope that states
+        # the command being read back is its answer (`_is_own_sweep_reply`).
+        self._own_sweeps[where] = (queued_at, expected_on)
+        self._reply_guard.pop(where, None)
+
+        def _answered(fut: asyncio.Future[Any], w: str = where, s: float = queued_at) -> None:
+            arm_guard = (
+                not fut.cancelled()
+                or getattr(fut, "_written_under", None) is not None
+                or getattr(fut, "_gateway_nack", False) is True
+                or getattr(fut, "_command_timeout", False) is True
+            )
+            self._sweep_answered(w, s, arm_guard=arm_guard)
+
+        written.add_done_callback(_answered)
+
     async def execute_resync(self, where: str) -> None:
         """Execute the status query for the given area or group."""
         self._resync_timers.pop(where, None)
@@ -726,22 +754,7 @@ class LightingResyncManager:
             written = await self.handler.send_status_request(OWNLightingCommand.status(where))
             started = float(self._time.monotonic())
             _record_sweep(started)
-            if isinstance(written, asyncio.Future):
-                # From here until the request is closed, a frame for this scope that states
-                # the command being read back is its answer (`_is_own_sweep_reply`).
-                self._own_sweeps[where] = (started, expected_on)
-                self._reply_guard.pop(where, None)
-
-                def _answered(fut: asyncio.Future[Any], w: str = where, s: float = started) -> None:
-                    arm_guard = (
-                        not fut.cancelled()
-                        or getattr(fut, "_written_under", None) is not None
-                        or getattr(fut, "_gateway_nack", False) is True
-                        or getattr(fut, "_command_timeout", False) is True
-                    )
-                    self._sweep_answered(w, s, arm_guard=arm_guard)
-
-                written.add_done_callback(_answered)
+            self.register_own_sweep(where, written, expected_on=expected_on, started=started)
         finally:
             if task is not None:
                 self._sweep_tasks.discard(task)
