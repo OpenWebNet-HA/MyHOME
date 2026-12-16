@@ -52,6 +52,7 @@ README_MD = REPO_ROOT / "README.md"
 ROADMAP_MD = REPO_ROOT / "ROADMAP.md"
 CONTRIBUTING_MD = REPO_ROOT / "CONTRIBUTING.md"
 PYPROJECT_TOML = REPO_ROOT / "pyproject.toml"
+REQUIREMENTS_DOCS_TXT = REPO_ROOT / "requirements-docs.txt"
 ISSUE_TEMPLATE_CONFIG = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml"
 DOCS_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "docs.yml"
 DOCS_DIR = REPO_ROOT / "docs"
@@ -63,6 +64,11 @@ ROADMAP_DOC_TARGETS = [
 ]
 
 CANONICAL_DOCS_URL = "https://openwebnet-ha.github.io/MyHOME/"
+_V21_PREVIEW_README_SLUGS: tuple[str, ...] = (
+    "configuration/openzigbee/",
+    "configuration/intercom/",
+    "sidepanel/",
+)
 _LEGACY_WIKI_RE = re.compile(
     r"github\.com/(?:OpenWebNet-HA|anotherjulien)/MyHOME/wiki",
     re.IGNORECASE,
@@ -1016,6 +1022,12 @@ def check_markdown_link_health() -> tuple[bool, list[str]]:
                         )
                         all_ok = False
                         resolved_md = None
+                    elif root_dir == DOCS_DIR and not resolved.is_relative_to(root_dir.resolve()):
+                        messages.append(
+                            f"Relative link escapes docs/ directory in {rel_path(md_file)}: [{text}]({url_clean})"
+                        )
+                        all_ok = False
+                        resolved_md = None
                     elif resolved.is_file() and resolved.suffix.lower() == ".md":
                         resolved_md = resolved
                     else:
@@ -1026,7 +1038,7 @@ def check_markdown_link_health() -> tuple[bool, list[str]]:
                     gh_slugs = _github_heading_slugs(target_text)
                     mkdocs_slugs = {re.sub(r"-+", "-", s).strip("-") for s in gh_slugs}
                     explicit_ids = _extract_explicit_anchor_ids(target_text)
-                    if frag_str not in (gh_slugs | mkdocs_slugs | explicit_ids):
+                    if frag_str not in (mkdocs_slugs | explicit_ids):
                         messages.append(
                             f"Broken heading anchor '#{frag_str}' in {rel_path(md_file)}: [{text}]({url_clean})"
                         )
@@ -1088,6 +1100,9 @@ def _validate_canonical_site_urls(text: str, source_label: str) -> list[str]:
         if sub.startswith("latest/"):
             target_root = DOCS_DIR
             rel_url = sub[len("latest/") :]
+        elif sub.startswith("dev/"):
+            target_root = DOCS_DIR
+            rel_url = sub[len("dev/") :]
         elif sub.startswith("0.9.4/") or sub.startswith("legacy/"):
             target_root = DOCS_V09_DIR
             rel_url = sub.split("/", 1)[1]
@@ -1117,9 +1132,9 @@ def _validate_canonical_site_urls(text: str, source_label: str) -> list[str]:
         if frag:
             target_text = md_target.read_text(encoding="utf-8")
             gh_slugs = _github_heading_slugs(target_text)
-            mkdocs_slugs = {re.sub(r"-+", "-", s) for s in gh_slugs}
+            mkdocs_slugs = {re.sub(r"-+", "-", s).strip("-") for s in gh_slugs}
             explicit_ids = _extract_explicit_anchor_ids(target_text)
-            if frag not in (gh_slugs | mkdocs_slugs | explicit_ids):
+            if frag not in (mkdocs_slugs | explicit_ids):
                 errs.append(
                     f"{source_label} links to missing anchor '#{frag}' in {rel_path(md_target)} ('{full_url}')"
                 )
@@ -1415,6 +1430,29 @@ def check_readme_and_site_standards() -> tuple[bool, list[str]]:
         if "refs/heads/gh-pages:refs/remotes/origin/gh-pages" not in wf_text:
             messages.append(
                 ".github/workflows/docs.yml must fetch origin/gh-pages explicitly before running mike"
+            )
+            all_ok = False
+        if "chore/release-*" not in wf_text:
+            messages.append(
+                ".github/workflows/docs.yml must trigger on 'chore/release-*' branches to deploy '/dev/' previews"
+            )
+            all_ok = False
+        if (
+            "mkdocs build --strict -f mkdocs.yml" not in wf_text
+            or "mkdocs build --strict -f mkdocs-v0.9.yml" not in wf_text
+        ):
+            messages.append(
+                ".github/workflows/docs.yml must run 'mkdocs build --strict' on both mkdocs.yml and mkdocs-v0.9.yml"
+            )
+            all_ok = False
+        if "STALE_DEV_ALIASES" not in wf_text or "dev beta" not in wf_text:
+            messages.append(
+                ".github/workflows/docs.yml must attach 'beta' alias to 'dev' during pre-releases and strip it on stable deploys"
+            )
+            all_ok = False
+        if "NEWER_RELEASE_BRANCH" not in wf_text or "refs/remotes/origin/chore/release-*" not in wf_text:
+            messages.append(
+                ".github/workflows/docs.yml must guard '/dev/' and 'beta' from older master pushes when a newer origin/chore/release-* branch exists"
             )
             all_ok = False
 
@@ -2377,11 +2415,16 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
                     all_ok = False
 
     # 2. mkdocs.yml and mkdocs-v0.9.yml edit_uri branch check
-    for mk_file, expected_dir_slug in ((MKDOCS_YML, "docs"), (MKDOCS_V09_YML, "docs-v0.9")):
+    #    mkdocs.yml tracks the active release/default branch; frozen legacy mkdocs-v0.9.yml
+    #    stays permanently pinned to 'master' so deleted release branches never 404 v0.9.4 edit links.
+    for mk_file, expected_dir_slug, mk_branch in (
+        (MKDOCS_YML, "docs", expected_branch),
+        (MKDOCS_V09_YML, "docs-v0.9", "master"),
+    ):
         if not mk_file.exists():
             continue
         mk_text = mk_file.read_text(encoding="utf-8")
-        expected_uri = f"edit/{expected_branch}/{expected_dir_slug}/"
+        expected_uri = f"edit/{mk_branch}/{expected_dir_slug}/"
         edit_uri_re = re.compile(
             rf"edit/{_KNOWN_BRANCH_PLAIN_RE}/{re.escape(expected_dir_slug)}/"
         )
@@ -2392,7 +2435,7 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
                 mk_text = edit_uri_re.sub(lambda _: expected_uri, mk_text)
                 mk_file.write_text(mk_text, encoding="utf-8")
                 messages.append(
-                    f"Updated edit_uri branch to '{expected_branch}' in {rel_path(mk_file)}"
+                    f"Updated edit_uri branch to '{mk_branch}' in {rel_path(mk_file)}"
                 )
             else:
                 messages.append(
@@ -2442,6 +2485,78 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
                 f"{rel_path(bp_doc)} missing blueprint URL targeting branch '{expected_branch}'"
             )
             all_ok = False
+
+    # 4. General GitHub blob/<branch>/... links across docs/**/*.md:
+    #    While on a pre-release branch (e.g. chore/release-2.1.0), both 'master' (existing files)
+    #    and expected_branch (new pre-release files) are valid; once manifest.json becomes a
+    #    stable release (expected_branch == 'master'), only 'master' is allowed and any
+    #    chore/release-* or v2-phase1-architecture blob links are flagged / flipped to 'master'.
+    if DOCS_DIR.is_dir():
+        allowed_doc_branches = {"master", expected_branch}
+        doc_blob_re = re.compile(
+            rf"(https://github\.com/OpenWebNet-HA/MyHOME/blob/)({_KNOWN_BRANCH_PLAIN_RE})(/(?!blueprints/))"
+        )
+        for md_doc in sorted(DOCS_DIR.rglob("*.md")):
+            md_text = md_doc.read_text(encoding="utf-8")
+            stale_branches = [
+                m.group(2)
+                for m in doc_blob_re.finditer(md_text)
+                if m.group(2) not in allowed_doc_branches
+            ]
+            if stale_branches:
+                if update:
+                    new_md_text = doc_blob_re.sub(
+                        lambda m: (
+                            f"{m.group(1)}{expected_branch}{m.group(3)}"
+                            if m.group(2) not in allowed_doc_branches
+                            else m.group(0)
+                        ),
+                        md_text,
+                    )
+                    md_doc.write_text(new_md_text, encoding="utf-8")
+                    messages.append(
+                        f"Updated GitHub blob URL branch to '{expected_branch}' in {rel_path(md_doc)}"
+                    )
+                else:
+                    messages.append(
+                        f"Outdated GitHub blob URL branch {stale_branches[0]!r} in {rel_path(md_doc)} "
+                        f"(expected '{expected_branch}' for version {manifest_version})"
+                    )
+                    all_ok = False
+
+    # 5. README.md v2.1 preview manual URLs (/dev/... on chore/release-2.1.0 vs /latest/... on stable):
+    default_readme = REPO_ROOT / "README.md"
+    default_manifest = REPO_ROOT / "custom_components" / "myhome" / "manifest.json"
+    readme_target = (
+        README_MD
+        if (README_MD != default_readme or MANIFEST_JSON == default_manifest)
+        else (MANIFEST_JSON.parent / "README.md")
+    )
+    if readme_target.is_file():
+        expected_channel = "dev" if expected_branch == "chore/release-2.1.0" else "latest"
+        stale_channel = "latest" if expected_channel == "dev" else "dev"
+        rm_text = readme_target.read_text(encoding="utf-8")
+        new_rm_text = rm_text
+        stale_found: list[str] = []
+        for slug in _V21_PREVIEW_README_SLUGS:
+            stale_u = f"{CANONICAL_DOCS_URL}{stale_channel}/{slug}"
+            exp_u = f"{CANONICAL_DOCS_URL}{expected_channel}/{slug}"
+            if stale_u in new_rm_text:
+                stale_found.append(stale_u)
+                if update:
+                    new_rm_text = new_rm_text.replace(stale_u, exp_u)
+        if stale_found:
+            if update:
+                readme_target.write_text(new_rm_text, encoding="utf-8")
+                messages.append(
+                    f"Updated v2.1 manual preview URLs to '/{expected_channel}/' in {rel_path(readme_target)}"
+                )
+            else:
+                messages.append(
+                    f"Outdated manual channel URL {stale_found[0]!r} in {rel_path(readme_target)} "
+                    f"(expected '/{expected_channel}/' for version {manifest_version})"
+                )
+                all_ok = False
 
     if all_ok:
         messages.append(
@@ -2538,6 +2653,59 @@ def sync_packaging_metadata(update: bool = False) -> tuple[bool, list[str]]:
     if needs_toml_update:
         PYPROJECT_TOML.write_text(new_toml, encoding="utf-8")
 
+    default_req_docs = REPO_ROOT / "requirements-docs.txt"
+    default_pyproject = REPO_ROOT / "pyproject.toml"
+    req_docs_file = (
+        REQUIREMENTS_DOCS_TXT
+        if (REQUIREMENTS_DOCS_TXT != default_req_docs or PYPROJECT_TOML == default_pyproject)
+        else (PYPROJECT_TOML.parent / "requirements-docs.txt")
+    )
+    needs_req_docs_update = False
+    if req_docs_file.exists():
+        def _extract_ownd_req_lines(text: str) -> list[str]:
+            extracted: list[str] = []
+            for raw_line in text.splitlines():
+                code_part = raw_line.split("#", 1)[0].strip()
+                if code_part and re.match(r"^OWNd\b", code_part, flags=re.IGNORECASE):
+                    extracted.append(code_part)
+            return extracted
+
+        req_docs_text = req_docs_file.read_text(encoding="utf-8")
+        ownd_lines = _extract_ownd_req_lines(req_docs_text)
+        if ownd_lines != [ownd_req]:
+            if update and ownd_lines:
+                rewritten_lines: list[str] = []
+                replaced_first = False
+                for raw_line in req_docs_text.splitlines():
+                    code_part, sep, comment_part = raw_line.partition("#")
+                    if code_part.strip() and re.match(r"^OWNd\b", code_part.strip(), flags=re.IGNORECASE):
+                        if not replaced_first:
+                            if sep:
+                                rewritten_lines.append(f"{ownd_req}  #{comment_part}")
+                            else:
+                                rewritten_lines.append(ownd_req)
+                            replaced_first = True
+                        # Drop any duplicate OWNd lines
+                    else:
+                        rewritten_lines.append(raw_line)
+                trailing_nl = "\n" if req_docs_text.endswith(("\n", "\r")) else ""
+                new_req_docs = "\n".join(rewritten_lines) + trailing_nl
+                req_docs_file.write_text(new_req_docs, encoding="utf-8")
+                verified_lines = _extract_ownd_req_lines(req_docs_file.read_text(encoding="utf-8"))
+                if len(verified_lines) == 1 and verified_lines == [ownd_req]:
+                    needs_req_docs_update = True
+                    messages.append(f"Updated {rel_path(req_docs_file)} dependency to '{ownd_req}'")
+                else:
+                    messages.append(
+                        f"{rel_path(req_docs_file)} post-update verification failed for '{ownd_req}' (got {verified_lines})"
+                    )
+                    all_ok = False
+            else:
+                messages.append(
+                    f"{rel_path(req_docs_file)} missing exact '{ownd_req}' pin (got {ownd_lines})"
+                )
+                all_ok = False
+
     if CONTRIBUTING_MD.exists():
         contrib_text = CONTRIBUTING_MD.read_text(encoding="utf-8")
         if "Python 3.14" not in contrib_text:
@@ -2547,9 +2715,9 @@ def sync_packaging_metadata(update: bool = False) -> tuple[bool, list[str]]:
             messages.append("CONTRIBUTING.md references stale pre-3.14 Python version")
             all_ok = False
 
-    if all_ok and not needs_toml_update:
+    if all_ok and not needs_toml_update and not needs_req_docs_update:
         messages.append(
-            f"Packaging metadata verified cleanly (pyproject.toml v{manifest_version}, >=3.14, {ownd_req})."
+            f"Packaging metadata verified cleanly (pyproject.toml & requirements-docs.txt v{manifest_version}, >=3.14, {ownd_req})."
         )
     return all_ok, messages
 

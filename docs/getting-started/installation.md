@@ -58,6 +58,9 @@ grep '"version"' myhome/manifest.json && \
 ha core restart
 ```
 
+> [!NOTE]
+> `TAG="2.1.0b1"` applies once the `2.1.0b1` pre-release tag is published on [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) (at which point it can also be installed via Marketplace or HACS with pre-releases enabled). Until `2.1.0b1` is published, set `TAG` to the latest published release tag (for example `TAG="2.0.4"`).
+
 ---
 
 ### 📁 Manual Download via Samba / Studio Code Server

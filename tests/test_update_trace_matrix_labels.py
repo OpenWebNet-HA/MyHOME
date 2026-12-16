@@ -27,6 +27,7 @@ def test_canonical_gateway_maps_slashed_and_alias_labels(trace_matrix) -> None:
     assert trace_matrix.canonical_gateway("HL4684") == "H4684"
     assert trace_matrix.canonical_gateway("L4684") == "H4684"
     assert trace_matrix.canonical_gateway("AM4890") == "H4890"
+    assert trace_matrix.canonical_gateway("067292") == "H4890"
     assert trace_matrix.canonical_gateway("F459") == "F459"
     assert trace_matrix.canonical_gateway("MyHomeServer1") == "MyHomeServer1"
 

@@ -253,7 +253,7 @@ A configured streaming decoder belongs to an integration that does not accept di
 ### How to resolve
 1. **Interactive Repair Flow (Recommended)**:
     - Click **Submit** on the Repair issue card.
-    - If Home Assistant detects an active **DLNA Digital Media Renderer (DMR)** companion entity for the same physical player, the repair flow automatically updates your MyHOME decoder configuration to use the DLNA companion entity in 1 click.
+    - If Home Assistant detects an active **DLNA Digital Media Renderer (DMR)** companion entity for the same physical player, confirming the repair flow keeps your primary decoder slot intact and reloads the gateway entry so the dynamic companion bridge attaches the DLNA companion automatically in 1 click.
 2. **Manual Configuration**:
     - If the DLNA companion is not yet discovered or configured:
         - Enable UPnP / DLNA in the streamer's mobile app settings.
@@ -416,7 +416,7 @@ The first time the integration reads a valid `myhome.yaml` section for a gateway
 - If the file is removed, cannot be parsed, fails validation, or no longer has a section for this gateway, the gateway's devices load from the last copy instead, including their travel times and feature flags.
 
 ### How to resolve
-This notice is informational. Once you have verified your entities in Home Assistant, you can archive or remove `myhome.yaml` and dismiss the notice.
+This notice is informational. Once you have verified your entities in Home Assistant, you can archive or remove `myhome.yaml` and dismiss the notice. If you later want to clear the gateway's persisted `myhome.yaml` snapshot as well, open **Settings → Devices & Services → MyHOME → Configure → Gateway settings**, tick **Clear saved myhome.yaml configuration** (`clear_migrated_yaml`), and save (see [Clear a gateway’s saved YAML configuration](../migration/legacy-yaml.md#clear-a-gateways-saved-yaml-configuration)).
 
 ---
 

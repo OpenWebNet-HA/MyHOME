@@ -71,8 +71,10 @@ itself, so on actuators that report their real stop that status usually arrives
 first. The backend dates it (`motor_stopped: true`, `stopped_elapsed` in seconds from
 the movement anchor) and keeps waiting for `endpoint`; the leg's 600-second deadline
 stays armed, so no confirmation still ends in `travel_timeout`. A stop status within
-1.5 seconds of the movement anchor (`ECHO_WINDOW`) is taken as the gateway relaying a
-stop around our own command and dates nothing; the real end stop does. The stop
+the cover's command-echo window (`echo_window()`: `1.5` seconds on SCS buses via
+`ECHO_WINDOW`, or `4.0` seconds on OpenZigBee `3578` gateways via `ZIGBEE_ECHO_WINDOW`)
+of the movement anchor is taken as the gateway relaying a stop around our own command
+and dates nothing; the real end stop does. The stop
 publishes a new state, so an `endpoint` sent with the sequence just before it is
 still accepted, as long as nothing else has changed since. Confirmed after the
 status, the leg records `stopped_elapsed`, without the operator's reaction time;
@@ -108,7 +110,7 @@ initial open for positioning, close for the closing time, and open for the openi
 time, with one-second pauses between runs. Only the latter two are saved after
 review. The panel shows run/phase, backend elapsed time, Stop and Cancel.
 
-This adapts #349's sequence and 59–65-second guard into the existing socket-owned
+This adapts #349's sequence and whole-minute actuator cutoff guard (`60..600` s configurator steps: `59–65` s at `60` s `M=0`, `119–130` s at `120` s `M=1`, up to `10` min, from `limit - 1 s` to `limit + 5 s/min`) into the existing socket-owned
 session and guarded command queue. It does not import #349's config-entry timing
 store or native calibration services/buttons. Both panel modes share ownership,
 lease, revision checks, profile persistence and interruption/cleanup behavior.
@@ -117,14 +119,14 @@ Each run requires matching bus movement feedback within 10 seconds of its reques
 There is no command-write or browser-clock fallback. Only a standard actuator
 stop status (`state == 0`) completes an automatic run. A stop within 0.15 seconds
 of the movement anchor is ignored as a possible echo; the deadline remains active.
-A run in the inclusive 59–65-second window interrupts the entire cycle immediately.
+A run ending inside any whole-minute configurator cutoff window (`_actuator_cutoff`, `60..600` s, such as `59–65` s or `119–130` s) interrupts the entire cycle immediately (`automatic_cutoff`).
 No stop within 180 seconds also interrupts and requests Stop. Measured closing and
 opening runs must be at least one second; the initial positioning run may be
 shorter. All provisional times and provenance are discarded on interruption.
 
 An actuator stop is not physical endpoint proof. A 30-second actuator timer on a
-14-second shutter may still produce a 30-second result; the factory-cutoff guard
-does not detect arbitrary installer timers. A wall-button stop may be
+14-second shutter may still produce a 30-second result; the whole-minute cutoff guard
+does not detect arbitrary non-minute installer timers. A wall-button stop may be
 indistinguishable from an actuator stop. Do not use other controls during the run;
 observe the motion and reject implausible results. Advanced covers remain excluded.
 No endpoint-confirmation action is accepted in automatic mode, and no physical

@@ -8,10 +8,13 @@ calibration proposal.
 
 ## What is active
 
-Panel 0.30.0 connects this engine to optional profile geometry and timed-cover
-control. See [runtime, API, migration and limitations](cover-nonlinear-runtime.md).
-Existing profiles stay linear until explicitly configured. The engine itself
-remains independent of HA, clocks, storage and the bus.
+Connected in `v2.1.0` (`panel 0.43.0`) to profile storage v8, export format v5,
+guided geometry & saved-time tape calibration ([Guided Geometry](cover-guided-geometry.md)),
+timed-cover runtime tracking ([Nonlinear Runtime](cover-nonlinear-runtime.md)),
+and the [WebSocket API](panel-websocket-api.md). Existing timing-only profiles
+stay linear until geometry is measured or configured. The mathematical engine
+(`custom_components/myhome/cover_motion.py`) remains pure and independent of HA,
+clocks, storage and the bus.
 
 ## Physical coordinates and partial movements
 
@@ -86,17 +89,21 @@ NaN and infinity. Impossible states, unknown override keys and targets opposite
 to the selected direction fail explicitly. Excess elapsed time saturates at an
 end stop, while negative elapsed time is rejected.
 
-## Runtime boundary and remaining measurement work
+## Runtime boundary and deferred extensions
 
 The [runtime adapter](cover-nonlinear-runtime.md) retains fractional slat state,
-freezes the model during each run and re-establishes position after restart.
+freezes the model during each run, handles pre-move `STOP` (`stop_before_move`)
+on single-telegram gateways, and restores state across restarts (`#1116`).
 `advance` and `duration` use motor seconds; command anchoring and actual Stop
-write times belong to the adapter. Start/stop latency parameters are not yet
-exposed as profile configuration. Personal geometry overrides are also deferred.
+write times belong to the adapter.
 
-The guided flow still needs lift-off measurement, physical travel readings,
-roll fitting, an independent check and review before atomic Save. Existing
-calibration remains timing-only; it does not measure geometry or accuracy.
+Guided lift-off measurement, physical travel readings, bounded `1–5` roll fitting
+(`cover_calibration_fit.py`), before-save model verification (`cover_calibration_check.py`,
+`0.1` cm quantization), and atomic new or source-shared profile saves are
+implemented in [Guided Geometry](cover-guided-geometry.md) (wire schemas in
+[WebSocket API](panel-websocket-api.md)). Profile-level `start_delay_s` /
+`stop_latency_s` configuration and per-cover geometry overrides
+(`geometry_overrides: false`) remain deferred.
 
 ## Verification
 
@@ -104,5 +111,6 @@ Tests cover the exact linear limit, independently computed roll-curve examples,
 full and partial runs in both directions, Stop/resume and reversal within slats,
 inverse round trips, numerical stability near roll 1, physical saturation,
 contract scaling and inverse scaling, per-key overrides, immutability and invalid
-inputs. These checks establish mathematical consistency, not centimetre accuracy
-on an installation; that requires the guided readings and independent check.
+inputs. These unit checks verify mathematical consistency; physical positioning on
+an installation is verified with tape readings and the guided check run
+([Guided Geometry](cover-guided-geometry.md#check-of-the-measured-model)).

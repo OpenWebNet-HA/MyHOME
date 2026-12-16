@@ -1,5 +1,8 @@
 # Shared MyHOME panel contract — implementation and proposal
 
+> [!NOTE]
+> **Historical Architecture Milestone Record**: This page preserves the pre-merge fork comparison and contract convergence discussions (`0.9.0`–`0.31.0`) recorded prior to upstream [PR #374](https://github.com/OpenWebNet-HA/MyHOME/pull/374). Proposed draft endpoint names below (`myhome/panel/texts`, `myhome/covers/*`) were superseded during integration. For the shipped `v2.1.0` (`0.43.0`) implementation status and canonical WebSocket wire contract (storage v8, export v5, `myhome/panel/inventory`, `myhome/cover_profiles/*`, `myhome/cover_calibration/*`), see [Implementation Status](panel-status.md) and [WebSocket API](panel-websocket-api.md).
+
 > Panel 0.31.0 adds [guided slat/roll measurement](cover-guided-geometry.md): basic new-profile path, backend tape fitting and atomic review/save.
 
 > Runtime baseline — panel 0.30.0: [optional slat/roll profiles and runtime](cover-nonlinear-runtime.md)

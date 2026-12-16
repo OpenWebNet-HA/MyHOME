@@ -54,9 +54,9 @@ Once connected:
 
 ## ⚙️ Step 3: Tune Integration Options
 
-Fine-tune runtime parameters by clicking **Configure** on the MyHOME integration card:
+Fine-tune runtime parameters by clicking **Configure** on the MyHOME integration card (in v2.1, **Configure** opens a two-item menu: **MyHOME panel** to open the [MyHOME Administration Sidepanel](../sidepanel.md), and **Gateway settings** to edit runtime options):
 
-* **Command Worker Concurrency (`command_worker_count`)**: Number of asynchronous command workers (default `1`, or `2` on `F455` and `MyHomeServer1`; up to `2` on `MH202` and up to `4` on `F454`, `F455`, `F461`, and `MyHomeServer1`).
+* **Command Worker Concurrency (`command_worker_count`)**: Number of asynchronous command workers (default `1`, or `2` on `F455` and `MyHomeServer1`; up to `2` on `3488` / `067259` and `MH202`, and up to `4` on `F454`, `F455`, `F459`, `F461`, and `MyHomeServer1`).
 * **Dimmer Transition Mode (`transition_mode`)**: Choose between `software_stepped` (smooth **25-step** software fade interpolation managed by Home Assistant) and `native` (actuator hardware fade speed parameter).
 * **Event Bus Broadcasting (`generate_events`)**: Toggle whether raw bus frames are emitted as `myhome_message_event` events to Home Assistant for custom event automations.
 * **Dynamic Proxy Decoders (`decoder_1_entity`–`decoder_4_entity`)**: Map network audio decoders (Music Assistant, Squeezelite, WiiM, DLNA DMR) to physical F441/F441M matrix source inputs for Diffusione Sonora.
