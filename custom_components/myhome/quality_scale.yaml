@@ -34,7 +34,7 @@ rules:
     comment: docs/configuration/services.md documents all 21 services and their fields (services.yaml, strings.json and icons.json list the same 21).
   docs-triggers:
     status: done
-    comment: docs/configuration/cen_cenplus.md documents CEN / CEN+ device triggers.
+    comment: docs/configuration/cen_cenplus.md and docs/configuration/supported_functions.md document the 9 CEN / CEN+ pushbutton/rotary device triggers and 3 gateway-level centralized shutter device triggers.
   docs-conditions:
     status: exempt
     comment: The integration provides no custom conditions.
@@ -134,7 +134,7 @@ rules:
     comment: docs/configuration/troubleshooting.md - symptom, the identifying log line or frame, and the fix; linked from the README.
   docs-use-cases:
     status: done
-    comment: docs/configuration/use_cases.md - nine end-to-end scenarios with the configuration or automation for each.
+    comment: docs/configuration/use_cases.md - twelve end-to-end scenarios with the configuration or automation for each.
   dynamic-devices:
     status: done
     comment: PlatformDiscovery (discovery.py) creates an entity from the first frame of an unknown address and routes later frames to it; registry entries are restored first so devices exist before the bus speaks.
@@ -161,7 +161,7 @@ rules:
     comment: async_step_reconfigure implemented allowing in-place IP, port, password, and USB/serial port updates.
   repair-issues:
     status: done
-    comment: gateway.py raises gateway_identity_mismatch / gateway_identity_corrected repair issues when the WHO=13 device type contradicts the configured model, and clears them when they agree; password rejection uses ConfigEntryAuthFailed (native reauth repair).
+    comment: repairs.py, device_health.py, and gateway.py raise 22 self-clearing and interactive repair issues (documented in docs/diagnostics/repair-issues.md), including gateway identity mismatch/correction, F460 LAN blocks, shared-bus topology & failover, heating central-unit/zone faults, decoder companions, and cover calibration cutoffs; password rejection uses ConfigEntryAuthFailed (native reauth repair).
   stale-devices:
     status: done
     comment: Empty orphaned devices are pruned at setup; async_remove_config_entry_device lets the user delete any bus device (a device still wired in reappears on its next status frame) and refuses only the gateway device.

@@ -1340,7 +1340,7 @@ def test_gate6_blueprints_and_stable_version_branch_transition(
 
     assert "/blob/chore/release-2.1.0/blueprints/" in door_bp.read_text(encoding="utf-8")
     assert "edit_uri: edit/chore/release-2.1.0/docs/" in mkdocs_main.read_text(encoding="utf-8")
-    assert "edit_uri: edit/chore/release-2.1.0/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
+    assert "edit_uri: edit/master/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
     hw_text_beta = hw_guide.read_text(encoding="utf-8")
     assert "blob%2Fchore%2Frelease-2.1.0%2Fblueprints%2F" in hw_text_beta
     assert "blob%2Fchore/release-2.1.0%2Fblueprints%2F" not in hw_text_beta

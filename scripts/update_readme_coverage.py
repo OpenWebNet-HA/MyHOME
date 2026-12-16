@@ -105,7 +105,7 @@ COMPONENT_NOTES = {
     "custom_components/myhome/media_player_zone.py": "Shared state, volume/mute primitives, and DecoderPool access for audio zone mixins",
     "custom_components/myhome/migrate.py": "Config-entry version upgrades and zero-friction entity/device registry migrations",
     "custom_components/myhome/myhome_device.py": "Base entity class, DeviceInfo registry linkage, and availability lifecycle",
-    "custom_components/myhome/number.py": "Direct FM radio frequency number entities (87.50–108.00 MHz) for F500/F500N tuners",
+    "custom_components/myhome/number.py": "Native WHO=2 cover minimum_position_step (1–5 %) and WHO=16/22 FM radio frequency (87.50–108.00 MHz) number entities",
     "custom_components/myhome/poll_health.py": "Adaptive suppression of non-answering bus addresses during background status polls",
     "custom_components/myhome/repairs.py": "Home Assistant Repair issue builders, interactive fix flows, and cleanup helpers",
     "custom_components/myhome/router.py": "O(1) WHO/WHERE frame router dispatching bus telegrams to registered entities",
@@ -298,9 +298,16 @@ def update_readme_and_svg():
     # ── 2. Generate updated coverage.svg ─────────────────────────────────────
     color = "#4c1" if rate_round >= 80 else ("#dfb317" if rate_round >= 60 else "#e05d44")
     svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="98" height="20"><linearGradient id="b" x2="0" y2="100%"><stop offset="0" stop-color="#bbb" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient><mask id="a"><rect width="98" height="20" rx="3" fill="#fff"/></mask><g mask="url(#a)"><path fill="#555" d="M0 0h61v20H0z"/><path fill="{color}" d="M61 0h37v20H61z"/><path fill="url(#b)" d="M0 0h98v20H0z"/></g><g fill="#fff" text-anchor="middle" font-family="DejaVu Sans,Verdana,Geneva,sans-serif" font-size="11"><text x="30.5" y="15" fill="#010101" fill-opacity=".3">coverage</text><text x="30.5" y="14">coverage</text><text x="79.5" y="15" fill="#010101" fill-opacity=".3">{rate_round}%</text><text x="79.5" y="14">{rate_round}%</text></g></svg>'''
-    with open(COVERAGE_SVG, "w", encoding="utf-8") as f:
-        f.write(svg)
-    print(f"Updated {COVERAGE_SVG} -> {rate_round}% ({color})")
+    existing_svg = None
+    if os.path.exists(COVERAGE_SVG):
+        with open(COVERAGE_SVG, "r", encoding="utf-8") as f:
+            existing_svg = f.read()
+    if existing_svg != svg:
+        with open(COVERAGE_SVG, "w", encoding="utf-8") as f:
+            f.write(svg)
+        print(f"Updated {COVERAGE_SVG} -> {rate_round}% ({color})")
+    else:
+        print(f"Verified {COVERAGE_SVG} already up to date -> {rate_round}% ({color})")
 
     # Sort files: 100% files first (by note order), then descending coverage
     def sort_key(item):

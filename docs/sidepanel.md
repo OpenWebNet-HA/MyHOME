@@ -76,11 +76,11 @@ custom element is defined. Once the JavaScript finishes loading, those values
 are replayed through the component setters so the inventory starts immediately.
 This avoids a blank first visit that previously required navigating away and back.
 
-All five bus monitor WebSocket commands (`history`, `stream`, `send`, `clear`,
-`info`) require an administrator, enforced by Home Assistant before gateway
-lookup or any bus/buffer access. This also applies to the standalone Lovelace
-monitor card: non-admin accounts receive `unauthorized`. Normal Home Assistant
-entity controls are unaffected.
+All six bus monitor WebSocket commands (`history`, `stream`, `send`,
+`check_frame`, `clear`, `info`) require an administrator, enforced by Home
+Assistant before gateway lookup or any bus/buffer access. This also applies to
+the standalone Lovelace monitor card: non-admin accounts receive `unauthorized`.
+Normal Home Assistant entity controls are unaffected.
 
 The bus API returns "not found" when an explicitly requested gateway does
 not exist, rather than silently selecting another bus. Requests with no gateway
@@ -127,11 +127,12 @@ parameters. This refreshes assets independently from integration releases.
 
 ## Developer contracts
 
-- [Implemented panel/profile API (0.11.0)](panel-websocket-api.md): current commands,
-  snapshots, validation, revisions, errors and revision subscriptions.
-- [Shared panel contract proposal](panel-shared-contract.md): pinned comparison with
-  the calibration fork, proposed gateway/texts/refresh/error contracts, review
-  decisions and the sequence before porting guided calibration. Draft only.
+- [Implemented panel/profile API (0.43.0)](panel-websocket-api.md): current commands,
+  snapshots, validation, revisions, errors, calibration session protocol, and
+  revision subscriptions.
+- [Shared panel contract milestone record](panel-shared-contract.md): historical
+  fork comparison and pre-merge contract decisions recorded during convergence
+  onto the unified `v2.1.0` panel backend.
 - [Calibration UI overview](panel-calibration-screens.md#current-behaviour): current
   Calibration tab behaviour, deep-links, unified exit flow, and historical mockup mapping.
 - [Open a cover's Calibration view from another tab](panel-calibration-open-cover.md):

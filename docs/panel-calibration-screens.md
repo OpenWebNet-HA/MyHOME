@@ -91,13 +91,18 @@ the texts it uses and the message it sends.
 
 | File | Role |
 | --- | --- |
-| `panel-calibration-tab.js` | The Calibration view: list, filters, expanded row, row menu, Assign profile, open session, several covers in sequence |
-| `panel-calibration-wizard.js` | The wizard: layout, events, sessions, automatic continuation, leaving |
+| `panel-calibration-tab.js` | The Calibration view: list, filters, Overview/Details dialog, row menu, Change profile, and open session |
+| `panel-calibration-wizard.js` | The wizard: layout, events, sessions, automatic continuation, unified exit flow (`leave(door)`) |
 | `panel-calibration-screens.js` | `buildScreen()`: which board a moment is, as plain data (no DOM, no messages) |
 | `panel-calibration-gateway.js` | `LiveCalibrationGateway` (the existing session) and `PreviewCalibrationGateway` (local) |
+| `panel-calibration-layout.js` | Responsive dialog/sheet layout, focus management, keyboard tracking (`followKeyboard`), filter/chip fitting, scroll locking, and drag-to-close |
+| `panel-calibration-morph.js` | DOM morphing that preserves focus, scroll state, and active form inputs across wizard and tab updates |
+| `panel-calibration-visual.js` | Shared cover, slat, and roll visual-state helpers consumed by the calibration screens and profile dialog |
 | `panel-calibration-illustration.js` | The wizard's drawings, one per illustration id (`window-closed`, `two-runs`, `lift-sequence`, `descent-sequence`, `ascent-sequence`, `lift-zoom`, `curtain-open-tape`, `curtain-partial-tape`, `check`); `buildScreen()` picks the id and its place (`before-body`: under the title, steps and briefings; `after-body`: between the text and the field, tape readings) from the board code (none on A-09, which shows only its wait box; A-16 uses `curtain-partial-tape`). Each id is an inline SVG from `panel-calibration-illustrations-svg.js` (generated from the Figma exports, data only), drawn at the Figma size (shrinks with the column); its colours are `--wiz-ill-*` properties of the wizard, light by default and dark when the wizard has `data-theme="dark"` (from `hass.themes.darkMode`, else the system preference) |
 | `panel-calibration-text.js` | `**bold**` and paragraphs from escaped text, localized numbers, dates and lists |
-| `panel-translations.js` | `calTab…` (view), `wiz_T001…` (generated from the translation sheet), `wiz…` (screen-only) |
+| `panel-profile-assign.js` | Shared profile-assignment sublines, cover search/selection helpers, and assignment error formatting |
+| `panel-translations.js` | `calTab…` (view), `wiz_T001…` (wizard catalog), `wiz…` (screen-only) in English (`en`) and Italian (`it`) |
+| `panel-calibration.css` | Stylesheet for the Calibration tab, Overview/Details dialog, Change profile sheet, and responsive wizard |
 
 The wizard never builds a WebSocket message itself. `LiveCalibrationGateway` extends the `CoverCalibration` engine of
 the profile dialog and only replaces its drawing, so subscriptions, heartbeats, reconnection, take control (two taps
@@ -200,11 +205,12 @@ summary (`reading_discrepancy`). As in the profile dialog, the intermediate runs
 no elapsed time (Home Assistant stops them); their wait card keeps the stages and a progress bar. A check run, which
 Home Assistant stops in the same way, is shown alike.
 
-The summary has one **Save** and the switch *Also save as reusable profile*: on for a first cover, off when the cover
-already follows a profile; on with a followed profile offers *Create a new profile* (default) or *Update «…»*. Today a
-`geometry` session saves only as a new profile, so saving on the cover only or updating a shared profile shows
-`wizSaveUnavailable` and keeps Save disabled. The summary only saves: *Continue with fine-tuning* (T103) is
-on A-34 once the base calibration is saved, and opens the fine-tuning A-22…A-34 at once on the values just saved.
+The summary has one **Save** and the destination selector: in shipped `0.43.0`, both `guided` and `geometry` sessions
+save into a new profile (`save_mode: "new"`) or, when the measured cover is the followed profile's source, update that
+shared profile (`save_mode: "shared"` after a revision-bound impact preview); follower covers save into a new profile of
+their own, and `cover_only` is not offered as a calibration save destination. In the historical A-34 flow, *Continue
+with fine-tuning* (T103) opened the local preview A-22…A-34 on the values just saved (whereas shipped saved-time tape
+refinement runs live via `mode: "geometry", keep_times: true`).
 
 ## Path B — like a cover already measured (preview)
 
@@ -235,7 +241,7 @@ C-01 (T184–T188) shows what the cover uses (a box with a bold title and one li
 | S-01…S-05 | a published `problem` (future): the motor state as plain lines under the text, S-05 also the stopped stopwatch (T257, from `problem.elapsed_s` when L2 sends it) | T240–T258 | `repeat_step`, Stop |
 | S-06 | `expired` | T259, T260 | Start over, Close |
 | S-07 | read-only view: in the actions column T262 and T263 as plain text, then Take control (outlined while the owner is present) | T262–T265, `calConfirmTakeControl`; no reading field | Take control (two taps while the owner is present); Stop while it may move |
-| — | Leaving the tab (another tab, gateway, category, cover view, link, type or area filter) while this tab owns a live session: *Calibration in progress* asks through the shell's `setBeforeLeave` guard; the browser's `beforeunload` warning while it is open | T408, T409 ({minutes} from `recovery_seconds`, 30 by default), T410, T411, T269 | *Continue calibration* stays; *Leave and resume later* leaves it open (the list shows it first with *Open session*); *Leave without saving* sends `cancel` first |
+| — | Leaving the tab (another tab, gateway, category, cover view, link, type or area filter) while this tab owns a live session: *Calibration in progress* asks through the shell's `setBeforeLeave` guard; the browser's `beforeunload` warning while it is open | T408, T409 ({minutes} from `held_if_left_seconds` / `recovery_seconds`, capped at 10 minutes via `ABSENT_LEASE_SECONDS = 600`), T410, T411, T269 | *Continue calibration* stays; *Leave and resume later* leaves it open (the list shows it first with *Open session*); *Leave without saving* sends `cancel` first |
 | S-08 | Discard during a session: *Exit without saving* as red text on the left, *Continue the calibration* (primary) on the right | T267, T269, T270, `wizExitBodyLive` (live) / T268 (preview) | `cancel` (two buttons only: Stop stays on the page) |
 
 A session reopened from the list is drawn as path C (remeasure everything) when its cover already follows a profile,
@@ -243,27 +249,29 @@ otherwise as path A; its slat choice comes from the view.
 
 ## Preview steps and the backend they wait for
 
-| Preview | Future backend | Where to connect |
+| Preview | Status / Backend | Where connected |
 | --- | --- | --- |
-| Fine-tuning `refine` (A, C) | `refine` on the record just saved | `CalibrationWizard._startRefine` |
-| Path B `profile` | mode `profile_check`; save = follow the profile with the measured travel | `CalibrationWizard._begin`, `_save` |
-| Path C `rolls` | mode `rolls` | `CalibrationWizard._begin` |
-| Save targets `cover_only` / `profile_update` in `geometry` | unified `save {target}` | `LiveCalibrationGateway.supports`, `save` |
-| Session in the overview | `calibration` in `cover_profiles/overview` | `CalibrationTab._read` |
-| Verified status, start time | check result stored with its evidence; `started_at` | `coverStatus`, `CalibrationTab._row` |
-| Problems as steps | `problem` + `repeat_step` | already drawn by `buildScreen` |
+| Multi-point post-save `refine` (A-22…A-33) | Local preview (`PreviewCalibrationGateway` plan `"refine"`); single-cover saved-time tape refinement is **shipped live** via `mode: "geometry", keep_times: true` | `CalibrationWizard._startRefine` vs `_refineTape` |
+| Path B `profile` | Local preview (`previewPathsEnabled()` disabled by default); assigning a profile is **shipped live** via *Change profile* | `CalibrationWizard._begin`, `_save` |
+| Path C `rolls` (points-only preview) | Local preview (`previewPathsEnabled()` disabled by default); saved-time tape refinement runs live via `mode: "geometry", keep_times: true` | `CalibrationWizard._begin` |
+| Save target `profile_update` in `geometry` | **Shipped live** for source covers via `save_mode: "shared"` + `preview_save`; `cover_only` is intentionally omitted for calibration saves | `LiveCalibrationGateway.supports`, `save` |
+| Session in the overview | Read via `cover_profiles/read` probe + `kind: "session"` events on `cover_profiles/subscribe` | `CalibrationTab._read`, `_subscribe` |
+| Verified status (`check_*`) | **Shipped live**: `check_cm`, `check_measured_cm`, `check_expected_cm`, `check_at` stored in `covers.<cover>` and exposed in `cover_profiles/overview` (`precision: "verified"`) | `coverStatus`, `CalibrationTab` |
+| Problems as steps | Future (`problem` + `repeat_step`) | already drawn by `buildScreen` |
 
 The preview is announced before it starts: a line (T318) under path B on A-02, under the start of B-02 and C-37. The end of a
 preview is titled *Preview of the summary* (T320) and says that nothing was saved (T321) or that only the calibration before the
 fine-tuning was (T322).
 
-The preview check rounds the gap half up to the whole centimetre and passes up to 4 cm (`roundHalfUp`,
-`CHECK_THRESHOLD_CM`); its heights come from a rough linear model only meant to fill the screens.
+The local preview check (`PreviewCalibrationGateway`) rounds the gap half up to the whole centimetre and passes up to 4 cm
+(`roundHalfUp`, `CHECK_THRESHOLD_CM`), using a rough linear model only meant to fill preview screens; by contrast, live
+backend geometry checks (`cover_calibration_check.py`) quantize `deviation_cm` and `check_cm` to **a tenth of a centimetre
+(`0.1` cm)** against the nonlinear `CoverMotionModel`.
 
 ## Texts
 
-`wiz_T…` keys are generated from the translation sheet (`ui-texts-en.csv`, columns `italian` and `english`): the
-example names and numbers of the mockups become placeholders (`{cover}`, `{profile}`, `{seconds}`, `{cm}`, `{gap}`,
+`wiz_T…` keys live in `panel-translations.js` (English `en` and Italian `it` catalogs, originally imported from the
+design translation table): the example names and numbers of the mockups become placeholders (`{cover}`, `{profile}`, `{seconds}`, `{cm}`, `{gap}`,
 `{travel}`, …), `**…**` marks bold text, blank lines separate paragraphs. Texts with a count have zero and one forms
 (rows T305–T317, chosen by `counted()` in `panel-calibration-screens.js`); the tab summary uses `calTabCount*` and
 `calTabCount*_one`. Rows that only describe the mockups (example

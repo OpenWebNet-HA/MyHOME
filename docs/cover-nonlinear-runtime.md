@@ -1,13 +1,14 @@
-# Optional slat/roll profiles — panel 0.30.0
+# Optional slat/roll profiles and nonlinear runtime
 
-Panel 0.31.0 adds [guided geometry measurement](cover-guided-geometry.md). The runtime and storage described here remain in use.
-
-The [mathematical foundation](cover-nonlinear-model.md) is now connected to profile
-storage, the shared resolver, impact previews and timed-cover commands. This
-implements the profile/runtime part of the
-[agreed calibration contract](https://github.com/Interstellar0verdrive/MyHOME-stability/blob/51ffaf73a3da3ac09246ee199751e613217e0a78/docs/calibration-contract-proposal.md).
-Existing profiles retain their linear behavior. Nonlinear guided measurement,
-fitting and independent accuracy checks are still future work.
+The [mathematical foundation](cover-nonlinear-model.md) is connected to profile
+storage (**v8**), calibration export (**format v5**), the shared resolver,
+revision-bound impact previews, and timed-cover runtime tracking (`CoverMotionTracker`
+in `custom_components/myhome/cover_motion_runtime.py`). Existing timing-only
+profiles retain their linear behavior (`linear_time`). Guided geometry measurement,
+saved-time tape refinement (`keep_times: true`), Basic calibration slat lift-off,
+and before-save positioning verification (`action: "check"`, `0.1` cm `check_cm`)
+are all shipped in `v2.1.0` (`panel 0.43.0`); see [Guided Geometry](cover-guided-geometry.md)
+and the canonical wire reference in [WebSocket API](panel-websocket-api.md).
 
 ## Opt-in profile geometry
 
@@ -27,11 +28,14 @@ and effective directional times must remain in [1, 600] seconds, including after
 personal timing overrides. Validation rejects the whole mutation before saving.
 Unused profiles and orphan followers are also validated.
 
-No coefficients are fabricated for existing profiles. The current timing-only
-measurement flow does not measure slats or rolls, so the advanced fields require
-values already established by measurement. The WHO shell, three collapsible cover
-sections and separate profile catalogue are retained. The UI distinguishes
-linear and slat/roll models and continues to report accuracy as not measured.
+No coefficients are fabricated for existing profiles. Basic guided calibration
+(`mode: "guided", slats: true`) measures `slat_time_s` via lift-off with neutral
+rolls (`1.0`, unknown roll provenance -> `precision: "basic"`), guided tape
+calibration (`mode: "geometry"`, including `keep_times: true`) fits `slat_time_s`
+and both roll ratios (`precision: "refined"`, or `"verified"` when saved after a
+completed check), and manual geometry entry remains available in the profile
+editors. A profile with `slat_time_s = 0` and `opening_roll = closing_roll = 1`
+is resolved identically to `linear_time`.
 
 ## API and precedence
 
@@ -66,10 +70,17 @@ scale and adds the reference slat phase before saving its directional time.
 Geometry and the opposite direction's evidence are preserved.
 
 Reads report the active `model` (`linear_time` or `slat_roll`), separate
-`configured_model`, `position_known` and `pending`. An unbound cover has no active
-model/effective values. The gateway overview declares `model: per_cover`, the
-supported `models`, `nonlinear: true`, and `nonlinear_calibration: false`.
-Accuracy remains `not_measured`. Profile rows identify their own model.
+`configured_model`, `position_known`, `pending`, `precision` (`none` / `basic` /
+`refined` / `verified`), `travel_edit`, and `slats_state`. An unbound cover has
+no active model/effective values. `myhome/cover_profiles/overview` declares
+`storage_version: 8`, `model: "per_cover"`, `models: ["linear_time", "slat_roll"]`,
+`scaling: "optional_height"`, `capabilities.nonlinear: true`, and
+`capabilities.nonlinear_calibration: true` (`nonlinear_calibration_modes:
+["basic_new_profile"]`), while each cover entry carries `precision` and any
+saved `check_cm` (`0.1` cm) / `check_measured_cm` / `check_expected_cm` /
+`check_at` fields (see [WebSocket API](panel-websocket-api.md)). Profile rows
+identify their own `model` and `slats` boolean (`true` when `slat_time_s > 0`,
+`false` when `0`, `null` without geometry).
 
 Shared-profile previews contain `geometry_changes` and `model_before`/
 `model_after` for the reference profile and each affected follower. Assignment
@@ -102,9 +113,13 @@ an unknown run leaves the state unknown. There is no automatic homing movement
 on startup, model edits or assignment.
 
 The existing bus-write/movement echo anchoring and Stop delivery behavior remain
-in use. Profile-specific start delay and stop-latency settings are not exposed
-in this increment; the mathematical model's fields alone do not imply those
-measurements or compensation are implemented.
+in use, hardened in `#1116` for nonlinear state restoration across Home Assistant
+restarts and gateway outages (preserving `slat_tilt` `is_closed` and relay-hold
+tracking) and pre-move `STOP` (`stop_before_move`) injection ahead of nonlinear
+moves on single-telegram gateways (`MH201`, `MH202`, or explicit
+`stop_before_move: true`). Profile-specific start delay and stop-latency settings
+are not exposed as profile fields; the mathematical model's delay fields alone do
+not imply per-profile latency configuration.
 
 ## Storage, export and rollback
 
@@ -139,5 +154,7 @@ Installation checks:
    Check Stop/resume and confirm that returning to Linear restores timing-only
    behavior. A profile changed during motion becomes active only after Stop.
 
-Physical accuracy needs the forthcoming guided readings and an independent
-check. Passing simulation tests is not a centimetre-accuracy claim.
+Physical positioning can be checked directly during guided tape calibration via
+step-8 model verification (`action: "check"`, `0.1` cm `deviation_cm` / `check_cm`
+against `CHECK_THRESHOLD_CM = 4` cm; see [Guided Geometry](cover-guided-geometry.md));
+real-hardware verification remains recommended on each installation.

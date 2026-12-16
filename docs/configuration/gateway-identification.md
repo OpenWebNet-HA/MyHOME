@@ -22,12 +22,13 @@ A gateway labelled as a faster model than it is gets flooded; one labelled as a 
 
 ---
 
-## The three sources of a model label
+## The four sources of a model label
 
 | `source` | Where it comes from | Trust |
 | :--- | :--- | :--- |
 | `ssdp` | The gateway announced its own `modelName` over UPnP/SSDP when it was discovered (F454, F455, MH200N, MH202, MyHomeServer1 …). | **Authoritative** — the device said so itself. |
 | `manual` | You typed the address and picked the model in the config flow. | Trusted, but *correctable* by certain evidence — early versions of the manual flow defaulted to F454, which produced mislabelled entries. |
+| `serial` | Probed directly over USB/serial (`Legrand 3578` / `BTicino 3578` / `Legrand 088328` OpenZigBee coordinator). | **Authoritative** — probed from the coordinator hardware. |
 | `who13` | No model was configured; the entry was labelled from the WHO=13 reply (see below). | Best effort. |
 
 ---
@@ -51,20 +52,19 @@ That is the whole list. **F454, F455, MH200N, MH201, MH202, MyHOMEServer1, F461 
 
 | code | seen on | evidence |
 | :---: | :--- | :--- |
+| `12` | F453AV | Confirmed on physical BTicino F453AV in [#619](https://github.com/OpenWebNet-HA/MyHOME/issues/619) (firmware 3.0.14) and in the Gen 1 `bt_device` hardcoded machine table. |
 | `16` | F453 | Confirmed on physical BTicino F453 in [Discussion #856](https://github.com/orgs/OpenWebNet-HA/discussions/856#discussioncomment-19587072) (firmware 2.0.10, kernel 2.3.8, ETLinux 3.0.1; UPnP `modelName` `F453`). Corroborates Nmap's 2017 table (`WHO=1013` catalogue calls the same model `42`, though firmware 2.0.10 echoes `16` on `WHO=1013` too). |
 | `23` | H4684 / H/L4684 / L4684 | Confirmed on physical BTicino H/L4684 touchscreen gateway in [#466](https://github.com/OpenWebNet-HA/MyHOME/issues/466#issuecomment-6398442412) (firmware 6.0.11, kernel 2.6.2, distro 6.0.0; UPnP `modelName` `H/L4684`), distinct from the 2006 specification code `13` on firmware 2.0.54. |
-| `200` | F454 / MyHOMEServer1 / MH202 / F461 / H4890 / MH201 / 3488 | Confirmed on physical hardware in [#420](https://github.com/OpenWebNet-HA/MyHOME/pull/420) for the F454 (firmware 2.0.51), the MH202 (1.0.21) and the MyHomeServer1 (2.87.13), in [#466](https://github.com/OpenWebNet-HA/MyHOME/issues/466) for the H4890 (4.0.15) and F461 (2.0.11), on the MH201 (3.3.6 / 3.6.27), and on the 3488 (3.2.5; also emulated `3488/030205`). **Shared** across modern gateway families, so it identifies none of them — it is the cue for the WHO=1013 question below. |
+| `44` | MH200N | Confirmed on physical BTicino MH200N in [#466](https://github.com/OpenWebNet-HA/MyHOME/issues/466) (firmware 1.1.8; also answers `44` on `WHO=1013`). Corroborates Nmap's 2017 table. |
+| `200` | F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201 / 3488 / F455 / F459 | Confirmed on physical hardware in [#420](https://github.com/OpenWebNet-HA/MyHOME/pull/420) for the F454 (firmware 2.0.51), the MH202 (1.0.21) and the MyHomeServer1 (2.87.13), in [#466](https://github.com/OpenWebNet-HA/MyHOME/issues/466) for the H4890 (4.0.15), F461 (2.0.11) and F455 (1.0.76; also bare-metal `1.1.2`), on the MH201 (3.3.6 / 3.6.27), on the 3488 (3.2.5; also emulated `3488/030205`), and on the F459 (2.1.5; also emulated `F459/020105`). **Shared** across modern gateway families, so it identifies none of them — it is the cue for the WHO=1013 question below. |
 
-### Codes from an independent implementation
+### Codes from firmware disassembly & an independent implementation
 
-Nmap's [`openwebnet-discovery.nse`](https://github.com/nmap/nmap/blob/master/scripts/openwebnet-discovery.nse) has carried a `device` table for this very dimension (`device_dimension["Device Type"] = "15"`) since the script was first committed on **2017-07-18** — years before this project. Beyond the six official codes and `16` (`F453`), `23` (`H4684`), and `200` now confirmed on physical hardware above, it adds five more codes that the integration recognises:
+Nmap's [`openwebnet-discovery.nse`](https://github.com/nmap/nmap/blob/master/scripts/openwebnet-discovery.nse) has carried a `device` table for this very dimension (`device_dimension["Device Type"] = "15"`) since the script was first committed on **2017-07-18** — years before this project. Beyond the six official codes and `12` (`F453AV`), `16` (`F453`), `23` (`H4684`), `44` (`MH200N`), and `200` now confirmed on physical hardware above (plus `27` `L4686SDK` confirmed in bare-metal `L4686SDK` firmware `1.20.1`), it adds two more codes that the integration recognises:
 
 | code | model | note |
 | :---: | :--- | :--- |
-| `12` | F453AV | |
 | `15` | F427 | Nmap writes "F427 (Gateway Open-KNX)" |
-| `27` | L4686SDK | |
-| `44` | MH200N | |
 | `51` | F454 | see below |
 
 Nobody here has seen these on a bus, so they rank below field evidence: they can **label** a gateway that has no model and **corroborate** one that has, but they never contradict your configuration.
@@ -123,7 +123,7 @@ Each source is recorded separately — what you picked, what the gateway announc
 
 > **The two families are separate number spaces.** They are not two spellings of the same identifier, and the same model carries different numbers in each: an F453 is `42` in the `WHO=1013` catalogue (though firmware 2.0.10 echoes `16` on `WHO=1013` as well) vs `16` on `WHO=13`, and an H4684 is `19` (or `26` for Legrand LGRH4684) against `13` (2006) or `23` (firmware 6.0.11 / Nmap). Several values *do* coincide — `4`, `12`, `44`, `51` — which is precisely why the tables are kept apart instead of merged on the ones that agree; a test pins both the overlaps and the clashes.
 
-> **Status of the evidence.** Eight gateways are verified on real hardware, with fixtures replayed by the test suite: the **MH200** answers `4` (`mh200_physical_plant`), the **F453** answers `16` on `WHO=13` and `16` on `WHO=1013` when swept (`discussion_856`), the **H/L4684** (6.0.11) answers `23` (`issue_466`), and the **F454**, **MH202**, **MyHomeServer1**, **F461**, and **MH201** answer the shared `200` and then `51`, `5`, `67`, `134`, and `10` (`pr_420_f454`, `pr_420_mh202`, `pr_420_myhomeserver1` in #420, `issue_466_f461`, and `issue_466`). Still untraced on live hardware: the claim that a 1.x **F454** answers `51` on `WHO=13`, whether another **F453** firmware answers `MHCatalogue.db`'s `42` on `WHO=1013`, and the remaining catalogue codes (`H4890` `200` has a sweep without `WHO=1013`, and `H4684` `19` / `LGRH4684` `26` are confirmed via firmware emulation). If you own one of those, the `who1013_code` field in your diagnostics download (below) is the evidence we are missing — please attach it to an issue.
+> **Status of the evidence.** Fifteen IP gateways (plus the USB/serial **Legrand 3578 / BTicino 3578** OpenZigBee coordinator via `serial`) are verified on real hardware, with fixtures replayed by the test suite: the **MH200** answers `4` (`mh200_physical_plant`), the **F453AV** (3.0.14) answers `12` (`issue_619`), the **F453** (2.0.10) answers `16` on `WHO=13` and `16` on `WHO=1013` when swept (`discussion_856`), the **H/L4684** (6.0.11) answers `23` (`issue_466`), the **MH200N** (1.1.8) answers `44` on `WHO=13` and `44` on `WHO=1013` (`issue_466`), the **F454**, **MH202**, **MyHomeServer1**, **F461**, **MH201**, **F455**, **F459**, and **3488** answer the shared `200` and then `51`, `5`, `67`, `134`, `10`, `8`, `65`, and `128` (`pr_420_f454`, `pr_420_mh202`, `pr_420_myhomeserver1` in #420, `issue_466_f461`, `issue_466` for MH201 and F455, and live F459 2.1.5 / 3488 3.2.5 captures), the **H4890 / 067292** (4.0.15) answers `200` on `WHO=13` (`issue_466` sweep without `WHO=1013`), and the **F460** (2.0.18) answers `132` on `WHO=1013` (#1080, LAN `BlockWho`). Still untraced on live hardware: the claim that a 1.x **F454** answers `51` on `WHO=13`, whether another **F453** firmware answers `MHCatalogue.db`'s `42` on `WHO=1013`, `WHO=1013` `30` on physical `H4890`, and the remaining catalogue codes (`H4684` `19` / `LGRH4684` `26` and `F450` `52` are confirmed via firmware emulation). If you own one of those, the `who1013_code` field in your diagnostics download (below) is the evidence we are missing — please attach it to an issue.
 
 ---
 

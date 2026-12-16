@@ -1,17 +1,12 @@
 # Shared cover settings
 
-> Panel 0.31.0 adds [guided slat/roll measurement](cover-guided-geometry.md): basic new-profile path, backend tape fitting and atomic review/save.
+**Current (`v2.1.0`, panel `0.43.0`)**: HA storage **`myhome.cover_profiles.<entry_id>` v8** and calibration export **`format_version: 5`**. One shared per-key resolver (`cover_settings.resolve` in `custom_components/myhome/cover_settings.py`) drives the timed/nonlinear cover runtime, impact previews, and WebSocket responses:
 
-> Runtime baseline — panel 0.30.0: [optional slat/roll profiles and runtime](cover-nonlinear-runtime.md)
-> add storage v8, export v5, explicit geometry, model-aware previews and motor
-> tracking. Timing-only profiles remain linear; guided geometry measurement and
-> physical accuracy checks are still pending. Older release notes below are historical.
+- **Models & scaling**: `linear_time` (unscaled or linear height-scaled when both `reference_travel_cm` and `travel_cm` exist; see [Cover Travel Scaling](cover-travel-scaling.md)) and `slat_roll` nonlinear geometry (`slat_time_s`, `opening_roll`, `closing_roll`; see [Nonlinear Model](cover-nonlinear-model.md), [Nonlinear Runtime](cover-nonlinear-runtime.md), and [Guided Geometry](cover-guided-geometry.md)). Personal directional overrides take priority and are never scaled.
+- **Card metadata & verified precision**: Per-cover records (`covers.<unique_id>`) hold optional `overrides`, `travel_cm`, card slat declarations (`slats: bool`), and verified check records (`check_cm` quantized to `0.1` cm, `check_measured_cm`, `check_expected_cm`, `check_at`). Derived fields `precision` (`none` / `basic` / `refined` / `verified`), `travel_edit` (`reference` / `scaled` / `display` for `manual_travel`), and `slats_state` (`yes_measured` / `no_measured` / `yes_profile` / `no_profile` / `yes` / `no` / `unknown` for `manual_slats`) are exposed by `read` and `overview`.
+- **Migrations, backups & Repairs**: Store v1–v4 -> v5 (`.pre_shared`), v5 -> v6 (`.pre_catalogue`), v6 -> v7 (`.pre_travel`), and v7 -> v8 (`.pre_nonlinear`) migrate atomically before binding; Config Entry removal deletes the main store and all four backup files. Committing complete panel timing on a cover automatically clears any cutoff Repair issue (`cover_calibration_cutoff` / `cover_legacy_calibration_cutoff`, `#1077`).
 
-
-**Current: panel 0.29.0**, storage v7, export v4. Optional reference/per-cover
-travel enables linear height scaling through the shared resolver. Personal times
-retain priority; existing profiles remain unscaled until both dimensions exist.
-See [current schema, API, migration and runtime behavior](cover-travel-scaling.md).
+For the canonical `0.43.0` WebSocket command, payload, and error reference, see [WebSocket API](panel-websocket-api.md). The sections below preserve the `0.21.0`–`0.26.0` shared-store baseline and migration design.
 
 ## Historical backend baseline — 0.22.0–0.26.0
 

@@ -139,7 +139,8 @@ DOMAIN_METADATA: dict[str, dict[str, str]] = {
         "label": "**`device_trigger`** *(Automations)*",
         "capabilities": (
             'Stateless CEN & CEN+ scenario pushbuttons with string-preserved addressing (`"0001"`), '
-            "gateway MAC isolation, and 8 native UI trigger types (short press, long press start, held, release, rotary dials)"
+            "gateway MAC isolation, and 12 native UI device trigger types "
+            "(9 CEN/CEN+ press, hold, release & rotary triggers + 3 gateway centralized shutter triggers)"
         ),
     },
 }

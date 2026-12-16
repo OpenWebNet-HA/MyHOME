@@ -54,14 +54,14 @@ graph TD
     subgraph "Pillar 1: Shift-Left Downstream Canary (OWNd)"
         O1[OWNd PR or Commit] --> O2[Build Candidate OWNd Wheel]
         O2 --> O3[Checkout MyHOME integration]
-        O3 --> O4[Run full MyHOME 5,800+ test suite]
+        O3 --> O4[Run full MyHOME 12,044-test suite]
         O4 -->|Any failure| O5[Block OWNd PR from Merging]
         O4 -->|All green| O6[Allow OWNd Merge]
     end
 
     subgraph "Pillar 2: Upstream Canary CI (MyHOME)"
-        M1[Nightly Cron 04:00 UTC] --> M2[Install git+master of OWNd]
-        M2 --> M3[Run MyHOME Test Suite & Enforcers]
+        M1[Weekly Cron Mon 05:00 UTC + Push/PR] --> M2[Test pinned, latest & git+master OWNd]
+        M2 --> M3[Run MyHOME Smoke & Golden Superset Sync]
         M3 -->|Alert on failure| M4[Proactive Warning Before PyPI Release]
     end
 
@@ -78,24 +78,24 @@ The most effective safeguard is **Shift-Left Testing**: stopping breaking change
 In `OpenWebNet-HA/OWNd/.github/workflows/ci.yml`, every PR and push to `master` triggers a downstream verification job:
 
 - The runner builds and installs the candidate `OWNd` wheel.
-- It clones the active development branch of `OpenWebNet-HA/MyHOME` (`v2-phase1-architecture` or `master`).
-- It runs the complete automated unit test suite of `MyHOME` with **strict 100.0% line coverage enforcement**.
+- It clones the active branch of `OpenWebNet-HA/MyHOME` (`master` or `chore/release-*`).
+- It runs the complete automated unit test suite of `MyHOME` (12,044 tests) with **strict 100.0% line coverage enforcement**.
 
 > [!IMPORTANT]
 > A pull request to `OWNd` **cannot merge** if it breaks any behavior, parser, or assumption in `MyHOME`.
 
 ---
 
-### Pillar 2: Upstream Canary CI in `MyHOME` (Nightly Sentinel)
+### Pillar 2: Upstream Canary CI in `MyHOME` (Weekly & Push/PR Sentinel)
 
-To detect upstream changes before they are tagged and released to PyPI, `MyHOME` runs a nightly scheduled workflow (`.github/workflows/ownd-smoke.yml`):
+To detect upstream changes before they are tagged and released to PyPI, `MyHOME` runs an automated smoke and corpus-sync workflow (`.github/workflows/ownd-smoke.yml`):
 
-- Runs daily at 04:00 UTC and on manual `workflow_dispatch`.
-- Installs the cutting-edge development head of `OWNd`:
+- Runs weekly every Monday at 05:00 UTC (`cron: "0 5 * * 1"`), on pushes and pull requests across `master`, `chore/release-*`, and `feat/*` branches, and on manual `workflow_dispatch`.
+- Exercises a 3-target matrix (`pinned`, `latest` PyPI release, and cutting-edge `dev` head):
   ```bash
   pip install git+https://github.com/OpenWebNet-HA/OWNd.git@master
   ```
-- Runs the complete test suite. If an unreleased commit in `OWNd` triggers a deprecation warning, subtle behavioral divergence, or test failure, the team is alerted immediately.
+- Runs `scripts/run_ownd_smoke.py` and enforces Cross-Repo Golden Corpus Staged-Superset Sync (`scripts/sync_golden_corpus.py --check`). If an unreleased commit in `OWNd` triggers a deprecation warning, behavioral divergence, or corpus mismatch, the team is alerted immediately.
 
 ---
 
@@ -126,8 +126,8 @@ Both repositories enforce automated zero-tolerance quality gates:
 | **Statement Coverage** | **Strict 100.0%** (0 missing lines across all integration modules) | `pytest --cov --cov-report=term-missing` |
 | **Linting & Formatting** | **0 Ruff Violations** | `ruff check .` |
 | **Home Assistant Standards** | **Gold / Platinum Scale** | `scripts/verify_ha_standards.py` |
-| **Canonical Golden Corpus & Staged-Superset Sync** | **`MyHOME >= OWNd`** (451+ schema-validated fixtures across 21 subsystems; 0 missing `OWNd` IDs, 0 divergent shared IDs, 0 raw-frame collisions, non-mutating `--check`) | `tools/golden/validate_corpus.py --check` & `scripts/sync_golden_corpus.py --check` |
-| **Trace-to-Golden Structural Shape Ratchet** | **0 New Uncovered Trace Shapes** (every frame shape in the JSON traces under `tests/fixtures/` is covered by `tests/golden/corpus.json` or listed in a legacy baseline capped at 259 entries; Encyclopedia evidence is checked only with `--encyclopedia-evidence`) | `tools/golden/check_trace_shape_coverage.py` |
+| **Canonical Golden Corpus & Staged-Superset Sync** | **`MyHOME >= OWNd`** (520 schema-validated fixtures across 22 subsystem files including `who99_openzigbee.yaml`; 0 missing `OWNd` IDs, 0 divergent shared IDs, 0 raw-frame collisions, non-mutating `--check`) | `tools/golden/validate_corpus.py --check` & `scripts/sync_golden_corpus.py --check` |
+| **Trace-to-Golden Structural Shape Ratchet** | **0 New Uncovered Trace Shapes** (every frame shape in the JSON traces under `tests/fixtures/` is covered by `tests/golden/corpus.json` or listed in a monotonically shrinking legacy baseline capped at 258 entries; Encyclopedia evidence is checked only with `--encyclopedia-evidence`) | `tools/golden/check_trace_shape_coverage.py` |
 | **Upstream Compatibility** | `dev`, `beta`, `stable` | `.github/workflows/ha-upstream-compat.yml` |
 
 By combining Shift-Left testing in `OWNd` with nightly canary builds and automated release bumping in `MyHOME`, protocol drift is structurally impossible.
@@ -159,7 +159,7 @@ Community translations are managed through **Crowdin** and synchronized via `.gi
     * `CROWDIN_PROJECT_ID`: The numeric Crowdin project identifier.
     * `CROWDIN_PERSONAL_TOKEN`: An account personal access token with translation project permissions.
 * **One-Time Translation Seeding**: On initial repository setup, maintainers trigger `workflow_dispatch` with `upload_translations: true`. This populates Crowdin's translation memory with the existing base translations from `nl.json`, `fr.json`, and `it.json`.
-* **Push to Branch (`v2-phase1-architecture`)**: Pushing changes to `strings.json` or `en.json` automatically uploads updated English sources to Crowdin.
-* **Scheduled / Dispatch Pull Requests**: Weekly scheduled jobs (Sundays at 02:00 UTC) download only **approved** translations (`export_only_approved: true`) and omit incomplete strings (`skip_untranslated_strings: true`). This ensures untranslated keys cleanly fall back to Home Assistant's runtime English fallback rather than overwriting catalogs with English source duplicates. Downloads push to a scoped branch (`l10n_crowdin_v2`) and open clean PRs targeting `v2-phase1-architecture`.
+* **Push to Branch (`master`)**: Pushing changes to `strings.json` or `en.json` on `master` automatically uploads updated English sources to Crowdin.
+* **Scheduled / Dispatch Pull Requests**: Weekly scheduled jobs (Sundays at 02:00 UTC) download only **approved** translations (`export_only_approved: true`) and omit incomplete strings (`skip_untranslated_strings: true`). This ensures untranslated keys cleanly fall back to Home Assistant's runtime English fallback rather than overwriting catalogs with English source duplicates. Downloads push to a scoped branch (`l10n_crowdin_v2`) and open clean PRs targeting `master`.
 
 

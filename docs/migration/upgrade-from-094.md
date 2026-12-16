@@ -9,7 +9,7 @@ This guide provides a step-by-step roadmap for migrating an existing **MyHOME v0
 | Aspect | Legacy v0.9.4 | MyHOME v2.0 |
 | :--- | :--- | :--- |
 | **Setup Model** | Manual YAML (`/config/myhome.yaml`) | **100% UI-First** (Config Flow & Auto-Discovery) |
-| **Entity Discovery** | Strict YAML parsing at startup | Dynamic on-wire SCS bus discovery (`WHO = 1, 2, 4, 5, 16, 18, 25` entities + `WHO = 15 / 25` device triggers; `WHO = 9` via `myhome.yaml`, `WHO = 13` diagnostics) |
+| **Entity Discovery** | Strict YAML parsing at startup | Dynamic on-wire SCS bus discovery (`WHO = 1, 2, 4, 5, 14, 16, 18, 22, 25` entities + `WHO = 2 / 15 / 25` device triggers; `WHO = 6` locks & `WHO = 9` AUX sensors via `myhome.yaml`, `WHO = 13` diagnostics) |
 | **Cover Calibration** | Manual `travel_time` integers in YAML | Guided calibration via the [MyHOME administration panel](../sidepanel.md) (Calibration tab & cover device deep-links) and `myhome.calibrate_cover` service action, with direction-aware up/down times |
 | **Light Capabilities** | Manual `dimmable: true` YAML flags | Dynamically learned from bus telemetry (dimming, HSV, color temp, DALI DT8) |
 | **Entity Naming** | Configured exclusively in `myhome.yaml` | Managed natively in Home Assistant Device & Entity Registry |
@@ -44,7 +44,7 @@ This guide provides a step-by-step roadmap for migrating an existing **MyHOME v0
 ### Option B: Terminal & SSH or Manual ZIP Archive
 
 #### ⚡ 1-Click Terminal Command (Home Assistant Terminal & SSH)
-If you have the **Terminal & SSH** add-on installed (or connect via SSH), paste this command directly into your terminal:
+If you have the **Terminal & SSH** add-on installed (or connect via SSH), paste this command directly into your terminal *(note: `2.1.0b1` below applies once that pre-release tag is published on [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases); until then, set the variable to the latest published release tag, such as `2.0.4`)*:
 
 ```bash
 # Set target release version (check https://github.com/OpenWebNet-HA/MyHOME/releases)
@@ -91,7 +91,7 @@ If you prefer not using the command line:
     - **Address**: IPv4 address of your gateway (e.g. `192.168.1.50` — strict IPv4; `.local` mDNS hostnames are rejected).
     - **Port**: `20000` (`1–65535`).
     - *(If UPnP probing does not respond on the host, a manual fallback step prompts for the gateway **MAC Address** and **Device Type**, which are refined automatically after authentication via `WHO = 13` / `WHO = 1013` queries.)*
-    - **Password**: OpenWebNet numeric password (or alphanumeric HMAC password on `F454`, `F455`, `F461`, `MH202`, `MyHomeServer1`).
+    - **Password**: OpenWebNet numeric password (or alphanumeric HMAC password: `HMAC-SHA256` on `F454`, `F459`, `F461`, `3488`, `MH202`, `MyHomeServer1`; `HMAC-SHA1` on `F455`).
 4. Home Assistant connects to the gateway, starts the command and event sessions, and automatically discovers your connected bus actuators and sensors.
 
 ### Are Existing Entity IDs Preserved?
@@ -121,7 +121,7 @@ Before upgrading, review these key architectural changes:
 
 * **You do NOT need to delete `myhome.yaml` immediately**: The v2 runtime reads existing `myhome.yaml` files on startup to preserve custom entity names and map physical SCS lighting groups (`WHERE = #G`).
 * **Transitioning to UI**: You can gradually move custom friendly names and Area assignments directly into the Home Assistant UI (**Settings → Devices & Services → Entities**). Once your entities are organized in the UI, `myhome.yaml` can be removed.
-* **A copy is kept in the gateway's options**: the first start that reads a valid `myhome.yaml` section copies it into the gateway's config entry and raises the [Legacy YAML Configuration Imported](../diagnostics/repair-issues.md#legacy-yaml-configuration-imported) notice. The copy follows later edits of the file and takes its place once the file is removed or unreadable, so devices keep settings such as travel times and feature flags.
+* **A copy is kept in the gateway's options**: the first start that reads a valid `myhome.yaml` section copies it into the gateway's config entry and raises the [Legacy YAML Configuration Imported](../diagnostics/repair-issues.md#legacy-yaml-configuration-imported) notice. The copy follows later edits of the file and takes its place once the file is removed or unreadable, so devices keep settings such as travel times and feature flags. To purge that saved snapshot for a gateway after removing `myhome.yaml`, open **Settings → Devices & Services → MyHOME → Configure → Gateway settings** and tick **Clear saved myhome.yaml configuration** (see [Legacy YAML Configuration → Clear a gateway’s saved YAML configuration](legacy-yaml.md#clear-a-gateways-saved-yaml-configuration)).
 
 ---
 

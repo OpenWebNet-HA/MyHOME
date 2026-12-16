@@ -27,7 +27,7 @@ Log at setup: `Gateway rejected the OpenWebNet password (password_error|password
 
 Log while Home Assistant runs: `The gateway refused the OpenWebNet password (password_error|password_required) on the event|command session. Both sessions are stopped so that it is not presented again; enter the password in the re-authentication prompt.` Every entity of the gateway is then unavailable and no command is sent until the password is entered and the entry reloads.
 
-Home Assistant opens the reauth flow itself; enter the OpenWebNet password configured on the gateway (not the web-UI password). `MH200`, `MH200N`, `MH201`, `F452`, `F453`, `F453AV`, `H4684`, and `AM4890` / `H4890` only support the legacy numeric OPEN password; SHA-256 HMAC (alphanumeric) is supported on `F454`, `F455`, `F461`, `MH202`, and `MyHomeServer1`. If the gateway has no password, leave the field empty and make sure its IP-range whitelist includes Home Assistant.
+Home Assistant opens the reauth flow itself; enter the OpenWebNet password configured on the gateway (not the web-UI password). `MH200`, `MH200N`, `MH201`, `F450`, `F452`, `F453`, `F453AV`, `H4684`, and `AM4890` / `H4890` only support the legacy numeric OPEN password; `F455` supports `HMAC-SHA1` (or numeric OPEN); and `HMAC-SHA256` (alphanumeric) is supported on `F454`, `F459`, `F461`, `3488`, `MH202`, and `MyHomeServer1`. If the gateway has no password, leave the field empty and make sure its IP-range whitelist includes Home Assistant.
 
 ### The gateway was discovered with the wrong model, or a repair issue says the model was corrected
 
@@ -168,9 +168,9 @@ Single-session gateways (MH200 / MH200N / MH201) need the inter-frame pacing of 
 
 The card renders in the browser's local time zone; a difference to the logbook means the browser and Home Assistant have different zones (the 2 h offset of 2.0.0b12 was issue #305 and is fixed).
 
-### `Send frame` in the card is greyed out or returns `Unauthorized`
+### The Bus Monitor card shows `Unauthorized`, or `Send frame` is greyed out
 
-It needs the **I understand the risk** checkbox and an administrator user; a raw frame can arm or disarm the alarm. Kiosk and long-lived tokens created by non-admins are refused by design.
+All Bus Monitor WebSocket endpoints (`stream`, `history`, `info`, `check_frame`, `send`, `clear`, and `myhome/cover/calibration_trace`) require an **administrator** user (`@require_admin`), because raw SCS traffic exposes household security/presence activity and a raw `*5*…##` frame can arm or disarm the alarm. Kiosk and long-lived tokens created by non-admins are refused by design. For **Send frame**, an administrator must also tick the **I understand the risk** checkbox first (and the frame must pass Firmware Oracle crash preflight).
 
 ### Multi-Gateway & Shared-Bus Behaviour
 

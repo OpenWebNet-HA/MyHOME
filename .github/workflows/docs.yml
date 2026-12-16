@@ -5,6 +5,7 @@ on:
     branches:
       - master
       - v2-phase1-architecture
+      - 'chore/release-*'
     paths:
       - 'README.md'
       - 'ROADMAP.md'
@@ -66,6 +67,14 @@ jobs:
       - name: Validate documentation synchronization against codebase
         run: |
           python scripts/sync_documentation.py --check
+
+      - name: Strict MkDocs build validation (v2 & legacy v0.9.4)
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          mkdocs build --strict -f mkdocs.yml -d /tmp/mkdocs-strict-v2
+          mkdocs build --strict -f mkdocs-v0.9.yml -d /tmp/mkdocs-strict-v09
+          rm -rf /tmp/mkdocs-strict-v2 /tmp/mkdocs-strict-v09
 
       - name: Deploy versioned docs via mike
         env:
@@ -132,6 +141,13 @@ jobs:
           deploy_v2_latest() {
             local minor_ver="$1"
             ensure_clean_version_slot "${minor_ver}"
+            mapfile -t STALE_DEV_ALIASES < <(
+              mike list --json | python -c 'import json, sys; [print(a) for e in json.load(sys.stdin) if e.get("version") == "dev" for a in e.get("aliases", []) if a in {"beta", "latest", "stable"}]'
+            )
+            if [ "${#STALE_DEV_ALIASES[@]}" -gt 0 ]; then
+              echo "Removing release aliases from dev before stable deploy: ${STALE_DEV_ALIASES[*]}"
+              mike delete --push "${STALE_DEV_ALIASES[@]}"
+            fi
             local old_ver
             while IFS= read -r old_ver; do
               if [ -n "${old_ver}" ]; then
@@ -163,8 +179,8 @@ jobs:
                 mike set-default --push latest
               fi
             else
-              echo "Pre-release tag ${CLEAN_VER}: updating dev preview (skipping versioned beta snapshot)..."
-              mike deploy --push --update-aliases -F mkdocs.yml dev -t "dev (preview)"
+              echo "Pre-release tag ${CLEAN_VER}: updating dev preview with beta alias (skipping versioned beta snapshot)..."
+              mike deploy --push --update-aliases -F mkdocs.yml dev beta -t "dev (preview)"
               if [ -z "${LATEST_STABLE_MINOR}" ] || [ "${HAS_V2_DOCS}" = "0" ]; then
                 echo "Updating 2.0 (latest) manual ahead of initial stable 2.0.0 tag..."
                 deploy_v2_latest "2.0"
@@ -173,21 +189,23 @@ jobs:
               fi
             fi
           else
-            echo "Deploying branch ${REF_NAME} to dev preview..."
-            mike deploy --push --update-aliases -F mkdocs.yml dev -t "dev (preview)"
+            MANIFEST_STABLE_MINOR=""
+            if [ "${REF_NAME}" = "master" ]; then
+              MANIFEST_STABLE_MINOR=$(python -c 'import json, re, sys; latest = sys.argv[1]; v = json.load(open("custom_components/myhome/manifest.json", encoding="utf-8")).get("version", ""); m = re.match(r"^(2\.[0-9]+)\.[0-9]+$", v); minor = m.group(1) if m else ""; ok = bool(minor) and (not latest or tuple(map(int, minor.split("."))) >= tuple(map(int, latest.split(".")))); print(minor if ok else "")' "${LATEST_STABLE_MINOR}")
+            fi
             if [ -z "${LATEST_STABLE_MINOR}" ] || [ "${HAS_V2_DOCS}" = "0" ]; then
+              echo "Deploying branch ${REF_NAME} to dev preview..."
+              mike deploy --push --update-aliases -F mkdocs.yml dev -t "dev (preview)"
               echo "Updating 2.0 (latest) manual ahead of initial stable 2.0.0 tag..."
               deploy_v2_latest "2.0"
-            elif [ "${REF_NAME}" = "master" ]; then
-              MANIFEST_STABLE_MINOR=$(python -c 'import json, re, sys; latest = sys.argv[1]; v = json.load(open("custom_components/myhome/manifest.json", encoding="utf-8")).get("version", ""); m = re.match(r"^(2\.[0-9]+)\.[0-9]+$", v); minor = m.group(1) if m else ""; ok = bool(minor) and (not latest or tuple(map(int, minor.split("."))) >= tuple(map(int, latest.split(".")))); print(minor if ok else "")' "${LATEST_STABLE_MINOR}")
-              if [ -n "${MANIFEST_STABLE_MINOR}" ]; then
-                echo "Updating ${MANIFEST_STABLE_MINOR} (latest) manual from master..."
-                deploy_v2_latest "${MANIFEST_STABLE_MINOR}"
-              else
-                echo "master carries pre-release or older manifest version; keeping ${LATEST_STABLE_MINOR} as latest..."
-                mike set-default --push latest
-              fi
+            elif [ "${REF_NAME}" = "master" ] && [ -n "${MANIFEST_STABLE_MINOR}" ]; then
+              echo "Deploying branch ${REF_NAME} to dev preview..."
+              mike deploy --push --update-aliases -F mkdocs.yml dev -t "dev (preview)"
+              echo "Updating ${MANIFEST_STABLE_MINOR} (latest) manual from master..."
+              deploy_v2_latest "${MANIFEST_STABLE_MINOR}"
             else
+              echo "Deploying pre-release / release branch ${REF_NAME} to dev preview with beta alias..."
+              mike deploy --push --update-aliases -F mkdocs.yml dev beta -t "dev (preview)"
               mike set-default --push latest
             fi
           fi

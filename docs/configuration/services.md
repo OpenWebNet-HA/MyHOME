@@ -209,7 +209,7 @@ target:
 
 ## 8. `myhome.stop_cover_calibration`
 
-Stops the calibration that is running and cancels every cover still queued behind it. The moving cover receives a stop command, its calibration event reports `phase: failed` with *Calibration stopped by user*, and nothing is stored. Without a `gateway` every gateway's queue is cleared. Also available as an entity service on any cover (targets that cover's gateway).
+Stops the calibration that is running and cancels every cover still queued behind it. The moving cover receives a stop command, its calibration event reports `phase: failed` with *Calibration stopped by user*, and nothing is stored. This is a domain-level action (not a cover entity service) accepting an optional `gateway` MAC address; when `gateway` is omitted, every gateway's calibration queue is cleared.
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -273,7 +273,7 @@ target:
 
 ## 11. `myhome.tuner_seek_up`
 
-Commands an F500 / F500N sound source tuner entity (`WHERE` 101–109) to seek forward (`*16*5000*10S##`) to the next receivable FM radio frequency on the SCS bus.
+Commands an F500 / F500N sound source tuner entity (`WHERE` 101–109 / `WHO 22` `2#S`) to seek forward to the next receivable FM radio frequency on the SCS bus, dispatching `*16*5000*10S##` on `WHO = 16` gateways or `*22*5*2#S##` on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`).
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -291,7 +291,7 @@ target:
 
 ## 12. `myhome.tuner_seek_down`
 
-Commands an F500 / F500N sound source tuner entity (`WHERE` 101–109) to seek backward (`*16*5100*10S##`) to the previous receivable FM radio frequency on the SCS bus.
+Commands an F500 / F500N sound source tuner entity (`WHERE` 101–109 / `WHO 22` `2#S`) to seek backward to the previous receivable FM radio frequency on the SCS bus, dispatching `*16*5100*10S##` on `WHO = 16` gateways or `*22*6*2#S##` on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`).
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -413,7 +413,7 @@ data:
 
 Starts an in-band, lossless, daily-rotated gzipped JSONL bus trace recording (`myhome_bus_trace_v1`) under `<config>/myhome_traces/` without opening any extra TCP sockets on the gateway. Both the persistent event session (`channel: "event"`) and the command worker pool (`channel: "cmd"` TX, RX replies, connect/disconnect transitions, and `cmd_done` latency/outcomes) are tapped **before** `BusMonitor`'s 200 ms deduplication window so rapid scene bursts, dimmer steps, and cross-session echoes are preserved intact.
 
-Buffered records are flushed off the event loop in compressed gzip blocks every 30 seconds (or at 64 KiB), and active multi-day recordings automatically resume across Home Assistant restarts until `duration_hours` elapses or `max_megabytes` is reached.
+Buffered records are flushed off the event loop in compressed gzip blocks every 30 seconds (or at 64 KiB), and active multi-day recordings automatically resume across Home Assistant restarts until `duration_hours` elapses or `max_megabytes` is reached. Supports optional response data (`SupportsResponse.OPTIONAL`): when called with `return_response: true` (or `response_variable:` in an automation or script), the action returns the active recorder status dictionary (identical schema to `myhome.bus_recording_status`).
 
 > [!IMPORTANT]
 > **Privacy & Backups**:
@@ -442,7 +442,7 @@ data:
 
 ## 19. `myhome.stop_bus_recording`
 
-Stops an active lossless OpenWebNet bus trace recording, flushes any remaining buffered frames to the `.jsonl.gz` segment on disk, and removes the auto-resume state file.
+Stops an active lossless OpenWebNet bus trace recording, flushes any remaining buffered frames to the `.jsonl.gz` segment on disk, and removes the auto-resume state file. Supports optional response data (`SupportsResponse.OPTIONAL`): when called with `return_response: true` (or `response_variable:` in an automation or script), the action returns the final recorder status dictionary (for the targeted `gateway`, or for the primary / first active stopped gateway when `gateway` is omitted).
 
 ### Fields
 | Parameter | Type | Required | Description | Example |

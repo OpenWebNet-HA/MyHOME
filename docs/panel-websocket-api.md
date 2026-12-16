@@ -1,41 +1,17 @@
 # MyHOME panel API: implemented reference
 
-> Panel 0.43.0 adds the [Calibration view and wizard](panel-calibration-screens.md). Message and view changes, all
-> additive except the meaning of `reading_range`: `start` takes `origin: "wizard"` and views carry it back
-> ([below](#wizard-session-additions-0430)); the owner publishes its screen with the new verb `show` and views carry
-> it as `screen`; geometry views add `reading_band` and `reading_discrepancy`, and `reading_range` is now the physical
-> limit of a reading, refused above it with the new error `reading_over_travel`
-> ([reading range](#guided-geometry-intermediate-reading-range-0410)); the check's view adds `planned_seconds` and a
-> check the model cannot make moves to the nearest one it can ([check](#guided-geometry-check-of-the-measured-model));
-> the overview's covers add `check_cm`, `check_measured_cm`, `check_expected_cm` and `check_at`
-> ([verified precision](#verified-precision-in-the-overview)); the gateway's profile subscription adds an empty
-> `session` event on every session transition, and the cover read takes an optional `client_id` and answers
-> `client_owner` ([below](#wizard-session-additions-0430)).
-
-> Panel 0.40.0 [pauses an automatic or batch cycle whose owner is absent](#pause-without-the-owner-0400) and keeps its measurements until the owner sends `continue`.
-
-> Panel 0.41.0 adds the [accepted range of intermediate tape readings](#guided-geometry-intermediate-reading-range-0410) to guided roll measurement, shows profile values rounded and locks the cover's travel and personal values while a measurement runs.
-
-> Panel 0.42.0: the backend adds a [check of the measured model](#guided-geometry-check-of-the-measured-model) to guided slat/roll measurement; the panel does not offer it yet, and shows a check run like an intermediate run.
-
-> Panel 0.38.5 changes the [lift-off gap rule and adds covers without slats](#guided-geometry-lift-off-gap-and-covers-without-slats-0385) to guided slat/roll measurement.
-
-> Panel 0.31.0 adds [guided slat/roll measurement](cover-guided-geometry.md): basic new-profile path, backend tape fitting and atomic review/save.
-
-> Runtime baseline — panel 0.30.0: [optional slat/roll profiles and runtime](cover-nonlinear-runtime.md)
-> add storage v8, export v5, explicit geometry, model-aware previews and motor
-> tracking. Timing-only profiles remain linear; guided geometry measurement and
-> physical accuracy checks are still pending. Older release notes below are historical.
-
-
-> Current update — panel 0.29.0: [travel scaling](cover-travel-scaling.md)
-> specifies storage v7, export v4, optional dimensions, the `travel` write action,
-> and `myhome/cover_profiles/overview` (schema v1 with height scaling capability).
-> Partial guided calibration now uses resolved cover settings without requiring
-> an assigned profile (see the single-direction extension below).
-> Write actions `overrides`, `preview` and `update_shared` add personal values
-> and revision-bound impact confirmation; their complete contract is linked above.
-> Existing endpoints remain available; native writes use the shared store and revision. Earlier release descriptions below remain historical where superseded.
+> **Current baseline (`v2.1.0`, panel `0.43.0`, storage `v8`, export `format_version: 5`)**:
+> Adds the [Calibration view and wizard](panel-calibration-screens.md), `start` options `origin: "wizard"`, `keep_times`,
+> and guided `slats` / `home` ([below](#wizard-session-additions-0430) and [lift-off / slats](#guided-geometry-lift-off-gap-and-covers-without-slats-0385)),
+> owner screen mirroring via `action: "show"` (`screen`), physical `reading_range` (`reading_over_travel`) plus
+> `reading_band` and `reading_discrepancy` ([reading range](#guided-geometry-intermediate-reading-range-0410)), live
+> geometry model verification (`action: "check"`, `planned_seconds`, `0.1` cm `deviation_cm` and overview `check_cm` /
+> `check_measured_cm` / `check_expected_cm` / `check_at`; see [check](#guided-geometry-check-of-the-measured-model) and
+> [verified precision](#verified-precision-in-the-overview)), `kind: "session"` events on `cover_profiles/subscribe`,
+> `client_id` / `client_owner` on `cover_profiles/read`, card-level `manual_travel` / `manual_slats` (`precision`,
+> `travel_edit`, `slats_state`), [owner-absence cycle pausing](#pause-without-the-owner-0400), and `#1101` unified exit /
+> `ABSENT_LEASE_SECONDS = 600` session retention (`detach` `keep`, `cancel` `control`). Earlier versioned sections below
+> retain their milestone headings for historical context where noted.
 
 
 ## Wizard session additions (0.43.0)
@@ -73,9 +49,11 @@ A check runs the cover from an end stop towards a height for the motor seconds t
 model needs to get there, stops it on time, and compares the tape reading of the
 bottom edge with where the model puts it. In a `mode: "geometry"` session it is
 offered in `review` only: there the measurement is complete and nothing moves. From
-panel 0.43.0 the wizard ends every base calibration with it (step «Verifica»): it sends
-`direction: "closing"` and `target_cm` half the travel of the view at the moment of
-sending (no `target_cm` at all when the view has no travel). A session that reaches a
+panel 0.43.0 the wizard ends every full Path A or saved-time `mode: "geometry"` tape
+calibration with it (step «Verifica»): it sends `direction: "closing"` and `target_cm`
+half the travel of the view at the moment of sending (no `target_cm` at all when the
+view has no travel). Timing-only Basic calibration (`mode: "guided"`) runs no tape
+check and refuses `check` with `calibration_step`. A session that reaches a
 check is shown like an intermediate run: no elapsed time during the check run, the
 positioning text and the automatic Stop illustration, and the height illustration at
 its reading.
@@ -153,7 +131,7 @@ Geometry views add `check_threshold_cm` (`4`), `check_interrupted` and `check`:
 | `check_seconds` | Motor seconds of the check run, from the motor start to the Stop write; `null` until the run has stopped |
 | `expected_cm` | Where the model puts the bottom edge after `check_seconds`, to a tenth of a centimetre; `null` until then |
 | `measured_cm` | The tape reading; `null` until it is entered |
-| `deviation_cm` | `measured_cm − expected_cm` rounded to the whole centimetre, ties away from zero (4.5 → 5, −4.5 → −5); positive means above |
+| `deviation_cm` | `measured_cm − expected_cm` quantized to a tenth of a centimetre (`0.1` cm), ties away from zero (`ROUND_HALF_UP`, e.g. `0.3`, `4.05 → 4.1`, `−4.05 → −4.1`; zero is `0.0`); positive means above |
 | `passed` | `true` when the absolute value of `deviation_cm` is at most `check_threshold_cm` |
 
 `check` is `null` until a check is requested. It becomes a new object, without
@@ -165,10 +143,14 @@ it is `null` in every terminal phase, the saved one included.
 `expected_cm` follows the seconds the motor really ran, so a late Stop write is not
 held against the model; `target_cm` is where the run was aimed. The deviation is
 computed from the published `expected_cm`, so the two numbers on a screen never
-disagree. The verdict uses an explicit half-up rounding: Python's `round()` rounds
-half to even and would pass 4.5 cm. The verdict is not stored with the profile;
-`accuracy` and `independent_check` keep their values. After a completed check, Save
-seeds the runtime position from the check reading, the last tape observation.
+disagree. The verdict uses explicit decimal half-up quantization to `0.1` cm
+(`ROUND_HALF_UP`): Python's binary `round()` would round `4.05` cm to `4.0` and pass
+it against `check_threshold_cm` (`4`). The verdict is not stored on the shared profile
+itself (`accuracy` and `independent_check` keep their values), while saving a
+completed check records `check_cm` (`round(abs(deviation_cm), 1)`),
+`check_measured_cm`, `check_expected_cm`, and `check_at` on the measured cover's record
+([verified precision](#verified-precision-in-the-overview)). After a completed check,
+Save seeds the runtime position from the check reading, the last tape observation.
 
 The constants are in `cover_calibration_check.py`: `CHECK_THRESHOLD_CM`,
 `DEFAULT_CHECK_DIRECTION`, `GEOMETRY_CHECK_FRACTION` (0.75), `HALF_TRAVEL_FRACTION`
@@ -178,11 +160,17 @@ The constants are in `cover_calibration_check.py`: `CHECK_THRESHOLD_CM`,
 
 ## Guided geometry: lift-off gap and covers without slats (0.38.5)
 
-`start` with `mode: "geometry"` accepts an optional `slats` boolean, `true` by
-default. With any other mode, `slats` is refused with `invalid_profile`; a value
-that is not a boolean fails schema validation. A client that omits it keeps the
-slat path and its steps, and its geometry views only add the keys below; the
-lift-off gap rule below applies to it as well.
+`myhome/cover_calibration/start` accepts the following mode-specific options in `0.43.0`:
+
+- **`mode: "geometry"`** (full Path A tape measurement and saved-time tape refinement):
+  - `slats` (optional boolean, default `true`): `false` skips lift-off and saves `slat_time_s: 0`.
+  - `keep_times` (optional boolean, default `false`): reuses the cover's committed directional travel times (requires existing measured or inherited times, `precision_class != "none"`, otherwise refused with `invalid_profile`). When a saved slat time (`> 0`) exists, lift-off runs automatically (`auto_lift: true`) for `saved_slat` seconds; `half_close` is read from the top before `closing` and `half_open`, and times originally measured on this source cover are preserved without rescaling if its reference travel is corrected.
+- **`mode: "guided"`** (default; Basic calibration when `slats` is provided without `direction`):
+  - `slats` (optional boolean): enables **Basic calibration** across both full runs (auto-confirming non-timer actuator end-stop frames, or refusing with `already_at_end` if a stop arrives within `2.0` s of motor start), followed when `slats: true` by a lift-off phase (`confirm_lift` → `starting_lift` → `lifting`, where `action: "lift"` records `slat_time_s` `< min(opening_time, closing_time)` or refuses with `lift_not_shorter` → `reclosing`). `action: "repeat"` repeats lift-off (no `direction`, `reclosing`), closing (`direction: "closing"`, `reopening`), or opening (`direction: "opening"`, `rehoming`).
+  - `home` (optional boolean, valid only when `slats` is also supplied on `mode: "guided"`): closes the cover to its bottom rest (`rehoming`, accepting `action: "endpoint"` early if already closed) before `confirm_closed`.
+- Combining `slats` with `mode: "automatic"` or single-direction `direction`, combining `keep_times: true` with any mode other than `"geometry"`, or passing `home: true` without `slats` is refused with `invalid_profile`; non-boolean values fail schema validation (`invalid_format`).
+
+In `mode: "geometry"`, views add the keys below:
 
 | Key | Meaning |
 | --- | --- |
@@ -396,7 +384,7 @@ the check kept at the cover's last calibration save:
 
 | Field | Meaning |
 | --- | --- |
-| `check_cm` | The gap at the check, in whole centimetres, absolute (the session's `deviation_cm` without its sign); `null` without a check |
+| `check_cm` | The gap at the check, quantized to a tenth of a centimetre (`0.1` cm), absolute (`round(abs(deviation_cm), 1)`); `null` without a check (older records saved in whole centimetres remain valid) |
 | `check_measured_cm` | The height read with the tape at the check, in cm |
 | `check_expected_cm` | The height the model expected there, in cm |
 | `check_at` | When the calibration with that check was saved (ISO 8601, UTC) |
@@ -462,11 +450,16 @@ running. A movement already under way runs to its end whether or not the owner
 is present. The Home Assistant frontend closes the websocket of a tab hidden for
 five minutes (unless suspension is turned off), and at once when the browser
 freezes the page, so a cycle left in a background tab pauses this way.
-The *lease* ends the
-session as `expired` after 1800 s without a transition or an accepted action
-of the owner, or 600 s once a movement has been sent; Stop is written at that
-moment only while a movement may still be running. A heartbeat never renews the
-lease and never takes ownership.
+The *lease* ends the session as `expired` after `1800` s (`IDLE_LEASE_SECONDS`)
+without a transition or an accepted action while the owner remains present before
+any movement, or `600` s (`MOVED_LEASE_SECONDS`) once a movement has been sent.
+From `#1101`, an unmoved session left without its owner (`detach` with `keep: true`,
+or once `owner_present` lapses after `45` s) is held for **at most `600` s
+(`ABSENT_LEASE_SECONDS`, 10 minutes)** from the moment it entered suspension, and
+never past its `1800` s idle lease (`recovery_seconds` and `idle_expires_at`
+reflect whichever deadline expires first); Stop is written at expiry only while a
+movement may still be running. A heartbeat never renews the lease and never takes
+ownership.
 
 **Ownership changes only on an explicit claim.** A replayed `start`/`batch_start`
 from a known `client_id`, for the same target, mode and direction, and a
@@ -524,17 +517,27 @@ like every accepted action, renews the inactivity lease. Every other action exce
 `heartbeat` and `detach`, `save` and `continue` included, is refused with
 `calibration_owned` unless it comes from the owner.
 `heartbeat` answers the view and refreshes presence only for the owner. `detach`
-removes that reader; from the owner it ends the session as `left` (without Stop)
-when nothing has moved yet or the session was interrupted, and otherwise keeps
-the owner and the measurements.
+removes that reader: without `keep: true`, `detach` from the owner ends the session
+as `left` (without Stop) when nothing has moved yet or the session was interrupted,
+and otherwise keeps the owner and measurements; with `keep: true` (`#1101`, leaving
+to resume later), the owner becomes absent immediately without ending the session,
+which is retained for at most `ABSENT_LEASE_SECONDS` (`600` s). `cancel` accepts an
+optional integer `control` epoch (`#1101`): `control` increments whenever a `claim`
+changes ownership or the owner acts/resumes from a different subscription, and any
+`cancel` carrying an older `control` is refused with `calibration_owned` so a
+delayed exit cancel never terminates a resumed session.
 
 **Views.** Subscription and action views add `owner` (this reader owns the
 session), `read_only`, `attachment`, `attached` (this subscription is live),
 `owner_present` (the owner is present, the same for every reader; `false` once
-closed), `idle_expires_at` (ISO time the lease will run out, `null` when
-closed), and since 0.40.0 `next_step` and `paused_at` (both `null` unless the
-session is `paused`); `recoverable` and `recovery_seconds` (the current lease
-length) remain.
+closed), `control` (current integer control epoch), `idle_expires_at` (ISO time
+the active lease or 10-minute absence cap will run out, `null` when closed),
+`expires_in_seconds` and `held_if_left_seconds` (relative float seconds to `0.1` s
+until current expiry and how long the session would be held if left now, `null`
+when closed), `saved_profile_id` (ID of the created or updated profile once
+`saved`), and since 0.40.0 `next_step` and `paused_at` (both `null` unless the
+session is `paused`); `recoverable` and `recovery_seconds` (the active `600` s or
+`1800` s lease window) remain.
 A reader learns that presence has lapsed from its own heartbeat answers, since a
 lapse is not a transition. A claim sent with an old `sequence` is answered with
 a read-only view, not an error, so that a replayed claim stays harmless; the
@@ -553,10 +556,10 @@ is then confirmed from the new owner), and the second tap claims. Nothing is
 sent before that second tap.
 
 `cover_profiles/read` includes `calibration`: null, or the same view without
-`attachment`, where `attached` equals `owner_present` and `owner` is false.
-This transient view does not increment the persisted profile revision. Storage
-v5 and export v3 are unchanged; transient sessions are not included in export or
-restored after HA restart.
+`attachment` (plus `client_owner` when `client_id` is passed), where `attached`
+equals `owner_present` and `owner` is false. This transient view does not increment
+the persisted profile revision. Storage **v8** and export **format 5** are unchanged
+by transient sessions, which are excluded from export and cleared on HA restart.
 
 ## Pause without the owner (0.40.0)
 
@@ -634,44 +637,33 @@ and Stop. A reader sees the same information and "Take control", then
 "Continue". The profile dialog shows that the session is paused and offers
 "Open session". Opening the view sends no command.
 
-## Measurement destinations (0.23.0)
+## Measurement destinations (0.23.0, updated in 0.43.0)
 
-Session views include `save_modes`: `new`, `cover`, and (when assigned) `shared`.
-Batch sessions advertise only `new`. The existing `myhome/cover_calibration/action`
-endpoint accepts optional `save_mode` (default `new`) and `confirmation`.
+In `0.43.0`, single-cover `guided`, `automatic`, and `geometry` session views advertise
+`save_modes`: `["new", "shared"]` when the measured cover is the followed profile's
+original measurement source (`profile_source()`: `profile.provenance.opening.origin_unique_id == cover.unique_id`),
+and `["new"]` otherwise. Batch sessions advertise `["new"]` only. The former
+`save_mode: "cover"` session destination was retired in `0.43.0` (manual per-cover
+timing overrides remain writable via `myhome/cover_profiles/write` `action: "overrides"`;
+passing `save_mode: "cover"` to `myhome/cover_calibration/action` is refused with
+`invalid_profile`). `myhome/cover_calibration/action` accepts optional `save_mode`
+(default `"new"`) and `confirmation`:
 
-- `save` + `new`: existing `name`/batch `names` behaviour.
-- `save` + `cover`: personal values for measured directions; no name required.
-- `preview_save` + `shared`: only in review; returns the unchanged session view
-  plus `save_preview` containing `before`, `after`, every `followers[]` entry and
-  `confirmation`. No persistence, motion or sequence transition occurs.
-- `save` + `shared` + `confirmation`: requires that exact proposal token. The
-  backend revalidates ownership, revision, target and followers under its lock.
+- `save` + `new`: creates and assigns a new profile (`name`, defaulting to the cover's display name when omitted, or ordered `names` for a batch), clears old personal overrides on the measured cover, records or clears `check_*` fields, and sets `saved_profile_id` on the terminal `saved` view.
+- `preview_save` + `shared`: valid in `review` when `"shared"` is in `save_modes` (refused with `profile_not_source` on followers or manual profiles without an origin); returns the unchanged session view plus `save_preview` containing `before`, `after`, `followers[]` (including `loses_check`), and a session-bound `confirmation` token. No persistence, motion or sequence transition occurs.
+- `save` + `shared` + `confirmation`: requires that exact proposal token (`preview_required` otherwise). The backend revalidates ownership, `save_revision()` (`save_scope` check allowing saves past unrelated edits on other profiles/covers, `#1091`), target, and followers under its lock, and coordinates in-flight disk writes with concurrent close or entry-unload requests (`SAVE_CLOSE_SECONDS = 10.0`, `#1101`, `#1114`).
 
-Each preview follower includes safe entity ID/name (nullable for missing entries),
-availability, and directional `{before, after, overridden, override_removed}`.
-Times/evidence/profile ID never come from the action payload. The assigned profile
-keeps its name and unmeasured direction; target overrides for measured directions
-are removed in the same transaction. Other personal values are retained.
-A storage error returns `storage_error` and restores review. Invalid confirmation
-returns `preview_required`; revision changes return `revision_conflict`. The
-frontend discards failed/stale previews and requires a fresh preview before retry.
-Attached-controller ownership, administrator checks and explicit final Save remain required.
-
-
-Status: **implemented through panel 0.20.0**. The original profile contract was reviewed against
-[`02ce199`](https://github.com/xtimmy86x/MyHOME/tree/02ce19908787297c1a6e2a65d56a289e766c0695).
-Panel 0.10.0 adds a [guided-measurement session API](cover-calibration.md) and
-`calibration_busy` refusals on profile writes while a measurement is active. The
-profile payload/storage format below remains the 0.9.0 contract. Panel 0.11.0 adds
-`myhome/cover_profiles/subscribe` invalidations, documented below. Panel 0.12.0
-loads the bus monitor as a native view; bus endpoint payloads remain unchanged.
-Panel 0.14.0 uses the existing `entity_category` and `domain` inventory fields
-to present compact secondary entities; no API payload changes are needed.
-
-This reference describes the prototype on `feat/myhome-sidepanel`, not an upstream
-v2.1 commitment. The [shared-contract proposal](panel-shared-contract.md) is separate
-and any proposed features not listed in the current update remain unimplemented.
+Each preview follower includes safe entity ID/name, availability, disabled status,
+`loses_check`, optional `geometry_changes`, and directional `{before, after, scaled, overridden, override_removed}`.
+Times/evidence/profile ID never come from the action payload. Updating a shared
+profile preserves its name (and unmeasured direction in single-direction guided
+mode), clears measured-direction overrides on the source cover, clears stored
+`check_*` records on followers whose effective times change, and sets
+`saved_profile_id`. A storage error returns `storage_error` and restores `review`
+(unless a close was requested during `saving`). Invalid confirmation returns
+`preview_required`; conflicting changes to the target's `save_scope` return
+`revision_conflict`. Attached-controller ownership, administrator checks and
+explicit final Save remain required.
 
 ## Transport, ownership and scope
 
@@ -683,33 +675,40 @@ for the frontend. Successful calls use HA's result envelope:
 {"id":1,"type":"result","success":true,"result":{}}
 ```
 
-All MyHOME inventory, cover-profile and bus-monitor commands used by this panel
-require an administrator independently of the panel route. Native registry writes
-use HA's own authorization and schemas. The backend owns validation, persistence
-and motion timing. Names and areas remain in HA registries; a profile name is the
-label of a reusable timing configuration, not an entity name.
+All MyHOME inventory, cover-profile, cover-calibration, and bus-monitor commands
+require an administrator (`@require_admin`) independently of the panel route.
+Native registry writes use HA's own authorization and schemas. The backend owns
+validation, persistence and motion timing. Names and areas remain in HA registries;
+a profile name is the label of a reusable timing/geometry configuration, not an
+entity name.
 
-Profile storage version **2**, panel version **0.13.0**, and any future API contract
-version are different concepts. There is currently no API version negotiation.
-This experimental API may evolve through an explicitly documented migration.
+Profile storage version (**8**), export format version (**5**), and panel asset
+version (**0.43.0**) are independent version numbers.
 
 ## Command map
 
 | Command | Scope and result | Authoritative implementation |
 | --- | --- | --- |
 | `myhome/panel/inventory` | All configured gateways and native inventory; no `entry_id` parameter | `panel.py`, `ws_panel_inventory` |
-| `myhome/cover_profiles/read` | One explicit gateway and native cover; complete profile snapshot | `cover_profiles.py`, `ws_read` |
-| `myhome/cover_profiles/overview` | `entry_id`; profiles and cover values/origins in one gateway read | `cover_settings_api.py`, `ws_overview` |
-| `myhome/cover_profiles/export` | `entry_id`; versioned saved profiles, provenance and assignments | `cover_profile_export.py`, `ws_export` |
-| `myhome/cover_profiles/write` | Same target; `save`, `assign` or `delete`; updated snapshot | `cover_profiles.py`, `ws_write` |
-| `myhome/cover_profiles/subscribe` | Explicit gateway; initial/persisted revision invalidations | `cover_profiles.py`, `ws_subscribe` |
+| `myhome/cover_profiles/read` | One explicit gateway and native cover (`optional client_id`); complete profile & session snapshot | `cover_profiles.py`, `ws_read` |
+| `myhome/cover_profiles/overview` | `entry_id`; storage v8 profiles, capabilities, and cover values/origins/precision in one gateway read | `cover_settings_api.py`, `ws_overview` |
+| `myhome/cover_profiles/write` | `entry_id`, `entity_id`, `revision`; `save`, `assign`, `delete`, `overrides`, `preview`, `update_shared`, `travel`, `manual_travel`, `manual_slats` | `cover_profiles.py`, `ws_write`; `cover_profile_mutations.py` |
+| `myhome/cover_profiles/manage` | `entry_id`, `profile_id`, `revision`; gateway catalogue `preview`, `update`, `duplicate`, `delete`, `preview_assign`, `assign` (1–200 covers) | `cover_profile_catalogue.py`, `ws_manage`; `cover_profile_assignment.py` |
+| `myhome/cover_profiles/export` | `entry_id`; format v5 JSON of committed profiles, geometry, provenance, overrides, native fallbacks, and assignments | `cover_profile_export.py`, `ws_export` |
+| `myhome/cover_profiles/subscribe` | `entry_id`; `ready`, `changed`, `removed`, and `session` invalidation events | `cover_profiles.py`, `ws_subscribe` |
+| `myhome/cover_calibration/start` | `entry_id`, `entity_id`, `revision`; starts/replays `guided`, `automatic`, or `geometry` session subscription | `cover_calibration.py`, `ws_start` |
+| `myhome/cover_calibration/action` | `entry_id`, `session_id`, `action`; drives active session (`open`, `close`, `endpoint`, `lift`, `next`, `reading`, `repeat`, `check`, `run`, `continue`, `stop`, `cancel`, `preview_save`, `save`, `heartbeat`, `detach`, `show`) | `cover_calibration.py`, `ws_action` |
+| `myhome/cover_calibration/resume` | `entry_id`, `session_id`, `client_id` (`optional claim`, `sequence`); subscribes as owner/reader or claims control | `cover_calibration_recovery.py`, `ws_resume` |
+| `myhome/cover_calibration/targets` | `entry_id`; lists native covers and eligibility reasons for sequential batch calibration (`max_batch: 20`) | `cover_calibration_batch.py`, `ws_targets` |
+| `myhome/cover_calibration/batch_start` | `entry_id`, `entity_ids` (1–20), `revision`; starts sequential automatic batch session | `cover_calibration_batch.py`, `ws_batch_start` |
+| `myhome/cover/calibration_trace` | Optional `mac`; returns in-memory bus frames captured during recent cover calibrations | `websocket.py`, `ws_cover_calibration_trace` |
 | `config/device_registry/update` | Native device name/area changes | HA; called by `myhome-panel.js` |
 | `config/entity_registry/update` | Native entity name/area changes | HA; called by `myhome-panel.js` |
-| `myhome/bus_monitor/info`, `/history`, `/stream`, `/send`, `/clear` | Existing bus diagnostics; panel adapter supplies selected gateway MAC | `websocket.py` |
+| `myhome/bus_monitor/info`, `/history`, `/stream`, `/send`, `/check_frame`, `/clear` | Existing admin-only bus diagnostics and frame-safety preflight; panel adapter supplies selected gateway MAC | `websocket.py` |
 
-The last row abbreviates the five full command names with the same prefix.
-This document specifies inventory and profiles; bus schemas remain in
-[`websocket.py`](../custom_components/myhome/websocket.py). Sending a bus frame
+The last row abbreviates the six full `myhome/bus_monitor/*` command names.
+This document specifies inventory, cover profiles, and cover calibration; bus schemas remain in
+[`websocket.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/websocket.py). Sending a bus frame
 is a physical operation and is not governed by the profile-write guarantees below.
 
 ## Inventory
@@ -721,13 +720,14 @@ is a physical operation and is not governed by the profile-write guarantees belo
 The result has `version` (integration), `panel_version`, `gateways`, `devices`,
 `entities` and `areas`. It includes unloaded/disabled entries without requiring a
 connection to their gateways. It does not contain profile configurations or a
-profile revision.
+profile revision (`gateways[].has_cover_profiles` indicates whether saved profiles
+exist on disk or in memory without migrating or creating a store).
 
 | Collection | Fields |
 | --- | --- |
-| `gateways[]` | `entry_id`, `title`, `mac`, `host`, `port`, `serial_port`, `model`, `firmware`, `state`, `disabled_by`, `connected`, `monitor_available`, `device_id` |
-| `devices[]` | `id`, `entry_ids`, `name`, `name_by_user`, `area_id`, `manufacturer`, `model`, `disabled_by`, `who`, `address`, `identifiers` |
-| `entities[]` | `entity_id`, `entry_id`, `device_id`, `domain`, `name`, `original_name`, `area_id`, `disabled_by`, `hidden_by`, `entity_category`, `unique_id`, `who`, `address` |
+| `gateways[]` | `entry_id`, `title`, `mac`, `host`, `port`, `serial_port`, `model`, `firmware`, `state`, `disabled_by`, `connected`, `monitor_available`, `device_id`, `has_cover_profiles` |
+| `devices[]` | `id`, `entry_ids`, `name`, `name_by_user`, `area_id`, `manufacturer`, `model`, `disabled_by`, `who`, `address`, `is_gateway`, `gateway_entry_ids`, `identifiers` |
+| `entities[]` | `entity_id`, `entry_id`, `device_id`, `domain`, `name`, `original_name`, `area_id`, `disabled_by`, `hidden_by`, `entity_category`, `unique_id`, `who`, `address`, `is_gateway`, `restored`, `available` |
 | `areas[]` | `id`, `name` |
 
 Optional metadata can be null. Devices shared across entries have multiple
@@ -789,13 +789,22 @@ Example `result` (illustrative IDs):
 | `profiles[].id` | Opaque stable ID; newly created IDs are UUID hex strings |
 | `profiles[].name` | Display label; not an identifier; duplicates are permitted |
 | `opening_time`, `closing_time` | Stored full-travel seconds, before any pending runtime application |
-| `uses` | Number of persisted assignments, including removed registry entities |
-| `assigned_to` | Native entity IDs and names; both null for a missing registry entity |
+| `uses` | Number of registered followers (enabled or disabled) |
+| `assigned_to` | Registered follower `{entity_id, name, disabled}` objects |
 | `writable`, `reason` | Target's current ability to accept a write and refusal reason |
 | `default_travel_time` | Original YAML/default runtime time; used for both directions on reset; null without a bound cover |
 | `effective_opening_time`, `effective_closing_time` | Times currently applied to the bound cover; null if it is not bound |
 | `effective_travel_time` | Compatibility alias of `effective_opening_time` |
 | `pending` | A saved assignment/edit/reset is waiting for the target cover to stop |
+| `model`, `configured_model`, `nonlinear`, `position_known` | Active and configured motion model (`linear_time` or `slat_roll`), `nonlinear: true`, and whether runtime position is currently known |
+| `travel_cm`, `scaling`, `height_scaling` | Cover's stored physical travel in cm (or `null`), active scaling mode (`height` or `unscaled`), and `height_scaling: true` |
+| `configured`, `effective` | Per-key resolved values (`value`, `origin`, `scaled`, `provenance`) for `opening`, `closing`, and (when nonlinear) `slat_time_s`, `opening_roll`, `closing_roll` |
+| `precision` | Derived calibration status: `"none"`, `"basic"`, `"refined"`, or `"verified"` |
+| `travel_edit` | Effect of `action: "manual_travel"` on this cover: `"reference"` (updates cover and source profile `reference_travel_cm`), `"scaled"` (rescales follower), or `"display"` (cm display only) |
+| `slats_state` | Derived slat state: `"yes_measured"`, `"no_measured"`, `"yes_profile"`, `"no_profile"`, `"yes"`, `"no"`, or `"unknown"` |
+| `calibration` | Active or waiting-for-stop gateway session view (without `attachment`, plus `client_owner` when `client_id` is passed), or `null` |
+
+`myhome/cover_profiles/overview` (`schema_version: 1`, `storage_version: 8`) returns the gateway-wide counterpart: `capabilities` (`height_scaling: true`, `nonlinear: true`, `nonlinear_calibration: true`, `nonlinear_calibration_modes: ["basic_new_profile"]`, `independent_calibration_check: false`, `geometry_overrides: false`, `profile_assignment: true`, `profile_management: true`, `override_write: true`, `shared_profile_write: true`), `profiles[]` (including `reference_travel_cm`, `geometry`, `geometry_provenance`, and `slats`: `true` when `slat_time_s > 0`, `false` when `0`, `null` without geometry), and `covers[]` (including `assignment_reason`, `echo_window`, `overrides`, `check_cm` / `check_measured_cm` / `check_expected_cm` / `check_at`, `precision`, `travel_edit`, and `slats_state`).
 
 An unavailable bound cover may still expose timing values; non-null timing does
 not imply writability. Advanced covers are readable but return
@@ -830,10 +839,12 @@ of interoperability with the proposed automatic calibration backend.
 
 ## Write actions
 
-Every write requires `entry_id`, `entity_id`, `revision` and `action`.
-`profile_id` is optional; omission is treated as null. `profile` is required only
-for `save`. Extra unknown keys are rejected by the schema. A valid `profile` field
-on an `assign` or `delete` request is accepted but ignored; clients should omit it.
+Every `myhome/cover_profiles/write` request requires `entry_id`, `entity_id`,
+`revision`, and `action` (`"save"`, `"assign"`, `"delete"`, `"overrides"`,
+`"preview"`, `"update_shared"`, `"travel"`, `"manual_travel"`, or `"manual_slats"`).
+`profile_id` is optional; omission is treated as null. `profile` is required for
+`save` (and used by `preview` / `update_shared`). Extra unknown keys are rejected
+by the schema.
 
 ### Create or copy and assign
 
@@ -878,9 +889,19 @@ two equal times. Mixing legacy and directional fields is invalid.
 ```
 
 A non-null ID must exist on this gateway. Null removes the target assignment and
-restores its original YAML/default time in both directions. Neither action deletes
-a profile. The UI does not calculate a height-scaled profile or retain per-cover
-calibration overrides: those concepts do not exist in this model.
+restores any stored `native_fallbacks` entry (from `myhome.calibrate_cover` /
+`myhome.set_cover_travel_time`), or otherwise its YAML/default `travel_time` in
+both directions. Neither action deletes a profile. Personal directional overrides
+and `travel_cm` remain on the cover record unless explicitly cleared; all height
+scaling and override precedence are resolved on the backend (`cover_settings.resolve`).
+
+### Personal overrides, shared updates, travel, and card slat declarations
+
+- **`action: "overrides"`**: patches `overrides: {"opening": 22.5, "closing": null}` (at least one direction; `null` removes that override; changed times get manual provenance and clear any stored `check_*` on the cover). See [Shared cover settings](cover-settings-backend.md#personal-values).
+- **`action: "preview"` / `action: "update_shared"`**: previews (`before`, `after`, `followers[]`, `geometry_changes`, `confirmation`) and atomically commits updates to a shared profile assigned to `entity_id` (`confirmation` required on `update_shared`, `preview_required` otherwise).
+- **`action: "travel"`**: sets or clears (`null`) this cover's own `travel_cm` (`0.1–10000` cm), clearing `check_*` if an assigned referenced profile rescales its times. See [Cover Travel Scaling](cover-travel-scaling.md).
+- **`action: "manual_travel"`**: sets or clears (`null`) `travel_cm` from the Calibration tab's cover card according to `travel_edit` — when `"reference"` (the cover is its profile's measurement source), updates **both** `covers.<cover>.travel_cm` and the profile's `reference_travel_cm` (rescaling followers with `travel_cm` and clearing invalidated checks); otherwise updates only `covers.<cover>.travel_cm`.
+- **`action: "manual_slats"`**: sets or clears (`slats: true | false | null`) the card's slat declaration on a cover **without** an assigned profile. Refused with `slats_measured` if slats were measured on this cover or `slats_profile` while a profile is assigned.
 
 ### Delete an unused profile
 
@@ -888,13 +909,13 @@ calibration overrides: those concepts do not exist in this model.
 {"id":7,"type":"myhome/cover_profiles/write","entry_id":"ENTRY","entity_id":"cover.bedroom","revision":8,"action":"delete","profile_id":"UNUSED_PROFILE_ID"}
 ```
 
-The profile must exist and have no assignments. Any remaining assignment produces
-`profile_in_use`; null produces `profile_not_found`. The target cover is still
-required and must be writable, even though deletion changes only the gateway's
-profile list. The target's current assignment, effective timings and pending change
-are untouched. The UI confirms the selected profile's name before issuing this call.
-There is no undo endpoint. Removed-registry assignments remain protective; they
-cannot currently be cleared through this editor without restoring the entity.
+The profile must exist and have no registered followers (enabled or disabled). Any
+registered follower produces `profile_in_use`; null produces `profile_not_found`.
+Orphan assignments left by entities removed from the entity registry are pruned
+automatically during deletion (`#1085`). The target cover is still required and
+must be writable on `cover_profiles/write` (use `myhome/cover_profiles/manage`
+`action: "delete"` for gateway-level deletion without a target cover). There is no
+undo endpoint.
 
 ### Persistence, revisions and motion
 
@@ -934,14 +955,28 @@ Example:
 | `target_not_found` | Missing/foreign entry or entity, wrong platform/domain, or renamed target; refresh inventory |
 | `cover_unavailable` | Target not writable, or HA stopping/stopped; reconnect/load/enable as appropriate |
 | `advanced_cover` | Hardware-position cover; timed profile writes unsupported |
-| `revision_conflict` | Gateway profile store changed; retain draft and explicitly reload before another write |
+| `actuator_locked` | Cover actuator is locked (`WHO = 14` or `Dimension 10` `SHUTTER_INFO` `12`/`13`); unlock before calibrating |
+| `revision_conflict` | Gateway profile store (or calibration `save_scope`) changed; retain draft and explicitly reload before another write |
+| `preview_required` | Missing or mismatched proposal `confirmation` token on `update_shared`, `manage` `update`/`assign`, or calibration `shared` `save` |
 | `profile_not_found` | Unknown ID on this gateway, or null delete ID |
-| `profile_shared` | Update is not of a profile exclusively assigned to this target; create a copy |
-| `profile_in_use` | Delete still has assignments; show usage and remove assignments first |
-| `profile_limit` | Creating would exceed 200 profiles |
-| `invalid_profile` | Missing save profile or validation failure inside the operation/load |
-| `invalid_check` | (calibration) A check outside the band, or one the measured model cannot make at all |
-| `reading_over_travel` | (calibration, 0.43.0) An intermediate reading above the travel plus 3 cm |
+| `profile_shared` | Direct `save` is not on an exclusively assigned profile; use `preview` + `update_shared` or create a copy |
+| `profile_not_source` | Calibration `shared` preview/save requested from a cover that is not the followed profile's original measurement source |
+| `profile_in_use` | Delete still has registered followers (enabled or disabled); remove assignments first |
+| `profile_limit` | Creating/duplicating/batch-saving would exceed 200 profiles |
+| `invalid_profile` | Missing save profile, unsupported option combination (e.g. `save_mode: "cover"`), or validation failure |
+| `invalid_selection` | Duplicate or invalid cover entity list in `manage` `assign` or `batch_start` |
+| `slats_measured`, `slats_profile` | `manual_slats` refused because slats were measured on this cover or are governed by an assigned profile |
+| `calibration_busy` | An active/reserved panel session or native/Repairs calibration owns the gateway or affected cover |
+| `calibration_moving` | Target cover is moving or has a pending profile/stop task |
+| `calibration_step` | Action not valid in the current session mode/phase or sent with a stale `sequence` |
+| `calibration_expired` | Session does not exist, has ended, or does not match this connection/`attachment` |
+| `calibration_owned` | Non-owner attempted an owner-only action, or `cancel` carried a stale `control` epoch after a resume/claim |
+| `already_at_end` | Basic calibration full run stopped within `2.0` s because the cover was already at that end stop |
+| `lift_not_shorter`, `lift_missing` | Basic calibration lift-off was not shorter than both full runs, or was missing at save |
+| `invalid_gap`, `invalid_reading` | Geometry lift-off gap outside limits, or non-numeric / out-of-bounds tape reading |
+| `invalid_check` | Check target outside `10 %`–`90 %`, or measured model cannot execute a `>= 1.0` s curtain check in either direction |
+| `reading_over_travel` | Intermediate geometry reading above `travel_cm + 3` cm (`0.43.0`) |
+| `command_queue_full` | Gateway command queue full when queuing calibration movement |
 | `storage_error` | An `OSError` while loading/migrating/saving; do not announce success |
 
 Domain refusals currently repeat the error token in `message`; `invalid_profile`
@@ -1037,13 +1072,13 @@ registry subscriptions and the bus stream have their own cleanup functions.
 ## Evidence and verification
 
 The source of truth for this reference is
-[`cover_profiles.py`](../custom_components/myhome/cover_profiles.py),
-[`panel.py`](../custom_components/myhome/panel.py) and the
-[profile editor](../custom_components/myhome/frontend/panel/panel-cover-profiles.js).
+[`cover_profiles.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/cover_profiles.py),
+[`panel.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/panel.py) and the
+[profile editor](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/frontend/panel/panel-cover-profiles.js).
 Existing executable examples and regressions are in
-[`test_cover_profiles.py`](../tests/test_cover_profiles.py),
-[`test_panel.py`](../tests/test_panel.py) and
-[`panel.test.mjs`](../tests/frontend/panel.test.mjs).
+[`test_cover_profiles.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/tests/test_cover_profiles.py),
+[`test_panel.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/tests/test_panel.py) and
+[`panel.test.mjs`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/tests/frontend/panel.test.mjs).
 
 They cover authenticated WebSocket validation, actual storage migration/failure,
 gateway ownership, revision races, profile deletion, rename/restart persistence,
@@ -1060,29 +1095,39 @@ Admin-only request (extra fields are rejected):
 {"id":20,"type":"myhome/cover_profiles/export","entry_id":"ENTRY"}
 ```
 
-The result is the JSON document to download, not a file URL. Its envelope is:
+The result is the JSON document to download, not a file URL. In `0.43.0` (storage **v8**), its envelope uses **`"format_version": 5`**:
 
 ```json
 {
   "format": "myhome.cover_calibration",
-  "format_version": 2,
+  "format_version": 5,
   "exported_at": "2026-09-15T12:00:00+00:00",
   "gateway": {"entry_id": "ENTRY", "name": "Home"},
   "revision": 4,
-  "covers": [{"id": "cover-1", "registry_id": "REGISTRY_ID", "entity_id": "cover.kitchen", "name": "Kitchen"}],
+  "model": "per_cover",
+  "scaling": "optional_height",
+  "covers": [{"id": "cover-1", "registry_id": "REGISTRY_ID", "travel_cm": 150.0, "slats": true, "entity_id": "cover.kitchen", "name": "Kitchen"}],
   "profiles": [{
     "id": "PROFILE_ID", "name": "Kitchen", "opening_time": 25, "closing_time": 31,
+    "reference_travel_cm": 150.0,
+    "geometry": {"slat_time_s": 1.8, "opening_roll": 2.1, "closing_roll": 1.9},
+    "geometry_provenance": {
+      "slat_time_s": {"source": "guided", "recorded_at": "2026-09-14T10:00:00+00:00", "origin_cover_id": "cover-1"},
+      "opening_roll": {"source": "guided", "recorded_at": "2026-09-14T10:02:00+00:00", "origin_cover_id": "cover-1"},
+      "closing_roll": {"source": "guided", "recorded_at": "2026-09-14T10:04:00+00:00", "origin_cover_id": "cover-1"}
+    },
     "provenance": {
       "opening": {"source": "guided", "recorded_at": "2026-09-14T10:00:00+00:00", "origin_cover_id": "cover-1"},
       "closing": {"source": "manual", "recorded_at": "2026-09-15T11:00:00+00:00", "origin_cover_id": "cover-1"}
     }
   }],
-  "assignments": [{"cover_id": "cover-1", "profile_id": "PROFILE_ID"}]
+  "assignments": [{"cover_id": "cover-1", "profile_id": "PROFILE_ID"}],
+  "native_fallbacks": [],
+  "overrides": []
 }
 ```
 
-- Format version 2 adds `automatic` provenance to version 1; document structure is
-  unchanged. It is independent of profile storage version 4 and panel releases.
+- Format progression: v2 added `automatic` provenance (`0.18.0`); v3 added `native_fallbacks` and `overrides` (`0.21.0`); v4 added optional `reference_travel_cm` and `covers[].travel_cm` (`0.29.0`); **v5** (`0.30.0`–`0.43.0`, storage **v8**) adds optional `geometry` / `geometry_provenance` on profiles and `covers[].slats`. Format versions remain independent of storage and panel versions.
 - Times are full-travel seconds. Sources are `guided`, `automatic`, `manual` or `unknown`;
   unknown evidence has null `recorded_at` and `origin_cover_id`.
 - `covers[].id` references are local to this document and must not be treated as

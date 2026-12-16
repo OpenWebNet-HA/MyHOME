@@ -3,7 +3,7 @@
 _Status (`scripts/quality_scale_report.py --require platinum`): **🏆 Platinum self-audit reached — 54/54 rules satisfied/exempt** (🥉 Bronze 20/20, 🥈 Silver 10/10, 🥇 Gold 21/21, 🏆 Platinum 3/3) in `custom_components/myhome/quality_scale.yaml` and enforced on every push and PR in `.github/workflows/quality-scale.yml`. All Phases 0–5 below are complete. (Tiers are formally awarded only by Home Assistant Core review upon upstream submission; there is no "Diamond" tier in the official scale — the top tier is 🏆 Platinum.)_
 
 Reference: <https://developers.home-assistant.io/docs/core/integration-quality-scale/rules/>  
-Manifest: [`custom_components/myhome/quality_scale.yaml`](https://github.com/OpenWebNet-HA/MyHOME/blob/v2-phase1-architecture/custom_components/myhome/quality_scale.yaml)
+Manifest: [`custom_components/myhome/quality_scale.yaml`](https://github.com/OpenWebNet-HA/MyHOME/blob/master/custom_components/myhome/quality_scale.yaml)
 
 ## Phase 0 — Land what's in flight (prerequisite) — ✅ done
 
@@ -15,7 +15,7 @@ Manifest: [`custom_components/myhome/quality_scale.yaml`](https://github.com/Ope
 | Rule | Work | Size |
 |---|---|---|
 | `docs-removal-instructions` | Add a "Removing the integration" section to README: delete the config entry → what is cleaned up, leftovers in `/config/www`, `myhome.yaml`. | S |
-| `runtime-data` | 12 files still read `hass.data[DOMAIN]` (all 9 platforms + `services.py`, `decoder_pool.py`, `const.py`). Refactor to `entry.runtime_data` (typed `MyHOMEConfigEntry`); keep the `hass.data` mapping as a compatibility alias for one release, then delete. Extend `scripts/verify_ha_standards.py` to fail on `hass.data[DOMAIN]` in platform files. | M |
+| `runtime-data` | Refactor all 11 platforms + `services.py`, `websocket.py`, `diagnostics.py`, `decoder_pool.py`, and helper modules (21 runtime-data reader modules) from `hass.data[DOMAIN]` to `entry.runtime_data` (typed `MyHOMEConfigEntry`); keep the `hass.data` mapping as a compatibility alias for one release, then delete. Extend `scripts/verify_ha_standards.py` to fail on `hass.data[DOMAIN]` in runtime-data reader files. | M |
 | `has-entity-name` | **Decision first, then code.** `myhome_device.py` sets `_attr_has_entity_name = False`; buttons already set `True`. Existing installs keep their `entity_id` (the registry keys on `unique_id`, it does not rename), so the breakage is limited to new installs / `myhome.yaml` users relying on generated ids. Proposal: close the community RFC with "migrate in 2.0.0 final, document the naming change"; set `_attr_name = None` on primary entities (one device = one entity), drop manual `self.entity_id` overrides, ship a migration note. | L |
 | `brands` | Open the PR to `home-assistant/brands` (icon + logo, 256/512 px). External latency — open it in week 1 so it is not the last blocker. | S (+ wait) |
 
@@ -30,7 +30,7 @@ Most material already exists (`runtime_behaviour.md`, `protocol_conformance_matr
 
 ## Phase 3 — 🥇 Gold: entity audit (3 `in_progress` rules) — ✅ done (`tests/test_entity_audit.py`)
 
-One pass over the 9 platforms producing a table `platform × entity → device_class / entity_category / enabled_by_default`:
+One pass over all 11 platforms producing a table `platform × entity → device_class / entity_category / enabled_by_default`:
 
 - `entity-category` — only buttons are categorised today (`EntityCategory.CONFIG`). Diagnostic sensors (gateway, bus telemetry) → `EntityCategory.DIAGNOSTIC`.
 - `entity-device-class` — verify cover (shutter/blind/…), switch (outlet/switch), binary_sensor and sensor classes per WHO.
@@ -49,7 +49,7 @@ Add a parametrised test that asserts the table so it cannot regress.
 
 ## Phase 5 — 🏆 Platinum: `strict-typing`
 
-- ✅ Ratchet in place: `[tool.mypy]` (strict) in `pyproject.toml`, `mypy_baseline.json` with a per-module ceiling, `scripts/typing_ratchet.py` (fails on any regression, `--update` only lowers), workflow `strict-typing.yml`. ✅ All 71 modules are clean: `mypy_baseline.json` holds `"total": 0` with no per-module ceilings, so any new `mypy --strict` error fails the job.
+- ✅ Ratchet in place: `[tool.mypy]` (strict) in `pyproject.toml`, `mypy_baseline.json` with a per-module ceiling, `scripts/typing_ratchet.py` (fails on any regression, `--update` only lowers), workflow `strict-typing.yml`. ✅ All 101 modules are clean: `mypy_baseline.json` holds `"total": 0` with no per-module ceilings, so any new `mypy --strict` error fails the job.
 - ✅ OWNd ships `py.typed` (PEP 561). The `OWNd.*` `ignore_missing_imports` override is gone and `strict-typing.yml` installs the `manifest.json` `OWNd==` pin, so the ratchet checks the integration against the OWNd types users install.
 - ✅ `inject-websession`: config-flow discovery passes `async_get_clientsession(hass)` to `OWNd.discovery.find_gateways` / `get_gateway` for the UPnP/SOAP HTTP calls (the bus itself is raw TCP); `async-dependency` is done.
 

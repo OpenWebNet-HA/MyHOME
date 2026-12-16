@@ -55,7 +55,7 @@ def test_extract_who_mapping():
     assert mapping["button"] == "WHO=14 / 16 / 18 / 22"
     assert mapping["number"] == "WHO=2 / 16 / 22"
     assert mapping["media_player"] == "WHO=16 / 22"
-    assert mapping["device_trigger"] == "WHO=15 / 25"
+    assert mapping["device_trigger"] == "WHO=2 / 15 / 25"
 
 
 def test_generate_domains_table():
@@ -66,7 +66,7 @@ def test_generate_domains_table():
     assert "| **`switch`** | WHO=1 / 4 / 9 / 25 |" in table
     assert "| **`button`** | WHO=14 / 16 / 18 / 22 |" in table
     assert "| **`number`** | WHO=2 / 16 / 22 |" in table
-    assert "| **`device_trigger`** *(Automations)* | WHO=15 / 25 |" in table
+    assert "| **`device_trigger`** *(Automations)* | WHO=2 / 15 / 25 |" in table
     assert "`timer` parameter" not in table
     assert "`myhome.turn_on_timed` via `duration` / `hours` / `minutes` / `seconds`" in table
 

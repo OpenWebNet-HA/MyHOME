@@ -42,13 +42,13 @@ All real-time streaming, history backfill, diagnostic frame injection, and cover
 
 | WebSocket `type` | Access | Parameters & Limits | Description |
 | :--- | :---: | :--- | :--- |
-| `myhome/bus_monitor/stream` | Signed-in user | Optional `mac`, `who`, `where`, `direction` (`all`, `rx`, `tx`, `ack`, `nack`) | Live push subscription forwarding matching bus frames as they arrive. |
-| `myhome/bus_monitor/history` | Signed-in user | Optional `mac`, `limit` (`1–1000`, default `100`; backend ring holds `500`), `who`, `where`, `direction` | Returns buffered historical frames from the in-memory circular buffer. |
-| `myhome/bus_monitor/info` | Signed-in user | Optional `mac` | Returns gateway model (`model` and normalized `model_key`), firmware, host/port, `OWNd` & integration versions, active `crash_protections` summary, and ring-buffer stats. |
-| `myhome/bus_monitor/check_frame` | Signed-in user | Required `frame`, optional `mac` | Read-only safety preflight returning whether a candidate OpenWebNet frame is valid, hard-blocked by blanket or active/delegated gateway Firmware Oracle crash rules, or carries a non-blocking caution warning. |
+| `myhome/bus_monitor/stream` | **Administrator** | Optional `mac`, `who`, `where`, `direction` (`all`, `rx`, `tx`, `ack`, `nack`) | Live push subscription forwarding matching bus frames as they arrive. |
+| `myhome/bus_monitor/history` | **Administrator** | Optional `mac`, `limit` (`1–1000`, default `100`; backend ring holds `500`), `who`, `where`, `direction` | Returns buffered historical frames from the in-memory circular buffer. |
+| `myhome/bus_monitor/info` | **Administrator** | Optional `mac` | Returns gateway model (`model` and normalized `model_key`), firmware, host/port, `OWNd` & integration versions, active `crash_protections` summary, and ring-buffer stats. |
+| `myhome/bus_monitor/check_frame` | **Administrator** | Required `frame`, optional `mac` | Read-only safety preflight returning whether a candidate OpenWebNet frame is valid, hard-blocked by blanket or active/delegated gateway Firmware Oracle crash rules, or carries a non-blocking caution warning. |
 | `myhome/bus_monitor/send` | **Administrator** | Required `frame`, optional `mac` | Transmits a validated raw OpenWebNet frame (enforces single-frame ASCII syntax, blocks signaling frames, and refuses blanket as well as active/delegated gateway Firmware Oracle crash frames). |
 | `myhome/bus_monitor/clear` | **Administrator** | Optional `mac` | Clears the backend circular frame buffer and resets RX/TX counters. |
-| `myhome/cover/calibration_trace` | Signed-in user | Optional `mac` | Exports recorded cover calibration run traces and timing anchors for the gateway. |
+| `myhome/cover/calibration_trace` | **Administrator** | Optional `mac` | Exports recorded cover calibration run traces and timing anchors for the gateway. |
 
 ---
 
@@ -79,7 +79,7 @@ The card interface provides a live telemetry stream and controls:
 
 ### 1. Live Streaming Controls
 - **▶️ Resume / ⏸️ Pause**: Pause the live scrolling stream to examine a specific sequence of frames without new telegrams pushing it out of view.
-- **🗑️ Clear**: Clears the current frontend display buffer (and backend ring buffer for administrators).
+- **🗑️ Clear**: Clears the current frontend display buffer and resets the backend ring buffer and RX/TX counters.
 
 ### 2. Powerful Filtering
 - **Filter by WHO Subsystem (`<select>` dropdown)**: Choose `All Subsystems` or isolate any of the **21** built-in `WHO` catalog entries (`WHO = 0, 1, 2, 3, 4, 5, 6, 7, 9, 13, 14, 15, 16, 17, 18, 22, 24, 25, 1001, 1004, 1013`), plus any unknown `WHO` codes dynamically learned from live bus traffic.
@@ -127,7 +127,7 @@ Frames are stamped in **UTC** by the integration (`timestamp` / `iso_time`) and 
 
 ### 7. Permissions
 
-Reading the stream, history, gateway info, and `check_frame` safety preflight is available to any signed-in user. **Send frame** and **Clear buffer** require an **administrator** user: a non-admin (or a kiosk/long-lived token created by one) gets `Unauthorized`, because a raw `*5*…##` frame can arm or disarm the burglar alarm.
+All seven Bus Monitor and calibration-trace WebSocket endpoints (`stream`, `history`, `info`, `check_frame`, `send`, `clear`, and `myhome/cover/calibration_trace`) require a Home Assistant **administrator** user (`@require_admin`). A non-administrator account (or a kiosk/long-lived token created by one) gets `Unauthorized` for the entire card — both because live SCS bus traffic exposes household presence, burglar-alarm partitions, and door-entry activity, and because a raw `*5*…##` frame can arm or disarm the burglar alarm.
 
 ---
 

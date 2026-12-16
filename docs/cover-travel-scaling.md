@@ -1,13 +1,13 @@
-# Optional cover travel scaling — panel 0.29.0
+# Optional cover travel scaling
 
-Implements the linear case of sections 1.2–1.7 of the
-[agreed calibration contract](https://github.com/Interstellar0verdrive/MyHOME-stability/blob/51ffaf73a3da3ac09246ee199751e613217e0a78/docs/calibration-contract-proposal.md).
-The model remains `linear_time`, with accuracy `not_measured`. Slat/roll fitting
-and out-of-sample physical accuracy checks remain future work.
-
-Panel 0.30.0 adds [optional nonlinear profiles](cover-nonlinear-runtime.md).
-The linear behavior below remains valid for profiles without geometry. The user
-confirmed the 0.29.0 linear adaptation on the test installation.
+Implements linear height scaling from sections 1.2–1.7 of the shared calibration
+design for `linear_time` profiles (profiles without nonlinear `slat_roll`
+geometry). Profiles with `slat_roll` geometry scale slats, roll ratios, and
+curtain durations through `CoverMotionModel.scaled()` instead; see
+[Nonlinear Model](cover-nonlinear-model.md), [Nonlinear Runtime](cover-nonlinear-runtime.md),
+and [Guided Geometry](cover-guided-geometry.md). For the canonical `0.43.0`
+(`v2.1.0`) WebSocket schemas (storage **v8**, export **format 5**), see
+[WebSocket API](panel-websocket-api.md).
 
 ## Data and runtime
 
@@ -39,19 +39,26 @@ Save a cover's travel independently of its assignment and personal times:
  "entity_id":"cover.bedroom","revision":12,"action":"travel","travel_cm":150.5}
 ```
 
-`travel_cm` is required for this action; null removes it. Existing profile save,
-shared preview/update and catalogue preview/update accept `reference_travel_cm`
-inside `profile`. Omission preserves an existing reference on edits/copies;
-explicit null removes it. Duplication retains it. Shared edits still need an
-exact-proposal confirmation; follower changes now include `scaled` per direction.
+`travel_cm` is required for `action: "travel"`; `null` removes it. The Calibration
+tab's cover card also uses `action: "manual_travel"` (governed by `travel_edit` on
+`read` and `overview`: `"reference"` on a profile's source cover updates both
+`travel_cm` and `reference_travel_cm`; `"scaled"` scales a follower's inherited
+times; `"display"` stores `travel_cm` for centimetre display only). Existing
+profile save, shared preview/update and catalogue preview/update accept
+`reference_travel_cm` inside `profile`. Omission preserves an existing reference on
+edits/copies; explicit `null` removes it. Duplication retains it. Shared edits
+still need an exact-proposal confirmation; follower changes include `scaled` per
+direction.
 
-`read` adds `travel_cm` and `height_scaling: true`. Its `scaling` describes the
-assigned profile's applicability (`height` when both dimensions exist, otherwise
-`unscaled`). `configured`/`effective` contain the definitive directional values
-and flags, including personal overrides. Profile rows report `height` when they
-have a reference. `overview` keeps schema version 1 (additive fields), reports
-storage version 7 and `scaling: optional_height`, advertises `height_scaling: true`,
-`nonlinear: false`, and includes dimensions on cover/profile rows. The browser
+`read` includes `travel_cm`, `travel_edit`, and `height_scaling: true`. Its
+`scaling` describes the assigned profile's applicability (`height` when both
+dimensions exist, otherwise `unscaled`). `configured`/`effective` contain the
+definitive directional values and flags, including personal overrides. Profile rows
+report `height` when they have a reference. `overview` (`schema_version: 1`)
+reports **`storage_version: 8`** in `v2.1.0` (`0.43.0`), `scaling: "optional_height"`,
+`capabilities.height_scaling: true`, `capabilities.nonlinear: true`, and
+`capabilities.nonlinear_calibration: true`, and includes dimensions on
+cover/profile rows (see [WebSocket API](panel-websocket-api.md)). The browser
 does not calculate timings. Unbound covers have no effective runtime values.
 
 ## Measurements and UI
@@ -79,14 +86,19 @@ runtime completion refreshes effective values without discarding a draft.
 
 ## Migration, export and rollback
 
-Storage advances from v6 to v7. Migration first backs up the exact v6 payload in
-`myhome.cover_profiles.<entry_id>.pre_travel`. Existing profiles, overrides,
-native fallbacks, assignments and revision remain unchanged; dimensions remain
-absent. Backup/main-write failure aborts and permits retry. Earlier migration
-paths retain their existing backups. Entry removal also removes `.pre_travel`.
+Storage advanced from v6 to v7 (backing up the exact v6 payload in
+`myhome.cover_profiles.<entry_id>.pre_travel`) when travel dimensions were added,
+and subsequently to **v8** (`.pre_nonlinear`, [Nonlinear Runtime](cover-nonlinear-runtime.md))
+in `v2.1.0`. Existing profiles, overrides, native fallbacks, assignments and
+revision remain unchanged; dimensions remain absent until entered or measured.
+Backup/main-write failure aborts and permits retry. Earlier migration paths retain
+their existing backups. Entry removal removes `.pre_travel` alongside the main
+store and other migration backups.
 
-Export format 4 includes reference travel on profiles and travel on document-local
-cover records when present, including orphan records. It contains committed data,
+Export format 4 added `reference_travel_cm` on profiles and `travel_cm` on
+document-local cover records (including orphan records); current `v2.1.0` exports
+use **format 5** (adding `geometry`, `geometry_provenance`, and per-cover `slats`;
+see [WebSocket API](panel-websocket-api.md#calibration-export-0170)). It contains committed data,
 not draft/session state or credentials, and is not a restore API. To downgrade,
 stop HA and restore a compatible complete backup or the v6 `.pre_travel` payload
 under the original main-store key. That copy is the pre-upgrade state and loses

@@ -1,10 +1,8 @@
-# Guided slat and roll measurement — panel 0.31.0
+# Guided slat and roll measurement
 
-Inside the existing cover **Calibration** section, select **Roll measurement — guided**.
-The timing-only and automatic paths remain available. This release implements the
-basic new-profile path; it does not implement the thorough continuation, independent
-40% check, personal geometry overrides or measured shared-profile replacement.
-Those limitations are explicit in capabilities and the review screen.
+Guided nonlinear (`slat_roll`) geometry calibration (`mode: "geometry"`, introduced in panel `0.31.0` and shipped in the `0.43.0` Calibration wizard on `v2.1.0`) measures slat lift-off, physical curtain travel, and intermediate opening/closing roll curvature — or refines saved directional timings with tape readings (`keep_times: true`) — and includes an optional before-save positioning verification run (`action: "check"`).
+
+For the canonical WebSocket command, view, and error schemas, see [WebSocket API](panel-websocket-api.md). For the Calibration tab UI workflow, see [Calibration Screens](panel-calibration-screens.md#current-behaviour). Personal per-cover geometry overrides (`geometry_overrides: false`) and a standalone check-only mode outside `geometry` review remain future extensions.
 
 ## Operator workflow
 
@@ -28,14 +26,24 @@ movement merely because a reading was submitted or a client reconnected.
    Stop and enter height. Its scheduled duration is half the fitted curtain-only
    closing time, with actual Stop write time used for the fit.
 7. Review opening/closing times, travel, slat time and both roll coefficients.
-   Explicit Save creates and assigns a new profile, saves this cover's measured
-   travel, removes its former timing overrides and records per-key guided evidence
-   in one storage transaction. Other profiles and their followers are untouched.
-8. Optionally, before Save, check the measured model (backend only; the panel does
-   not offer it yet): the cover returns to an end stop, runs towards a height for
-   the seconds the model needs, stops on time, and the tape says whether the edge
-   is within 4 cm of where the model puts it. See
+   Explicit Save creates and assigns a new profile (`save_mode: "new"`), or — when
+   this cover is the followed profile's original measurement source — updates that
+   shared profile (`save_mode: "shared"` after a revision-bound impact preview),
+   saves this cover's measured travel, clears its former directional timing
+   overrides, and records per-key guided evidence in one atomic storage transaction.
+8. Optionally, before Save, verify the fitted model (`action: "check"`, offered live
+   in the `0.43.0` Calibration wizard as step *Verifica*): the cover returns to an
+   end stop, runs towards a target height for the motor seconds the model predicts,
+   stops automatically, and compares the tape reading against `expected_cm` (passing
+   within `4` cm, `CHECK_THRESHOLD_CM`). See
    [Check of the measured model](#check-of-the-measured-model).
+
+In **saved-time tape refinement** (`mode: "geometry", keep_times: true`), full
+opening/closing runs are not re-timed: the session reuses the cover's committed
+directional times (running lift-off automatically for `saved_slat` seconds when a
+saved slat time exists, measuring `half_close` from the top before `closing` and
+`half_open`, and preserving times measured on the source cover even if its reference
+travel is corrected).
 
 A cover without slats (panel 0.38.5, switch "This cover has no slats") skips step 2
 and the return to the bottom at the start of step 3: the full ascent follows step 1,
@@ -104,9 +112,7 @@ with the corrected `S`. Full timings remain the operator-observed endpoint times
 Impossible readings are rejected without advancing or saving. There is no silent
 clamp to plausible geometry (apart from numerical endpoint rounding).
 
-One point per direction fits the roll; it cannot verify accuracy. The summary
-explicitly says precision is unverified, and the API returns `accuracy: null` and
-`independent_check: false`. From panel 0.41.0 an intermediate reading showed the range
+One point per direction fits the roll; without a separate check run it does not verify accuracy (`accuracy: null`, `independent_check: false`, overview `precision: "refined"`). Once a before-save check reading is completed and saved, `covers.<cover>` records `check_cm`, `check_measured_cm`, `check_expected_cm`, and `check_at`, and `overview` / `read` report `precision: "verified"`. From panel 0.41.0 an intermediate reading showed the range
 of heights the fit accepts for that stop (roll 5 to roll 1) instead of a halfway reference. From 0.43.0 those heights
 are `reading_band` (with `expected_cm` and the 10 % widening); `reading_range` is the physical limit, 0.1 cm to the
 travel plus 3 cm, above which a reading is refused with `reading_over_travel`; a reading outside the band is accepted,
@@ -127,9 +133,11 @@ whole run on a descent (the slats close at the bottom). From 0.43.0 a check the 
 nearest one it can (same direction first), and refused only when there is none.
 
 The reading after it (from 0.1 cm) is compared with where the model puts the edge
-after the motor seconds really run, to a tenth of a centimetre. The difference is
-rounded to the whole centimetre with ties away from zero, and the check passes within
-4 cm (`CHECK_THRESHOLD_CM`). The verdict comes back to `review` in the `check` key of
+after the motor seconds really run, to a tenth of a centimetre. Both `deviation_cm`
+(`measured_cm − expected_cm`) and the saved `check_cm` (`abs(deviation_cm)`) are
+quantized to **a tenth of a centimetre (`0.1` cm)** with ties away from zero
+(`ROUND_HALF_UP`), and the check passes when `abs(deviation_cm) <= 4` cm
+(`CHECK_THRESHOLD_CM`). The verdict comes back to `review` in the `check` key of
 the view and stays there until another check, a repeated measurement step or the end
 of the session; Save remains available whatever it says. From 0.43.0 a Save after a completed check keeps it
 with the cover (`check_cm`, `check_measured_cm`, `check_expected_cm`, `check_at`, listed by the overview), and the
@@ -144,8 +152,7 @@ session as at any other step. Contract: [the API](panel-websocket-api.md#guided-
 
 ## Additive WebSocket protocol
 
-Use existing `myhome/cover_calibration/start` with `mode: "geometry"` and no
-single-direction scope. Owned/revision-bound `.../action` adds:
+See [WebSocket API](panel-websocket-api.md) for the canonical wire contract. Use `myhome/cover_calibration/start` with `mode: "geometry"`, optional `slats: bool` (default `true`), optional `keep_times: bool` (default `false`), and no single-direction `direction` scope. Owned/revision-bound `.../action` supports:
 
 - `next`: explicitly start the briefed movement.
 - `lift`: request Stop during the lift-off ascent.
@@ -154,10 +161,10 @@ single-direction scope. Owned/revision-bound `.../action` adds:
 - `repeat`: return through the required positioning briefing.
 - `check`, optional `direction` and `target_cm`: from `review`, check the measured
   model (see above).
-
-Existing stop/cancel/heartbeat/detach/resume/save actions retain their semantics.
-`save_modes` is only `["new"]` for this mode; clients cannot submit fitted values,
-provenance or geometry through calibration actions.
+- `preview_save` / `save`: `save_modes` is `["new", "shared"]` when the measured
+  cover is the followed profile's source (`profile_source()`), and `["new"]`
+  otherwise (`save_mode: "cover"` is not accepted; clients cannot submit fitted
+  values, provenance or geometry through calibration actions).
 New transient phases are `briefing`, `geometry_wait_stop` and `reading`; existing
 starting/opening/closing/review/saving/terminal phases remain. `step` identifies the
 instruction, and `reading_kind`, `can_repeat`, `expected_cm`, `reading_range`, `geometry`, `samples`

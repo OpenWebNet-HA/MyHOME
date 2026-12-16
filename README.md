@@ -28,7 +28,7 @@ Async-native Home Assistant integration for **BTicino / Legrand MyHOME** SCS bus
 - **Declarative Hardware Gateway Profiles**: Model-aware session concurrency and adaptive per-target frame scheduling (`FrameScheduler`) across BTicino and Legrand IP and USB/serial OpenZigBee gateway families, prioritizing user commands and immediate cover `STOP` actions ahead of background sweeps.
 - **Lighting, Motorized Covers, Climate & `WHO=18` Load Control**: Smooth dimmer fades, hardware-offloaded DIN actuator countdown timers (`WHO=1`), DALI HSV & DT8 Tunable White (`2000K–6535K`), calibrated shutter and Venetian slat-tilt kinematics with ~1 s live position interpolation (`WHO=2`), Central Unit `3550` / `4695` whole-home climate coordination (`WHO=4`), and `WHO=18` energy metering plus `F522`/`F523` load-control `Dimension 71` status and Enable/Force/End-force controls.
 - **Multi-Room Audio, Native Intercom & Streaming Proxy**: Full room amplifier zone control on both `WHO=16` (`F441`/`F441M`) and `WHO=22`-only gateways (`MyHomeServer1`, `F461`, `3488`), native `MediaPlayerEntityFeature.MEDIA_ANNOUNCE` (`tts.speak`, Assist, Music Assistant) and `myhome.announce` house intercom with chime merging and atomic state restore, `WHO=6`/`8` door-entry strikes and doorbell events, `F500`/`F500N` FM RDS radio tuners, and dynamic `DecoderPool` streaming from **Music Assistant** or **Spotify Connect** with analog gain-staging.
-- **Native CEN / CEN+ Triggers & Bus Projection (`expose`)**: All 8 press, hold, release, and rotary dial device triggers directly in the Home Assistant automation editor (`WHO=15` / `WHO=25`), plus declarative HA-to-SCS bus projection (`WHO=1, 2, 4, 13, 18`) so physical wall pushbuttons can control Home Assistant entities with LED feedback.
+- **Native CEN / CEN+ & Gateway Triggers & Bus Projection (`expose`)**: All 12 native UI device triggers directly in the Home Assistant automation editor — 9 CEN / CEN+ press, hold, release, and rotary dial triggers (`WHO=15` / `WHO=25`) plus 3 gateway centralized shutter triggers (`WHO=2`) — alongside declarative HA-to-SCS bus projection (`WHO=1, 2, 4, 13, 18`) so physical wall pushbuttons can control Home Assistant entities with LED feedback.
 - **Multi-Gateway Topologies & In-Band Diagnostics**: MAC-isolated multi-gateway routing, shared-bus warm-standby failover, self-clearing Home Assistant Repair issues, lossless gzipped background trace recording (`myhome.start_bus_recording`), and a zero-socket built-in `<myhome-openwebnet-bus-monitor>` Lovelace card.
 
 ---
@@ -42,9 +42,9 @@ Full setup guides, per-subsystem configuration references, automation recipes, a
 | Category | Manual Guides |
 | :--- | :--- |
 | **Getting Started** | [Configuration Overview](https://openwebnet-ha.github.io/MyHOME/latest/configuration/) • [Installation](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/installation/) • [Hardware Compatibility](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/hardware-compatibility/) • [Clean Uninstall](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/removal/) |
-| **Gateways & Bus** | [Gateways & Connection](https://openwebnet-ha.github.io/MyHOME/latest/configuration/gateways/) • [Gateway Identification](https://openwebnet-ha.github.io/MyHOME/latest/configuration/gateway-identification/) • [OpenZigBee USB Gateways](https://openwebnet-ha.github.io/MyHOME/latest/configuration/openzigbee/) • [Expose HA Entities to SCS Bus](https://openwebnet-ha.github.io/MyHOME/latest/configuration/expose/) • [Services Reference](https://openwebnet-ha.github.io/MyHOME/latest/configuration/services/) |
-| **Entity Domains** | [Lights & DALI](https://openwebnet-ha.github.io/MyHOME/latest/configuration/lights/) • [Covers & Travel-Time Calibration](https://openwebnet-ha.github.io/MyHOME/latest/configuration/covers/) • [Climate & Heating](https://openwebnet-ha.github.io/MyHOME/latest/configuration/climate/) • [Sound System & Streaming](https://openwebnet-ha.github.io/MyHOME/latest/configuration/media_player/) • [Intercom & Door Entry](https://openwebnet-ha.github.io/MyHOME/latest/configuration/intercom/) • [CEN / CEN+ Buttons](https://openwebnet-ha.github.io/MyHOME/latest/configuration/cen_cenplus/) • [Switches](https://openwebnet-ha.github.io/MyHOME/latest/configuration/switches/) • [Sensors & Energy](https://openwebnet-ha.github.io/MyHOME/latest/configuration/sensors/) • [Binary Sensors](https://openwebnet-ha.github.io/MyHOME/latest/configuration/binary-sensors/) • [Burglar Alarm](https://openwebnet-ha.github.io/MyHOME/latest/configuration/alarm/) |
-| **Diagnostics & Recipes** | [Administration Sidepanel](https://openwebnet-ha.github.io/MyHOME/latest/sidepanel/) • [Lovelace Bus Monitor Card](https://openwebnet-ha.github.io/MyHOME/latest/configuration/bus_monitor/) • [Home Assistant Repairs](https://openwebnet-ha.github.io/MyHOME/latest/diagnostics/repair-issues/) • [Dashboard Recipes](https://openwebnet-ha.github.io/MyHOME/latest/configuration/lovelace_recipes/) • [Use Cases](https://openwebnet-ha.github.io/MyHOME/latest/configuration/use_cases/) • [Troubleshooting](https://openwebnet-ha.github.io/MyHOME/latest/configuration/troubleshooting/) • [Known Limitations](https://openwebnet-ha.github.io/MyHOME/latest/configuration/known_limitations/) |
+| **Gateways & Bus** | [Gateways & Connection](https://openwebnet-ha.github.io/MyHOME/latest/configuration/gateways/) • [Gateway Identification](https://openwebnet-ha.github.io/MyHOME/latest/configuration/gateway-identification/) • [OpenZigBee USB Gateways](https://openwebnet-ha.github.io/MyHOME/dev/configuration/openzigbee/) • [Expose HA Entities to SCS Bus](https://openwebnet-ha.github.io/MyHOME/latest/configuration/expose/) • [Services Reference](https://openwebnet-ha.github.io/MyHOME/latest/configuration/services/) |
+| **Entity Domains** | [Lights & DALI](https://openwebnet-ha.github.io/MyHOME/latest/configuration/lights/) • [Covers & Travel-Time Calibration](https://openwebnet-ha.github.io/MyHOME/latest/configuration/covers/) • [Climate & Heating](https://openwebnet-ha.github.io/MyHOME/latest/configuration/climate/) • [Sound System & Streaming](https://openwebnet-ha.github.io/MyHOME/latest/configuration/media_player/) • [Intercom & Door Entry](https://openwebnet-ha.github.io/MyHOME/dev/configuration/intercom/) • [CEN / CEN+ Buttons](https://openwebnet-ha.github.io/MyHOME/latest/configuration/cen_cenplus/) • [Switches](https://openwebnet-ha.github.io/MyHOME/latest/configuration/switches/) • [Sensors & Energy](https://openwebnet-ha.github.io/MyHOME/latest/configuration/sensors/) • [Binary Sensors](https://openwebnet-ha.github.io/MyHOME/latest/configuration/binary-sensors/) • [Burglar Alarm](https://openwebnet-ha.github.io/MyHOME/latest/configuration/alarm/) |
+| **Diagnostics & Recipes** | [Administration Sidepanel](https://openwebnet-ha.github.io/MyHOME/dev/sidepanel/) • [Lovelace Bus Monitor Card](https://openwebnet-ha.github.io/MyHOME/latest/configuration/bus_monitor/) • [Home Assistant Repairs](https://openwebnet-ha.github.io/MyHOME/latest/diagnostics/repair-issues/) • [Dashboard Recipes](https://openwebnet-ha.github.io/MyHOME/latest/configuration/lovelace_recipes/) • [Use Cases](https://openwebnet-ha.github.io/MyHOME/latest/configuration/use_cases/) • [Troubleshooting](https://openwebnet-ha.github.io/MyHOME/latest/configuration/troubleshooting/) • [Known Limitations](https://openwebnet-ha.github.io/MyHOME/latest/configuration/known_limitations/) |
 | **Protocol & Specs** | [Supported Functions Matrix](https://openwebnet-ha.github.io/MyHOME/latest/configuration/supported_functions/) • [OpenWebNet WHO Specifications](https://openwebnet-ha.github.io/MyHOME/latest/openwebnet-who-specifications/) • [Official Legrand Developer Portal](https://developer.legrand.com/local-interoperability/#PDF%20documentation) |
 
 ---
@@ -147,7 +147,7 @@ Upgrading from the previous stable release? Follow the [upgrade guide](https://o
 | **`button`** | WHO=14 / 16 / 18 / 22 | Hardware actuator lock/unlock for lights, switches & covers (WHO=14), F522/F523 load-control Enable / Force / End-force buttons (WHO=18, `71#0`..`763#0`), F500/F500N FM tuner Seek up / Seek down buttons (WHO=16 / 22) |
 | **`number`** | WHO=2 / 16 / 22 | Native cover minimum position step (`1–5 %`, `EntityCategory.CONFIG`, WHO=2), direct manual FM radio frequency input & stepping (`87.50–108.00 MHz`, `0.05 MHz` step) for declared F500/F500N tuner sources (WHO=16 / 22) |
 | **`media_player`** | WHO=16 / 22 | F441/F441M (`WHO=16`) and `WHO=22`-only (`MyHomeServer1`, `F461`, `3488`) room audio zones, native `MEDIA_ANNOUNCE` & `myhome.announce` intercom announcements with chime merging and atomic restore, F500/F500N FM radio tuners (presets, RDS, Media Browser, manual frequency & preset storage on WHO=16 & WHO=22), volume normalization, software mute, streaming dynamic proxy (Music Assistant / Spotify Connect) |
-| **`device_trigger`** *(Automations)* | WHO=15 / 25 | Stateless CEN & CEN+ scenario pushbuttons with string-preserved addressing (`"0001"`), gateway MAC isolation, and 8 native UI trigger types (short press, long press start, held, release, rotary dials) |
+| **`device_trigger`** *(Automations)* | WHO=2 / 15 / 25 | Stateless CEN & CEN+ scenario pushbuttons with string-preserved addressing (`"0001"`), gateway MAC isolation, and 12 native UI device trigger types (9 CEN/CEN+ press, hold, release & rotary triggers + 3 gateway centralized shutter triggers) |
 <!-- SUPPORTED_DOMAINS_END -->
 
 *This table is automatically updated from platform definitions and [`supported_functions.md`](docs/configuration/supported_functions.md).*
@@ -158,7 +158,6 @@ Upgrading from the previous stable release? Follow the [upgrade guide](https://o
 <!-- TRACE_MATRIX_START -->
 | Gateway Model | WHO 0<br>Scenario | WHO 1<br>Lights | WHO 2<br>Autom. | WHO 3<br>Load | WHO 4<br>Climate | WHO 5<br>Alarm | WHO 6<br>Door | WHO 7<br>Video | WHO 8<br>Intercom | WHO 9<br>Aux | WHO 13<br>Gateway | WHO 14<br>Lock | WHO 15<br>CEN | WHO 16<br>Audio | WHO 17<br>Scenario | WHO 18<br>Energy | WHO 22<br>Audio Diff. | WHO 25<br>CEN+ | WHO 1001<br>Diag | WHO 1004<br>Diag | WHO 1013<br>Diag | WHO 1022<br>Diag |
 | :--- |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |  :---:  |
-| **067292** |  | ✅ |  |  | ✅ |  |  |  |  |  | ✅ |  |  |  |  |  |  |  |  |  |  |  |
 | **F453** |  |  | ✅ |  | ✅ |  |  |  |  |  | ✅ |  |  |  |  |  |  | ✅ |  |  | ✅ |  |
 | **F453AV** |  | ✅ | ✅ |  | ✅ | ✅ |  |  |  |  | ✅ |  |  |  |  |  |  |  | ✅ |  |  |  |
 | **F454** | ✅ | ✅ | ✅ |  | ✅ | ✅ |  |  |  | ✅ | ✅ | ✅ |  |  |  | ✅ |  | ✅ |  |  | ✅ |  |
@@ -166,7 +165,7 @@ Upgrading from the previous stable release? Follow the [upgrade guide](https://o
 | **F459** |  | ✅ | ✅ |  | ✅ |  |  |  |  |  | ✅ |  |  |  |  |  |  | ✅ | ✅ |  | ✅ |  |
 | **F461** |  | ✅ | ✅ |  | ✅ |  |  |  |  |  | ✅ | ✅ |  |  |  |  |  | ✅ | ✅ |  | ✅ |  |
 | **H4684 / H/L4684** |  | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |  | ✅ | ✅ |  |  | ✅ |  |  | ✅ |  | ✅ | ✅ |  |  |
-| **H4890 / AM4890** |  | ✅ | ✅ |  | ✅ | ✅ |  |  |  | ✅ |  |  |  | ✅ |  | ✅ | ✅ | ✅ |  |  |  |  |
+| **H4890 / AM4890** |  | ✅ | ✅ |  | ✅ | ✅ |  |  |  | ✅ | ✅ |  |  | ✅ |  | ✅ | ✅ | ✅ |  |  |  |  |
 | **MH200** |  | ✅ | ✅ |  |  | ✅ | ✅ |  | ✅ | ✅ | ✅ |  |  | ✅ | ✅ |  |  |  | ✅ |  | ✅ |  |
 | **MH200N** | ✅ | ✅ | ✅ |  | ✅ | ✅ |  |  |  | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  | ✅ | ✅ |
 | **MH201** | ✅ | ✅ | ✅ |  | ✅ |  |  |  |  |  | ✅ |  | ✅ |  |  | ✅ |  | ✅ |  |  |  |  |
@@ -219,7 +218,7 @@ _Self-audit of [`quality_scale.yaml`](custom_components/myhome/quality_scale.yam
 
 ### Code Coverage
 
-The integration maintains 7985 automated unit tests (100% line coverage across all modules) verified in CI on every pull request.
+The integration maintains 12045 automated unit tests (100% line coverage across all modules) verified in CI on every pull request.
 
 <details>
 <summary><strong>📊 Per-Module Coverage Breakdown (100% across all integration modules)</strong></summary>
@@ -232,7 +231,7 @@ The integration maintains 7985 automated unit tests (100% line coverage across a
 | [`access_policy.py`](custom_components/myhome/access_policy.py) | **100%** | Human-in-the-loop approval, pre-warning, and watchdog policy for impulse gates/doors |
 | [`actuator_lock.py`](custom_components/myhome/actuator_lock.py) | **100%** | Bidirectional WHO=14 and WHO=2 Dimension 10 actuator lock state tracker with scope resolution |
 | [`alarm_control_panel.py`](custom_components/myhome/alarm_control_panel.py) | **100%** | Read-only WHO=5 burglar alarm central unit status (3485/3486) and broadcast sync |
-| [`binary_sensor.py`](custom_components/myhome/binary_sensor.py) | **100%** | WHO=1 PIR motion, WHO=9 AUX channels, and WHO=25 dry contacts with state inversion |
+| [`binary_sensor.py`](custom_components/myhome/binary_sensor.py) | **100%** | WHO=1 PIR motion, WHO=4 pumps, WHO=9 AUX, WHO=18 load-control actuators, and WHO=25 dry contacts |
 | [`bus_monitor.py`](custom_components/myhome/bus_monitor.py) | **100%** | In-band 500-frame circular ring buffer tap (0 extra gateway sockets) |
 | [`button.py`](custom_components/myhome/button.py) | **100%** | WHO=14 actuator lock/unlock, WHO=18 load-control commands, and WHO=16/22 FM tuner seek |
 | [`climate.py`](custom_components/myhome/climate.py) | **100%** | WHO=4 zone thermostats, 4-pipe/fancoil controls, and Central Unit 3550/4695 sync |
@@ -248,14 +247,33 @@ The integration maintains 7985 automated unit tests (100% line coverage across a
 | [`const.py`](custom_components/myhome/const.py) | **100%** | Protocol commands, dimensions, platform definitions, and integration constants |
 | [`cover.py`](custom_components/myhome/cover.py) | **100%** | WHO=2 shutters/blinds and WHO=1 impulse gates/garage doors with state tracking |
 | [`cover_calibration.py`](custom_components/myhome/cover_calibration.py) | **100%** | Automated on-bus stopwatch travel-time calibration engine for WHO=2 covers |
+| [`cover_calibration_automatic.py`](custom_components/myhome/cover_calibration_automatic.py) | **100%** | Automatic open/close/open measurement within an owned panel calibration session |
+| [`cover_calibration_batch.py`](custom_components/myhome/cover_calibration_batch.py) | **100%** | Sequential multi-cover measurement with a reviewed atomic profile save |
+| [`cover_calibration_check.py`](custom_components/myhome/cover_calibration_check.py) | **100%** | Measured-height verification runs using the active cover motion model |
+| [`cover_calibration_fit.py`](custom_components/myhome/cover_calibration_fit.py) | **100%** | Slat and roll geometry fitting from timed travel and tape measurements |
+| [`cover_calibration_geometry.py`](custom_components/myhome/cover_calibration_geometry.py) | **100%** | Guided slat and roll measurement phases and geometry review |
+| [`cover_calibration_recovery.py`](custom_components/myhome/cover_calibration_recovery.py) | **100%** | Live calibration recovery across panel tabs and connection changes |
+| [`cover_calibration_reservation.py`](custom_components/myhome/cover_calibration_reservation.py) | **100%** | Gateway calibration ownership independent of client connection lifetime |
+| [`cover_calibration_save.py`](custom_components/myhome/cover_calibration_save.py) | **100%** | Reviewed measurement persistence into local values or shared profiles |
+| [`cover_geometry.py`](custom_components/myhome/cover_geometry.py) | **100%** | Validated profile geometry and nonlinear motion model resolution |
 | [`cover_motion.py`](custom_components/myhome/cover_motion.py) | **100%** | Pure travel-time position interpolation math and command echo suppression |
+| [`cover_motion_runtime.py`](custom_components/myhome/cover_motion_runtime.py) | **100%** | Motor-anchored nonlinear position tracking and remaining travel calculation |
+| [`cover_profile_assignment.py`](custom_components/myhome/cover_profile_assignment.py) | **100%** | Atomic multi-cover profile assignment with revision-bound previews |
+| [`cover_profile_catalogue.py`](custom_components/myhome/cover_profile_catalogue.py) | **100%** | Gateway-scoped profile catalogue management without motor commands |
+| [`cover_profile_export.py`](custom_components/myhome/cover_profile_export.py) | **100%** | Versioned export of committed profiles and per-cover settings |
+| [`cover_profile_mutations.py`](custom_components/myhome/cover_profile_mutations.py) | **100%** | Per-cover overrides and confirmed shared-profile changes |
+| [`cover_profile_provenance.py`](custom_components/myhome/cover_profile_provenance.py) | **100%** | Backend-owned provenance and measurement evidence for cover settings |
+| [`cover_profiles.py`](custom_components/myhome/cover_profiles.py) | **100%** | Gateway-scoped profile storage, atomic transactions and runtime snapshots |
 | [`cover_scope.py`](custom_components/myhome/cover_scope.py) | **100%** | Stateless general, area, and group WHERE cover entities (WHO=2) |
+| [`cover_settings.py`](custom_components/myhome/cover_settings.py) | **100%** | Per-key resolution of native timings, profiles, overrides and geometry |
+| [`cover_settings_api.py`](custom_components/myhome/cover_settings_api.py) | **100%** | Registry-backed gateway overview for cover positioning settings |
 | [`cover_strategies/__init__.py`](custom_components/myhome/cover_strategies/__init__.py) | **100%** | Strategy exports and registry for pluggable WHO=2 cover kinematics |
 | [`cover_strategies/base.py`](custom_components/myhome/cover_strategies/base.py) | **100%** | Base protocol and shared timing state for WHO=2 cover kinematics strategies |
 | [`cover_strategies/native.py`](custom_components/myhome/cover_strategies/native.py) | **100%** | Native percentage position strategy for advanced WHO=2 actuators (Dim 10/11) |
 | [`cover_strategies/simple.py`](custom_components/myhome/cover_strategies/simple.py) | **100%** | Open/close/stop strategy for uncalibrated standard WHO=2 actuators |
 | [`cover_strategies/timed.py`](custom_components/myhome/cover_strategies/timed.py) | **100%** | Interpolated virtual position strategy for travel-time calibrated WHO=2 shutters |
 | [`cover_strategies/venetian.py`](custom_components/myhome/cover_strategies/venetian.py) | **100%** | Combined curtain travel and slat-tilt dead-reckoning strategy for Venetian blinds |
+| [`cover_translation.py`](custom_components/myhome/cover_translation.py) | **100%** | Delayed movement fallback for command translations without a bus status |
 | [`data.py`](custom_components/myhome/data.py) | **100%** | Typed per-entry runtime_data container and config-entry lookup helpers |
 | [`decoder_allocation.py`](custom_components/myhome/decoder_allocation.py) | **100%** | Deterministic decoder slot allocation, LRU eviction, and group topology bookkeeper |
 | [`decoder_companion.py`](custom_components/myhome/decoder_companion.py) | **100%** | Cross-integration streaming companion discovery and loop-safe entity filtering |
@@ -265,10 +283,12 @@ The integration maintains 7985 automated unit tests (100% line coverage across a
 | [`diagnostics.py`](custom_components/myhome/diagnostics.py) | **100%** | Sanitized config-entry diagnostics export with credential, IP, and MAC redaction |
 | [`discovery.py`](custom_components/myhome/discovery.py) | **100%** | Shared entity restore, YAML overlay merge, dynamic bus discovery, and dispatcher |
 | [`expose.py`](custom_components/myhome/expose.py) | **100%** | Virtual OpenWebNet responder projecting HA entities and system clock onto SCS |
+| [`frame_safety.py`](custom_components/myhome/frame_safety.py) | **100%** | Firmware-Oracle-backed OpenWebNet crash guard, target delegation resolver, and caution evaluator |
 | [`gateway.py`](custom_components/myhome/gateway.py) | **100%** | Gateway coordinator, profile capability gates, startup sweeps, and bus lifecycle |
 | [`gateway_confirm.py`](custom_components/myhome/gateway_confirm.py) | **100%** | Point-to-point WHO=1 status read-back when a light's status does not follow an acknowledged command |
 | [`gateway_events.py`](custom_components/myhome/gateway_events.py) | **100%** | Inbound OpenWebNet frame classification, event bus emission, and doorbell routing |
 | [`gateway_resync.py`](custom_components/myhome/gateway_resync.py) | **100%** | Debounced lighting status resync sweeps after group, area, and general broadcasts |
+| [`gateway_serial.py`](custom_components/myhome/gateway_serial.py) | **100%** | Shared AsyncSerialTransport runtime and refcounted serial event/command adapters |
 | [`gateway_sessions.py`](custom_components/myhome/gateway_sessions.py) | **100%** | Persistent event session watchdog, priority command queue, and paced worker pool |
 | [`identity.py`](custom_components/myhome/identity.py) | **100%** | Multi-source gateway model and firmware resolution (SSDP, WHO=13, WHO=1013) |
 | [`ignored.py`](custom_components/myhome/ignored.py) | **100%** | WHO/WHERE address parser and filter silencing discovery, entities, and fault alerts |
@@ -277,8 +297,10 @@ The integration maintains 7985 automated unit tests (100% line coverage across a
 | [`light_dali.py`](custom_components/myhome/light_dali.py) | **100%** | DALI DT8 feature-lock and Home Assistant colour-mode mutual exclusion helpers |
 | [`light_fade.py`](custom_components/myhome/light_fade.py) | **100%** | Software-stepped dimmer brightness fade interpolation and cancellation engine |
 | [`light_group.py`](custom_components/myhome/light_group.py) | **100%** | Declared physical SCS lighting group entities (WHO=1, WHERE=#G) with member rollup |
+| [`load_control.py`](custom_components/myhome/load_control.py) | **100%** | WHO=18 load-control actuator (F522/F523) addressing, Dimension 71 parser, and command builders |
 | [`lock.py`](custom_components/myhome/lock.py) | **100%** | WHO=6 video door-entry electric strikes with constant-time PIN verification |
-| [`media_player.py`](custom_components/myhome/media_player.py) | **100%** | WHO=16 F441/F441M audio zones, WHO=16/22 FM RDS tuners, and dynamic streaming proxy |
+| [`media_player.py`](custom_components/myhome/media_player.py) | **100%** | WHO=16 / WHO=22 F441/F441M audio zones, WHO=16/22 FM RDS tuners, and dynamic streaming proxy |
+| [`media_player_announce.py`](custom_components/myhome/media_player_announce.py) | **100%** | Native MEDIA_ANNOUNCE & myhome.announce coordinator, optional ffmpeg merger, ephemeral HTTP audio view, and MA sync_group pause/resume |
 | [`media_player_decoder.py`](custom_components/myhome/media_player_decoder.py) | **100%** | Upstream streaming decoder mirroring, fixed pre-gain feed trim, and anti-hiss auto-off |
 | [`media_player_group.py`](custom_components/myhome/media_player_group.py) | **100%** | Multi-room audio zone join/unjoin, master hand-over, parking, and group wake |
 | [`media_player_pool.py`](custom_components/myhome/media_player_pool.py) | **100%** | Gateway options-to-DecoderPool builder and live pool reconfiguration helpers |
@@ -288,7 +310,8 @@ The integration maintains 7985 automated unit tests (100% line coverage across a
 | [`media_player_zone.py`](custom_components/myhome/media_player_zone.py) | **100%** | Shared state, volume/mute primitives, and DecoderPool access for audio zone mixins |
 | [`migrate.py`](custom_components/myhome/migrate.py) | **100%** | Config-entry version upgrades and zero-friction entity/device registry migrations |
 | [`myhome_device.py`](custom_components/myhome/myhome_device.py) | **100%** | Base entity class, DeviceInfo registry linkage, and availability lifecycle |
-| [`number.py`](custom_components/myhome/number.py) | **100%** | Direct FM radio frequency number entities (87.50–108.00 MHz) for F500/F500N tuners |
+| [`number.py`](custom_components/myhome/number.py) | **100%** | Native WHO=2 cover minimum_position_step (1–5 %) and WHO=16/22 FM radio frequency (87.50–108.00 MHz) number entities |
+| [`panel.py`](custom_components/myhome/panel.py) | **100%** | Native MyHOME administration panel registration, assets and sidebar settings |
 | [`poll_health.py`](custom_components/myhome/poll_health.py) | **100%** | Adaptive suppression of non-answering bus addresses during background status polls |
 | [`repairs.py`](custom_components/myhome/repairs.py) | **100%** | Home Assistant Repair issue builders, interactive fix flows, and cleanup helpers |
 | [`router.py`](custom_components/myhome/router.py) | **100%** | O(1) WHO/WHERE frame router dispatching bus telegrams to registered entities |
@@ -298,11 +321,13 @@ The integration maintains 7985 automated unit tests (100% line coverage across a
 | [`switch.py`](custom_components/myhome/switch.py) | **100%** | WHO=1 relay/outlet switches, WHO=4 thermo actuator switches, and WHO=9/25 invert switches |
 | [`thermo_switch.py`](custom_components/myhome/thermo_switch.py) | **100%** | Runtime helpers and subentry sync for WHO=4 probe-less thermo actuator switches |
 | [`topology.py`](custom_components/myhome/topology.py) | **100%** | Shared-bus role validation, WHO delegation rules, and warm-standby failover logic |
+| [`trace_recorder.py`](custom_components/myhome/trace_recorder.py) | **100%** | Lossless gzipped JSONL bus trace recorder with daily rotation, redaction, and restart resume |
 | [`tuner_decode.py`](custom_components/myhome/tuner_decode.py) | **100%** | Pure WHO=16 and WHO=22 FM frequency, preset, and RDS text frame decoders |
 | [`typing_compat.py`](custom_components/myhome/typing_compat.py) | **100%** | Cross-version Home Assistant typing compatibility shims for strict mypy |
 | [`validate.py`](custom_components/myhome/validate.py) | **100%** | Voluptuous schemas for myhome.yaml devices, canonical WHERE rules, and access policies |
 | [`websocket.py`](custom_components/myhome/websocket.py) | **100%** | WebSocket API for real-time bus monitor streaming, frame history, and diagnostics |
 | [`where_grammar.py`](custom_components/myhome/where_grammar.py) | **100%** | Canonical OpenWebNet APL, F422 #4#bus, and WHO=4 zone/actuator WHERE grammar |
+| [`zigbee_inventory.py`](custom_components/myhome/zigbee_inventory.py) | **100%** | Cached OpenZigBee product inventory, yield-aware scanner, and diagnostic probe runner |
 
 <!-- END_COVERAGE_TABLE -->
 

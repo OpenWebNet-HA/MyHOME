@@ -367,6 +367,8 @@ start_bus_recording:
     Starts a lossless, daily-rotated gzipped JSONL bus trace capture (myhome_bus_trace_v1)
     under myhome_traces/ using existing gateway sessions without opening extra sockets,
     preserving rapid repeats and command outcomes across Home Assistant restarts.
+  response:
+    optional: true
   fields:
     gateway:
       name: Gateway
@@ -415,6 +417,8 @@ stop_bus_recording:
   description: >-
     Stops an active lossless OpenWebNet bus trace recording, flushes remaining buffered
     frames to disk, and clears the auto-resume state file.
+  response:
+    optional: true
   fields:
     gateway:
       name: Gateway
@@ -428,6 +432,8 @@ bus_recording_status:
   description: >-
     Returns the active or most recent lossless bus trace recording status, segment
     filenames, byte usage, and frame counters.
+  response:
+    optional: false
   fields:
     gateway:
       name: Gateway

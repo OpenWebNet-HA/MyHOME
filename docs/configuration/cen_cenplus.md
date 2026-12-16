@@ -52,6 +52,12 @@ In MyHOME v2.0, physical pushbuttons are automatically discovered and registered
 ### Button Subtypes
 - `button_0` through `button_31` (`0..31` for both CEN and CEN+ devices in `device_trigger.py`) corresponding to physical button keys or rocker positions on the faceplate.
 
+### Gateway-Level Centralized Shutter Triggers (`WHO = 2` General)
+In addition to the 9 CEN/CEN+ pushbutton and rotary trigger types above (`4` on CEN, `8` on CEN+, `9` distinct types total), every MyHOME gateway device in Home Assistant exposes 3 gateway-level device triggers (no `subtype` required) driven by `myhome_general_automation_event` whenever a general `WHO = 2` shutter command (`WHERE = 0` or `0#4#<interface>`) is observed on that gateway:
+- `centralized_shutter_open`: Centralized cover OPEN command received (`event: open`, e.g. `*2*1*0##` or `*2*11#100#001#1*0##`).
+- `centralized_shutter_close`: Centralized cover CLOSE command received (`event: close`, e.g. `*2*2*0##` or `*2*12#100#001#1*0##`).
+- `centralized_shutter_stop`: Centralized cover STOP command received (`event: stop`, e.g. `*2*0*0##` or `*2*10#001#1*0##`).
+
 ---
 
 ## 🛠️ Automation Examples
