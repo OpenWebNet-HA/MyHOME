@@ -1365,6 +1365,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#gateway-capabilities" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gateway capabilities
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#fields_5" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3466,6 +3477,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#gateway-capabilities" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gateway capabilities
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#fields_5" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4453,8 +4475,13 @@ Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carr
 <p>Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band <strong>Bus Monitor</strong> with fresh data for troubleshooting. Interactive calls require a Home Assistant <strong>administrator</strong> account (non-administrator users receive <code>Unauthorized</code>; automations and system calls without a user context remain allowed).</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>With the default <code>force: false</code> the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes <code>*#4*0##</code> (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends <strong>no WHO 4 frame at all</strong>: the general request is left out and the service triggers no per-zone <code>*#4*&lt;WHERE&gt;##</code> or <code>*#4*&lt;WHERE&gt;*0##</code> poll (those belong to the climate entities' own polling, see <a href="../climate/">climate</a>). <code>*#16*0*5##</code> is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1; on <code>WHO = 22</code>-only gateways (<code>MyHomeServer1</code>, <code>F461</code>, <code>3488</code>, plus loopback <code>127.0.0.1</code> <code>F460</code> — remote LAN <code>F460</code> skips <code>WHO = 22</code> because stock <code>BlockWho</code> rejects it), <code>myhome.sweep_bus</code> instead sends the <code>WHO = 22</code> general sound status and volume polls (<code>*#22*5#3#0#0*12##</code> and <code>*#22*5#3#0#0*1##</code>, unless <code>WHO = 16</code> or <code>WHO = 22</code> is delegated away on a shared bus). On WHO 18 energy gateways it queries <code>Dimension 51</code> and <code>Dimension 113</code> on <code>51</code>..<code>59</code> and <code>71#0</code>..<code>79#0</code>, plus <code>Dimension 71</code> load-control actuator status on <code>71#0</code>..<code>79#0</code> when the gateway supports WHO 18 actuator commands (omitted on F450, F453, H4684 and MH200 unless <code>force: true</code>; actuators at <code>710#0</code>..<code>763#0</code> discover passively from bus events or poll directly when declared in <code>myhome.yaml</code>). With <code>force: true</code> the requests (including <code>WHO = 22</code> general sound polls) are sent, and any unsupported general frames are still dropped by the gateway firmware before they reach the bus (a NACK on the command session, nothing on the event session).</p>
+<p>During the standard sweep with <code>force: false</code>, the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes <code>*#4*0##</code> (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends <strong>no WHO 4 frame at all</strong>: the general request is left out and the service triggers no per-zone <code>*#4*&lt;WHERE&gt;##</code> or <code>*#4*&lt;WHERE&gt;*0##</code> poll (those belong to the climate entities' own polling, see <a href="../climate/">climate</a>). <code>*#16*0*5##</code> is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1; on <code>WHO = 22</code>-only gateways (<code>MyHomeServer1</code>, <code>F461</code>, <code>3488</code>, plus loopback <code>127.0.0.1</code> <code>F460</code> — remote LAN <code>F460</code> skips <code>WHO = 22</code> because stock <code>BlockWho</code> rejects it), <code>myhome.sweep_bus</code> instead sends the <code>WHO = 22</code> general sound status and volume polls (<code>*#22*5#3#0#0*12##</code> and <code>*#22*5#3#0#0*1##</code>, unless <code>WHO = 16</code> or <code>WHO = 22</code> is delegated away on a shared bus). On WHO 18 energy gateways it queries <code>Dimension 51</code> and <code>Dimension 113</code> on <code>51</code>..<code>59</code> and <code>71#0</code>..<code>79#0</code>, plus <code>Dimension 71</code> load-control actuator status on <code>71#0</code>..<code>79#0</code> when the gateway supports WHO 18 actuator commands (omitted on F450, F453, H4684 and MH200 unless <code>force: true</code>; actuators at <code>710#0</code>..<code>763#0</code> discover passively from bus events or poll directly when declared in <code>myhome.yaml</code>). With <code>force: true</code> the requests (including <code>WHO = 22</code> general sound polls) are sent, and any unsupported general frames are still dropped by the gateway firmware before they reach the bus (a NACK on the command session, nothing on the event session).</p>
 </div>
+<h3 id="gateway-capabilities">Gateway capabilities<a class="headerlink" href="#gateway-capabilities" title="Permanent link">&para;</a></h3>
+<p>Unidentified and Generic gateways automatically run 28 additional read-only checks. Set <code>probe_capabilities: true</code> to check a known gateway after a firmware update. The checks run after the general sweep and before the energy point queries, so queued energy polls cannot delay them. This option is independent of <code>force</code>. ZigBee gateways use their existing inventory scan. The sweep skips the clock read on unidentified gateways and the L4686SDK, including its 3559 and 088230 aliases, even with both options enabled.</p>
+<p>The checks cover gateway identity, heating controls, one local heating zone (zone 1 if none is known), lighting, automation, alarm, sound and energy. Each request can take up to 15 seconds, and after a request that several devices answer, the next one waits until the bus is quiet, so allow several minutes. Entities discovered meanwhile are polled once the checks are over.</p>
+<p><code>timeout</code> means that the gateway received the request and did not answer. A request that never left the send queue, or that is routed to a different gateway, is marked <code>not_sent</code>. A dropped or interrupted command session can leave a request marked <code>cancelled</code>. The checks stop without publishing results if the gateway is unloaded or reloaded, refuses the password, or refuses all command connections. Reloading also clears the results of earlier runs, so download Diagnostics first.</p>
+<p>After the completion message in the log, download <strong>Diagnostics</strong> for the gateway from <strong>Settings → Devices &amp; services → MyHOME</strong>. Attach the file to a GitHub issue with the gateway model, firmware and connected device types. The latest <code>capability_probe</code> contains per-frame outcomes, latency in milliseconds, reply counts, up to three scrubbed samples and advisory <code>inferred_hints</code>. A NACK can also mean that no device answered: the gateway then replies after about 1.3 to 9 seconds, while a request that the firmware refuses takes about 15 ms, so compare <code>latency_ms</code>. The hints never change the active gateway profile.</p>
 <h3 id="fields_5">Fields<a class="headerlink" href="#fields_5" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -4471,7 +4498,7 @@ Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carr
 <td style="text-align: left;"><code>gateway</code></td>
 <td style="text-align: center;">string</td>
 <td style="text-align: center;">No</td>
-<td style="text-align: left;">Target gateway MAC address (defaults to all gateways).</td>
+<td style="text-align: left;">Target gateway MAC address. By default, the sweep skips followers on a shared bus. Specify a follower explicitly to include it.</td>
 <td style="text-align: left;"><code>"00:03:50:20:00:01"</code></td>
 </tr>
 <tr>
@@ -4481,10 +4508,20 @@ Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carr
 <td style="text-align: left;">Force probe across all subsystems regardless of gateway profile restrictions, including the general requests the gateway firmware drops (<code>*#4*0##</code>, <code>*#16*0*5##</code> on most models; see <a href="../runtime_behaviour/">runtime behaviour</a>). Defaults to <code>false</code>, which sends the same general requests as the startup sweep.</td>
 <td style="text-align: left;"><code>true</code></td>
 </tr>
+<tr>
+<td style="text-align: left;"><code>probe_capabilities</code></td>
+<td style="text-align: center;">boolean</td>
+<td style="text-align: center;">No</td>
+<td style="text-align: left;">Include read-only capability checks for a known gateway. Defaults to <code>false</code>.</td>
+<td style="text-align: left;"><code>true</code></td>
+</tr>
 </tbody>
 </table>
 <h3 id="example-yaml-call_5">Example YAML Call<a class="headerlink" href="#example-yaml-call_5" title="Permanent link">&para;</a></h3>
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome.sweep_bus</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="nt">data</span><span class="p">:</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">  </span><span class="nt">gateway</span><span class="p">:</span><span class="w"> </span><span class="s">"00:03:50:20:00:01"</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="w">  </span><span class="nt">probe_capabilities</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </span></code></pre></div>
 <hr />
 <h2 id="7-myhomecalibrate_cover">7. <code>myhome.calibrate_cover</code><a class="headerlink" href="#7-myhomecalibrate_cover" title="Permanent link">&para;</a></h2>
