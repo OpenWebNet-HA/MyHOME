@@ -209,6 +209,10 @@ def test_generate_gateway_discovery_table_and_verify_oracle():
     assert "| **MH200** *(Legacy)* | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`; deferred `*#4*#0##`) |" in block
     assert "| **MH200N** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; deferred `*#4*#0##`, `*#4*0#0*20##`) |" in block
     assert "| **MH201** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    mh202 = next(row for row in block.splitlines() if row.startswith("| **MH202** |"))
+    assert "empty-bus cold boot without a central unit" in mh202
+    assert "`010024` still returned `*4*1100*#0##` and `*4*21*#0##`" in mh202
+    assert "remains disabled. Known central units are still queried." in mh202
     assert "| **H4684 / H/L4684** | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`; deferred `*#4*#0##`) |" in block
     # Rows that follow the OWNd profile (WHO 16 on the F461 / MyHomeServer1 is being dropped
     # in OWNd): derived from the installed profile, so the test is right before and after.

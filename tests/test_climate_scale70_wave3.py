@@ -287,6 +287,65 @@ async def test_implicit_timeout_and_explicit_or_slave_bypass(hass):
     gw.wait_for_central_discovery.assert_awaited_once()
 
 
+async def test_expired_central_waiter_cannot_suppress_or_release_new_discovery(hass):
+    gw = _ready(hass)
+    release = asyncio.Event()
+
+    async def sweep(frames):
+        await release.wait()
+        return frames
+
+    gw.send_paced = AsyncMock(side_effect=sweep)
+    async with gw._who4_startup_poll_lock:
+        old = asyncio.create_task(gw.poll_central_status())
+        await asyncio.sleep(0)
+        assert CU not in gw._discovery_frames()
+        gw.event_connections += 1
+        assert CU in gw._discovery_frames()
+        discovery = asyncio.create_task(gw.initial_discovery())
+        await asyncio.sleep(0)
+    await old
+    assert gw._central_status_in_flight is discovery
+    assert gw.central_discovery_pending and CU not in gw._discovery_frames()
+    release.set()
+    await discovery
+    assert gw._central_status_in_flight is None and not gw.central_discovery_pending
+    assert gw.send_paced.await_count == 1 and CU in gw.send_paced.await_args.args[0]
+
+
+async def test_central_request_replaces_expired_background_waiter(hass):
+    gw = _ready(hass)
+    central = _make_zone(gw, "#0", central=True)
+    async with gw._who4_startup_poll_lock:
+        gw.request_central_status()
+        await asyncio.sleep(0)
+        old = gw._central_status_task
+        assert central._poll_on_add_covered()
+        gw.event_connections += 1
+        assert not central._poll_on_add_covered()
+        gw.request_central_status()
+        await asyncio.sleep(0)
+        new = gw._central_status_task
+        assert new is not old and gw._central_status_in_flight is new
+        assert gw._central_status_in_flight_session == (gw, gw.event_connections)
+    await asyncio.gather(old, new)
+    assert _wire(gw) == [CU]
+    assert gw._central_status_in_flight is gw._central_status_in_flight_session is None
+
+
+async def test_close_releases_pending_central_poll_before_cancellation_runs(hass):
+    gw = _ready(hass)
+    async with gw._who4_startup_poll_lock:
+        gw.request_central_status()
+        await asyncio.sleep(0)
+        poll = gw._central_status_task
+        assert poll is not None and gw._central_status_in_flight is poll
+        await gw.close_listener()
+        assert gw._central_status_in_flight is gw._central_status_in_flight_session is None
+    await asyncio.gather(poll, return_exceptions=True)
+    assert poll.cancelled() and not _wire(gw)
+
+
 async def test_entity_starts_shared_poll_and_stopped_session_never_sends(hass):
     owner, target = _ready(hass), _ready(hass)
     owner._who4_target = lambda: target

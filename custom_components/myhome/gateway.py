@@ -501,7 +501,9 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   ``Z#N``: a fan coil creates its zone at once, a plain valve is kept until the zone is known
 #   to be a thermostat (#785), see ``climate._ask_actuator_only_zones``.
 # - Central status runs inline or in the background according to the cost of a
-#   missing CU. MH202 needs an empty-bus control for synthetic #0 replies first.
+#   missing CU. After an empty-bus cold boot without a CU, MH202 (010024)
+#   still returned *4*1100*#0## and *4*21*#0##. These retained or synthetic
+#   replies make automatic central probing unreliable, so it stays disabled.
 #   A known central unit or independent evidence still warrants a point read.
 # Note on Gen B (`F453`, `F453AV`, `MH200N`): per own-firmware-oracle `findings/bt-termo.md` §7.2
 # (`plant-cu4695.tsv:47`), Gen B executes `*#4*0#0*20##` in Mode `0` (`cmd:` NACKs after ~7-8 s
@@ -1021,6 +1023,8 @@ async def who4_read_turn(
 class ZoneReadGuard:
     """Separate the worker's pre-connect check from actual wire dispatch."""
 
+    required: bool = False
+
     def __init__(
         self, eligible: Callable[[], bool], dispatch: Callable[[], None], finish: Callable[[bool], None]
     ) -> None:
@@ -1035,6 +1039,20 @@ class ZoneReadGuard:
         self.dispatched = True
         self.dispatch()
         return True
+
+
+class _RequiredZoneReadGuard(ZoneReadGuard):
+    """Keep an unguarded read mandatory while its observer can still withdraw."""
+
+    required = True
+
+    def __init__(self, inner: ZoneReadGuard) -> None:
+        self.inner = inner
+
+        def dispatch() -> None:
+            inner()
+
+        super().__init__(lambda: True, dispatch, lambda delivered: inner.finish(delivered and inner.dispatched))
 
 
 class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
@@ -1240,6 +1258,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._central_discovery_done = asyncio.Event()
         self._central_discovery_done.set()
         self._central_status_in_flight: asyncio.Task[Any] | None = None
+        self._central_status_in_flight_session: tuple[Any, int] | None = None
         self._all_humidity_swept_at = 0.0
         self.humidity_sweep_started_at = 0.0
         # Known local #0 central unit (from registry or YAML) to poll once ahead of the sweep.
@@ -1603,8 +1622,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         where = _validate_zone_where(where)
         if not again and self.startup_sweep_covers(where, dimension):
             return
-        if guard is not None:
-            self._zone_guards[_zone_request_frame(where, dimension)] = guard
+        self._merge_zone_guard(where, dimension, guard)
         self._zone_requests.add((where, dimension))
         if again:
             self._zone_requests_again.add((where, dimension))
@@ -1617,16 +1635,37 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             )
             self._zone_request_task.add_done_callback(self._finish_zone_requests)
 
+    def _merge_zone_guard(self, where: str, dimension: int, guard: ZoneReadGuard | None) -> None:
+        """Coalesce one observer with any unconditional caller in the pending queue."""
+        frame = _zone_request_frame(where, dimension) if guard is not None else f"*#4*{where}*{dimension}##"
+        previous = self._zone_guards.get(frame)
+        observer = previous.inner if isinstance(previous, _RequiredZoneReadGuard) else previous
+        if guard is None:
+            if observer is None:
+                return
+            if not observer.pre_check():
+                self._zone_guards.pop(frame).finish(False)
+            elif previous is observer:
+                self._zone_guards[frame] = _RequiredZoneReadGuard(observer)
+            return
+
+        # A queued key without a guard already has an unconditional caller.
+        required = previous.required if previous is not None else (where, dimension) in self._zone_requests
+        self._zone_guards[frame] = _RequiredZoneReadGuard(guard) if required else guard
+        if observer is not None and observer is not guard:
+            observer.finish(False)
+
     def _finish_zone_requests(self, task: asyncio.Task[None]) -> None:
         """Wake scoped waiters even on cancellation before the first batch."""
         if self._zone_request_task is task:
             if task.cancelled():
                 # A cancelled run may never have taken its first snapshot.
-                # Retire queued pairs without dropping unrelated pending reads.
+                # Retire queued observers without dropping unrelated pending reads.
                 for where, dim in tuple(self._zone_requests):
-                    if dim in (12, 14) and (guard := self._zone_guards.pop(f"*#4*{where}*{dim}##", None)):
-                        self._zone_requests.remove((where, dim))
-                        self._zone_requests_again.discard((where, dim))
+                    if guard := self._zone_guards.pop(f"*#4*{where}*{dim}##", None):
+                        if not guard.required:
+                            self._zone_requests.remove((where, dim))
+                            self._zone_requests_again.discard((where, dim))
                         guard.finish(False)
             self._zone_bootstrap_idle.set()
             self._zone_batch_done.set()
@@ -2808,6 +2847,12 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Start or end candidate confirmation reads without refreshing ``_all_actuators_swept_at``."""
         self._candidate_reads_running = running
 
+    def _has_live_central_status_in_flight(self) -> bool:
+        """A waiter from an expired session cannot serve the current gateway."""
+        task = self._central_status_in_flight
+        session = self._central_status_in_flight_session
+        return task is not None and not task.done() and (session is None or not who4_stopped(session))
+
     @callback
     def request_central_status(self) -> None:
         """Ask the central unit's status once a report about one of its zones shows it is there.
@@ -2815,13 +2860,17 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         On a plant with no known central status, a report about a zone can be
         the first evidence of a CU. Share the request with startup and poll-on-add.
         """
-        if self._who4_target()._central_status_in_flight is not None:
+        target = self._who4_target()
+        if target._has_live_central_status_in_flight():
             return
-        if self._central_status_task is None or self._central_status_task.done():
+        # A task still waiting for discovery can serve this request. A poll
+        # already waiting on the lock for an expired session cannot.
+        task = self._central_status_task
+        if task is None or task.done() or task is target._central_status_in_flight:
             run = self._ask_central_status()
-            task: object = self.hass.async_create_background_task(run, name=f"myhome_{self.mac}_central_status")
-            if isinstance(task, asyncio.Task):
-                self._central_status_task = task
+            scheduled: object = self.hass.async_create_background_task(run, name=f"myhome_{self.mac}_central_status")
+            if isinstance(scheduled, asyncio.Task):
+                self._central_status_task = scheduled
             else:
                 run.close()  # a hass double that schedules nothing
 
@@ -2834,12 +2883,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Share the serving gateway's local #0 read with discovery and entity adds."""
         target = self._who4_target()
         if (
-            target._central_status_in_flight is not None or target.central_status_just_asked
+            target._has_live_central_status_in_flight() or target.central_status_just_asked
             or self.central_status_just_asked or target._refused_by_gateway(CENTRAL_STATUS_REQUEST)
         ):
             return
         session = who4_session(self)
-        target._central_status_in_flight = asyncio.current_task()
+        current = asyncio.current_task()
+        target._central_status_in_flight = current
+        target._central_status_in_flight_session = session
         try:
             async with target._who4_startup_poll_lock:
                 if who4_stopped(session):
@@ -2848,7 +2899,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if CENTRAL_STATUS_REQUEST in delivered and not who4_stopped(session):
                     target._central_status_swept_at = time.monotonic()
         finally:
-            target._central_status_in_flight = None
+            if target._central_status_in_flight is current:
+                target._central_status_in_flight = None
+                target._central_status_in_flight_session = None
 
     @property
     def central_discovery_pending(self) -> bool:
@@ -2925,7 +2978,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if (
                     (self._known_central_status or CENTRAL_STATUS_REQUEST in replacements)
                     and not self.central_status_just_asked
-                    and self._central_status_in_flight is None
+                    and not self._has_live_central_status_in_flight()
                     and not self._refused_by_gateway(CENTRAL_STATUS_REQUEST)
                 ):
                     if self._known_central_status:
@@ -3003,6 +3056,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Release only the generation that owns the pending central read."""
         if self._central_status_in_flight is task:
             self._central_status_in_flight = None
+            self._central_status_in_flight_session = None
             self._central_discovery_done.set()
 
     @callback
@@ -3072,6 +3126,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._cancel_deferred_actuator_sweep()
         if self._central_status_in_flight is self._deferred_actuator_sweep_task:
             self._central_status_in_flight = None
+            self._central_status_in_flight_session = None
         self._deferred_actuator_sweep_task = None  # Disown the cancelled task's done callback.
         self._actuator_sweep_done.clear()
         self._initial_discovery_done.clear()
@@ -3086,6 +3141,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             deferred: list[str] = []
             if CENTRAL_STATUS_REQUEST in frames:
                 self._central_status_in_flight = current
+                self._central_status_in_flight_session = None
                 self._central_discovery_done.clear()
                 if self._defer_central_status:
                     deferred.append(CENTRAL_STATUS_REQUEST)
@@ -3111,7 +3167,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self._startup_sweep_in_progress = False
             self._startup_sweep_disconnected = False
             self._finish_central_discovery(current)
-            if self._central_status_in_flight is None:
+            if not self._has_live_central_status_in_flight():
                 self._central_discovery_done.set()
             if not defer_actuators or self._deferred_actuator_sweep_task is None:
                 self._actuator_sweep_done.set()
@@ -3607,6 +3663,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self._zone_request_task = None
         if self._central_status_task is not None:
             self._central_status_task.cancel()
+            self._who4_target()._finish_central_discovery(self._central_status_task)
             self._central_status_task = None
         pending_actuators = self._deferred_actuator_sweep_task
         self._cancel_deferred_actuator_sweep()

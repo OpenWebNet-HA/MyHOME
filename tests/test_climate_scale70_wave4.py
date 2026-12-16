@@ -5,9 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
-from homeassistant.core import State
+from homeassistant.core import State, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from OWNd.message import OWNHeatingEvent
+from OWNd.message import OWNCommand, OWNHeatingEvent
 
 from custom_components.myhome import climate, gateway
 from tests.test_climate_actuator_status import _feed, _handler, _zone
@@ -188,6 +188,114 @@ async def test_startup_sweeps_hold_bootstrap_and_precede_dial_pair(hass):
     zone._on_zone_remove()
     assert _wire(handler) == ["*#4*0#0*20##", "*#4*0*60##", "*#4*2*12##", "*#4*2*14##"]
     assert idle == [False, False, True, True]
+
+
+@pytest.mark.parametrize("order", [
+    "dead_at_enqueue", "dies_before_tx", "unguarded_then_guarded_dies", "live_at_tx",
+])
+async def test_unguarded_read_survives_observer_withdrawal(hass, order):
+    handler = _ready(hass)
+    eligible = MagicMock(return_value=True)
+    guard = gateway.ZoneReadGuard(eligible, MagicMock(), MagicMock())
+    if order == "unguarded_then_guarded_dies":
+        handler.request_zone_dimension("2", 14)
+    handler.request_zone_dimension("2", 14, guard=guard)
+    if order == "dead_at_enqueue":
+        eligible.return_value = False
+    if order != "unguarded_then_guarded_dies":
+        handler.request_zone_dimension("2", 14)
+    if order == "dead_at_enqueue":
+        assert not handler._zone_guards
+        guard.finish.assert_called_once_with(False)
+    eligible.return_value = order == "live_at_tx"
+    await handler.wait_for_zone_requests()
+    assert _wire(handler) == ["*#4*2*14##"]
+    assert guard.dispatch.call_count == int(eligible.return_value)
+    guard.finish.assert_called_once_with(eligible.return_value)
+
+
+async def test_read_remains_required_after_dead_observer_is_replaced(hass):
+    handler = _ready(hass)
+    eligible = MagicMock(return_value=True)
+    old = gateway.ZoneReadGuard(eligible, MagicMock(), MagicMock())
+    handler.request_zone_dimension("2", 12, guard=old)
+    handler.request_zone_dimension("2", 12)
+    eligible.return_value = False
+    handler.request_zone_dimension("2", 12)
+    old.finish.assert_called_once_with(False)
+    assert not handler._zone_guards
+    new = gateway.ZoneReadGuard(lambda: False, MagicMock(), MagicMock())
+    handler.request_zone_dimension("2", 12, guard=new)
+    await handler.wait_for_zone_requests()
+    assert _wire(handler) == ["*#4*2*12##"]
+    new.finish.assert_called_once_with(False)
+    # A new batch has no unconditional caller for this key.
+    handler.request_zone_dimension("2", 12, guard=new)
+    await handler.wait_for_zone_requests()
+    assert _wire(handler) == ["*#4*2*12##"]
+
+
+@pytest.mark.parametrize("required", [False, True])
+async def test_superseded_zone_guard_preserves_other_callers(hass, required):
+    handler = _ready(hass)
+    old = gateway.ZoneReadGuard(lambda: True, MagicMock(), MagicMock())
+    new = gateway.ZoneReadGuard(lambda: False, MagicMock(), MagicMock())
+    handler.request_zone_dimension("2", 12, guard=old)
+    if required:
+        handler.request_zone_dimension("2", 12)
+    handler.request_zone_dimension("2", 12, guard=old)
+    old.finish.assert_not_called()
+    handler.request_zone_dimension("2", 12, guard=new)
+    old.finish.assert_called_once_with(False)
+    await handler.wait_for_zone_requests()
+    assert _wire(handler) == (["*#4*2*12##"] if required else [])
+    old.dispatch.assert_not_called()
+    new.dispatch.assert_not_called()
+    new.finish.assert_called_once_with(False)
+
+
+async def test_cancelled_batch_retires_only_the_observer_of_a_shared_read(hass):
+    handler = _ready(hass)
+    guard = gateway.ZoneReadGuard(lambda: True, MagicMock(), MagicMock())
+    handler.request_zone_dimension("2", 12, guard=guard)
+    handler.request_zone_dimension("2", 12, again=True)
+    handler._zone_request_task.cancel()
+    await asyncio.gather(handler._zone_request_task, return_exceptions=True)
+    assert not handler._zone_guards
+    guard.finish.assert_called_once_with(False)
+    assert handler._zone_requests == handler._zone_requests_again == {("2", 12)}
+    handler.request_zone_dimension("2", 14)
+    await handler.wait_for_zone_requests()
+    assert _wire(handler) == ["*#4*2*12##", "*#4*2*14##"]
+
+
+@pytest.mark.parametrize(("echo", "dimensions"), [
+    ("*#4*2*#14*0210*3##", [12, 14]),
+    ("*#4*2*#11*2##", [11]),
+])
+async def test_f455_write_echo_replaces_stale_climate_reads(hass, echo, dimensions):
+    handler = _ready(hass, "F455")
+    zone = _zone(hass, gateway=handler)
+    _feed(zone, HEAT, DIAL if 14 in dimensions else "*#4*2*19*5*5##")
+    guards = list(handler._zone_guards.values())
+    assert len(guards) == len(dimensions) and all(guard.pre_check() for guard in guards)
+
+    @callback
+    def receive(command):
+        # Present the same wire echo to climate as a heating event.
+        zone.handle_event(OWNHeatingEvent(str(command)))
+
+    unsubscribe = async_dispatcher_connect(hass, f"myhome_message_{handler.mac}", receive)
+    try:
+        await handler._event_dispatcher.process_message(OWNCommand.parse(echo))
+        assert zone._offset_pair is None
+        assert not any(guard.pre_check() for guard in guards)
+        await handler.wait_for_zone_requests()
+        assert _wire(handler) == [f"*#4*2*{dim}##" for dim in dimensions]
+        assert not any(guard.dispatched for guard in guards)
+    finally:
+        unsubscribe()
+        zone._on_zone_remove()
 
 
 async def test_batch_cancelled_before_snapshot_can_be_requested_again(hass):

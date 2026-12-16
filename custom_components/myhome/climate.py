@@ -2279,10 +2279,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     def _poll_on_add_covered(self) -> bool:
         """Do not enqueue another local CU poll while the shared request drains."""
-        return (
-            self._central and self._request_where == "#0"
-            and isinstance(getattr(who4_session(self._gateway_handler)[0], "_central_status_in_flight", None), asyncio.Task)
-        )
+        if not self._central or self._request_where != "#0":
+            return False
+        live = defined_callable(who4_session(self._gateway_handler)[0], "_has_live_central_status_in_flight")
+        return live is not None and live() is True
 
     def _poll_on_add_waits(self) -> bool:
         """Also while actuator-only or candidate-confirmation reads are running.
@@ -6823,7 +6823,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 message.message_type == MESSAGE_TYPE_MODE
                 and message is not self._generic_zone_frame_release
                 and self._is_central_setpoint_zone(message)
-                and str(message).split("*")[2] in ("110", "210", "310")
+                and str(message.what) in ("110", "210", "310")
                 and not self._local_offset_reconcile_needed
             ):
                 # A following Dim 12 must not derive a knob from the previous manual target.

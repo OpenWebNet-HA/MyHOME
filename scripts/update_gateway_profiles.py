@@ -257,7 +257,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "MH202",
         "pinned_whos": [1, 2, 4, 5, 16, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "notes": "Automatic central probing is disabled until an empty-bus cold boot rules out synthetic replies. Known central units are still queried. Burglar Alarm (`*#5*0##`), Sound (`bt_difson` firmware-verified, own-firmware-oracle), and Energy (`*#18*51*...`) queries. The `010024` firmware drops `*#4*0##` (own-firmware-oracle), so climate zones are polled with `*#4*<WHERE>##` (#866).",
+        "notes": "After an empty-bus cold boot without a central unit, firmware `010024` still returned `*4*1100*#0##` and `*4*21*#0##`. These retained or synthetic `#0` replies make automatic central probing unreliable, so it remains disabled. Known central units are still queried. Burglar Alarm (`*#5*0##`), Sound (`bt_difson` firmware-verified, own-firmware-oracle), and Energy (`*#18*51*...`) queries. The `010024` firmware drops `*#4*0##` (own-firmware-oracle), so climate zones are polled with `*#4*<WHERE>##` (#866).",
     },
     {
         "model": "**H4890 / AM4890**",

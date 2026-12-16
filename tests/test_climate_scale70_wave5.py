@@ -328,6 +328,26 @@ def _sent(session):
     return [str(c.kwargs["message"]) for c in session.send.await_args_list]
 
 
+@pytest.mark.parametrize("live_at_tx", [False, True])
+async def test_worker_dispatches_shared_read_after_observer_pre_check(hass, monkeypatch, live_at_tx):
+    handler, _, session = _worker_plant(hass, monkeypatch)
+    eligible = MagicMock(return_value=True)
+    guard = gateway.ZoneReadGuard(eligible, MagicMock(), MagicMock())
+    handler.request_zone_dimension("2", 12, guard=guard)
+    handler.request_zone_dimension("2", 12)
+    async with asyncio.timeout(2):
+        while handler.send_buffer.empty():
+            await asyncio.sleep(0)
+        guard.dispatch.assert_not_called()
+        eligible.return_value = live_at_tx
+        handler.send_buffer.put_nowait(None)
+        await handler.sending_loop(0)
+        await handler.wait_for_zone_requests()
+    assert _sent(session) == ["*#4*2*12##"]
+    assert guard.dispatch.call_count == int(live_at_tx)
+    guard.finish.assert_called_once_with(live_at_tx)
+
+
 @pytest.mark.parametrize("outcome", [
     "clean", "unverified", "busy_nack", "busy_flag", "command_timeout",
     "disconnect", "replaced", "partial", "offline",
