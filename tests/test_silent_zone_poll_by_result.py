@@ -47,7 +47,14 @@ from custom_components.myhome.gateway_sessions import (
     CommandWorkerPool,
     _mismatched_who4_reply_zones,
 )
-from tests.test_f455_zone_polling import _handler, _queued, _ready, _spin, _zone
+from tests.test_f455_zone_polling import (
+    _answer_temperature,
+    _handler,
+    _queued,
+    _ready,
+    _spin,
+    _zone,
+)
 
 # The poll waits for the bus to be quiet after every read; the mock gateways answer at once.
 pytestmark = pytest.mark.usefixtures("fast_bus_pacing")
@@ -231,11 +238,30 @@ async def test_the_sender_marks_an_acknowledgement_that_carried_no_frame(hass) -
     assert not getattr(command, "_empty_reply", False)  # a command has no answer to wait for
 
 
+def _probe_reply(hass, handler):
+    def send(command):
+        _answer_temperature(handler, command)
+        return _acknowledged(hass, empty=False)
+
+    return send
+
+
+async def test_ack_without_matching_temperature_stops_before_pass_b(hass):
+    handler = _handler(hass, "F455")
+    _ready(handler, side_effect=lambda command: _acknowledged(hass, empty=False))
+    await _zone(hass, handler)._poll_if_silent(grace=0)
+    assert _queued(handler) == ["*#4*2*0##"]
+
+
 async def test_an_acknowledged_read_that_brought_nothing_ends_the_poll(hass, monkeypatch) -> None:
     """An ACK alone is not an answer: the F455 ACKs `*#4*0##` after 9 s and sends nothing."""
     monkeypatch.setattr("custom_components.myhome.climate.EMPTY_REPLY_SETTLE", 0)
     handler = _handler(hass, "F455")
-    _ready(handler, side_effect=[_acknowledged(hass, empty=False), _acknowledged(hass, empty=True)])
+    def send(command):
+        _answer_temperature(handler, command)
+        return _acknowledged(hass, empty=str(command).endswith("*13##"))
+
+    _ready(handler, side_effect=send)
     zone = _zone(hass, handler)
     await zone._poll_if_silent(grace=0)
     assert _queued(handler) == ["*#4*2*0##", "*#4*2*13##"]
@@ -290,7 +316,12 @@ async def test_a_read_that_collected_another_zone_s_frame_is_sent_once_more(hass
     4's own answer does not arrive either; when it does the read is not repeated, see below.)
     """
     handler = _handler(hass, "F455")
-    _ready(handler, side_effect=[_dropped_by_the_desync_guard(hass), *[_acknowledged(hass, empty=False)] * 5])
+    def send(command):
+        if len(_queued(handler)) == 1:
+            return _dropped_by_the_desync_guard(hass)
+        return _probe_reply(hass, handler)(command)
+
+    _ready(handler, side_effect=send)
     zone = _zone(hass, handler, "4")
     await zone._poll_if_silent(grace=0)
     assert _queued(handler) == ["*#4*4*0##", "*#4*4*0##", "*#4*4*13##", "*#4*4*14##", "*#4*4*12##", "*#4*4#1*20##", "*#4*4*19##"]
@@ -325,7 +356,7 @@ async def test_a_dropped_read_is_not_repeated_when_the_zone_s_answer_came_all_th
 
     async def _send(command):
         if str(command) != read:
-            return _acknowledged(hass, empty=False)
+            return _probe_reply(hass, handler)(command)
         zone.handle_event(OWNHeatingEvent(answer))  # on the event session
         return _dropped_by_the_desync_guard(hass)
 
@@ -342,7 +373,7 @@ async def test_a_dropped_setpoint_in_force_read_needs_the_setpoint_and_the_mode(
 
     async def _send(command):
         if str(command) != "*#4*4*12##":
-            return _acknowledged(hass, empty=False)
+            return _probe_reply(hass, handler)(command)
         for frame in answers.pop(0):
             zone.handle_event(OWNHeatingEvent(frame))
         return _dropped_by_the_desync_guard(hass) if answers else _acknowledged(hass, empty=False)
@@ -359,7 +390,7 @@ async def test_the_bus_is_quiet_before_the_next_read_goes_out(hass) -> None:
     (issue_932/README.md): the second copy has to fall into this wait, not into the next read.
     """
     handler = _handler(hass, "F455")
-    _ready(handler, side_effect=lambda command: _acknowledged(hass, empty=False))
+    _ready(handler, side_effect=_probe_reply(hass, handler))
     zone = _zone(hass, handler)
     paced: list[tuple[str, list[str]]] = []
     gate = asyncio.Event()
@@ -381,7 +412,7 @@ async def test_the_bus_is_quiet_before_the_next_read_goes_out(hass) -> None:
 
 async def test_the_quiet_time_is_the_gateway_s_bus_quiet_period(hass, monkeypatch) -> None:
     handler = _handler(hass, "F455")
-    _ready(handler, side_effect=lambda command: _acknowledged(hass, empty=False))
+    _ready(handler, side_effect=_probe_reply(hass, handler))
     zone = _zone(hass, handler)
     waits: list[float] = []
 
@@ -401,6 +432,7 @@ async def test_a_request_a_zone_made_on_its_own_goes_out_before_the_next_read(ha
     zone = _zone(hass, handler)
 
     async def _send(command):
+        _answer_temperature(handler, command)
         if str(command) == "*#4*2*13##":
             zone._ask_fan_coil_sides()  # what a fan coil report makes the zone do
         return _acknowledged(hass, empty=False)
@@ -412,19 +444,21 @@ async def test_a_request_a_zone_made_on_its_own_goes_out_before_the_next_read(ha
 
 
 async def test_the_zones_are_asked_one_after_another(hass) -> None:
-    """The poll holds the startup poll lock for all reads of a zone: no read of zone 4 between zone 3's."""
+    """Every probe goes first, then each zone completes its follow-ups in order."""
     handler = _handler(hass, "F455")
-    _ready(handler, side_effect=lambda command: _acknowledged(hass, empty=False))
+    _ready(handler, side_effect=_probe_reply(hass, handler))
     zones = [_zone(hass, handler, where) for where in ("3", "4", "2")]
     await asyncio.gather(*(zone._poll_if_silent(grace=0) for zone in zones))
     assert _queued(handler) == [
-        f"*#4*{where}{read}##" for where in ("3", "4", "2") for read in ("*0", "*13", "*14", "*12", "#1*20", "*19")
+        f"*#4*{where}*0##" for where in ("3", "4", "2")
+    ] + [
+        f"*#4*{where}{read}##" for where in ("3", "4", "2") for read in ("*13", "*14", "*12", "#1*20", "*19")
     ]
 
 
 async def test_a_gateway_double_without_the_startup_lock_is_asked_all_the_same(hass) -> None:
     handler = _handler(hass, "F455")
-    _ready(handler, side_effect=lambda command: _acknowledged(hass, empty=False))
+    _ready(handler, side_effect=_probe_reply(hass, handler))
     handler._who4_startup_poll_lock = None
     await _zone(hass, handler)._poll_if_silent(grace=0)
     assert _queued(handler) == ["*#4*2*0##", "*#4*2*13##", "*#4*2*14##", "*#4*2*12##", "*#4*2#1*20##", "*#4*2*19##"]

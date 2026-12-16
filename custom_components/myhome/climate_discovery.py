@@ -25,6 +25,7 @@ import inspect
 import re
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 from homeassistant.components.climate.const import HVACMode
@@ -60,6 +61,7 @@ from .discovery import (
     prune_entity,
 )
 from .expose import is_exposed_on_bus
+from .gateway import who4_session, who4_stopped
 from .gateway_events import ambiguous_central_report
 from .migrate import can_remove_entry_device
 from .myhome_device import MyHOMEEntity
@@ -531,12 +533,45 @@ class ZoneDiscovery:
         """
         self._config_entry.async_on_unload(self._cancel_deferred)
         if inspect.iscoroutinefunction(getattr(self._gateway, "read_zone_temperature", None)):
-            run = self._ask_actuator_only_zones()
-            task: object = self._config_entry.async_create_background_task(
-                self._hass, run, name=f"myhome_{self._gateway.mac}_actuator_only_zones"
+            self._schedule_reads(candidates=False)
+
+    def _schedule_reads(self, *, candidates: bool) -> None:
+        """Reserve the serving target before scheduling, even before the startup barrier opens."""
+        target, _ = who4_session(self._gateway)
+        reserve = defined_callable(target, "reserve_who4_discovery")
+        release = reserve() if reserve else lambda: None
+
+        def finish(task: asyncio.Future[Any] | None) -> None:
+            # Each generation closes over its own idempotent reservation. A late
+            # callback from a cancelled generation cannot disown a new one.
+            release()
+            if candidates and self._candidate_task is task:
+                self._candidate_task = None
+
+        async def run() -> None:
+            try:
+                if candidates:
+                    await self._confirm_candidates()
+                else:
+                    await self._ask_actuator_only_zones()
+            finally:
+                finish(asyncio.current_task())
+
+        pending = run()
+        suffix = "confirm_zones" if candidates else "actuator_only_zones"
+        task: object = None
+        try:
+            task = self._config_entry.async_create_background_task(
+                self._hass, pending, name=f"myhome_{self._gateway.mac}_{suffix}"
             )
-            if not isinstance(task, asyncio.Future):
-                run.close()  # a config entry double that schedules nothing
+        finally:
+            if isinstance(task, asyncio.Future):
+                if candidates:
+                    self._candidate_task = task
+                task.add_done_callback(finish)  # includes cancellation before coroutine entry
+            else:
+                pending.close()
+                release()
 
     def _has_separate_master_zone(self, zone: str, interface: str | None) -> bool:
         """Whether master zone ``zone`` (on ``interface``) stays separate from ``#0#N``.
@@ -1257,12 +1292,20 @@ class ZoneDiscovery:
         report, as before. Not asked: a zone behind an
         interface, and a zone that has a thermo switch configured.
         """
+        await self._read_actuator_only_zones()
+
+    async def _read_actuator_only_zones(self) -> None:
+        """Wait for late actuator events even if the deferred Gen B request NACKs."""
         gateway = self._gateway
+        session = who4_session(gateway)
         wait_actuators = defined_callable(gateway, "wait_for_actuator_sweep")
         if wait_actuators is not None:
             await wait_actuators()
         else:
             await gateway.wait_for_initial_discovery()
+        # Generation zero may advance once as the initial event session opens.
+        if (session[1] and session != who4_session(gateway)) or who4_stopped(who4_session(gateway)):
+            return
         if getattr(gateway, "asks_every_actuator_at_start", False) is not True:
             # Only where the sweep asks every actuator in place of the general request the
             # firmware drops. Where that request is forwarded every thermostat has answered it,
@@ -1272,57 +1315,53 @@ class ZoneDiscovery:
         running = getattr(gateway, "actuator_only_reads", lambda _running: None)  # absent on a bare double
         running(True)  # the zones created here take the kept actuator frames: no second request
         try:
-            await self._read_actuator_only_zones()
+            await self._scan_held_zones()
         finally:
             running(False)
 
-    async def _read_actuator_only_zones(self) -> None:
-        """The reads of ``_ask_actuator_only_zones``, one zone at a time."""
+    async def _scan_held_zones(self) -> None:
+        """Re-scan held actuator-only addresses after every reply."""
         gateway = self._gateway
         asked: set[tuple[str, str | None]] = set()
         silent = 0
         every_zone = getattr(gateway, "unanswered_zone_read_is_cheap", False) is True
-        lock = getattr(gateway, "_who4_startup_poll_lock", None)
-        while every_zone or silent < ACTUATOR_ONLY_ZONE_MISSES:
-            pair = next(
-                (
-                    known
-                    for known, events in self._held.items()
-                    if known not in asked
-                    and known not in self._candidates
-                    and known[1] is None
-                    and known not in self._switch_zones
-                    and known not in self._switch_actuator_zones
-                    # An address exposed on the bus as a virtual probe: its own temperature frame
-                    # is held like the actuator frames (``accept``), so the read would count
-                    # as one nothing answered.
-                    and not is_exposed_on_bus(self._hass, self._config_entry, 4, known[0])
-                    and events
-                    and all(slot.startswith(("act:", "dim19")) for slot in events)
-                ),
-                None,
+        session = who4_session(gateway)
+        lock = getattr(session[0], "_who4_startup_poll_lock", None)
+
+        def eligible(key: ZonePair) -> bool:
+            events = self._held.get(key)
+            return (
+                key not in self._candidates and key[1] is None
+                and key not in self._switch_zones and key not in self._switch_actuator_zones
+                and not is_exposed_on_bus(self._hass, self._config_entry, 4, key[0])
+                and events is not None and bool(events) and all(slot.startswith(("act:", "dim19")) for slot in events)
             )
+
+        while every_zone or silent < ACTUATOR_ONLY_ZONE_MISSES:
+            pair = next((key for key in self._held if key not in asked and eligible(key)), None)
             if pair is None:
                 return
             asked.add(pair)
             answered: bool | None = None
-            exposed = False
             for _attempt in range(2):
-                if isinstance(lock, asyncio.Lock):
-                    async with lock:
-                        # The address can become exposed on the bus while the read waits for the lock,
-                        # or its thermostat can report and build the zone (it leaves ``_held``).
-                        exposed = is_exposed_on_bus(self._hass, self._config_entry, 4, pair[0])
-                        if not exposed and pair in self._held:
-                            answered = await gateway.read_zone_temperature(pair[0])
-                else:
-                    answered = await gateway.read_zone_temperature(pair[0])
-                if exposed or answered is not None or pair not in self._held:
+                async with lock if isinstance(lock, asyncio.Lock) else nullcontext():
+                    if who4_stopped(session) or session != who4_session(gateway):
+                        return
+                    if not eligible(pair):
+                        break
+                    read = gateway.read_zone_temperature
+                    if "eligible" in inspect.signature(read).parameters:
+                        answered = await read(pair[0], eligible=lambda key=pair: eligible(key))
+                    else:
+                        answered = await read(pair[0])
+                if who4_stopped(session) or session != who4_session(gateway):
+                    return
+                if answered is not None or not eligible(pair):
                     break
-            if exposed:
-                continue  # not read: it counts neither as a zone that did not answer nor as a busy gateway
             if pair not in self._held:
                 silent = 0  # built from its answer
+                continue
+            if not eligible(pair):
                 continue
             if answered is None:
                 LOGGER.debug(
@@ -1344,14 +1383,7 @@ class ZoneDiscovery:
             or not inspect.iscoroutinefunction(getattr(self._gateway, "read_zone_temperature", None))
         ):
             return
-        run = self._confirm_candidates()
-        task: object = self._config_entry.async_create_background_task(
-            self._hass, run, name=f"myhome_{self._gateway.mac}_confirm_zones"
-        )
-        if isinstance(task, asyncio.Future):
-            self._candidate_task = task
-        else:
-            run.close()
+        self._schedule_reads(candidates=True)
 
     async def _read_under_confirm(self, pair: ZonePair) -> bool | None:
         """Read ``pair``'s temperature while allowing identical reply frames to confirm it.
@@ -1361,7 +1393,14 @@ class ZoneDiscovery:
         armed after the pre-read quiet wait when the gateway supports ``before_send`` so a
         duplicate echo arriving before the read goes out cannot falsely confirm the candidate.
         """
-        if pair not in self._candidates or is_exposed_on_bus(self._hass, self._config_entry, 4, pair[0]):
+        candidate = self._candidates.get(pair)
+
+        def eligible() -> bool:
+            return candidate is not None and self._candidates.get(pair) is candidate and not is_exposed_on_bus(
+                self._hass, self._config_entry, 4, pair[0]
+            )
+
+        if not eligible():
             return None
         read_fn = self._gateway.read_zone_temperature
 
@@ -1369,8 +1408,10 @@ class ZoneDiscovery:
             self._confirming_pair = pair
 
         try:
-            if "before_send" in inspect.signature(read_fn).parameters:
-                result: bool | None = await read_fn(pair[0], before_send=_arm)
+            if "eligible" in inspect.signature(read_fn).parameters:
+                result: bool | None = await read_fn(pair[0], before_send=_arm, eligible=eligible)
+            elif "before_send" in inspect.signature(read_fn).parameters:
+                result = await read_fn(pair[0], before_send=_arm)
             else:
                 self._confirming_pair = pair
                 result = await read_fn(pair[0])
@@ -1386,6 +1427,7 @@ class ZoneDiscovery:
         """
         gateway = self._gateway
         running = getattr(gateway, "candidate_reads", lambda _running: None)
+        session = who4_session(gateway)
         started_reads = False
         try:
             await asyncio.sleep(0)
@@ -1401,11 +1443,14 @@ class ZoneDiscovery:
                 waiting = wait()
                 if inspect.isawaitable(waiting):
                     await waiting
+            if session[1] and session != who4_session(gateway):
+                return
+            session = who4_session(gateway)
             running(True)
             started_reads = True
             asked: set[ZonePair] = set()
-            lock = getattr(gateway, "_who4_startup_poll_lock", None)
-            while True:
+            lock = getattr(session[0], "_who4_startup_poll_lock", None)
+            while not who4_stopped(session) and session == who4_session(gateway):
                 candidate = next(
                     (
                         (cand_pair, data[0])
@@ -1429,11 +1474,14 @@ class ZoneDiscovery:
                         continue
                 answered: bool | None = None
                 for _attempt in range(2):
-                    if isinstance(lock, asyncio.Lock):
-                        async with lock:
-                            answered = await self._read_under_confirm(pair)
-                    else:
+                    async with lock if isinstance(lock, asyncio.Lock) else nullcontext():
+                        if who4_stopped(session) or session != who4_session(gateway):
+                            return
+                        if self._candidates.get(pair, (None,))[0] != first_at:
+                            break
                         answered = await self._read_under_confirm(pair)
+                    if who4_stopped(session) or session != who4_session(gateway):
+                        return
                     if (
                         pair not in self._candidates
                         or answered is not None
@@ -1459,9 +1507,8 @@ class ZoneDiscovery:
                         getattr(gateway, "log_id", gateway.mac),
                         pair[0],
                     )
+                    return
         finally:
             if started_reads:
                 running(False)
             self._confirming_pair = None
-            self._candidate_task = None
-

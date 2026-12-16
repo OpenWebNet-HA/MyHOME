@@ -492,7 +492,7 @@ def test_audit_bug3_bug5_bug6_single_empty_dim19_publishes_and_polls_once(
     zone2._handle_event(OWNMessage.parse("*4*1*3##"))  # heating season
     zone2._handle_event(OWNMessage.parse("*#4*3*19*0*##"))  # cooling=False, heating unknown
     assert zone2._fan_coil_sides == {"cooling": False}
-    assert zone2._season_has_fan_coil() is True
+    assert zone2._season_has_fan_coil() is False
 
 
 @pytest.mark.asyncio
@@ -706,8 +706,8 @@ async def test_gateway_events_rejects_non_2digit_who4_interface_token(
     handler.send_status_request.assert_not_called()
 
 
-def test_follow_season_change_polls_dim11_after_single_empty_dim19(hass: HomeAssistant) -> None:
-    """After single-empty DIM 19 (*#4*2*19**0##), switching to the unknown cooling side polls DIM 11."""
+def test_follow_season_change_waits_for_positive_side_after_single_empty_dim19(hass: HomeAssistant) -> None:
+    """After single-empty DIM 19 (*#4*2*19**0##), the unknown cooling side needs confirmation."""
     zone = _make_zone(hass, "2", standalone=True)
     zone._fan = True
     zone._gateway_handler.request_zone_dimension = MagicMock(return_value=True)
@@ -715,6 +715,8 @@ def test_follow_season_change_polls_dim11_after_single_empty_dim19(hass: HomeAss
     zone._handle_event(OWNMessage.parse("*#4*2*19**0##"))
     zone._gateway_handler.request_zone_dimension.reset_mock()
     zone._handle_event(OWNMessage.parse("*4*0*2##"))
+    zone._gateway_handler.request_zone_dimension.assert_not_called()
+    zone._handle_event(OWNMessage.parse("*#4*2*19*5*0##"))
     zone._gateway_handler.request_zone_dimension.assert_called_once_with("2", 11)
 
 
@@ -916,7 +918,7 @@ def test_single_side_empty_dim19_clears_pending_and_probes_missing_side(
     assert z1._fan_coil_sides == {"cooling": False}
     assert z1._fan_coil_sides_asked_at is None
     assert z1._fan_coil_sides_pending() is False
-    assert z1._season_has_fan_coil() is True
+    assert z1._season_has_fan_coil() is False
     # Subsequent DIM 20 fan frame does not re-probe in a loop once probed
     z1._gateway_handler.request_zone_dimension.reset_mock()
     z1._handle_event(OWNMessage.parse("*#4*3#1*20*5##"))
@@ -1038,7 +1040,8 @@ async def test_zone_poll_skips_dim11_when_status_reply_reveals_valve_season(
 
     z_cool._send_zone_poll_frame = _fake_send_cool  # type: ignore[method-assign]
     await z_cool._async_send_zone_polls(skip_reported=True, pace=True)
-    assert sent_cool == ["*#4*57##", "*#4*57*11##"]
+    assert sent_cool == ["*#4*57##"]
+    z_cool._gateway_handler.request_zone_dimension.assert_called_once_with("57", 11)
 
     # Both-sides fan coil (*#4*2*19*5*8##) still asks DIM 11 immediately even before *#4*2##.
     z_both = _make_zone(hass, "2", standalone=True)
@@ -1070,7 +1073,8 @@ async def test_zone_poll_skips_dim11_when_status_reply_reveals_valve_season(
     z_dim7._handle_event(OWNMessage.parse("*#4*60*7*2*1*0250##"))
     assert z_dim7._season == "conditioning"
     await z_dim7._async_send_zone_polls(skip_reported=True, pace=True)
-    assert sent_dim7 == ["*#4*60*11##"]
+    assert sent_dim7 == []
+    z_dim7._gateway_handler.request_zone_dimension.assert_called_once_with("60", 11)
 
 
 def test_standalone_explicit_manual_preserved_across_trailing_season(
@@ -1189,10 +1193,10 @@ async def test_b2d_generic_central_hold_covers_304_and_cancels_on_dim7_zone_stat
 
 
 @pytest.mark.asyncio
-async def test_b3_mixed_zone_runtime_dim11_not_suppressed_after_skipped_startup_poll(
+async def test_b3_mixed_zone_runtime_dim11_waits_for_live_season_after_skipped_startup_poll(
     hass: HomeAssistant,
 ) -> None:
-    """B3: when startup ask_status was skipped (OFF+temp), runtime DIM 19 still polls DIM 11."""
+    """B3: when startup ask_status was skipped (OFF+temp), runtime DIM 19 waits for a live season."""
     z = _make_zone(hass, "57", standalone=True)
     z._gateway_handler.request_zone_dimension = MagicMock(return_value=True)
     # Zone reported OFF + temperature + knob during discovery (so _async_send_zone_polls skips early)
@@ -1217,6 +1221,8 @@ async def test_b3_mixed_zone_runtime_dim11_not_suppressed_after_skipped_startup_
     z.handle_event(OWNMessage.parse("*4*408*57##"))
     z.handle_event(OWNMessage.parse("*#4*57*19*5*0##"))
     assert z._season is None
+    z._gateway_handler.request_zone_dimension.assert_not_called()
+    z.handle_event(OWNMessage.parse("*4*0*57##"))
     z._gateway_handler.request_zone_dimension.assert_called_once_with("57", 11)
 
 

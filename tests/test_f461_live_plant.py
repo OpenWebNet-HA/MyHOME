@@ -276,7 +276,8 @@ async def test_fan_speed_is_polled_only_in_the_fan_coil_season(hass) -> None:
     zone.handle_event(OWNEvent.parse("*4*0*2##"))  # cooling season
     gw.sent.clear()
     await zone.async_update()
-    assert gw.sent == ["*#4*2##", "*#4*2*11##"]
+    assert gw.sent == ["*#4*2##"]
+    assert [c.args for c in gw.request_zone_dimension.call_args_list if c.args[1] == 11] == [("2", 11)]
 
 
 async def test_legacy_ownd_mode_event_extracts_season_fallback(hass) -> None:
@@ -332,7 +333,8 @@ async def test_fan_speed_is_not_polled_until_the_sides_are_known(hass) -> None:
     zone.handle_event(OWNEvent.parse("*4*0*2##"))
     gw.sent.clear()
     await zone.async_update()
-    assert gw.sent == ["*#4*2##", "*#4*2*11##"]
+    assert gw.sent == ["*#4*2##"]
+    assert [c.args for c in gw.request_zone_dimension.call_args_list if c.args[1] == 11] == [("2", 11)]
 
 
 def test_capture_shows_the_fan_speed_request_depends_on_the_season(rows: list[dict]) -> None:

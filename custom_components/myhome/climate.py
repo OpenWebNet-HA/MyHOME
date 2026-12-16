@@ -4,6 +4,7 @@ import math
 import re
 import time
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 from weakref import WeakMethod
@@ -99,7 +100,11 @@ from .gateway import (
     KNOB_READ_IN_SILENT_ZONE_POLL,
     SILENT_ZONE_GRACE,
     MyHOMEGatewayHandler,
+    ZoneReadGuard,
     four_zone_topology,
+    who4_read_turn,
+    who4_session,
+    who4_stopped,
 )
 from .gateway_events import ambiguous_central_report, note_central_unit_report
 from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
@@ -276,8 +281,7 @@ _CENTRAL_FLAG_WHATS = (22, 23, 24, 30, 31)
 _GENERIC_ZONE_FRAME_HOLD = 0.5
 _CONDITIONING_SEASONS = (SEASON_CONDITIONING, "cooling")
 
-# How long the fan speed poll waits for the one-shot dimension 19 answer (*#4*Z*19##,
-# 0.11 s on the live F461) before asking as it did before.
+# Time after dispatch of *#4*Z*19## before a configured fan may use the YAML fallback.
 FAN_COIL_SIDES_WAIT = 30.0
 
 # Mode digit of a setpoint write (*#4*W*#14*TTTT*M##). Legrand WHO 4 p. 8 and
@@ -652,6 +656,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # came, and the running check of that season against the central unit's
         # (``_check_season_against_central``).
         self._own_season: str | None = None
+        self._own_season_session: tuple[Any, int] | None = None
+        self._temperature_session: tuple[Any, int] | None = None
         self._own_season_reported: asyncio.Event | None = None
         self._season_check_task: asyncio.Task[None] | None = None
         # The setpoint write waiting for its confirmation: the nominal written, the value
@@ -733,10 +739,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # When the one-shot *#4*Z*19## was asked (a fan coil showed up before dimension 19
         # did): while its answer is pending the fan speed is not polled blindly.
         self._fan_coil_sides_asked_at: float | None = None
-        # The dimension 19 request was queued while a sweep held the zone requests back.
-        self._fan_coil_sides_held = False
-        # True once a one-shot *#4*Z*19## probe has been answered (guards single-side replies).
+        self._sides_session: tuple[Any, int] | None = None
+        self._sides_state: str | None = None
+        self._sides_timer: asyncio.TimerHandle | None = None
+        self._sides_guard: ZoneReadGuard | None = None
         self._fan_coil_sides_probed = False
+        self._fan_visit: tuple[Any, int, str] | None = None
+        self._fan_guard: ZoneReadGuard | None = None
+        self._fan_attempts = 0
+        self._fan_mode_session: tuple[Any, int] | None = None
         if fan and not self._central:
             self._enable_fan_mode()
 
@@ -1891,14 +1902,18 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         track_health: bool = False,
     ) -> None:
         """Send one WHO 4 status frame, register poll health if needed, and optionally pace."""
-        frames_before = self._poll_health.frames
-        written = await self._gateway_handler.send_status_request(request)
-        if track_health and isinstance(written, asyncio.Future):
-            written.add_done_callback(lambda future: self._poll_answered(future, frames_before))
-        if pace:
-            pace_write = getattr(self._gateway_handler, "pace_startup_status_write", None)
-            if inspect.iscoroutinefunction(pace_write):
-                await pace_write(written, request)
+        handler = self._gateway_handler
+        async with who4_read_turn(handler, hydration=True) as target:
+            if who4_stopped(who4_session(handler)):
+                return
+            frames_before = self._poll_health.frames
+            written = await handler.send_status_request(request)
+            if track_health and isinstance(written, asyncio.Future):
+                written.add_done_callback(lambda future: self._poll_answered(future, frames_before))
+            if pace or isinstance(getattr(target, "_who4_paced_read_lock", None), asyncio.Lock):
+                pace_write = getattr(handler, "pace_startup_status_write", None)
+                if inspect.iscoroutinefunction(pace_write):
+                    await pace_write(written, request)
 
     async def _async_send_zone_polls(
         self,
@@ -1959,7 +1974,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         )
         ask_fan = (
             self._can_request_fan_speed()
-            and (not skip_reported or not self._fan_mode_reported)
+            and not self._fan_report_fresh()
         )
         humidity_where = self._request_where
         if self._central:
@@ -2035,11 +2050,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 OWNHeatingCommand.get_temperature(master_where),
                 pace=pace,
             )
-        if ask_fan and self._can_request_fan_speed():
-            await self._send_zone_poll_frame(
-                cast(OWNCommand, OWNHeatingCommand.parse(f"*#4*{self._request_where}*11##")),
-                pace=pace,
-            )
+        self._ensure_fan_speed_requested()
         if ask_humidity:
             await self._send_zone_poll_frame(
                 cast(OWNCommand, OWNHeatingCommand.parse(f"*#4*{humidity_where}*60##")),
@@ -2092,6 +2103,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and not self._current_temperature_restored
         )
 
+    def _temperature_reported_in_session(self) -> bool:
+        """Only a live report from the current serving session proves an F455 probe."""
+        session = who4_session(self._gateway_handler)
+        return self._temperature_reported() and self._temperature_session == session and not who4_stopped(session)
+
+    def _needs_probe_proof(self) -> bool:
+        return getattr(self._gateway_handler, "knob_read_in_silent_zone_poll", False) is True
+
     def _core_zone_state_reported(self) -> bool:
         """Whether live temperature, operating mode, and setpoint (when running) arrived on the bus."""
         if not self._temperature_reported():
@@ -2116,7 +2135,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             core_ok = self._temperature_reported()
         else:
             core_ok = True
-        fan_ok = not self._can_request_fan_speed() or self._fan_mode_reported
+        fan_ok = not self._can_request_fan_speed() or self._fan_report_fresh()
         wants_humidity = (
             self._humidity
             and getattr(self._gateway_handler, "humidity_request_refused", False) is not True
@@ -2133,10 +2152,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         ``_confirm_candidates``), and an F455 hands a reply to the wrong one of two crossing
         reads. Left to ``_async_poll_after_discovery`` it takes its turn under that lock.
         """
+        idle = getattr(who4_session(self._gateway_handler)[0], "_who4_discovery_idle", None)
         return super()._poll_on_add_waits() or (
             hasattr(self._gateway_handler, "wait_for_initial_discovery")
             and (
-                getattr(self._gateway_handler, "actuator_only_reads_running", False) is True
+                (isinstance(idle, asyncio.Event) and not idle.is_set())
+                or getattr(self._gateway_handler, "actuator_only_reads_running", False) is True
                 or getattr(self._gateway_handler, "candidate_reads_running", False) is True
             )
         )
@@ -2144,7 +2165,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     async def _async_poll_after_discovery(self) -> None:
         """Poll WHO 4 zone state after discovery, coalescing humidity and pacing per-zone reads (#886)."""
         handler = self._gateway_handler
-        startup_lock = getattr(handler, "_who4_startup_poll_lock", None)
+        startup_lock = getattr(who4_session(handler)[0], "_who4_startup_poll_lock", None)
         if (
             (self._central and not self._is_four_zone_central)
             or is_actuator_where(self._where)
@@ -2156,6 +2177,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
 
         await handler.wait_for_initial_discovery()
+        target, _ = who4_session(handler)
+        wait_idle = defined_callable(target, "wait_for_who4_discovery_idle")
+        if wait_idle is not None:
+            await wait_idle()
+        if self._fan and self._sides_session is not None and self._sides_session != who4_session(handler):
+            self._ask_fan_coil_sides()
 
         wants_humidity = (
             self._humidity
@@ -2173,17 +2200,16 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if wants_humidity and not self._humidity_reported and _ZONE_WHERE.fullmatch(humidity_where):
             humidity_coalesced = self._request_zone_dimension(60)
 
-        wait_zone_reqs = getattr(handler, "wait_for_zone_requests", None)
-        if callable(wait_zone_reqs):
+        wait_zone_reqs = defined_callable(handler, "wait_for_zone_bootstrap", "wait_for_zone_requests")
+        if wait_zone_reqs is not None:
             await wait_zone_reqs()
-
-        async with startup_lock:
-            self._refresh_bus_state_complete()
-            await self._async_send_zone_polls(
-                skip_reported=True,
-                humidity_coalesced=humidity_coalesced,
-                pace=True,
-            )
+        self._refresh_bus_state_complete()
+        await self._async_send_zone_polls(
+            skip_reported=True,
+            humidity_coalesced=humidity_coalesced,
+            pace=True,
+        )
+        self._ensure_fan_speed_requested()
 
     def _can_request_fan_speed(self) -> bool:
         """Check the current transmitter again after any earlier poll has yielded."""
@@ -2193,25 +2219,67 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and getattr(self._gateway_handler, "fan_speed_request_refused", None) is not True
         )
 
-    def _season_has_fan_coil(self) -> bool:
-        """Whether the fan speed request makes sense right now.
+    def _fan_side(self) -> str | None:
+        """The visit a speed read belongs to, independent of restored UI state."""
+        sides = self._fan_coil_sides
+        session = who4_session(self._gateway_handler)
+        if who4_stopped(session):
+            return None
+        if sides.get("heating") is True and sides.get("cooling") is True:
+            return "four_pipe"
+        if sides:
+            side = self._season_side(self._own_season) if self._own_season_session == session else None
+            return side if side and sides.get(side) is True else None
+        if self._fan_configured and self._sides_session == session and self._sides_state == "timed_out":
+            return "configured"
+        return None
 
-        A zone with a valve on one side and a fan coil on the other (F461 plant: heating valve,
-        cooling fan coil) answers *#4*Z*11## only in the fan coil's season and NACKs it in the
-        other one. Until dimension 19 has told which side is which, or while the season is
-        unknown, ask anyway.
-        """
-        if not self._fan_coil_sides:
-            # Dimension 19 is on its way (asked once a fan coil showed up in dimension 20):
-            # on the live F461 it answers in 0.11 s, while *#4*Z*11## in the valve's season
-            # is NACKed after 2.1 s. Do not ask blindly while the answer is pending.
-            return not self._fan_coil_sides_pending()
-        if self._season is None:
-            return not self._fan_coil_sides_pending()
-        side = "heating" if self._season == SEASON_HEATING else "cooling"
-        if side not in self._fan_coil_sides:
-            return not self._fan_coil_sides_pending()
-        return self._fan_coil_sides[side]
+    def _season_has_fan_coil(self) -> bool:
+        """Automatic reads require positive evidence on the live side of a hybrid."""
+        return self._fan_side() is not None
+
+    def _fan_report_fresh(self) -> bool:
+        return self._fan_mode_reported and self._fan_mode_session == who4_session(self._gateway_handler)
+
+    def _ensure_fan_speed_requested(self) -> None:
+        """Reserve a single read for this side, with at most one retry after loss."""
+        if self._central or self._zone_unloading:
+            return
+        session = who4_session(self._gateway_handler)
+        side = self._fan_side() if self._fan else None
+        visit = (*session, side) if side else None
+        if visit != self._fan_visit:
+            if self._fan_visit is not None and self._fan_visit[:2] == session and visit is None:
+                self._fan_mode_reported = False
+            self._fan_visit = visit
+            self._fan_guard = None
+            self._fan_attempts = 0
+        if (
+            visit is None or self._fan_guard is not None or self._fan_attempts >= 2
+            or self._fan_report_fresh() or not self._can_request_fan_speed()
+        ):
+            return
+
+        def eligible() -> bool:
+            return (
+                self._fan_guard is guard and not self._zone_unloading
+                and session == who4_session(self._gateway_handler)
+                and self._fan_side() == side and self._can_request_fan_speed()
+                and not self._fan_report_fresh()
+            )
+
+        def dispatch() -> None:
+            self._fan_attempts += 1
+
+        def finish(delivered: bool) -> None:
+            if self._fan_guard is guard and not delivered:
+                self._fan_guard = None
+                if guard.dispatched and self._fan_attempts == 1 and not self._zone_unloading:
+                    self._ensure_fan_speed_requested()
+
+        guard = self._fan_guard = ZoneReadGuard(eligible, dispatch, finish)
+        if not self._request_zone_dimension(11, guard=guard):
+            finish(False)
 
     @staticmethod
     def _season_side(season: str | None) -> str | None:
@@ -2221,46 +2289,70 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         return "heating" if season == SEASON_HEATING else "cooling"
 
     def _follow_season_change(self, previous: str | None) -> None:
-        """Ask the fan speed once the season moves to the fan coil's side at runtime.
+        """Only the zone's first live season or a change of side starts a visit."""
+        if self._season_side(previous) != self._season_side(self._own_season):
+            self._ensure_fan_speed_requested()
 
-        A mixed zone (F461 plant: heating valve, cooling fan coil) that booted in the valve's
-        season skipped ``*#4*Z*11##`` (NACKed after 2.1 s there). The entity is not polled
-        afterwards (``should_poll`` is False), so when the season frame (``*4*0*Z##`` /
-        ``*4*1*Z##``) switches the zone to the fan coil's season the one-shot request is
-        queued here, as the dimension 19 / 20 paths do; ``fan_mode`` would otherwise keep
-        the synthetic ``auto`` until a command or a reconnect. The frame repeats with every
-        zone poll and OWNd spells the cooling season ``conditioning`` where a restored
-        state says ``cooling``, so only a change of side counts. The first season after a
-        start (``None`` -> a season) is the poll on add, which asked the speed itself when
-        the sides were known, and dimension 19 asks it once they become known.
-        """
-        side = self._season_side(self._season)
-        if side is None or self._season_side(previous) in (None, side):
-            return
-        if self._fan_coil_sides and self._can_request_fan_speed():
-            self._request_zone_dimension(11)
+    def _cancel_sides_timer(self) -> None:
+        if self._sides_timer is not None:
+            self._sides_timer.cancel()
+            self._sides_timer = None
+            if self._sides_session:
+                self._sides_session[0]._who4_session_cleanup.discard(self._cancel_sides_timer)
+
+    def _sides_timeout(self) -> None:
+        """Fallback is only for a configured fan whose actual probe went unanswered."""
+        self._cancel_sides_timer()
+        if self._sides_session == who4_session(self._gateway_handler) and self._sides_state == "in_flight":
+            self._sides_state = "timed_out"
+            self._ensure_fan_speed_requested()
 
     def _ask_fan_coil_sides(self) -> None:
-        """Ask once which side of the zone is the fan coil (``*#4*Z*19##``).
-
-        A fan coil revealed by an actuator report (dimension 20, value 5..8) does not tell its
-        side; without dimension 19 the fan speed poll (``*#4*Z*11##``) would be sent in the
-        valve's season too and NACKed after 2.1 s on the F461. Every gateway firmware of the
-        oracle forwards ``*#4*Z*19##`` (own-firmware-oracle thermo-zone-requests).
-        """
-        has_both_sides = "cooling" in self._fan_coil_sides and "heating" in self._fan_coil_sides
+        """Queue one probe. Its response clock starts at worker dispatch."""
+        session = who4_session(self._gateway_handler)
+        if self._sides_session != session:
+            self._cancel_sides_timer()
+            self._sides_session = session
+            self._sides_state = None
+            self._fan_coil_sides_probed = False
         if (
-            self._central
-            or has_both_sides
-            or self._fan_coil_sides_probed
-            or self._fan_coil_sides_pending()
+            self._central or self._zone_unloading or who4_stopped(session)
+            or {"heating", "cooling"} <= self._fan_coil_sides.keys()
+            or self._fan_coil_sides_probed or self._fan_coil_sides_pending()
+            or (self._needs_probe_proof() and (
+                not self._temperature_reported_in_session() or bool(getattr(session[0], "_silent_probes", 0))
+            ))
         ):
-            return  # not asked for a central unit, as on add and on restore
-        if self._request_zone_dimension(19):
-            self._fan_coil_sides_asked_at = time.monotonic()
-            self._fan_coil_sides_held = self._zone_requests_held()
+            return
 
-    def _request_zone_dimension(self, dimension: int, *, again: bool = False) -> bool:
+        def eligible() -> bool:
+            return (
+                self._sides_guard is guard and self._sides_state == "queued" and not self._zone_unloading
+                and session == who4_session(self._gateway_handler) and not who4_stopped(session)
+                and (not self._needs_probe_proof() or self._temperature_reported_in_session())
+            )
+
+        def dispatch() -> None:
+            self._sides_state = "in_flight"
+            self._fan_coil_sides_asked_at = time.monotonic()
+            if self._fan_configured and not self._fan_coil_sides and self._gateway_handler.fan_speed_request_refused is not True:
+                session[0]._who4_session_cleanup.add(self._cancel_sides_timer)
+                self._sides_timer = asyncio.get_running_loop().call_later(FAN_COIL_SIDES_WAIT, self._sides_timeout)
+
+        def finish(delivered: bool) -> None:
+            if self._sides_guard is guard and not delivered and self._sides_state in ("queued", "in_flight", "timed_out"):
+                self._cancel_sides_timer()
+                self._sides_state = "refused"
+
+        self._sides_state = "queued"
+        self._fan_coil_sides_asked_at = None
+        guard = self._sides_guard = ZoneReadGuard(eligible, dispatch, finish)
+        if not self._request_zone_dimension(19, guard=guard):
+            finish(False)
+
+    def _request_zone_dimension(
+        self, dimension: int, *, again: bool = False, guard: ZoneReadGuard | None = None
+    ) -> bool:
         """Queue ``*#4*Z*DIM##`` through the gateway's paced sender; False on an older handler."""
         if (
             self._interface_poll_refused
@@ -2283,40 +2375,24 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         request = getattr(self._gateway_handler, "request_zone_dimension", None)
         if not callable(request):
             return False
-        if again:
+        if guard is not None and "guard" in inspect.signature(request).parameters:
+            request(target_where, dimension, guard=guard)
+        elif again:
             request(target_where, dimension, again=True)
         else:
             request(target_where, dimension)
         return True
 
     def _fan_coil_sides_pending(self) -> bool:
-        """Whether the one-shot dimension 19 request is still waiting for its answer.
-
-        An answer that never comes (request refused, session lost before it was sent) must
-        not disable the fan speed poll for good: after ``FAN_COIL_SIDES_WAIT`` the zone is
-        back to asking as before, and a later fan coil report may ask dimension 19 again.
-        The wait starts once the request can leave the gateway: while the startup sweep (or
-        another paced sweep) holds the zone requests back, nothing has been asked yet, and a
-        request queued during the hold starts its wait at the first check after it.
-        """
-        asked_at = self._fan_coil_sides_asked_at
-        if asked_at is None:
+        """Queueing has no deadline. Non-YAML probes expire lazily on the next report."""
+        if self._sides_session != who4_session(self._gateway_handler):
             return False
-        if self._fan_coil_sides_held:
-            if self._zone_requests_held():
-                return True
-            self._fan_coil_sides_held = False
-            self._fan_coil_sides_asked_at = time.monotonic()
-            return True
-        return time.monotonic() - asked_at < FAN_COIL_SIDES_WAIT
-
-    def _zone_requests_held(self) -> bool:
-        """Whether the gateway is still holding the zone requests back (startup or paced sweep)."""
-        handler = self._gateway_handler
-        return (
-            getattr(handler, "initial_discovery_pending", False) is True
-            or getattr(handler, "sweep_active", False) is True
-        )
+        if (
+            self._sides_state == "in_flight" and self._fan_coil_sides_asked_at is not None
+            and time.monotonic() - self._fan_coil_sides_asked_at >= FAN_COIL_SIDES_WAIT
+        ):
+            self._sides_timeout()
+        return self._sides_state in ("queued", "in_flight")
 
     def _action_by_season_or_mode(self) -> HVACAction | None:
         """What an active actuator is doing when its own frame does not say which side it is on.
@@ -2601,7 +2677,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         season = getattr(message, "season", None)
         if isinstance(season, str):
-            previous_season = self._season
             changed = season != self._season or not self._season_reported
             self._season = season
             self._season_reported = True
@@ -2612,7 +2687,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # dropped because ``cool`` was not in a list made for the heating season.
                 self._refresh_hvac_modes()
                 self._refresh_fan_mode_feature()
-                self._follow_season_change(previous_season)
 
     def _raise_unresponsive_issue(self) -> None:
         self._report_fault(FaultKind.UNRESPONSIVE)
@@ -2812,7 +2886,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if len(zone) == 2 and zone[0] == "0" and zone[1] in "123456789":
             zone = zone[1]
         routing = f"{BUS_ROUTING}{self._interface}" if self._interface is not None else ""
-        temperature_known = self._attr_native_current_temperature is not None and not self._current_temperature_restored
+        temperature_known = self._temperature_reported_in_session() if self._needs_probe_proof() else self._temperature_reported()
         shown_known = self.native_target_temperature is not None and not self._target_temperature_restored
         setpoint_known = self._commanded_setpoint_known()
         mode_known = (
@@ -2890,7 +2964,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     def _silent_read_answered(self, frame: str) -> bool:
         """Whether what a read of the silent-zone poll asks for has arrived from the bus by now."""
         if frame.endswith("*0##"):
-            return self._attr_native_current_temperature is not None and not self._current_temperature_restored
+            return self._temperature_reported_in_session() if self._needs_probe_proof() else self._temperature_reported()
         if frame.endswith("*13##"):
             return self._local_offset_reported
         setpoint_known = self.native_target_temperature is not None and not self._target_temperature_restored
@@ -2925,7 +2999,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         (``_silent_zone_reads``), nor for a zone that answered neither of its last two status
         requests (``poll_health``).
 
-        One zone at a time (the gateway's startup poll lock is held for the zone's reads), and
+        On an F455 the temperature pass across the fleet comes first. The remaining reads
+        run one zone at a time, releasing the startup lock for discovery between reads, and
         each read waits for the previous one to be answered and for the bus to be quiet after it
         (``pace_startup_status_write``): the frame a device sends twice then falls into that
         quiet time and not into the next read. A request a zone made on its own in the meantime
@@ -2942,27 +3017,52 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             waiting = wait()
             if inspect.isawaitable(waiting):
                 await waiting
-        await asyncio.sleep(grace)
-        own_poll = self._poll_on_add_task
-        if isinstance(own_poll, asyncio.Task) and not own_poll.done():
-            await asyncio.wait([own_poll])  # its answers are part of what the zone "reported"
-        if getattr(handler, "silent_zone_poll_needed", False) is not True:
-            return  # a passive follower: its zones are another gateway's to ask
-        startup_lock = getattr(handler, "_who4_startup_poll_lock", None)
-        if isinstance(startup_lock, asyncio.Lock):
-            # Fair: every startup poll and every other zone's silent poll queued before this
-            # point has finished when the lock is granted.
-            async with startup_lock:
-                await self._ask_what_is_missing()
-        else:
-            await self._ask_what_is_missing()
+        session = who4_session(handler)
+        target = session[0]
+        staged = self._needs_probe_proof() and isinstance(getattr(target, "_silent_probes_done", None), asyncio.Event)
+        if staged:
+            # Join before the grace period so already-reporting zones cannot
+            # start Pass B while other zones still need their first probe.
+            target._silent_probes += 1
+            target._silent_probes_done.clear()
+        try:
+            await asyncio.sleep(grace)
+            own_poll = self._poll_on_add_task
+            if isinstance(own_poll, asyncio.Task) and not own_poll.done():
+                await asyncio.wait([own_poll])
+            if getattr(handler, "silent_zone_poll_needed", False) is not True:
+                return
+            if self._poll_health.should_skip(time.time()) or who4_stopped(session):
+                return
+            if staged and not self._temperature_reported_in_session():
+                await self._ask_what_is_missing(session, probes_only=True)
+        finally:
+            if staged:
+                target._silent_probes -= 1
+                if not target._silent_probes:
+                    target._silent_probes_done.set()
+        if staged:
+            # Always join the FIFO before the last probe can start its own
+            # follow-ups. A bare ACK, even with other traffic, proves nothing.
+            if target._silent_probes:
+                await target._silent_probes_done.wait()
+            else:
+                await asyncio.sleep(0)
+            if not self._temperature_reported_in_session():
+                return
+        serial = getattr(target, "_silent_zone_lock", None)
+        async with serial if isinstance(serial, asyncio.Lock) else nullcontext():
+            if staged and self._fan:
+                self._ask_fan_coil_sides()
+            await self._ask_what_is_missing(session)
 
-    async def _ask_what_is_missing(self) -> None:
-        """The reads of ``_poll_if_silent``, one after another."""
+    async def _ask_what_is_missing(self, session: tuple[Any, int], *, probes_only: bool = False) -> None:
+        """Keep zones in order, releasing the startup and wire locks after each read."""
         handler = self._gateway_handler
-        if self._poll_health.should_skip(time.time()):
-            return  # no frame and no answer for two restarts: not asked again yet
-        reads = self._silent_zone_reads()
+        async with who4_read_turn(handler, hydration=True):
+            reads = self._silent_zone_reads()
+        if probes_only:
+            reads = [frame for frame in reads if frame.endswith("*0##")]
         if not reads:
             return  # the zone reported its temperature, setpoint, mode and an actuator on its own
         LOGGER.debug("%s %s has not reported since the startup sweep; asking %s", handler.log_id, self._display_name, reads)
@@ -2985,30 +3085,32 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     # goes through the gateway's paced sender, which waits for the same quiet
                     # bus as this poll. It is let through first, with its own quiet time,
                     # instead of being written back to back with the next read.
-                    await own_requests()
-                # The list was made before the first read, and the zone's own requests were let
-                # through just now: a setpoint (and, for ``*12``, the mode) that arrived since is
-                # not asked. The same test as for a read the desync guard dropped, below.
-                if frame.endswith(("*14##", "*12##")) and self._silent_read_answered(frame):
-                    written = None
-                    break
-                try:
-                    written = await handler.send_status_request(request)
-                except Exception:  # a transport error must not end the task silently
-                    LOGGER.exception("%s %s: `%s` could not be sent", handler.log_id, self._display_name, frame)
-                    return
-                if isinstance(written, asyncio.Future):
-                    await asyncio.wait([written], timeout=PACED_READ_TIMEOUT)
-                    if not written.done():
-                        # Still queued or unanswered: withdrawn, so it does not go out next to
-                        # the next zone's read (the sender skips a cancelled frame).
-                        written.cancel()
-                        return  # no reply at all within PACED_READ_TIMEOUT
-                if callable(pace):
-                    # Bus quiet before the next read of any zone opens. On a physical F455
-                    # 1.0.76 plant the state of an actuator came twice, 0.06-0.27 s apart, after
-                    # one read (tests/fixtures/traces/issue_932/README.md).
-                    await pace(written, request)
+                    if "where" in inspect.signature(own_requests).parameters:
+                        await own_requests(where=self._request_where)
+                    else:
+                        await own_requests()
+                async with who4_read_turn(handler, hydration=True):
+                    if who4_stopped(session) or session != who4_session(handler) or self._zone_unloading:
+                        return
+                    if frame.endswith(("*0##", "*14##", "*12##")) and self._silent_read_answered(frame):
+                        written = None
+                        break
+                    try:
+                        written = await handler.send_status_request(request)
+                    except Exception:  # a transport error must not end the task silently
+                        LOGGER.exception("%s %s: `%s` could not be sent", handler.log_id, self._display_name, frame)
+                        return
+                    if isinstance(written, asyncio.Future):
+                        try:
+                            await asyncio.wait([written], timeout=PACED_READ_TIMEOUT)
+                        finally:
+                            written_timeout = not written.done()
+                            if written_timeout:
+                                written.cancel()
+                        if written_timeout:
+                            return
+                    if callable(pace):
+                        await pace(written, request)
                 if not (
                     isinstance(written, asyncio.Future)
                     and written.cancelled()
@@ -3038,6 +3140,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                             frame,
                         )
                         return
+            # This reply can itself enqueue a side or speed query, even
+            # when all remaining reads are skipped. Drain just this zone.
+            if not probes_only and callable(own_requests) and "where" in inspect.signature(own_requests).parameters:
+                await own_requests(where=self._request_where)
 
     def _note_central_zone_report(self, message: OWNHeatingEvent) -> None:
         """The central unit reported this zone in the ``#Z`` form: it is running it.
@@ -3270,17 +3376,28 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         ``check[2]`` for "the zone has the written setpoint".
         """
         handler = self._gateway_handler
+        async with who4_read_turn(handler):
+            return await self._read_setpoint_under_lock(check)
+
+    async def _read_setpoint_under_lock(self, check: tuple[float, float, asyncio.Event]) -> float | None:
+        handler = self._gateway_handler
         self._setpoint_check_reported = None
         frame = f"*#4*{canonical_thermo_zone(self._where) or zone_number(self._where)}*14##"
         try:
-            read = await handler.send_status_request(cast(OWNCommand, OWNHeatingCommand.parse(frame)))
+            request = cast(OWNCommand, OWNHeatingCommand.parse(frame))
+            read = await handler.send_status_request(request)
         except Exception:  # a transport error is not the zone's answer
             LOGGER.exception("%s %s: `%s` could not be sent", handler.log_id, self._display_name, frame)
             return None
         if isinstance(read, asyncio.Future):
-            await asyncio.wait([read], timeout=SETPOINT_READ_TIMEOUT)
-            if not read.done():
-                read.cancel()  # withdrawn, as the write above
+            try:
+                await asyncio.wait([read], timeout=SETPOINT_READ_TIMEOUT)
+            finally:
+                if not read.done():
+                    read.cancel()
+        pace = defined_callable(handler, "pace_startup_status_write")
+        if pace is not None:
+            await pace(read, request)
         if self._setpoint_check_reported is None and not check[2].is_set():
             # The reply is handed to the entity right after the read's future resolves, or
             # comes on the event session a moment later.
@@ -3397,6 +3514,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     def _on_zone_remove(self) -> None:
         """Clean up pending zone write echo, reconcile timers, and offset waiters on unload."""
         self._zone_unloading = True
+        self._cancel_sides_timer()
+        self._sides_guard = self._fan_guard = None
+        self._sides_session = self._fan_visit = self._fan_mode_session = None
         self._clear_pending_dim12_echo(self._write_op_seq)
         self._write_op_seq += 1
         self._setpoint_check = None
@@ -3699,11 +3819,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
             return  # the same zone number on another bus
-        self._record_own_season(season)
+        self._record_own_season(season, message)
 
-    def _record_own_season(self, season: str) -> None:
+    def _record_own_season(self, season: str, message: OWNHeatingEvent) -> None:
         """Record a plain-Z season report and check whether it disagrees with the central unit."""
+        session = who4_session(self._gateway_handler, message)
+        previous = self._own_season if self._own_season_session == session else None
         self._own_season = season
+        self._own_season_session = session
+        self._follow_season_change(previous)
         if self._own_season_reported is not None:
             self._own_season_reported.set()
         self._check_season_against_central()
@@ -4205,7 +4329,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 return
             self._central_poll_needed = False
             try:
-                await self._gateway_handler.send_status_request(OWNHeatingCommand.status(self._request_where))
+                await self._send_zone_poll_frame(OWNHeatingCommand.status(self._request_where))
             except Exception:  # frenck-ignore: FRENCK-STY-04 - best-effort background confirmation poll
                 LOGGER.debug("Could not confirm central status at %s", self._request_where, exc_info=True)
 
@@ -4765,7 +4889,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """Poll ``*#4*#0[#N]##`` under ``_central_command_lock`` to resolve an unknown live season."""
         if self._central_address_blocked or self._interface_poll_refused or not self._has_live_central_event_session():
             return
-        reports_before = self._central_mode_report_count
+        async with who4_read_turn(self._gateway_handler):
+            reports_before = self._central_mode_report_count
+            if not await self._read_central_season():
+                return
+        # A bare season can lead a burst. Wait for the operating mode outside the wire lock.
+        await self._await_central_season_report(None, reports_before)
+
+    async def _read_central_season(self) -> bool:
+        """Send and drain the central status request, returning whether it reached the gateway."""
         try:
             written: Any = await self._gateway_handler.send_status_request(
                 OWNHeatingCommand.status(self._request_where)
@@ -4777,7 +4909,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._display_name,
                 exc_info=True,
             )
-            return
+            return False
         if isinstance(written, asyncio.Future):
             self._central_status_receipt = written
             try:
@@ -4787,11 +4919,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._central_status_receipt = None
                 if not written.done():
                     written.cancel()
-            if not _delivered(written):
-                return
-        # WHAT 20/21 or a bare season may lead a status burst. Wait for the
-        # operating mode before deciding whether it is safe to resume a program.
-        await self._await_central_season_report(None, reports_before)
+            pace = defined_callable(self._gateway_handler, "pace_startup_status_write")
+            if pace is not None:
+                await pace(written, OWNHeatingCommand.status(self._request_where))
+            return _delivered(written)
+        return True
 
     def _turn_on_season_mode(self, season: str) -> HVACMode:
         """Validate explicit season settings, allowing autodiscovered cooling support."""
@@ -5429,7 +5561,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         zone_context = getattr(message, "zone_context", None) or ""
         if state in _ZONE_STATES_OFF or state in _ZONE_STATES_ON:
             if zone_context in ("heating", "cooling") and not self._central:
-                previous_season = self._season
                 new_season = SEASON_HEATING if zone_context == "heating" else SEASON_CONDITIONING
                 cooling_learned = (
                     zone_context == "cooling"
@@ -5441,13 +5572,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 season_changed = new_season != self._season or not self._season_reported
                 self._season = new_season
                 self._season_reported = True
-                if not is_central_thermo_where(message):
-                    self._record_own_season(new_season)
+                if (
+                    not is_central_thermo_where(message) or self._is_own_four_zone_controlled_report(message)
+                    or self._is_own_four_zone_central_report(message)
+                ):
+                    self._record_own_season(new_season, message)
                 if season_changed or cooling_learned:
                     self._refresh_hvac_modes()
                 if season_changed:
                     self._refresh_fan_mode_feature()
-                    self._follow_season_change(previous_season)
             # Dimension 7 state 2 is antifreeze in the heating context and thermal protection
             # in the cooling one (the zone also reports *4*102*Z## / *4*202*Z##); comfort, eco,
             # and manual align with *4*107/108/207/208/110/210*Z## so whichever frame arrives
@@ -6314,6 +6447,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
                 self._attr_native_current_temperature = message.main_temperature
                 self._current_temperature_restored = False
+                self._temperature_session = who4_session(self._gateway_handler, message)
+                if self._fan and self._needs_probe_proof():
+                    self._ask_fan_coil_sides()
                 if not self._local_offset_reconcile_needed:
                     self._dim12_at = None
                     self._dim14_at = None
@@ -6942,7 +7078,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     central_mode_signal(self._gateway_handler.mac, self._interface),
                     self._attr_hvac_mode,
                 )
-            self._follow_season_change(previous_season)
         elif message.message_type == MESSAGE_TYPE_MODE or (
             self._central
             and message.message_type == MESSAGE_TYPE_MODE_TARGET
@@ -6991,12 +7126,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # season the thermostat runs in, which the fan coil poll needs.
             raw_what = str(message).split("*")[2] if str(message).startswith("*4*") else ""
             if raw_what in ("0", "1") and not self._central:
-                before_legacy = self._season
                 self._season = SEASON_HEATING if raw_what == "1" else "cooling"
                 self._season_reported = True
                 self._refresh_hvac_modes()
                 self._refresh_fan_mode_feature()
-                self._follow_season_change(before_legacy)
+                if not is_central_thermo_where(message):
+                    self._record_own_season(self._season, message)
             what_code = raw_what.split("#", 1)[0]
             if self._central:
                 self._central_timed_manual = False
@@ -7367,7 +7502,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 message.human_readable_log,
             )
             dimension = getattr(message, "dimension", None)
-            sides_resolved = False
             dim19_both_sides_populated = False
             cooling_active: bool = False
             heating_active: bool = False
@@ -7400,20 +7534,20 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     msg_fan_on = False
                 else:
                     msg_fan_on = None
-                had_both_sides = (
-                    "cooling" in self._fan_coil_sides and "heating" in self._fan_coil_sides
-                )
+                if self._sides_state in ("queued", "in_flight"):
+                    self._fan_coil_sides_probed = True
+                self._cancel_sides_timer()
+                self._sides_session = who4_session(self._gateway_handler, message)
+                self._sides_state = "resolved"
+                self._fan_coil_sides_asked_at = None
                 dim19_both_sides_populated = (
                     raw_cooling_active is not None and raw_heating_active is not None
                 )
                 if dim19_both_sides_populated:
-                    sides_resolved = not had_both_sides
                     self._fan_coil_sides = {
                         "cooling": isinstance(cooling_fan_on, bool),
                         "heating": isinstance(heating_fan_on, bool),
                     }
-                    self._fan_coil_sides_asked_at = None
-                    self._fan_coil_sides_held = False
                     if self._has_no_fan_coil_sides() and not self._fan_configured:
                         # Pure-valve actuator channels can report value 5 on dimension 20 (issue #466 H/L4684
                         # zones 11..88) while dimension 19 carries 0..4 on both sides once _ask_fan_coil_sides()
@@ -7426,7 +7560,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     # Single-side empty field (bt_termo D2 04 13 unmapped SCS byte):
                     # record only the populated side and never retract fan_mode until
                     # both sides are known.
-                    prev_had_fan = any(self._fan_coil_sides.values())
                     updated_sides = dict(self._fan_coil_sides)
                     if raw_cooling_active is not None:
                         updated_sides["cooling"] = isinstance(cooling_fan_on, bool)
@@ -7436,14 +7569,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     now_has_both = (
                         "cooling" in self._fan_coil_sides and "heating" in self._fan_coil_sides
                     )
-                    now_has_fan = any(self._fan_coil_sides.values())
-                    sides_resolved = (not had_both_sides and now_has_both) or (
-                        not prev_had_fan and now_has_fan
-                    )
-                    if self._fan_coil_sides_asked_at is not None:
-                        self._fan_coil_sides_probed = True
-                    self._fan_coil_sides_asked_at = None
-                    self._fan_coil_sides_held = False
                     if now_has_both and self._has_no_fan_coil_sides() and not self._fan_configured:
                         self._disable_fan_mode()
                     else:
@@ -7466,32 +7591,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             is_fan = (
                 isinstance(msg_fan_speed, int) or isinstance(msg_fan_on, bool)
             ) and not (self._has_no_fan_coil_sides() and not self._fan_configured)
-            fan_enabled_now = is_fan and not self._fan
             if is_fan:
                 self._enable_fan_mode()
                 if dimension == 20:
                     # The actuator report revealed a fan coil; ask which side it is on.
                     self._ask_fan_coil_sides()
-            mixed_season_pending_poll = (
-                self._season is None
-                and self._gateway_supports_zone_status
-                and not self._startup_poll_done
-                and not self._core_zone_state_reported()
-                and False in self._fan_coil_sides.values()
-            )
-            if (
-                (sides_resolved or (fan_enabled_now and self._fan_coil_sides))
-                and self._can_request_fan_speed()
-                and not mixed_season_pending_poll
-            ):
-                # The entity is not polled after add (``should_poll`` is False) and the poll on
-                # add skipped ``*#4*Z*11##`` while the side was unknown or pending, or the fan
-                # coil showed up (dimension 20) once the side was already known: ask for the
-                # configured speed now, or ``fan_mode`` keeps the synthetic ``auto`` (dimension 20
-                # value 5, fan off, carries no speed). When a mixed valve/fan-coil zone still awaits
-                # its initial ``*#4*Z##`` status poll (season unknown), defer DIM 11 until that poll
-                # reveals the season so valve-season zones do not emit a 2.1 s NACKed ``*#4*Z*11##``.
-                self._request_zone_dimension(11)
+            if dimension == 19 or is_fan:
+                self._ensure_fan_speed_requested()
             # Single-side empty Dimension 19 where the populated side is off (is_active is None):
             # skip only the actuator / hvac_action mutations while still falling through to
             # _refresh_hvac_modes() and _publish_state() so _fan_coil_sides / _fan / _cooling
@@ -7627,6 +7733,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
             self._enable_fan_mode()
             self._fan_mode_reported = True
+            self._fan_mode_session = who4_session(self._gateway_handler, message)
             speed = getattr(message, "fan_speed", None)
             if (speed in (0, 1, 2, 3) or getattr(message, "fan_on", None) is True) and self._fan_off_reported:
                 # A speed again: the "off" of dimension 11 is over; what the fan runs at is not

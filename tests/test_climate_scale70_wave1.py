@@ -114,7 +114,7 @@ async def test_pic18_local_pump_fan_and_actuator_forms(hass, fast_bus_pacing, mo
     handler.request_zone_dimension("3", 11)
     await handler.wait_for_zone_requests()
     assert [str(call.args[0]) for call in handler.send_status_request.await_args_list] == [
-        "*#4*3*11##", ALL_ACTUATORS_REQUEST, "*#4*0#1*20##", "*#4*3#1*20##"
+        ALL_ACTUATORS_REQUEST, "*#4*3*11##", "*#4*0#1*20##", "*#4*3#1*20##"
     ]
     await _zone(hass, handler, fan=True).async_set_fan_mode("high")
     assert str(handler.send.await_args.args[0]) == "*#4*3*#11*3##"
@@ -124,7 +124,7 @@ async def test_pic18_local_pump_fan_and_actuator_forms(hass, fast_bus_pacing, mo
     assert not handler.supports_zone_status
 
 
-async def test_fan_read_and_write_profile_flags_are_independent(hass):
+async def test_fan_read_and_write_profile_flags_are_independent(hass, fast_bus_pacing):
     handler = _handler(hass, "MH200")
     handler.gateway.profile = SimpleNamespace(
         model_name="MH200", fan_speed_read_refused=False, fan_speed_write_refused=None,
@@ -134,7 +134,9 @@ async def test_fan_read_and_write_profile_flags_are_independent(hass):
     handler.send_status_request = AsyncMock()
     zone = _zone(hass, handler, fan=True)
     zone._fan_coil_sides = {"heating": True, "cooling": True}
+    handler._initial_discovery_done.set()
     await zone._async_send_zone_polls()
+    await handler.wait_for_zone_requests()
     assert "*#4*3*11##" in [str(c.args[0]) for c in handler.send_status_request.await_args_list]
     assert handler.direct_zone_write_refused is False
     zone.handle_event(OWNEvent.parse("*#4*3*11*2##"))
