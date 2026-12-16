@@ -100,6 +100,7 @@ from .gateway import (
     KNOB_READ_IN_SILENT_ZONE_POLL,
     SILENT_ZONE_GRACE,
     MyHOMEGatewayHandler,
+    ZoneOffsetRead,
     ZoneReadGuard,
     four_zone_topology,
     who4_read_turn,
@@ -322,6 +323,10 @@ SETPOINT_READ_TIMEOUT = 10.0
 # A writer may wait through a slow pair. Only independently dispatched
 # replies share the longer window, never unsolicited status bursts.
 LOCAL_OFFSET_RECONCILE_TIMEOUT = 4.0
+# A busy worker may be opening a connection. Only charge the reply budget
+# once its pre-wire guard has committed the request.
+OFFSET_ADMISSION_TIMEOUT = 16.0
+OFFSET_RESPONSE_TIMEOUT = 13.0
 _ACTIVE_OFFSET_PAIR_WINDOW = 4.0
 # Window (anchored at send/ACK) for matching the zone's own Dim 12 write echo so a subsequent
 # sub-second physical dial turn is not misclassified as the Dim 13 tail of that status burst.
@@ -857,6 +862,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._local_offset_reconcile_event = asyncio.Event()
         self._local_offset_reconcile_event.set()
         self._local_offset_read_sent = False
+        self._offset_read: ZoneOffsetRead | None = None
+        self._offset_session: tuple[Any, int] | None = None
+        self._command_intent_gen = 0
+        self._intent_changed: asyncio.Future[None] | None = None
         self._zone_status_request_sent = False  # *#4*Z## went out: it asks for the knob too
         self._startup_poll_done = False  # startup _async_send_zone_polls() ran (sent or skipped)
         self._knob_pos: str = "UNKNOWN"
@@ -1934,6 +1943,79 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if isinstance(handler, MyHOMEGatewayHandler)
         )
 
+    def _offset_reader(self) -> Callable[..., Any] | None:
+        """Detached entities have no event listener to correlate a read."""
+        if getattr(self, "hass", None) is None:
+            return None
+        target, _ = who4_session(self._gateway_handler)
+        reader = defined_callable(target, "async_read_zone_local_offset")
+        # A legacy inline adapter may replace the command sender and either
+        # the guarded dimension queue or its workers on an otherwise real
+        # handler. The native sender always requires evidence, even offline.
+        if (
+            reader is not None
+            and getattr(target.send, "__func__", None) is not MyHOMEGatewayHandler.send
+            and (
+                "guard" not in inspect.signature(target.request_zone_dimension).parameters
+                or (target.sending_workers and all(worker.done() for worker in target.sending_workers))
+            )
+        ):
+            return None
+        return reader
+
+    async def _read_zone_offset(
+        self, reader: Callable[..., Any], *, intent: int | None = None
+    ) -> asyncio.Future[float] | None:
+        """Join this zone's current-session attempt without cancelling another waiter."""
+        session = who4_session(self._gateway_handler)
+        reads: dict[str, ZoneOffsetRead] = session[0]._who4_offset_reads
+        where = self._request_where
+        attempt = reads.get(where)
+        if (
+            attempt is None or attempt.session != session or attempt.state == "transient_failed"
+            or (attempt.task.done() and attempt is not self._offset_read and attempt.reported.done())
+        ):
+            attempt = reads[where] = ZoneOffsetRead(session)
+            attempt.task = self.hass.async_create_task(
+                reader(where, attempt, EMPTY_REPLY_SETTLE),
+                name=f"myhome_{self.entity_id}_dial", eager_start=False,
+            )
+        self._offset_read = attempt
+
+        def eligible(require_probe: bool) -> bool:
+            return (
+                not self._zone_unloading and not self._superseded_by_central
+                and session == who4_session(self._gateway_handler)
+                and (not require_probe or self._temperature_reported_in_session())
+            )
+
+        attempt.waiters.add(eligible)
+        try:
+            if intent is None:
+                return await asyncio.shield(attempt.task)
+            attempt.prioritize(1)
+            changed = self._intent_changed
+            assert changed is not None
+            # asyncio.wait leaves the shared task and its signals untouched.
+            signals: list[asyncio.Future[Any]] = [attempt.task, changed]
+            await asyncio.wait(
+                [attempt.started, *signals], timeout=OFFSET_ADMISSION_TIMEOUT,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if self._intent_current(intent) and attempt.started.done():
+                await asyncio.wait(
+                    [attempt.reported, *signals], timeout=OFFSET_RESPONSE_TIMEOUT,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            return None
+        finally:
+            if intent is not None:
+                attempt.prioritize(-1)
+            attempt.waiters.discard(eligible)
+            if not attempt.waiters and not attempt.started.done() and not attempt.task.done():
+                attempt.state = "transient_failed"
+                attempt.task.cancel()
+
     async def _send_zone_poll_frame(
         self,
         request: OWNCommand,
@@ -1943,7 +2025,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     ) -> None:
         """Send one WHO 4 status frame, register poll health if needed, and optionally pace."""
         handler = self._gateway_handler
-        async with who4_read_turn(handler, hydration=True) as target:
+        if request.dimension == 13 and (reader := self._offset_reader()) is not None:
+            await self._read_zone_offset(reader)
+            return
+        probe = self._request_where if request.dimension == 0 else None
+        async with who4_read_turn(handler, hydration=True, probe=probe) as target:
             if who4_stopped(who4_session(handler)):
                 return
             # A direct update can wait behind discovery long enough for this
@@ -2420,6 +2506,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             or self._is_unpollable_non_central_where
         ):
             return False
+        if dimension == 13 and self._needs_probe_proof():
+            if not self._temperature_reported_in_session():
+                return False
+            guard = ZoneReadGuard(self._temperature_reported_in_session, lambda: None, lambda _: None)
         target_where = self._request_where
         if self._central:
             master_zone = four_zone_central_zone(self._where) if self._unified_master else None
@@ -3167,28 +3257,34 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         await own_requests(where=self._request_where)
                     else:
                         await own_requests()
-                async with who4_read_turn(handler, hydration=True):
+                if frame.endswith("*13##") and (reader := self._offset_reader()) is not None:
                     if who4_stopped(session) or session != who4_session(handler) or self._zone_unloading:
                         return
-                    if frame.endswith(("*0##", "*14##", "*12##")) and self._silent_read_answered(frame):
-                        written = None
-                        break
-                    try:
-                        written = await handler.send_status_request(request)
-                    except Exception:  # a transport error must not end the task silently
-                        LOGGER.exception("%s %s: `%s` could not be sent", handler.log_id, self._display_name, frame)
-                        return
-                    if isinstance(written, asyncio.Future):
-                        try:
-                            await asyncio.wait([written], timeout=PACED_READ_TIMEOUT)
-                        finally:
-                            written_timeout = not written.done()
-                            if written_timeout:
-                                written.cancel()
-                        if written_timeout:
+                    written = await self._read_zone_offset(reader)
+                else:
+                    probe = self._request_where if frame.endswith("*0##") else None
+                    async with who4_read_turn(handler, hydration=True, probe=probe):
+                        if who4_stopped(session) or session != who4_session(handler) or self._zone_unloading:
                             return
-                    if callable(pace):
-                        await pace(written, request)
+                        if frame.endswith(("*0##", "*14##", "*12##")) and self._silent_read_answered(frame):
+                            written = None
+                            break
+                        try:
+                            written = await handler.send_status_request(request)
+                        except Exception:  # a transport error must not end the task silently
+                            LOGGER.exception("%s %s: `%s` could not be sent", handler.log_id, self._display_name, frame)
+                            return
+                        if isinstance(written, asyncio.Future):
+                            try:
+                                await asyncio.wait([written], timeout=PACED_READ_TIMEOUT)
+                            finally:
+                                written_timeout = not written.done()
+                                if written_timeout:
+                                    written.cancel()
+                            if written_timeout:
+                                return
+                        if callable(pace):
+                            await pace(written, request)
                 if not (
                     isinstance(written, asyncio.Future)
                     and written.cancelled()
@@ -3685,14 +3781,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     def _on_zone_remove(self) -> None:
         """Clean up pending zone write echo, reconcile timers, and offset waiters on unload."""
         self._zone_unloading = True
+        self._begin_zone_intent()
         self._cancel_offset_pair()
         self._cancel_sides_timer()
         self._sides_guard = self._fan_guard = None
         self._sides_session = self._fan_visit = self._fan_mode_session = None
-        self._clear_pending_dim12_echo(self._write_op_seq)
-        self._write_op_seq += 1
-        self._setpoint_check = None
-        self._setpoint_check_before = None
         self._cancel_external_setpoint_reconcile()
         self._local_offset_reconcile_event.set()
 
@@ -3705,6 +3798,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         allow_direct: bool = True,
         check: tuple[float, float, asyncio.Event],
         echo_op_id: int,
+        valid: Callable[[], bool],
     ) -> None:
         """Make sure a setpoint written in the ``#Z`` form (through the central unit) reached the zone.
 
@@ -3775,15 +3869,22 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             frame,
             direct_command,
         )
-        check[2].clear()  # only a report that follows the direct write counts
-        # A zone that is off holds its setpoint, so its report of the requested value proves
-        # nothing while that is what it held (``_asleep``). After a read that gave another
-        # value it does: only the write that follows can have changed it, also on a zone
-        # whose mode is not known yet or that sends no mode frame with its setpoint.
-        self._setpoint_check_before = None if holds_it else reported
-        direct_op_id = self._arm_pending_dim12_echo(nominal, direct=True)
-        direct = await handler.send(direct_command)
+        if not valid():
+            return
+        direct_op_id = echo_op_id
+
+        def dispatch() -> None:
+            nonlocal direct_op_id
+            check[2].clear()
+            self._setpoint_check_before = None if holds_it else reported
+            direct_op_id = self._arm_pending_dim12_echo(nominal, direct=True)
+
+        direct = await self._send_zone_command(direct_command, valid, dispatch)
+        if self._setpoint_check is not check:
+            return
         delivered = await self._wait_zone_delivery(direct_command, direct)
+        if self._setpoint_check is not check:
+            return
         taken = delivered and await self._wait_for_setpoint(direct, check)
         if self._setpoint_check is not check:
             return
@@ -4825,6 +4926,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         offset = int(diff)
         self._local_target_base = round(local_target - offset, 1)
         self._local_offset_numeric_known = True
+        self._offset_session = who4_session(self._gateway_handler)
         self._local_offset_reconcile_needed = False
         self._cancel_offset_pair()
         self._local_offset_reconcile_event.set()
@@ -5110,9 +5212,37 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
         return HVACMode.HEAT if heat else HVACMode.COOL
 
+    def _begin_zone_intent(self) -> int:
+        """Supersede outstanding zone commands before any discovery or dial wait."""
+        if not self._central:
+            self._command_intent_gen += 1
+            if self._intent_changed is not None:
+                self._intent_changed.set_result(None)
+            self._intent_changed = asyncio.get_running_loop().create_future()
+            self._clear_pending_dim12_echo(self._write_op_seq)
+            self._setpoint_check = None
+            self._setpoint_check_before = None
+        return self._command_intent_gen
+
+    def _intent_current(self, intent: int) -> bool:
+        return intent == self._command_intent_gen and not self._zone_unloading and not self._superseded_by_central
+
+    async def _send_zone_command(
+        self, command: OWNCommand, valid: Callable[[], bool], dispatch: Callable[[], None]
+    ) -> object:
+        """Arm checks at dispatch, including on an inline sender without a worker."""
+        guarded = defined_callable(self._gateway_handler, "send_guarded_zone_command")
+        if guarded is not None:
+            return await guarded(command, ZoneReadGuard(valid, dispatch, lambda _: None))
+        dispatch()
+        return await self._gateway_handler.send(command)
+
     async def async_turn_on(self) -> None:
         """Turn the central unit or zone on without switching the plant's active season."""
+        intent = self._begin_zone_intent()
         await self._wait_for_zone_topology()
+        if not self._intent_current(intent):
+            return
         self._validate_zone_write()
         if self._refuse_interface_write():
             return
@@ -5213,16 +5343,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 translation_placeholders={"name": self._display_name},
             )
         write_mode = self._turn_on_season_mode(season).value if season else SETPOINT_WRITE_MODE
-        await self._send_in_zone_form(
-            lambda direct: OWNHeatingCommand.set_temperature(
-                where=self._bus_where, temperature=nominal, mode=write_mode, standalone=direct
-            ),
-            setpoint_nominal=nominal,
-        )
+        await self._send_zone_mode_setpoint(intent, nominal, write_mode)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new target hvac mode."""
+        intent = self._begin_zone_intent()
         await self._wait_for_zone_topology()
+        if not self._intent_current(intent):
+            return
         self._validate_zone_write(hvac_mode)
         if self._refuse_interface_write():
             return
@@ -5280,12 +5408,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._gateway_handler.log_id,
                     self._display_name,
                 )
-                await self._send_in_zone_form(
-                    lambda direct: OWNHeatingCommand.set_temperature(
-                        where=self._bus_where, temperature=auto_nominal, mode=SETPOINT_WRITE_MODE, standalone=direct
-                    ),
-                    setpoint_nominal=auto_nominal,
-                )
+                await self._send_zone_mode_setpoint(intent, auto_nominal, SETPOINT_WRITE_MODE)
                 return
             if self._standalone:
                 # *4*311*#Z## asks the central unit to put zone Z on its program (WHO 4
@@ -5330,12 +5453,26 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     translation_placeholders={"name": self._display_name},
                 )
             season_mode = CLIMATE_MODE_HEAT if heat else CLIMATE_MODE_COOL
-            await self._send_in_zone_form(
-                lambda direct: OWNHeatingCommand.set_temperature(
-                    where=self._bus_where, temperature=nominal, mode=season_mode, standalone=direct
-                ),
-                setpoint_nominal=nominal,
-            )
+            await self._send_zone_mode_setpoint(intent, nominal, season_mode)
+
+    async def _send_zone_mode_setpoint(self, intent: int, nominal: float, mode: str) -> None:
+        """A mode reuses a reported nominal, but a Dim 12 alone still needs compensation."""
+        effective = self._local_target_temperature
+        from_local = (
+            effective is not None and (self._nominal_from_dim12 or self._target_temperature is None)
+            and self._saved_nominal_in_force() is None and self._offset_reader() is not None
+        )
+        if from_local and effective is not None:
+            await self._prepare_write_offset(intent, effective)
+            if not self._intent_current(intent):
+                return
+            nominal = round(effective - self._applied_local_offset, 1)
+        await self._send_in_zone_form(
+            lambda direct: OWNHeatingCommand.set_temperature(
+                where=self._bus_where, temperature=nominal, mode=mode, standalone=direct
+            ),
+            setpoint_nominal=nominal, uses_offset=from_local,
+        )
 
     def _direct_zone_write_unsupported(self) -> HomeAssistantError:
         """Explain why the selected gateway cannot address this thermostat directly."""
@@ -5352,12 +5489,25 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         *,
         setpoint_nominal: float | None = None,
         confirm_temperature: bool = False,
+        uses_offset: bool = False,
     ) -> None:
         """Write Z or #Z, retrying a refused learned standalone address through the central unit.
 
         Every setpoint, including a mode with a temperature, owns its check and echo before
         send. Only a temperature service call performs standalone discovery by read-back.
         """
+        intent = self._command_intent_gen
+        session = who4_session(self._gateway_handler)
+        offset = self._applied_local_offset
+
+        def valid() -> bool:
+            return self._intent_current(intent) and (
+                not (confirm_temperature or uses_offset) or (
+                    session == who4_session(self._gateway_handler) and not who4_stopped(session)
+                    and offset == self._applied_local_offset and not self._local_offset_reconcile_needed
+                )
+            )
+
         direct = self._standalone
         allow_direct = not direct
         while (command := build(direct)) is not None:
@@ -5370,22 +5520,25 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     direct = False
                     continue
                 raise self._direct_zone_write_unsupported()
-            self._cancel_external_setpoint_reconcile()
-            self._cancel_generic_zone_frame()
-            if setpoint_nominal is not None:
-                nominal = min(40.0, max(5.0, round(setpoint_nominal * 2) / 2))
-                check = self._begin_setpoint_check(nominal)
-                op_id = self._arm_pending_dim12_echo(nominal, direct=direct)
-            else:
-                self._cancel_offset_pair()
-                self._clear_pending_dim12_echo(self._write_op_seq)
-                self._write_op_seq += 1
-                op_id = self._write_op_seq
-                self._setpoint_check = check = None
-            written: Any = None
+            check: tuple[float, float, asyncio.Event] | None = None
+            op_id = self._write_op_seq
+
+            def dispatch() -> None:
+                nonlocal check, op_id
+                self._cancel_external_setpoint_reconcile()
+                self._cancel_generic_zone_frame()
+                if setpoint_nominal is not None:
+                    nominal = min(40.0, max(5.0, round(setpoint_nominal * 2) / 2))
+                    check = self._begin_setpoint_check(nominal)
+                    op_id = self._arm_pending_dim12_echo(nominal, direct=direct)
+                else:
+                    self._cancel_offset_pair()
+                    self._write_op_seq += 1
+                    op_id = self._write_op_seq
+
             try:
-                written = await self._gateway_handler.send(command)
-                if self._write_op_seq != op_id:
+                written = await self._send_zone_command(command, valid, dispatch)
+                if not self._intent_current(intent) or self._write_op_seq != op_id:
                     return
                 if not isinstance(written, asyncio.Future):
                     # Legacy handlers provide no ACK. Preserve initial knob learning from
@@ -5396,7 +5549,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._refresh_pending_dim12_echo_ts(op_id)
                     return
                 delivered = await self._wait_zone_delivery(command, written)
-                if self._write_op_seq != op_id:
+                if not self._intent_current(intent) or self._write_op_seq != op_id:
                     return
                 if delivered:
                     if (
@@ -5404,12 +5557,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         and not is_actuator_where(self._where) and self._interface is None
                     ):
                         await self._confirm_setpoint_write(
-                            written, str(command), check[0], allow_direct=allow_direct, check=check, echo_op_id=op_id
+                            written, str(command), check[0], allow_direct=allow_direct, check=check, echo_op_id=op_id, valid=valid
                         )
                     else:
                         self._refresh_pending_dim12_echo_ts(op_id)
                     return
                 self._clear_pending_dim12_echo(op_id)
+                if not valid():
+                    raise self._offset_uncertain()
                 if getattr(written, "_gateway_nack", False) is not True:
                     return
                 if direct and self._drop_refused_standalone_finding(written, str(command)):
@@ -5421,7 +5576,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._clear_pending_dim12_echo(self._write_op_seq)
                 raise
             finally:
-                if self._setpoint_check is check:
+                if check is not None and self._setpoint_check is check:
                     self._setpoint_check = None
                     self._setpoint_check_before = None
 
@@ -5552,23 +5707,77 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return False
         return True
 
-    async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Set new target temperature."""
-        await self._wait_for_zone_topology()
-        self._validate_zone_write()
-        if self._refuse_interface_write():
+    def _offset_uncertain(self) -> HomeAssistantError:
+        return HomeAssistantError(
+            f"{self._display_name}: the local dial offset is unconfirmed. "
+            "Wait for the zone to report its setpoint and retry",
+            translation_domain=DOMAIN,
+            translation_key="local_offset_uncertain",
+            translation_placeholders={"name": self._display_name},
+        )
+
+    async def _verify_write_offset(self, intent: int, reader: Callable[..., Any]) -> None:
+        """Require current dial evidence or a clean refusal on a proven probe."""
+        session = who4_session(self._gateway_handler)
+        target = session[0]
+        if who4_stopped(session):
+            raise self._offset_uncertain()
+        if self._needs_probe_proof() and not self._temperature_reported_in_session():
+            probe = target._who4_probe
+            if probe is not None and probe[:2] == (self._request_where, session):
+                try:
+                    await asyncio.wait_for(probe[2].wait(), OFFSET_ADMISSION_TIMEOUT)
+                except TimeoutError:
+                    pass
+                if not self._intent_current(intent):
+                    return
+            if session != who4_session(self._gateway_handler) or not self._temperature_reported_in_session():
+                raise self._offset_uncertain()
+        if self._offset_session == session and (
+            self._local_offset_numeric_known or self._local_offset_reconcile_needed
+        ):
             return
-        raw_temperature = kwargs.get("temperature", self._local_target_temperature)
-        if raw_temperature is None:
+        await self._read_zone_offset(reader, intent=intent)
+        if not self._intent_current(intent):
             return
-        parsed_temperature = _finite_temperature(raw_temperature)
-        if parsed_temperature is None or not math.isfinite(parsed_temperature * 2):
-            raise ServiceValidationError(
-                f"{self._display_name}: target temperature must be a finite number",
-                translation_domain=DOMAIN,
-                translation_key="invalid_temperature",
-                translation_placeholders={"name": self._display_name},
+        attempt = self._offset_read
+        if (
+            session != who4_session(self._gateway_handler) or who4_stopped(session)
+            or attempt is None or attempt.session != session
+            or not (
+                (attempt.state == "confirmed_unsupported" and self._temperature_reported_in_session())
+                or (
+                    attempt.reported.done() and self._offset_session == session
+                    and (self._local_offset_numeric_known or self._local_offset_reconcile_needed)
+                )
             )
+        ):
+            raise self._offset_uncertain()
+
+    async def _prepare_write_offset(self, intent: int, parsed_temperature: float) -> None:
+        """Resolve the dial only for a valid effective-temperature command."""
+        session = who4_session(self._gateway_handler)
+        if (
+            not self._central and self._zone_number is not None and not is_probe(self._where)
+            and 2 <= round(parsed_temperature * 2) / 2 <= 43
+            and (reader := self._offset_reader()) is not None
+        ):
+            # Reject an invalid address or a prohibited direct command before
+            # spending a bus slot. Rebuild with the verified offset below.
+            candidate = OWNHeatingCommand.set_temperature(
+                where=self._bus_where, temperature=parsed_temperature, mode=SETPOINT_WRITE_MODE,
+                standalone=self._standalone,
+            )
+            if (
+                self._standalone and _DIRECT_ZONE_OVERRIDE.fullmatch(str(candidate))
+                and getattr(self._gateway_handler, "direct_zone_write_refused", None) is True
+                and not self._retry_via_central(str(candidate))
+            ):
+                raise self._direct_zone_write_unsupported()
+            await self._verify_write_offset(intent, reader)
+            if not self._intent_current(intent):
+                return
+            self._validate_zone_write()
         if (
             not self._central
             and self._local_offset_reconcile_needed
@@ -5583,16 +5792,36 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
             except TimeoutError:
                 pass
-            if self._zone_unloading or self._superseded_by_central:
+            if not self._intent_current(intent):
                 return
-            if self._local_offset_reconcile_needed and not self._local_offset_numeric_known:
-                raise HomeAssistantError(
-                    f"{self._display_name}: the local dial offset is unconfirmed after a non-numeric status report; "
-                    "wait for the zone to report its setpoint and retry",
-                    translation_domain=DOMAIN,
-                    translation_key="local_offset_uncertain",
-                    translation_placeholders={"name": self._display_name},
-                )
+            if session != who4_session(self._gateway_handler) or (
+                self._local_offset_reconcile_needed and not self._local_offset_numeric_known
+            ):
+                raise self._offset_uncertain()
+
+    async def async_set_temperature(self, **kwargs: Any) -> None:
+        """Set new target temperature."""
+        intent = self._begin_zone_intent()
+        await self._wait_for_zone_topology()
+        if not self._intent_current(intent):
+            return
+        self._validate_zone_write()
+        if self._refuse_interface_write():
+            return
+        raw_temperature = kwargs.get("temperature", self._local_target_temperature)
+        if raw_temperature is None:
+            return
+        parsed_temperature = _finite_temperature(raw_temperature)
+        if parsed_temperature is None or not math.isfinite(parsed_temperature * 2):
+            raise ServiceValidationError(
+                f"{self._display_name}: target temperature must be a finite number",
+                translation_domain=DOMAIN,
+                translation_key="invalid_temperature",
+                translation_placeholders={"name": self._display_name},
+            )
+        await self._prepare_write_offset(intent, parsed_temperature)
+        if not self._intent_current(intent):
+            return
         offset = self._applied_local_offset
         target_temperature = round(parsed_temperature - offset, 1)
         if self._central:
@@ -6463,6 +6692,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
             return
+        if message.message_type == MESSAGE_TYPE_LOCAL_OFFSET and not self._central and (
+            who4_stopped(who4_session(self._gateway_handler, message))
+            or (getattr(message, "dimension", None) == 13 and thermo_event_zone(message) != self._zone_number)
+        ):
+            return
         if self._local_offset_reconcile_needed and message.message_type in (
             MESSAGE_TYPE_TARGET_TEMPERATURE, MESSAGE_TYPE_LOCAL_TARGET_TEMPERATURE, MESSAGE_TYPE_LOCAL_OFFSET,
         ):
@@ -6847,6 +7081,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 LOCAL_CONTROL_OFFSET,
                 LOCAL_CONTROL_NORMAL,
             ) or (has_numeric_payload and not is_non_numeric_state)
+            self._offset_session = who4_session(self._gateway_handler, message)
+            attempt = self._offset_read
+            if attempt is not None and attempt.session == self._offset_session and message.dimension == 13:
+                attempt.report(is_numeric_offset)
             report_key = f"{message.local_control_state}:{raw_msg}"
             if (
                 not is_numeric_offset

@@ -927,8 +927,52 @@ def who4_stopped(session: tuple[Any, int]) -> bool:
     )
 
 
+class ZoneOffsetRead:
+    """One dial observation, shared by a zone's pollers and service calls."""
+
+    def __init__(self, session: tuple[Any, int]) -> None:
+        self.session = session
+        self.state: Literal[
+            "queued", "in_flight", "resolved_numeric", "resolved_nonnumeric",
+            "confirmed_unsupported", "transient_failed",
+        ] = "queued"
+        loop = asyncio.get_running_loop()
+        self.started: asyncio.Future[None] = loop.create_future()
+        self.reported: asyncio.Future[None] = loop.create_future()
+        self.task: asyncio.Task[asyncio.Future[float] | None]
+        # A delegated owner may leave while another owner of the same
+        # physical zone is still waiting. Only live waiters can vouch for it.
+        self.waiters: set[Callable[[bool], bool]] = set()
+        self.writers = 0
+
+    def dispatch(self) -> None:
+        """Only evidence after the worker's final check belongs to this read."""
+        self.state = "in_flight"
+        self.started.set_result(None)
+
+    def report(self, numeric: bool) -> None:
+        """Wake writers immediately, leaving the paced sender to drain the reply."""
+        if self.state == "in_flight":
+            self.state = "resolved_numeric" if numeric else "resolved_nonnumeric"
+            self.reported.set_result(None)
+
+    def prioritize(self, delta: int) -> None:
+        """Promote even an already queued startup read while a writer needs it."""
+        self.writers += delta
+        target = self.session[0]
+        if self.writers:
+            target._who4_urgent.add(self)
+        else:
+            target._who4_urgent.discard(self)
+        target._who4_priority_changed.set()
+        target._who4_priority_changed = asyncio.Event()
+
+
 @contextlib.asynccontextmanager
-async def who4_read_turn(handler: Any, *, hydration: bool = False, extra: bool = False) -> AsyncIterator[Any]:
+async def who4_read_turn(
+    handler: Any, *, hydration: bool = False, extra: bool = False,
+    offset: ZoneOffsetRead | None = None, probe: str | None = None,
+) -> AsyncIterator[Any]:
     """Hold the serving gateway through one reply and its quiet window.
 
     Discovery can arrive while a poll waits on either lock. Drop both before
@@ -940,22 +984,36 @@ async def who4_read_turn(handler: Any, *, hydration: bool = False, extra: bool =
         wire = getattr(target, "_who4_paced_read_lock", None)
         defer = (hydration or extra) and isinstance(wire, asyncio.Lock)
         if defer:
-            await target.wait_for_who4_discovery_idle()
+            if target._who4_urgent and offset not in target._who4_urgent:
+                await target._who4_priority_changed.wait()
+                continue
+            if offset is None or not offset.writers:
+                await target.wait_for_who4_discovery_idle()
+
+        def deferred() -> bool:
+            return defer and (
+                (bool(target._who4_urgent) and offset not in target._who4_urgent)
+                or (bool(target._who4_discovery_active) and not (offset and offset.writers))
+            )
+
         async with startup if hydration and isinstance(startup, asyncio.Lock) else contextlib.nullcontext():
-            if defer and target._who4_discovery_active:
+            if deferred():
                 continue
             async with wire if isinstance(wire, asyncio.Lock) else contextlib.nullcontext():
-                if target is not who4_session(handler)[0] or (
-                    defer and target._who4_discovery_active
-                ):
+                if target is not who4_session(handler)[0] or deferred():
                     continue
                 if isinstance(wire, asyncio.Lock):
                     target._who4_wire_owner = asyncio.current_task()
+                    if probe is not None:
+                        target._who4_probe = (probe, who4_session(handler), asyncio.Event())
                 try:
                     yield target
                 finally:
                     if isinstance(wire, asyncio.Lock):
                         target._who4_wire_owner = None
+                        if probe is not None:
+                            target._who4_probe[2].set()
+                            target._who4_probe = None
                 return
 
 
@@ -1152,6 +1210,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._central_status_task: asyncio.Task[None] | None = None
         self._who4_startup_poll_lock: asyncio.Lock = asyncio.Lock()
         self._who4_paced_read_lock = asyncio.Lock()
+        self._who4_probe: tuple[str, tuple[Any, int], asyncio.Event] | None = None
+        self._who4_offset_reads: dict[str, ZoneOffsetRead] = {}
+        self._who4_urgent: set[ZoneOffsetRead] = set()
+        self._who4_priority_changed = asyncio.Event()
         self._who4_wire_owner: asyncio.Task[Any] | None = None
         self._who4_discovery_active = 0
         self._who4_discovery_idle = asyncio.Event()
@@ -1517,6 +1579,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._all_humidity_swept_at = 0.0
         self._all_actuators_swept_at = self._pump_fallback_at = 0.0
         self._central_status_swept_at = 0.0
+        self._who4_offset_reads.clear()
         for cancel in tuple(self._who4_session_cleanup):
             cancel()
 
@@ -1777,7 +1840,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if cmd is None:  # pragma: no cover - a validated, well-formed frame
             return None
         session = who4_session(self)
-        async with who4_read_turn(self) as target:
+        async with who4_read_turn(self, probe=where) as target:
             if target._last_event_frame_at > 0:
                 await target._wait_for_bus_quiet(target._last_event_frame_at)
 
@@ -1796,6 +1859,57 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 return False
             await target._wait_for_who4_recovery(written)
             return None
+
+    async def async_read_zone_local_offset(
+        self, where: str, attempt: ZoneOffsetRead, settle: float,
+    ) -> asyncio.Future[float] | None:
+        """Read a dial once. Delivery and even a bare ACK are not dial reports."""
+        session = attempt.session
+
+        def valid(require_probe: bool = False) -> bool:
+            return (
+                who4_session(self) == session and not who4_stopped(session)
+                and self._who4_offset_reads.get(where) is attempt
+                and any(eligible(require_probe or self.knob_read_in_silent_zone_poll) for eligible in attempt.waiters)
+            )
+
+        try:
+            async with who4_read_turn(self, hydration=not attempt.writers, extra=True, offset=attempt):
+                if not valid():
+                    return None
+                cmd = OWNHeatingCommand(_zone_request_frame(where, 13))
+                guard = ZoneReadGuard(valid, attempt.dispatch, lambda _: None)
+                written = await self.send_guarded_status(cmd, guard)
+                if isinstance(written, asyncio.Future) and (attempt.writers or self._has_status_consumer(cmd)):
+                    await self._await_resync_write(written, cmd)
+                await self.pace_startup_status_write(written, cmd)
+                if not attempt.reported.done() and attempt.writers:
+                    await asyncio.wait([attempt.reported], timeout=settle)
+                if (
+                    not attempt.reported.done() and guard.dispatched and valid(require_probe=True)
+                    and isinstance(written, asyncio.Future) and written.cancelled()
+                    and getattr(written, "_clean_refusal", False) is True
+                    and getattr(written, "_written_under", None) == session
+                ):
+                    attempt.state = "confirmed_unsupported"
+                return written
+        except (OSError, RuntimeError, ValueError):
+            LOGGER.exception("%s Zone %s: dial read failed", self.log_id, where)
+            return None
+        finally:
+            if attempt.state in ("queued", "in_flight"):
+                attempt.state = "transient_failed"
+
+    async def send_guarded_zone_command(
+        self, message: OWNCommand, guard: ZoneReadGuard
+    ) -> asyncio.Future[float] | None:
+        """Carry the intent to the serving worker, or dispatch inline for custom senders."""
+        if getattr(self.send, "__func__", None) is not MyHOMEGatewayHandler.send:
+            return await self.send(message) if guard() else None
+        target = self._who4_target()
+        if target is not self:
+            setattr(message, "_myhome_handed_to", target)
+        return await target._command_pool.send(message, guard=guard)
 
     async def send_guarded_status(self, cmd: OWNCommand, guard: ZoneReadGuard) -> asyncio.Future[float] | None:
         """Use the command worker's pre-connect and pre-wire guards for a status read."""

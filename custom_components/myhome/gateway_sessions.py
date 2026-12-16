@@ -12,7 +12,7 @@ import contextlib
 import itertools
 import re
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 import OWNd.connection.command_session as _ownd_command_session
@@ -1854,9 +1854,11 @@ class CommandWorkerPool:
         val = self.handler.command_session_idle_timeout
         return float(val) if val is not None else None
 
-    async def send(self, message: OWNCommand, *, is_cancel: bool = False) -> asyncio.Future[float]:
+    async def send(
+        self, message: OWNCommand, *, is_cancel: bool = False, guard: Callable[[], bool] | None = None
+    ) -> asyncio.Future[float]:
         """Queue a command; the returned future resolves to the monotonic write time."""
-        return await self._enqueue(message, is_status_request=False, is_cancel=is_cancel)
+        return await self._enqueue(message, is_status_request=False, is_cancel=is_cancel, guard=guard)
 
     async def send_fade_step(self, message: OWNCommand) -> asyncio.Future[float]:
         """Queue an intermediate software fade step; superseded by newer steps or commands."""
@@ -1873,6 +1875,7 @@ class CommandWorkerPool:
         is_status_request: bool,
         is_fade_step: bool = False,
         is_cancel: bool = False,
+        guard: Callable[[], bool] | None = None,
     ) -> asyncio.Future[float]:
         """Put a frame on the send queue and hand back its delivery future."""
         written: asyncio.Future[float] = asyncio.get_running_loop().create_future()
@@ -1895,6 +1898,10 @@ class CommandWorkerPool:
             "is_status_request": is_status_request,
             "written": written,
         }
+        # The worker checks pre_check before reconnect and commits the guard
+        # under the command lock immediately before transmission.
+        if guard is not None:
+            envelope["guard"] = guard
         if is_fade_step:
             envelope["is_fade_step"] = True
         if is_cancel:
@@ -2491,9 +2498,21 @@ class CommandWorkerPool:
                                 # a setpoint write and an action that reports the failure
                                 # (command_delivery.py) tell the two apart.
                                 setattr(written, "_gateway_nack", True)
-                                if getattr(last_error, "busy", False) is True:
-                                    setattr(written, "_gateway_busy", True)
                                 err_responses = getattr(last_error, "responses", None)
+                                if reason == "busy_nack" or getattr(last_error, "busy", False) is True:
+                                    setattr(written, "_gateway_busy", True)
+                                elif (
+                                    getattr(last_error, "busy", None) is False
+                                    and err_responses == []
+                                    and session_is_open(_command_session)
+                                    and getattr(_command_session, "is_connected", None) is not False
+                                    and getattr(_command_session, "_stream_writer", None) is prev_writer
+                                    and getattr(self.handler, "is_connected", False) is True
+                                    and event_session == getattr(self.handler, "event_connections", 0)
+                                ):
+                                    # Only a plain refusal on an uninterrupted connection
+                                    # can establish absence of a local thermostat dial.
+                                    setattr(written, "_clean_refusal", True)
                                 if isinstance(err_responses, list) and err_responses:
                                     setattr(written, "_collected_responses", list(err_responses))
                             not_written = reason in _PRE_WIRE_SEND_REASONS
