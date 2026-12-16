@@ -3271,7 +3271,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                             break
                         try:
                             written = await handler.send_status_request(request)
-                        except Exception:  # a transport error must not end the task silently
+                        except Exception:  # frenck-ignore: FRENCK-STY-04 - log send failures in the background zone poll
                             LOGGER.exception("%s %s: `%s` could not be sent", handler.log_id, self._display_name, frame)
                             return
                         if isinstance(written, asyncio.Future):

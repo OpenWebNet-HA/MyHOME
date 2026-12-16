@@ -241,7 +241,7 @@ async def test_setpoint_too_large_for_half_degree_conversion(hass: HomeAssistant
     assert exc.value.translation_key == "invalid_temperature"
 
 
-@pytest.mark.parametrize("outcome", ["central", "zone", "unload"])
+@pytest.mark.parametrize("outcome", ["central", "zone", "unload", "evicted"])
 async def test_actuator_first_cold_boot(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
@@ -258,15 +258,27 @@ async def test_actuator_first_cold_boot(
     for raw in ("*#4*1#1*20*1##", "*#4*1*0*0200##", "*#4*1*0*0210##", "*#4*1*60*48##"):
         async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNEvent.parse(raw))
     assert created == []
-    if outcome == "central":
+    if outcome in ("central", "evicted"):
         async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNEvent.parse("*4*1103*#0#1##"))
+    if outcome == "evicted":
+        await created[0].async_removed_from_registry()
+        # A new actuator and a different confirmation slot arrive before the old timer expires.
+        for raw in ("*#4*1#2*20*1##", "*#4*1*60*55##"):
+            async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNEvent.parse(raw))
+        assert len(created) == 1
     if outcome == "unload":
         await entry._async_process_on_unload(hass)
     await hass.async_block_till_done()
     if outcome == "unload":
         assert not created
         return
-    assert [z._where for z in created] == (["#0#1"] if outcome == "central" else ["1"])
+    if outcome == "evicted":
+        assert [z._where for z in created] == ["#0#1", "1"]
+        assert created[1].current_temperature is None
+        assert created[1].current_humidity == 55
+        assert created[1].extra_state_attributes["actuators"] == {"2": "on"}
+    else:
+        assert [z._where for z in created] == (["#0#1"] if outcome == "central" else ["1"])
     assert created[0].current_temperature == 21
     assert created[0].current_humidity == 48
     assert created[0].extra_state_attributes["actuators"] == {"1": "on"}

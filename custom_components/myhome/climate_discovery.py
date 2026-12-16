@@ -519,10 +519,15 @@ class ZoneDiscovery:
         """Replay the latest confirmation once, unless #0#N already consumed it."""
         try:
             await asyncio.sleep(MASTER_DISCOVERY_GRACE)
-            if self.replay is not None and pair in self._held:
-                self.replay(self._held[pair].pop(slot))
+            if (
+                self.replay is not None
+                and (message := self._held.get(pair, {}).pop(slot, None)) is not None
+            ):
+                self.replay(message)
         finally:
-            self._deferred.pop(pair, None)
+            # Registry removal can start a new grace period before cancellation runs.
+            if self._deferred.get(pair) is asyncio.current_task():
+                del self._deferred[pair]
 
     def start_reads(self) -> None:
         """Ask the zones known only from their actuators, once the start-up sweep is over.
@@ -651,6 +656,9 @@ class ZoneDiscovery:
             else:
                 pair = (master, _two_digit_interface(ctx.address.interface))
         if pair is not None:
+            deferred = self._deferred.pop(pair, None)
+            if deferred is not None and deferred is not asyncio.current_task():
+                deferred.cancel()
             self._candidates.pop(pair, None)
             self._candidates_unanswered.discard(pair)
             for held in self._held.pop(pair, {}).values():

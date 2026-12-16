@@ -1825,7 +1825,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     self._all_actuators_swept_at = target._all_actuators_swept_at = time.monotonic()
                 else:
                     self._pump_fallback_at = target._pump_fallback_at = time.monotonic()
-        except Exception:  # a transport error must not end the task silently (#593)
+        except Exception:  # frenck-ignore: FRENCK-STY-04 - keep later zone batches running after a send failure (#593)
             LOGGER.exception("%s Zone requests %s could not be sent", self.log_id, frames)
 
     async def read_zone_temperature(
