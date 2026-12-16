@@ -1115,7 +1115,7 @@
       "message": "{name}: the gateway refused the setpoint write ({frame})"
     },
     "local_offset_uncertain": {
-      "message": "{name}: the local dial offset is unconfirmed after a non-numeric status report; wait for the zone to report its setpoint and retry"
+      "message": "{name}: the local dial offset is unconfirmed. Wait for the zone to report its setpoint and retry"
     },
     "invalid_temperature": {
       "message": "{name}: target temperature must be a finite number"

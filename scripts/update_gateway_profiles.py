@@ -257,7 +257,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "MH202",
         "pinned_whos": [1, 2, 4, 5, 16, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "notes": "After an empty-bus cold boot without a central unit, firmware `010024` still returned `*4*1100*#0##` and `*4*21*#0##`. These retained or synthetic `#0` replies make automatic central probing unreliable, so it remains disabled. Known central units are still queried. Burglar Alarm (`*#5*0##`), Sound (`bt_difson` firmware-verified, own-firmware-oracle), and Energy (`*#18*51*...`) queries. The `010024` firmware drops `*#4*0##` (own-firmware-oracle), so climate zones are polled with `*#4*<WHERE>##` (#866).",
+        "notes": "On firmware `010024`, after a cold boot on an empty bus, `*#4*#0##` returned only `*#*1##` in 2.018 s. With a 3550, it returned `*4*1101*#0##`, `*4*21*#0##` and `*#*1##` in 116 ms. After removal, `coso` replayed `#0` state retained in RAM, returning `*4*1100*#0##`, `*4*21*#0##` and `*#*1##` in 106 ms. Automatic `#0` probing remains disabled. Known central units are still polled. Burglar Alarm (`*#5*0##`), Sound (`bt_difson` firmware-verified, own-firmware-oracle), and Energy (`*#18*51*...`) queries. The `010024` firmware drops `*#4*0##` (own-firmware-oracle), so climate zones are polled with `*#4*<WHERE>##` (#866).",
     },
     {
         "model": "**H4890 / AM4890**",

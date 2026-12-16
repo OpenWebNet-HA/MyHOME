@@ -287,6 +287,72 @@ async def test_implicit_timeout_and_explicit_or_slave_bypass(hass):
     gw.wait_for_central_discovery.assert_awaited_once()
 
 
+@pytest.mark.parametrize("reconnect", ["disconnect", "inband", "cancel_only"])
+@pytest.mark.parametrize("background", [True, False])
+async def test_replacement_poll_owns_deferred_central_barrier(hass, reconnect, background):
+    gw = _ready(hass, "F455")
+    gw._discovery_frames = lambda: [CU]
+    gw._on_event_connection_state_change(True)
+    central = _make_zone(gw, "#0", central=True)
+    started, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    replacement, finish = asyncio.Event(), asyncio.Event()
+
+    async def send(frames, **kwargs):
+        if not frames:
+            return []
+        assert frames == [CU]
+        if not started.is_set():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                draining.set()
+                await release.wait()
+        replacement.set()
+        await finish.wait()
+        return frames
+
+    gw.send_paced = AsyncMock(side_effect=send)
+    await gw.initial_discovery()
+    old = gw._deferred_actuator_sweep_task
+    try:
+        async with asyncio.timeout(2):
+            await started.wait()
+            assert gw._central_status_in_flight_session == (gw, gw.event_connections)
+            assert central._poll_on_add_covered()
+            if reconnect == "disconnect":
+                gw._on_event_connection_state_change(False)
+                assert gw.central_discovery_pending
+                gw._on_event_connection_state_change(True)
+            elif reconnect == "inband":
+                gw._on_event_inband_reconnect()
+            else:
+                gw._cancel_deferred_actuator_sweep()
+            assert old.cancelling() and not old.done()
+            assert gw.central_discovery_pending and not gw._has_live_central_status_in_flight()
+            assert not central._poll_on_add_covered()
+            if background:
+                gw.request_central_status()
+                new = gw._central_status_task
+            else:
+                new = asyncio.create_task(gw.poll_central_status())
+            await draining.wait()
+            await replacement.wait()
+            assert not old.done() and gw._central_status_in_flight is new
+            assert gw._central_status_in_flight_session == (gw, gw.event_connections)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await old
+            assert gw.central_discovery_pending and central._poll_on_add_covered()
+            finish.set()
+            await new
+            assert not gw.central_discovery_pending and gw.central_status_just_asked
+    finally:
+        release.set()
+        finish.set()
+        await gw.close_listener()
+
+
 async def test_expired_central_waiter_cannot_suppress_or_release_new_discovery(hass):
     gw = _ready(hass)
     release = asyncio.Event()

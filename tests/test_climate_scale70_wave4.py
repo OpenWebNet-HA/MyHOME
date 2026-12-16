@@ -254,6 +254,29 @@ async def test_superseded_zone_guard_preserves_other_callers(hass, required):
     new.finish.assert_called_once_with(False)
 
 
+@pytest.mark.parametrize("outcome", ["sent", "cancelled", "shared"])
+async def test_leading_zero_temperature_guard_uses_wire_address(hass, outcome):
+    handler = _ready(hass)
+    guard = gateway.ZoneReadGuard(lambda: True, MagicMock(), MagicMock())
+    handler.request_zone_dimension("02", 0, guard=guard, again=True)
+    assert handler._zone_guards == {"*#4*2*0##": guard}
+    if outcome == "shared":
+        handler.request_zone_dimension("02", 0)
+        assert handler._zone_guards["*#4*2*0##"].required
+    if outcome == "cancelled":
+        handler._zone_request_task.cancel()
+        await asyncio.gather(handler._zone_request_task, return_exceptions=True)
+        guard.dispatch.assert_not_called()
+        assert not _wire(handler)
+    else:
+        await handler.wait_for_zone_requests()
+        guard.dispatch.assert_called_once_with()
+        assert _wire(handler) == ["*#4*2*0##"]
+    guard.finish.assert_called_once_with(outcome != "cancelled")
+    assert not handler._zone_guards and not handler._batch_guards
+    assert not handler._zone_requests and not handler._zone_requests_again
+
+
 async def test_cancelled_batch_retires_only_the_observer_of_a_shared_read(hass):
     handler = _ready(hass)
     guard = gateway.ZoneReadGuard(lambda: True, MagicMock(), MagicMock())
@@ -456,7 +479,7 @@ async def test_unavailable_pair_clears_outstanding_guards(hass, outcome, monkeyp
     assert not handler._who4_session_cleanup
 
 
-async def test_serial_slow_pair_without_tcp_metadata(hass, serial_link, clock):
+async def test_serial_slow_pair_preserves_request_provenance(hass, serial_link, clock):
     port, peer = serial_link
     handler = _serial_handler(hass, port)
     handler._request_gateway_identity = MagicMock()
@@ -464,9 +487,8 @@ async def test_serial_slow_pair_without_tcp_metadata(hass, serial_link, clock):
     received = asyncio.Queue()
 
     async def receive(message):
-        assert not hasattr(message, "_status_request_session")
         zone.handle_event(message)
-        received.put_nowait(str(message))
+        received.put_nowait(message)
 
     unsubscribe = async_dispatcher_connect(hass, f"myhome_message_{handler.mac}", receive)
     assert (await handler.test())["Success"]
@@ -481,7 +503,12 @@ async def test_serial_slow_pair_without_tcp_metadata(hass, serial_link, clock):
             for dim, frame in ((12, LOCAL), (14, NOMINAL)):
                 assert await reader.readuntil(b"##") == f"*#4*2*{dim}##".encode()
                 await reply((frame + "*#*1##").encode())
-                assert await received.get() == frame
+                message = await received.get()
+                assert str(message) == frame
+                assert message._source_gateway is handler and message._from_status_request
+                assert message._status_request_session == handler.event_connections
+                assert message._status_request_frame == f"*#4*2*{dim}##"
+                assert message._status_request_at > 0
                 clock[0] += 2.5
             await handler.wait_for_zone_requests()
             assert zone._local_offset_numeric_known and zone._local_offset == 2

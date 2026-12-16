@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from homeassistant.const import CONF_MAC, CONF_NAME
-from OWNd.message import OWNGatewayEvent, OWNLightingEvent, OWNMessage
+from OWNd.exceptions import OWNNackError
+from OWNd.message import OWNGatewayEvent, OWNHeatingCommand, OWNLightingEvent, OWNMessage
 from OWNd.profiles import Legrand3578Profile
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -17,7 +19,7 @@ from custom_components.myhome.const import (
     DEFAULT_BAUDRATE,
     DOMAIN,
 )
-from custom_components.myhome.gateway import MyHOMEGatewayHandler
+from custom_components.myhome.gateway import MyHOMEGatewayHandler, who4_session, who4_stopped
 from custom_components.myhome.gateway_serial import SharedSerialRuntime
 from custom_components.myhome.gateway_sessions import (
     _TIER_OTHERS,
@@ -392,6 +394,66 @@ async def test_serial_gateway_handler_and_session_pipeline(hass) -> None:
     handler._request_gateway_identity.assert_not_called()
     handler.bus_monitor.record_frame.assert_not_called()
     handler._process_message.assert_awaited_once_with(zb_event)
+    await handler.close_listener()
+
+
+@pytest.mark.parametrize("partial_nack", [False, True])
+async def test_pic18_collected_status_keeps_sending_session_on_standby_bridge(hass, partial_nack):
+    """Both ACK and partial NACK replies can outlive the requesting serial session."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: TEST_EUI64, CONF_NAME: "L4686SDK", CONF_SERIAL_PORT: TEST_PORT, CONF_BAUDRATE: 115200},
+        unique_id=TEST_EUI64,
+    )
+    entry.add_to_hass(hass)
+    handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    assert handler.is_serial_transport
+    handler.event_connections = 7
+    handler._event_session_ready.set()
+    primary = MagicMock(mac="primary", is_connected=False)
+    primary._get_standby_gateway.return_value = handler
+    handler._get_primary_gateway = lambda: primary
+    session = MagicMock(is_session_open=True, is_connected=True, last_error=None)
+    session.connect = AsyncMock(return_value={"Success": True})
+    session.close = AsyncMock()
+    handler.serial_runtime.create_command_session = MagicMock(return_value=session)
+    frame = "*#4*1*14##"
+    reply = OWNMessage.parse("*#4*1*14*0200*3##", gateway=handler.profile)
+
+    async def send(message, is_status_request):
+        assert str(message) == frame and is_status_request
+        if partial_nack:
+            handler.event_connections += 1
+            session.last_error = OWNNackError("nack", frame=frame, responses=[reply])
+            return None
+        return [reply]
+
+    session.send = send
+    pool = handler._command_pool
+    # Serial entries are standalone by default. Exercise the bridge explicitly.
+    with (
+        patch.object(MyHOMEGatewayHandler, "is_standby", new_callable=PropertyMock, return_value=True),
+        patch("custom_components.myhome.gateway.async_dispatcher_send") as dispatch,
+    ):
+        worker = asyncio.create_task(pool.sending_loop(0))
+        try:
+            before = time.monotonic()
+            written = await pool.send_status_request(OWNHeatingCommand(frame))
+            await asyncio.wait_for(asyncio.wait([written]), 2)
+            assert written.cancelled() == partial_nack
+            assert written._collected_responses == [reply]
+            dispatch.assert_any_call(hass, f"myhome_message_{handler.mac}", reply)
+            dispatch.assert_any_call(hass, "myhome_message_primary", reply)
+            assert reply._source_gateway is handler and reply._from_status_request is True
+            assert reply._status_request_frame == frame and reply._status_request_session == 7
+            assert before <= reply._status_request_at <= time.monotonic()
+            source = who4_session(primary, reply)
+            assert source == (handler, 7) and who4_stopped(source) == partial_nack
+            handler.event_connections = 8
+            assert who4_stopped(who4_session(primary, reply))
+        finally:
+            pool.close()
+            await asyncio.wait_for(worker, 2)
     await handler.close_listener()
 
 

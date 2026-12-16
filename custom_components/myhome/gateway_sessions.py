@@ -2582,6 +2582,15 @@ class CommandWorkerPool:
                                         setattr(resp, "_op_epoch", task_epoch)
                                     if owned_dim66:
                                         setattr(resp, "_zigbee_owned_dim66", True)
+                                    # Tag collected replies before serial dispatch or TCP
+                                    # deduplication. An event copy alone cannot identify a poll.
+                                    if getattr(resp, "_source_gateway", None) is None:
+                                        setattr(resp, "_source_gateway", self.handler)
+                                    if task["is_status_request"]:
+                                        setattr(resp, "_from_status_request", True)
+                                        setattr(resp, "_status_request_frame", str(task["message"]))
+                                        setattr(resp, "_status_request_session", event_session)
+                                        setattr(resp, "_status_request_at", time.monotonic())
                                 if is_serial:
                                     if isinstance(resp, OWNMessage):
                                         self._dispatch_collected_message(
@@ -2591,16 +2600,6 @@ class CommandWorkerPool:
                                         )
                                     continue
                                 raw_resp = str(resp)
-                                # Capture C0 provenance before either monitor dedup path. An
-                                # identical event-session copy alone cannot identify a poll.
-                                if isinstance(resp, OWNMessage):
-                                    if getattr(resp, "_source_gateway", None) is None:
-                                        setattr(resp, "_source_gateway", self.handler)
-                                    if task["is_status_request"]:
-                                        setattr(resp, "_from_status_request", True)
-                                        setattr(resp, "_status_request_frame", str(task["message"]))
-                                        setattr(resp, "_status_request_session", event_session)
-                                        setattr(resp, "_status_request_at", time.monotonic())
                                 duplicate = self.bus_monitor.has_frame_since(
                                     task_start, direction="rx", raw=raw_resp
                                 )

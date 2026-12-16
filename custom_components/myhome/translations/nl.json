@@ -1118,7 +1118,7 @@
       "message": "{name}: de gateway heeft het schrijven van het setpoint geweigerd ({frame})"
     },
     "local_offset_uncertain": {
-      "message": "{name}: de lokale draaiknop-offset is niet bevestigd na een niet-numerieke statusmelding; wacht tot de zone haar setpoint meldt en probeer opnieuw"
+      "message": "{name}: de lokale draaiknop-offset is niet bevestigd. Wacht tot de zone haar setpoint meldt en probeer opnieuw"
     },
     "invalid_temperature": {
       "message": "{name}: de doeltemperatuur moet een eindig getal zijn"

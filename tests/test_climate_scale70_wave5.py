@@ -1,7 +1,9 @@
 """Wave 5. Confirm effective setpoints on the serving WHO 4 session."""
 
 import asyncio
+import json
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -52,6 +54,18 @@ def _ack():
     written = asyncio.get_running_loop().create_future()
     written.set_result(1.0)
     return written
+
+
+def test_offset_uncertainty_translations_cover_missing_reports():
+    root = Path(climate.__file__).parent
+    for filename, stale_reason in (
+        ("strings", "non-numeric"), ("translations/en", "non-numeric"),
+        ("translations/fr", "non numérique"), ("translations/it", "non numerico"),
+        ("translations/nl", "niet-numerieke"),
+    ):
+        messages = json.loads((root / f"{filename}.json").read_text())["exceptions"]
+        message = messages["local_offset_uncertain"]["message"]
+        assert "{name}" in message and stale_reason not in message
 
 
 async def test_spec_mock_and_legacy_sender_do_not_opt_in(hass):
@@ -224,6 +238,53 @@ async def test_cancel_after_dispatch_preserves_quiet_window(hass):
     reply.set_result(0)
     await zone._offset_read.task
     assert not handler._who4_paced_read_lock.locked() and not _writes(handler)
+
+
+async def test_writer_promotes_parked_startup_dial_read(hass):
+    handler, zone = _plant(hass)
+    parked, retired = asyncio.Event(), asyncio.Event()
+    wait_idle = handler.wait_for_who4_discovery_idle
+
+    async def wait():
+        parked.set()
+        try:
+            await wait_idle()
+        finally:
+            retired.set()
+
+    handler.wait_for_who4_discovery_idle = wait
+    handler.send_status_request.side_effect = lambda cmd: _feed(zone, PLUS_TWO)
+    release = handler.reserve_who4_discovery()
+    try:
+        async with handler._who4_startup_poll_lock, asyncio.timeout(2):
+            startup = asyncio.create_task(zone._send_zone_poll_frame(OWNHeatingCommand(DIAL)))
+            await parked.wait()
+            attempt = zone._offset_read
+            assert not attempt.writers and not _wire(handler)
+            await zone.async_set_temperature(temperature=23)
+            await startup
+            assert handler._who4_discovery_active and retired.is_set()
+            assert zone._offset_read is attempt and not handler._who4_urgent
+            assert _wire(handler) == [DIAL] and _writes(handler) == [WRITE]
+    finally:
+        release()
+
+
+async def test_guarded_status_refusal_while_queue_put_is_suspended(hass):
+    handler = _handler(hass, "F461")
+    pool = handler._command_pool
+    handler.send_buffer = asyncio.Queue(maxsize=1)
+    handler.send_buffer.put_nowait(None)
+    guard = gateway.ZoneReadGuard(lambda: True, MagicMock(), MagicMock())
+    enqueue = asyncio.create_task(handler.send_guarded_status(OWNHeatingCommand(DIAL), guard))
+    await asyncio.sleep(0)
+    assert not enqueue.done()
+    pool.stop_after_auth_refusal()
+    written = await asyncio.wait_for(enqueue, 1)
+    assert written.cancelled() and written._not_written
+    assert handler.send_buffer.empty() and not guard.dispatched
+    await asyncio.sleep(0)
+    assert written.cancel not in handler._who4_session_cleanup
 
 
 async def test_priority_and_reply_budget_begin_at_dispatch(hass, monkeypatch):

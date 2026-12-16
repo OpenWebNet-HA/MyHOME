@@ -4857,8 +4857,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # A 4695 in a weekly program may not emit a fresh master-zone Dim 12
             # (e.g. *#4*#0#N## poll in plant-cu4695.tsv:17, #5d matching manual+offset,
             # or schedule transition without Dim 12 in the burst window). Ask *#4*N*12##
-            # (forwarded by 13/13 oracle gateways, trace-corpus.tsv:57) without again=True
-            # (which is keyed on WHERE only and would bypass Dim 20 ALL_ACTUATORS_SWEEP_FRESH).
+            # (forwarded by 13/13 oracle gateways, trace-corpus.tsv:57). A normal read
+            # suffices. Forced refreshes are tracked per (WHERE, dimension).
             if (
                 self._unified_master
                 and self.hass is not None

@@ -1118,7 +1118,7 @@
       "message": "{name} : la passerelle a refusé l'écriture de la consigne ({frame})"
     },
     "local_offset_uncertain": {
-      "message": "{name} : le décalage local de la molette n'est pas confirmé après un état non numérique ; attendez que la zone signale sa consigne et réessayez"
+      "message": "{name} : le décalage local de la molette n'est pas confirmé. Attendez que la zone signale sa consigne et réessayez"
     },
     "invalid_temperature": {
       "message": "{name} : la température cible doit être un nombre fini"

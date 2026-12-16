@@ -501,10 +501,12 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   ``Z#N``: a fan coil creates its zone at once, a plain valve is kept until the zone is known
 #   to be a thermostat (#785), see ``climate._ask_actuator_only_zones``.
 # - Central status runs inline or in the background according to the cost of a
-#   missing CU. After an empty-bus cold boot without a CU, MH202 (010024)
-#   still returned *4*1100*#0## and *4*21*#0##. These retained or synthetic
-#   replies make automatic central probing unreliable, so it stays disabled.
-#   A known central unit or independent evidence still warrants a point read.
+#   missing CU. On MH202 (010024), *#4*#0## after a cold boot on an empty bus
+#   returned only *#*1## in 2.018 s. With a 3550 it returned *4*1101*#0## and
+#   *4*21*#0## before the ACK in 116 ms. After removal, coso replayed #0 state
+#   retained in RAM (*4*1100*#0## and *4*21*#0##, then ACK in 106 ms).
+#   Keep automatic #0 probing disabled. Still poll known units and follow up
+#   independent evidence of a central unit.
 # Note on Gen B (`F453`, `F453AV`, `MH200N`): per own-firmware-oracle `findings/bt-termo.md` §7.2
 # (`plant-cu4695.tsv:47`), Gen B executes `*#4*0#0*20##` in Mode `0` (`cmd:` NACKs after ~7-8 s
 # without a `0#N` pump, or ACKs immediately after `0#1` dropping `1..99` from `cmd:`). That is safe
@@ -990,8 +992,17 @@ async def who4_read_turn(
             if target._who4_urgent and offset not in target._who4_urgent:
                 await target._who4_priority_changed.wait()
                 continue
-            if offset is None or not offset.writers:
+            if offset is None:
                 await target.wait_for_who4_discovery_idle()
+            elif not offset.writers and target._who4_discovery_active:
+                # A writer can join this startup dial read while discovery is busy.
+                async with asyncio.TaskGroup() as group:
+                    idle = group.create_task(target.wait_for_who4_discovery_idle())
+                    changed = group.create_task(target._who4_priority_changed.wait())
+                    _, pending = await asyncio.wait((idle, changed), return_when=asyncio.FIRST_COMPLETED)
+                    for waiter in pending:
+                        waiter.cancel()
+                continue
 
         def deferred() -> bool:
             return defer and (
@@ -999,7 +1010,8 @@ async def who4_read_turn(
                 or (bool(target._who4_discovery_active) and not (offset and offset.writers))
             )
 
-        async with startup if hydration and isinstance(startup, asyncio.Lock) else contextlib.nullcontext():
+        use_startup = hydration and not (offset is not None and offset.writers)
+        async with startup if use_startup and isinstance(startup, asyncio.Lock) else contextlib.nullcontext():
             if deferred():
                 continue
             async with wire if isinstance(wire, asyncio.Lock) else contextlib.nullcontext():
@@ -1637,7 +1649,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     def _merge_zone_guard(self, where: str, dimension: int, guard: ZoneReadGuard | None) -> None:
         """Coalesce one observer with any unconditional caller in the pending queue."""
-        frame = _zone_request_frame(where, dimension) if guard is not None else f"*#4*{where}*{dimension}##"
+        frame = _zone_request_frame(where, dimension)
         previous = self._zone_guards.get(frame)
         observer = previous.inner if isinstance(previous, _RequiredZoneReadGuard) else previous
         if guard is None:
@@ -1662,7 +1674,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 # A cancelled run may never have taken its first snapshot.
                 # Retire queued observers without dropping unrelated pending reads.
                 for where, dim in tuple(self._zone_requests):
-                    if guard := self._zone_guards.pop(f"*#4*{where}*{dim}##", None):
+                    if guard := self._zone_guards.pop(_zone_request_frame(where, dim), None):
                         if not guard.required:
                             self._zone_requests.remove((where, dim))
                             self._zone_requests_again.discard((where, dim))
@@ -1720,11 +1732,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             coalesce = not self._zone_requests
             again = self._zone_requests_again.intersection(pending)
             self._zone_requests_again.difference_update(again)
-            self._batch_guards = {
-                frame: self._zone_guards.pop(frame)
-                for where, dim in pending
-                if (frame := f"*#4*{where}*{dim}##") in self._zone_guards
-            }
+            for where, dim in pending:
+                try:
+                    frame = _zone_request_frame(where, dim)
+                except ValueError:
+                    # The batch sender logs rejected addresses and continues.
+                    continue
+                if guard := self._zone_guards.pop(frame, None):
+                    self._batch_guards[frame] = guard
             try:
                 await self._send_zone_batch(pending, again)
             finally:
@@ -1922,7 +1937,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             )
 
         try:
-            async with who4_read_turn(self, hydration=not attempt.writers, extra=True, offset=attempt):
+            async with who4_read_turn(self, hydration=True, offset=attempt):
                 if not valid():
                     return None
                 cmd = OWNHeatingCommand(_zone_request_frame(where, 13))
@@ -1966,9 +1981,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             return await self.send_status_request(cmd) if guard() else None
         if not guard.pre_check() or target._auth_refused:
             return None
-        written: asyncio.Future[float] = asyncio.get_running_loop().create_future()
-        setattr(written, "_queued_in_pool", True)
-        await target.send_buffer.put({"message": cmd, "is_status_request": True, "guard": guard, "written": written})
+        written = await target._command_pool._enqueue(cmd, is_status_request=True, guard=guard)
         target._who4_session_cleanup.add(written.cancel)
         written.add_done_callback(lambda _: target._who4_session_cleanup.discard(written.cancel))
         return written
@@ -2851,7 +2864,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """A waiter from an expired session cannot serve the current gateway."""
         task = self._central_status_in_flight
         session = self._central_status_in_flight_session
-        return task is not None and not task.done() and (session is None or not who4_stopped(session))
+        return (
+            task is not None and not task.done() and not task.cancelling()
+            and (session is None or not who4_stopped(session))
+        )
 
     @callback
     def request_central_status(self) -> None:
@@ -2899,9 +2915,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if CENTRAL_STATUS_REQUEST in delivered and not who4_stopped(session):
                     target._central_status_swept_at = time.monotonic()
         finally:
-            if target._central_status_in_flight is current:
-                target._central_status_in_flight = None
-                target._central_status_in_flight_session = None
+            # A replacement poll may have inherited the cancelled startup read's barrier.
+            target._finish_central_discovery(current)
 
     @property
     def central_discovery_pending(self) -> bool:
@@ -3081,6 +3096,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._deferred_actuator_sweep_task = task
                 if CENTRAL_STATUS_REQUEST in frames:
                     self._central_status_in_flight = task
+                    self._central_status_in_flight_session = who4_session(self)
                 task.add_done_callback(self._finish_actuator_sweep)
                 task.add_done_callback(lambda _: release())
             else:

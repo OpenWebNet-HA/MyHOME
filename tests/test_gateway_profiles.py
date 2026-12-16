@@ -210,9 +210,11 @@ def test_generate_gateway_discovery_table_and_verify_oracle():
     assert "| **MH200N** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; deferred `*#4*#0##`, `*#4*0#0*20##`) |" in block
     assert "| **MH201** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
     mh202 = next(row for row in block.splitlines() if row.startswith("| **MH202** |"))
-    assert "empty-bus cold boot without a central unit" in mh202
-    assert "`010024` still returned `*4*1100*#0##` and `*4*21*#0##`" in mh202
-    assert "remains disabled. Known central units are still queried." in mh202
+    assert "cold boot on an empty bus, `*#4*#0##` returned only `*#*1##` in 2.018 s" in mh202
+    assert "With a 3550, it returned `*4*1101*#0##`, `*4*21*#0##` and `*#*1##` in 116 ms" in mh202
+    assert "After removal, `coso` replayed `#0` state retained in RAM" in mh202
+    assert "`*4*1100*#0##`, `*4*21*#0##` and `*#*1##` in 106 ms" in mh202
+    assert "Automatic `#0` probing remains disabled. Known central units are still polled." in mh202
     assert "| **H4684 / H/L4684** | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`; deferred `*#4*#0##`) |" in block
     # Rows that follow the OWNd profile (WHO 16 on the F461 / MyHomeServer1 is being dropped
     # in OWNd): derived from the installed profile, so the test is right before and after.
