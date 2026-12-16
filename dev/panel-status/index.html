@@ -2634,7 +2634,7 @@ describe their stated historical baselines.</p>
 </tr>
 <tr>
 <td>Deep-links &amp; retired buttons (<code>#1109</code>)</td>
-<td>Gateway devices expose <code>homeassistant://myhome?entry_id=...</code>; timed WHO 2 cover devices and cutoff Repair dialogs deep-link to <code>homeassistant://myhome?entry_id=...&amp;tab=calibration&amp;cover=...</code> (multi-unit OpenZigBee shutter devices with multiple enabled timed units link to <code>tab=calibration</code>). Retired <code>button.&lt;cover&gt;_calibrate_travel_time</code> and <code>button.&lt;gateway&gt;_calibrate_all_covers</code> entities are automatically pruned on startup/reload while <code>myhome.calibrate_cover</code> and <code>myhome.stop_cover_calibration</code> remain available for automations.</td>
+<td>Gateway devices expose <code>homeassistant://myhome?entry_id=...</code>; timed WHO 2 cover devices expose <code>homeassistant://myhome?entry_id=...&amp;tab=calibration&amp;cover=...</code> (multi-unit OpenZigBee shutter devices with multiple enabled timed units link to <code>tab=calibration</code>), and cutoff Repair dialogs link to the root-relative <code>/myhome?entry_id=...&amp;tab=calibration&amp;cover=...</code> path (required by Home Assistant's <code>ha-markdown</code> sanitizer). Retired <code>button.&lt;cover&gt;_calibrate_travel_time</code> and <code>button.&lt;gateway&gt;_calibrate_all_covers</code> entities are automatically pruned on startup/reload while <code>myhome.calibrate_cover</code> and <code>myhome.stop_cover_calibration</code> remain available for automations.</td>
 </tr>
 <tr>
 <td>WHO 2 navigation</td>
@@ -2706,7 +2706,7 @@ shared profile, not to a cover-only calibration destination.</p>
 </tr>
 <tr>
 <td><a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1109">#1109</a></td>
-<td>Replaced legacy cover calibration buttons with <code>homeassistant://myhome?...</code> gateway, timed cover, multi-unit OpenZigBee, and cutoff Repair deep-links, plus panel URL query routing and synthetic history-layer cleanup.</td>
+<td>Replaced legacy cover calibration buttons with <code>homeassistant://myhome?...</code> gateway, timed cover, and multi-unit OpenZigBee device links plus <code>/myhome?...</code> cutoff Repair deep-links, panel URL query routing, and synthetic history-layer cleanup.</td>
 </tr>
 <tr>
 <td><a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1114">#1114</a></td>

@@ -2537,7 +2537,7 @@ the Devices or Profiles tab through <code>panel._openCalibrationCover(...)</code
 </span></code></pre></div>
 <p>The twin of <code>_openCalibrationWizard</code>: it switches to the Calibration tab of WHO 2 (the single-category view included),
 calls <code>requestCover(entity.entry_id, entity.entity_id, options)</code> and scrolls the tab into view. <code>entity</code> is an entity of
-the panel's inventory; <code>options</code> is passed through (<code>{ returnTo }</code>). It returns what <code>requestCover</code> returned.</p>
+the panel's inventory; <code>options</code> is passed through (<code>{ returnTo, replace }</code>). It returns what <code>requestCover</code> returned.</p>
 <h2 id="what-it-does-not-do">What it does not do<a class="headerlink" href="#what-it-does-not-do" title="Permanent link">&para;</a></h2>
 <p>It reads and writes nothing: the card loads the same overview as the list. It does not change the Profiles or Devices
 tabs, their dialogs or their controls.</p>
