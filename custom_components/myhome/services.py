@@ -32,6 +32,7 @@ from homeassistant.util import dt as dt_util
 
 from .capability_probe import (
     IDENTITY_REQUESTS,
+    _is_handler_stopping,
     _is_unknown_gateway_profile,
     async_probe_capabilities,
     sweep_log_id,
@@ -783,28 +784,83 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     else []
                 )
 
+            last_written: object = None
+            last_msg: object = None
             for query in gateway_queries:
-                await _send_query(handler, query)
+                last_written, last_msg = await _send_query(handler, query)
             # A general request is answered by every device on the bus over seconds;
             # the next request has to wait for the last reply or it truncates it (#578).
             await handler.send_paced(general)
             # _send_query only queues: behind up to 45 energy queries that an F455 can hold
             # for 10 s each, every probe would time out before it is written.
             if probe:
-                await async_probe_capabilities(handler)
+                wait_for_write = getattr(handler, "_wait_for_write", None)
+                if (
+                    not general
+                    and isinstance(last_written, asyncio.Future)
+                    and callable(wait_for_write)
+                    and not _is_handler_stopping(handler)
+                ):
+                    # send_paced() had nothing to wait for: the gateway queries are still queued.
+                    await wait_for_write(last_written, last_msg)
+                await _probe_until_unload(_gw_mac, handler)
+                if _is_handler_stopping(handler):
+                    # No worker is left to send the energy queries either.
+                    _LOGGER.info(
+                        "%s bus sweep stopped because the gateway connection was closed",
+                        sweep_log_id(handler),
+                    )
+                    continue
             for query in point_queries:
                 await _send_query(handler, query)
 
         return
 
-    async def _send_query(handler: MyHOMEGatewayHandler, query: str) -> None:
-        """Send one single-reply query of the sweep, paced like any command burst."""
+    async def _probe_until_unload(mac: str, handler: MyHOMEGatewayHandler) -> None:
+        """Run the capability checks until they are done or the config entry unloads.
+
+        They get a task of their own, like the ZigBee scan: cancelling the task of the service
+        call would abort the script that made it, leave a websocket client without an answer
+        and skip the gateways still to sweep.
+        """
+        cfg_entry = getattr(handler, "config_entry", None)
+        on_unload = getattr(cfg_entry, "async_on_unload", None)
+        probe_task = hass.async_create_task(
+            async_probe_capabilities(handler),
+            name=f"myhome_{_redact_gateway_log_id(mac)}_capability_probe",
+            eager_start=True,
+        )
+
+        def _cancel_probe_on_unload() -> None:
+            probe_task.cancel()
+
+        if callable(on_unload):
+            on_unload(_cancel_probe_on_unload)
+        try:
+            await probe_task
+        except asyncio.CancelledError:
+            service_task = asyncio.current_task()
+            if service_task is not None and service_task.cancelling() > 0:
+                raise
+        finally:
+            unload_list = getattr(cfg_entry, "_on_unload", None)
+            if isinstance(unload_list, list):
+                with contextlib.suppress(ValueError):
+                    unload_list.remove(_cancel_probe_on_unload)
+
+    async def _send_query(handler: MyHOMEGatewayHandler, query: str) -> tuple[object, object]:
+        """Queue one single-reply query of the sweep, paced like any command burst.
+
+        Returns its delivery future and the request, for ``_wait_for_write``.
+        """
         from OWNd.message import OWNCommand, OWNMessage
 
+        written: object = None
         msg = OWNMessage.parse(query, gateway=getattr(handler, "profile", None))
         if msg is not None:
-            await handler.send_status_request(cast(OWNCommand, msg))
+            written = await handler.send_status_request(cast(OWNCommand, msg))
         await asyncio.sleep(0.05)
+        return written, msg
 
     async def handle_stop_cover_calibration(call: ServiceCall) -> None:
         """Handle stopping active and queued cover calibrations."""

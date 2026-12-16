@@ -33,7 +33,7 @@ from .data import get_runtime_data
 from .discovery import Address
 from .frame_safety import _handler_model_key, resolve_effective_target
 from .gateway import _ZONE_REQUEST_MODELS, MyHOMEGatewayHandler
-from .trace_recorder import scrub_bus_frame
+from .trace_recorder import _ASCII_BUS_FRAME_RE, scrub_bus_frame
 from .where_grammar import validate_standalone_zones
 
 # F455 firmware holds an unanswered WHO 18 read for 10 s, and a read that timed out pauses
@@ -42,8 +42,11 @@ _PROBE_TIMEOUT = 15.0
 _PROBE_DELAY = 0.05
 _EMPTY_BUS_CAVEAT = (
     "On empty_bus_txack gateways (F461, F460, MyHomeServer1, 3488), a NACK may mean "
-    "no device answered on the bus. Consider connected devices and latency before "
-    "concluding that firmware refused a request."
+    "no device answered on the bus. The same goes for WHO 4 reads that any Linux bt_termo "
+    "gateway forwards, and for point WHO 4 and WHO 18 reads on the F455: that NACK comes "
+    "after a bus timeout of about 1.3 to 9 s, while firmware refuses a request in about "
+    "15 ms. Consider connected devices and latency_ms before concluding that firmware "
+    "refused a request."
 )
 _EUI64 = re.compile(r"(?i)(?:[0-9a-f]{2}[:-]?){7}[0-9a-f]{2}")
 
@@ -143,6 +146,38 @@ def _matrix(zone: str) -> dict[str, tuple[str, ...]]:
     }
 
 
+def _multi_reply_requests(zone: str) -> frozenset[str]:
+    """Probes that several devices answer, or one zone with several frames.
+
+    Their replies can go on after the command session closed the request: bt_termo closes it
+    after the eighth (own-firmware-oracle QUIRK-08). The next request would cut them short (#578).
+    """
+    return frozenset(
+        {
+            "*#4*0##",
+            "*#4*0#0*20##",
+            "*#4*0#1*20##",
+            "*#4*0*60##",
+            f"*#4*{zone}##",
+            f"*#4*{zone}*20##",
+            "*#1*0##",
+            "*#2*0##",
+            "*#5*0##",
+            "*#16*0*5##",
+            "*#22*5#3#0#0*12##",
+        }
+    )
+
+
+def _is_handler_stopping(handler: MyHOMEGatewayHandler) -> bool:
+    """Whether the entry unloads or the gateway refused the password: no worker sends any more."""
+    return (
+        getattr(handler, "_terminate_listener", False) is True
+        or getattr(handler, "_auth_refused", False) is True
+        or getattr(getattr(handler, "_command_pool", None), "_terminate_sender", False) is True
+    )
+
+
 def frame_secrets(data: Mapping[str, Any]) -> tuple[str, ...]:
     """Collect configured credentials for bus frame redaction."""
     return tuple(
@@ -153,9 +188,19 @@ def frame_secrets(data: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 def scrub_probe_reply(reply: object, secrets: tuple[str, ...]) -> str:
-    """Scrub wire samples before storage and again at diagnostics export."""
+    """Scrub wire samples before storage and again at diagnostics export.
+
+    As the trace recorder does, a valid frame is left to ``scrub_bus_frame``, which knows where
+    a credential can stand: a PIN such as 0200 is also the 20.0 degrees of ``*#4*1*14*0200*3##``.
+    Only other text is searched for the secrets themselves, if long enough to identify them.
+    """
     raw = scrub_bus_frame(str(reply), secrets=secrets)
-    if _EUI64.search(raw) or any(secret in raw for secret in secrets):
+    if _EUI64.search(raw):
+        return "*#REDACTED##"
+    if raw == "*#REDACTED##" or _ASCII_BUS_FRAME_RE.fullmatch(raw) is not None:
+        return raw
+    text = raw.casefold()
+    if any(secret.casefold() in text for secret in secrets if len(secret) >= 4):
         return "*#REDACTED##"
     return raw
 
@@ -178,10 +223,23 @@ def _outcome(written: asyncio.Future[float], replies: list[Any]) -> str:
     return "ack_replies" if replies else "ack_empty"
 
 
+def _reached_gateway(written: object) -> bool:
+    """Whether a request that ran out of time had left the send queue."""
+    if written is None:
+        return False  # The queue was full all along: the request never entered it.
+    if getattr(written, "_queued_in_pool", False) is not True:
+        return True  # A gateway double, which says nothing about its queue.
+    # Stamped by the worker just before it writes the frame.
+    return getattr(written, "_written_under", None) is not None
+
+
 async def _probe_frame(
     handler: MyHOMEGatewayHandler, group: str, frame: str, secrets: tuple[str, ...]
-) -> _Reading:
-    """Bound queueing and response time together, preferring actual worker wire latency."""
+) -> tuple[_Reading, object]:
+    """Bound queueing and response time together, preferring actual worker wire latency.
+
+    Also returns the delivery future, which tells ``_let_bus_settle`` how the request ended.
+    """
     started = time.monotonic()
     written = None
     replies: list[Any] = []
@@ -201,11 +259,11 @@ async def _probe_frame(
                         replies = collected
                     outcome = _outcome(written, replies)
     except TimeoutError:
-        outcome = "timeout"
+        outcome = "timeout" if _reached_gateway(written) else "not_sent"
     except OSError, ValueError:
         outcome = "not_sent"
     latency = getattr(written, "_cmd_latency_ms", None)
-    return {
+    reading: _Reading = {
         "group": group,
         "outcome": outcome,
         "latency_ms": latency
@@ -214,6 +272,25 @@ async def _probe_frame(
         "reply_count": len(replies),
         "sample_replies": [scrub_probe_reply(reply, secrets) for reply in replies[:3]],
     }
+    return reading, written
+
+
+async def _let_bus_settle(
+    handler: MyHOMEGatewayHandler, reading: _Reading, written: object, *, multi_reply: bool
+) -> None:
+    """Hold the next probe back as ``send_paced`` does, after the latency of this one is taken."""
+    if reading["outcome"] in ("not_sent", "cancelled") or _is_handler_stopping(handler):
+        return
+    wait_quiet = getattr(handler, "_wait_for_bus_quiet", None)
+    if multi_reply and callable(wait_quiet):
+        await wait_quiet(time.monotonic())
+    wait_who4 = getattr(handler, "_wait_for_who4_recovery", None)
+    if (
+        reading["group"] in ("who4_central", "who4_zone")
+        and isinstance(written, asyncio.Future)
+        and callable(wait_who4)
+    ):
+        await wait_who4(written)
 
 
 def _infer_hints(frames: Mapping[str, _Reading], zone: str) -> dict[str, bool | None]:
@@ -245,24 +322,37 @@ def _infer_hints(frames: Mapping[str, _Reading], zone: str) -> dict[str, bool | 
 
 
 async def async_probe_capabilities(handler: MyHOMEGatewayHandler) -> None:
-    """Publish a complete snapshot atomically, retaining the previous one on cancellation."""
+    """Publish a complete snapshot atomically, retaining the previous one when stopped early."""
     if (
         getattr(handler, "is_zigbee_address_family", False) is True
         or _handler_model_key(handler) == "3578"
         or getattr(handler, "_capability_probe_in_flight", False) is True
+        or _is_handler_stopping(handler)
     ):
         return
+    begin_sweep = getattr(handler, "_begin_sweep", None)
+    end_sweep = getattr(handler, "_end_sweep", None)
     handler._capability_probe_in_flight = True
+    # Entities the replies discover hold their first polls back until the probes are over.
+    epoch = begin_sweep() if callable(begin_sweep) else None
     try:
         zone = _sample_zone(handler)
         data = getattr(getattr(handler, "config_entry", None), "data", None)
         secrets = frame_secrets(data) if isinstance(data, Mapping) else ()
+        multi_reply = _multi_reply_requests(zone)
         frames: dict[str, _Reading] = {}
         for group, requests in _matrix(zone).items():
             for frame in requests:
                 if frames:
                     await asyncio.sleep(_PROBE_DELAY)
-                frames[frame] = await _probe_frame(handler, group, frame, secrets)
+                if _is_handler_stopping(handler):
+                    return
+                frames[frame], written = await _probe_frame(handler, group, frame, secrets)
+                await _let_bus_settle(
+                    handler, frames[frame], written, multi_reply=frame in multi_reply
+                )
+        if _is_handler_stopping(handler):
+            return
         handler.last_capability_probe = {
             "completed_at": dt_util.utcnow().isoformat(),
             "sample_zone": zone,
@@ -278,4 +368,6 @@ async def async_probe_capabilities(handler: MyHOMEGatewayHandler) -> None:
             len(frames),
         )
     finally:
+        if callable(end_sweep):
+            end_sweep(epoch)
         handler._capability_probe_in_flight = False
