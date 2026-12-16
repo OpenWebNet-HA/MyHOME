@@ -54,7 +54,7 @@ graph TD
     subgraph "Pillar 1: Shift-Left Downstream Canary (OWNd)"
         O1[OWNd PR or Commit] --> O2[Build Candidate OWNd Wheel]
         O2 --> O3[Checkout MyHOME integration]
-        O3 --> O4[Run full MyHOME 12,044-test suite]
+        O3 --> O4[Run full MyHOME 12,046-test suite]
         O4 -->|Any failure| O5[Block OWNd PR from Merging]
         O4 -->|All green| O6[Allow OWNd Merge]
     end
@@ -79,7 +79,7 @@ In `OpenWebNet-HA/OWNd/.github/workflows/ci.yml`, every PR and push to `master` 
 
 - The runner builds and installs the candidate `OWNd` wheel.
 - It clones the active branch of `OpenWebNet-HA/MyHOME` (`master` or `chore/release-*`).
-- It runs the complete automated unit test suite of `MyHOME` (12,044 tests) with **strict 100.0% line coverage enforcement**.
+- It runs the complete automated unit test suite of `MyHOME` (12,046 tests) with **strict 100.0% line coverage enforcement**.
 
 > [!IMPORTANT]
 > A pull request to `OWNd` **cannot merge** if it breaks any behavior, parser, or assumption in `MyHOME`.

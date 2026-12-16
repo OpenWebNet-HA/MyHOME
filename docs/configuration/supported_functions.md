@@ -156,7 +156,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 
 Buttons `0`–`31` (`button_0`..`button_31`) per device for both CEN and CEN+; every trigger carries the gateway MAC so multi-gateway plants do not cross-fire.
 
-In addition to the 9 CEN / CEN+ pushbutton and rotary trigger types above, every non-ZigBee gateway device exposes **3 centralized shutter (`WHO = 2`) device triggers** driven by general automation broadcasts (`myhome_general_automation_event`, `WHERE = 0`):
+In addition to the 9 CEN / CEN+ pushbutton and rotary trigger types above (which are suppressed on USB/serial `3578` OpenZigBee gateway devices), every MyHOME gateway device exposes **3 centralized shutter (`WHO = 2`) device triggers** driven by general automation broadcasts (`myhome_general_automation_event`, covering `WHERE = 0`, `0#4#<interface>`, and `0#9` on `3578` OpenZigBee gateways):
 
 | Gateway Trigger | Bus Broadcast (`WHO = 2`) | Notes |
 | :--- | :--- | :--- |

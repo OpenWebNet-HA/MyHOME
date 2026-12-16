@@ -1372,6 +1372,51 @@ def test_sync_packaging_metadata_enforces_and_updates_requirements_docs_ownd_pin
     assert ok_after is True
 
 
+def test_sync_packaging_metadata_handles_inline_comments_and_duplicate_ownd_lines(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 7 strips inline comments on OWNd pins and deduplicates duplicate OWNd lines on --update."""
+    manifest_ver, ownd_req = syncdoc.extract_manifest_version_info()
+    assert manifest_ver and ownd_req
+
+    fake_pyproject = tmp_path / "pyproject.toml"
+    fake_pyproject.write_text((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    fake_contrib = tmp_path / "CONTRIBUTING.md"
+    fake_contrib.write_text("Use Python 3.14 in WSL.\n", encoding="utf-8")
+    fake_req_docs = tmp_path / "requirements-docs.txt"
+
+    monkeypatch.setattr(syncdoc, "PYPROJECT_TOML", fake_pyproject)
+    monkeypatch.setattr(syncdoc, "CONTRIBUTING_MD", fake_contrib)
+    monkeypatch.setattr(syncdoc, "REQUIREMENTS_DOCS_TXT", fake_req_docs)
+
+    # 1. Valid pin with an inline `# ...` comment must pass check mode without false positives
+    fake_req_docs.write_text(
+        f"mkdocs-material>=9.5.0\n{ownd_req}  # must match manifest.json\n",
+        encoding="utf-8",
+    )
+    ok_inline_valid, msgs_inline_valid = syncdoc.sync_packaging_metadata(update=False)
+    assert ok_inline_valid is True, msgs_inline_valid
+
+    # 2. Stale pin with inline comment + duplicate OWNd line must fail check mode and heal cleanly on --update
+    fake_req_docs.write_text(
+        f"mkdocs-material>=9.5.0\nOWNd>=2.0.0b8  # legacy comment\n{ownd_req}\n",
+        encoding="utf-8",
+    )
+    ok_dup, msgs_dup = syncdoc.sync_packaging_metadata(update=False)
+    assert ok_dup is False
+    assert any("missing exact" in m for m in msgs_dup)
+
+    ok_healed, msgs_healed = syncdoc.sync_packaging_metadata(update=True)
+    assert ok_healed is True, msgs_healed
+    healed_text = fake_req_docs.read_text(encoding="utf-8")
+    assert healed_text.count("OWNd") == 1
+    assert f"{ownd_req}  # legacy comment" in healed_text
+
+    ok_recheck, msgs_recheck = syncdoc.sync_packaging_metadata(update=False)
+    assert ok_recheck is True, msgs_recheck
+
+
 def test_sync_branch_urls_keeps_v09_on_master_and_switches_doc_blobs_and_readme_dev_urls(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

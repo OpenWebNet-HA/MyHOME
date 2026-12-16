@@ -1450,6 +1450,11 @@ def check_readme_and_site_standards() -> tuple[bool, list[str]]:
                 ".github/workflows/docs.yml must attach 'beta' alias to 'dev' during pre-releases and strip it on stable deploys"
             )
             all_ok = False
+        if "NEWER_RELEASE_BRANCH" not in wf_text or "refs/remotes/origin/chore/release-*" not in wf_text:
+            messages.append(
+                ".github/workflows/docs.yml must guard '/dev/' and 'beta' from older master pushes when a newer origin/chore/release-* branch exists"
+            )
+            all_ok = False
 
     if all_ok:
         messages.append(
@@ -2657,20 +2662,44 @@ def sync_packaging_metadata(update: bool = False) -> tuple[bool, list[str]]:
     )
     needs_req_docs_update = False
     if req_docs_file.exists():
+        def _extract_ownd_req_lines(text: str) -> list[str]:
+            extracted: list[str] = []
+            for raw_line in text.splitlines():
+                code_part = raw_line.split("#", 1)[0].strip()
+                if code_part and re.match(r"^OWNd\b", code_part, flags=re.IGNORECASE):
+                    extracted.append(code_part)
+            return extracted
+
         req_docs_text = req_docs_file.read_text(encoding="utf-8")
-        req_lines = [
-            ln.strip()
-            for ln in req_docs_text.splitlines()
-            if ln.strip() and not ln.lstrip().startswith("#")
-        ]
-        ownd_lines = [ln for ln in req_lines if re.match(r"^OWNd\b", ln, flags=re.IGNORECASE)]
+        ownd_lines = _extract_ownd_req_lines(req_docs_text)
         if ownd_lines != [ownd_req]:
-            ownd_line_re = re.compile(r"(?im)^OWNd\s*(?:==|>=|<=|~=|!=|>|<)[^\s#]+")
-            if update and ownd_line_re.search(req_docs_text):
-                new_req_docs = ownd_line_re.sub(ownd_req, req_docs_text, count=1)
+            if update and ownd_lines:
+                rewritten_lines: list[str] = []
+                replaced_first = False
+                for raw_line in req_docs_text.splitlines():
+                    code_part, sep, comment_part = raw_line.partition("#")
+                    if code_part.strip() and re.match(r"^OWNd\b", code_part.strip(), flags=re.IGNORECASE):
+                        if not replaced_first:
+                            if sep:
+                                rewritten_lines.append(f"{ownd_req}  #{comment_part}")
+                            else:
+                                rewritten_lines.append(ownd_req)
+                            replaced_first = True
+                        # Drop any duplicate OWNd lines
+                    else:
+                        rewritten_lines.append(raw_line)
+                trailing_nl = "\n" if req_docs_text.endswith(("\n", "\r")) else ""
+                new_req_docs = "\n".join(rewritten_lines) + trailing_nl
                 req_docs_file.write_text(new_req_docs, encoding="utf-8")
-                needs_req_docs_update = True
-                messages.append(f"Updated {rel_path(req_docs_file)} dependency to '{ownd_req}'")
+                verified_lines = _extract_ownd_req_lines(req_docs_file.read_text(encoding="utf-8"))
+                if len(verified_lines) == 1 and verified_lines == [ownd_req]:
+                    needs_req_docs_update = True
+                    messages.append(f"Updated {rel_path(req_docs_file)} dependency to '{ownd_req}'")
+                else:
+                    messages.append(
+                        f"{rel_path(req_docs_file)} post-update verification failed for '{ownd_req}' (got {verified_lines})"
+                    )
+                    all_ok = False
             else:
                 messages.append(
                     f"{rel_path(req_docs_file)} missing exact '{ownd_req}' pin (got {ownd_lines})"

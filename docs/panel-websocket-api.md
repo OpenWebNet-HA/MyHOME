@@ -166,7 +166,7 @@ The constants are in `cover_calibration_check.py`: `CHECK_THRESHOLD_CM`,
   - `slats` (optional boolean, default `true`): `false` skips lift-off and saves `slat_time_s: 0`.
   - `keep_times` (optional boolean, default `false`): reuses the cover's committed directional travel times (requires existing measured or inherited times, `precision_class != "none"`, otherwise refused with `invalid_profile`). When a saved slat time (`> 0`) exists, lift-off runs automatically (`auto_lift: true`) for `saved_slat` seconds; `half_close` is read from the top before `closing` and `half_open`, and times originally measured on this source cover are preserved without rescaling if its reference travel is corrected.
 - **`mode: "guided"`** (default; Basic calibration when `slats` is provided without `direction`):
-  - `slats` (optional boolean): enables **Basic calibration** across both full runs (auto-confirming non-timer actuator end-stop frames, or refusing with `already_at_end` if a stop arrives within `2.0` s of motor start), followed when `slats: true` by a lift-off phase (`confirm_lift` → `starting_lift` → `lifting`, where `action: "lift"` records `slat_time_s` `< min(opening_time, closing_time)` or refuses with `lift_not_shorter` → `reclosing`). `action: "repeat"` repeats lift-off (no `direction`, `reclosing`), closing (`direction: "closing"`, `reopening`), or opening (`direction: "opening"`, `rehoming`).
+  - `slats` (optional boolean): enables **Basic calibration** across both full runs (auto-confirming non-timer actuator end-stop frames, or returning a normal session view transitioning back to `confirm_closed`/`confirm_open` with `reason: "already_at_end"` if a stop arrives within `2.0` s of motor start), followed when `slats: true` by a lift-off phase (`confirm_lift` → `starting_lift` → `lifting`, where `action: "lift"` records `slat_time_s` `< min(opening_time, closing_time)` or refuses with `lift_not_shorter` → `reclosing`). `action: "repeat"` repeats lift-off (no `direction`, `reclosing`), closing (`direction: "closing"`, `reopening`), or opening (`direction: "opening"`, `rehoming`).
   - `home` (optional boolean, valid only when `slats` is also supplied on `mode: "guided"`): closes the cover to its bottom rest (`rehoming`, accepting `action: "endpoint"` early if already closed) before `confirm_closed`.
 - Combining `slats` with `mode: "automatic"` or single-direction `direction`, combining `keep_times: true` with any mode other than `"geometry"`, or passing `home: true` without `slats` is refused with `invalid_profile`; non-boolean values fail schema validation (`invalid_format`).
 
@@ -535,7 +535,9 @@ the active lease or 10-minute absence cap will run out, `null` when closed),
 `expires_in_seconds` and `held_if_left_seconds` (relative float seconds to `0.1` s
 until current expiry and how long the session would be held if left now, `null`
 when closed), `saved_profile_id` (ID of the created or updated profile once
-`saved`), and since 0.40.0 `next_step` and `paused_at` (both `null` unless the
+`saved`), `reason` (transition or interruption cause on the view, such as
+`"already_at_end"` when a Basic calibration full run stops within `2.0` s because
+the cover was already at that end stop), and since 0.40.0 `next_step` and `paused_at` (both `null` unless the
 session is `paused`); `recoverable` and `recovery_seconds` (the active `600` s or
 `1800` s lease window) remain.
 A reader learns that presence has lapsed from its own heartbeat answers, since a
@@ -971,7 +973,6 @@ Example:
 | `calibration_step` | Action not valid in the current session mode/phase or sent with a stale `sequence` |
 | `calibration_expired` | Session does not exist, has ended, or does not match this connection/`attachment` |
 | `calibration_owned` | Non-owner attempted an owner-only action, or `cancel` carried a stale `control` epoch after a resume/claim |
-| `already_at_end` | Basic calibration full run stopped within `2.0` s because the cover was already at that end stop |
 | `lift_not_shorter`, `lift_missing` | Basic calibration lift-off was not shorter than both full runs, or was missing at save |
 | `invalid_gap`, `invalid_reading` | Geometry lift-off gap outside limits, or non-numeric / out-of-bounds tape reading |
 | `invalid_check` | Check target outside `10 %`–`90 %`, or measured model cannot execute a `>= 1.0` s curtain check in either direction |
@@ -980,9 +981,12 @@ Example:
 | `storage_error` | An `OSError` while loading/migrating/saving; do not announce success |
 
 Domain refusals currently repeat the error token in `message`; `invalid_profile`
-and `storage_error` have short English messages. There are no MyHOME translation
-metadata fields in these profile errors. Other unexpected failures are handled by
-HA's WebSocket layer and are not normalized by this module.
+and `storage_error` have short English messages. Note that `already_at_end` is a
+session view `reason` value (`view.reason === "already_at_end"`, emitted on a
+successful view transition back to `confirm_closed`/`confirm_open` when a Basic
+calibration full run stops within `2.0` s), **not** a WebSocket `error.code`. There
+are no MyHOME translation metadata fields in these profile errors. Other unexpected
+failures are handled by HA's WebSocket layer and are not normalized by this module.
 
 ## Current texts and refresh behavior
 
