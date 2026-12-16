@@ -558,6 +558,10 @@
         "force": {
           "name": "Forza scansione",
           "description": "Forza la scansione su tutti i sottosistemi (inclusi Antifurto ed Energia) indipendentemente dalle restrizioni del profilo del gateway, comprese le richieste generali normalmente scartate dal firmware."
+        },
+        "probe_capabilities": {
+          "name": "Verifica le funzionalità del gateway",
+          "description": "Esegue controlli aggiuntivi in sola lettura e salva i risultati nella diagnostica. I controlli sono automatici per i gateway non identificati. I gateway ZigBee usano la propria scansione."
         }
       }
     },

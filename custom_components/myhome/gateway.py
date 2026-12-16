@@ -923,6 +923,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             "code": None, "model": None, "names": (), "pending": False,
             "n_conf": None, "brand": None, "line": None,
         }
+        self.last_capability_probe: dict[str, Any] | None = None
+        self._capability_probe_in_flight = False
         self._identity_conflict: str | None = None
         self._identity_resolution: GatewayIdentityResolution | None = None
 

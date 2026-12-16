@@ -164,17 +164,31 @@ target:
 Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band **Bus Monitor** with fresh data for troubleshooting. Interactive calls require a Home Assistant **administrator** account (non-administrator users receive `Unauthorized`; automations and system calls without a user context remain allowed).
 
 > [!NOTE]
-> With the default `force: false` the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes `*#4*0##` (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends **no WHO 4 frame at all**: the general request is left out and the service triggers no per-zone `*#4*<WHERE>##` or `*#4*<WHERE>*0##` poll (those belong to the climate entities' own polling, see [climate](climate.md)). `*#16*0*5##` is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1; on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`, plus loopback `127.0.0.1` `F460` — remote LAN `F460` skips `WHO = 22` because stock `BlockWho` rejects it), `myhome.sweep_bus` instead sends the `WHO = 22` general sound status and volume polls (`*#22*5#3#0#0*12##` and `*#22*5#3#0#0*1##`, unless `WHO = 16` or `WHO = 22` is delegated away on a shared bus). On WHO 18 energy gateways it queries `Dimension 51` and `Dimension 113` on `51`..`59` and `71#0`..`79#0`, plus `Dimension 71` load-control actuator status on `71#0`..`79#0` when the gateway supports WHO 18 actuator commands (omitted on F450, F453, H4684 and MH200 unless `force: true`; actuators at `710#0`..`763#0` discover passively from bus events or poll directly when declared in `myhome.yaml`). With `force: true` the requests (including `WHO = 22` general sound polls) are sent, and any unsupported general frames are still dropped by the gateway firmware before they reach the bus (a NACK on the command session, nothing on the event session).
+> During the standard sweep with `force: false`, the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes `*#4*0##` (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends **no WHO 4 frame at all**: the general request is left out and the service triggers no per-zone `*#4*<WHERE>##` or `*#4*<WHERE>*0##` poll (those belong to the climate entities' own polling, see [climate](climate.md)). `*#16*0*5##` is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1; on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`, plus loopback `127.0.0.1` `F460` — remote LAN `F460` skips `WHO = 22` because stock `BlockWho` rejects it), `myhome.sweep_bus` instead sends the `WHO = 22` general sound status and volume polls (`*#22*5#3#0#0*12##` and `*#22*5#3#0#0*1##`, unless `WHO = 16` or `WHO = 22` is delegated away on a shared bus). On WHO 18 energy gateways it queries `Dimension 51` and `Dimension 113` on `51`..`59` and `71#0`..`79#0`, plus `Dimension 71` load-control actuator status on `71#0`..`79#0` when the gateway supports WHO 18 actuator commands (omitted on F450, F453, H4684 and MH200 unless `force: true`; actuators at `710#0`..`763#0` discover passively from bus events or poll directly when declared in `myhome.yaml`). With `force: true` the requests (including `WHO = 22` general sound polls) are sent, and any unsupported general frames are still dropped by the gateway firmware before they reach the bus (a NACK on the command session, nothing on the event session).
+
+### Gateway capabilities
+
+Unidentified and Generic gateways automatically run 28 additional read-only checks. Set `probe_capabilities: true` to check a known gateway after a firmware update. The checks run after the general sweep and before the energy point queries, so queued energy polls cannot delay them. This option is independent of `force`. ZigBee gateways use their existing inventory scan. The sweep skips the clock read on unidentified gateways and the L4686SDK, including its 3559 and 088230 aliases, even with both options enabled.
+
+The checks cover gateway identity, heating controls, one local heating zone (zone 1 if none is known), lighting, automation, alarm, sound and energy. Each request can take up to 15 seconds, and after a request that several devices answer, the next one waits until the bus is quiet, so allow several minutes. Entities discovered meanwhile are polled once the checks are over.
+
+`timeout` means that the gateway received the request and did not answer. A request that never left the send queue, or that is routed to a different gateway, is marked `not_sent`. A dropped or interrupted command session can leave a request marked `cancelled`. The checks stop without publishing results if the gateway is unloaded or reloaded, refuses the password, or refuses all command connections. Reloading also clears the results of earlier runs, so download Diagnostics first.
+
+After the completion message in the log, download **Diagnostics** for the gateway from **Settings → Devices & services → MyHOME**. Attach the file to a GitHub issue with the gateway model, firmware and connected device types. The latest `capability_probe` contains per-frame outcomes, latency in milliseconds, reply counts, up to three scrubbed samples and advisory `inferred_hints`. A NACK can also mean that no device answered: the gateway then replies after about 1.3 to 9 seconds, while a request that the firmware refuses takes about 15 ms, so compare `latency_ms`. The hints never change the active gateway profile.
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
 | :--- | :---: | :---: | :--- | :--- |
-| `gateway` | string | No | Target gateway MAC address (defaults to all gateways). | `"00:03:50:20:00:01"` |
+| `gateway` | string | No | Target gateway MAC address. By default, the sweep skips followers on a shared bus. Specify a follower explicitly to include it. | `"00:03:50:20:00:01"` |
 | `force` | boolean | No | Force probe across all subsystems regardless of gateway profile restrictions, including the general requests the gateway firmware drops (`*#4*0##`, `*#16*0*5##` on most models; see [runtime behaviour](runtime_behaviour.md)). Defaults to `false`, which sends the same general requests as the startup sweep. | `true` |
+| `probe_capabilities` | boolean | No | Include read-only capability checks for a known gateway. Defaults to `false`. | `true` |
 
 ### Example YAML Call
 ```yaml
 action: myhome.sweep_bus
+data:
+  gateway: "00:03:50:20:00:01"
+  probe_capabilities: true
 ```
 
 ---

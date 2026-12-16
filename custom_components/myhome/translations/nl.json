@@ -558,6 +558,10 @@
         "force": {
           "name": "Scan forceren",
           "description": "Forceer een scan over alle subsystemen (inclusief Alarm en Energie) ongeacht de beperkingen van het gatewayprofiel, inclusief de algemene verzoeken die de gatewayfirmware normaal negeert."
+        },
+        "probe_capabilities": {
+          "name": "Mogelijkheden van de gateway testen",
+          "description": "Voer extra controles uit die alleen gegevens uitlezen en sla de resultaten op in de diagnostiek. Onbekende gateways voeren deze controles automatisch uit. ZigBee-gateways gebruiken hun eigen scan."
         }
       }
     },
