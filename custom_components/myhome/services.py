@@ -788,10 +788,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             # A general request is answered by every device on the bus over seconds;
             # the next request has to wait for the last reply or it truncates it (#578).
             await handler.send_paced(general)
-            for query in point_queries:
-                await _send_query(handler, query)
+            # _send_query only queues: behind up to 45 energy queries that an F455 can hold
+            # for 10 s each, every probe would time out before it is written.
             if probe:
                 await async_probe_capabilities(handler)
+            for query in point_queries:
+                await _send_query(handler, query)
 
         return
 

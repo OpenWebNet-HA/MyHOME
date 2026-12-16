@@ -36,7 +36,9 @@ from .gateway import _ZONE_REQUEST_MODELS, MyHOMEGatewayHandler
 from .trace_recorder import scrub_bus_frame
 from .where_grammar import validate_standalone_zones
 
-_PROBE_TIMEOUT = 12.0
+# F455 firmware holds an unanswered WHO 18 read for 10 s, and a read that timed out pauses
+# the next one for 2 s more (STATUS_TIMEOUT_BACKOFF). Keep a margin above those 12 s.
+_PROBE_TIMEOUT = 15.0
 _PROBE_DELAY = 0.05
 _EMPTY_BUS_CAVEAT = (
     "On empty_bus_txack gateways (F461, F460, MyHomeServer1, 3488), a NACK may mean "

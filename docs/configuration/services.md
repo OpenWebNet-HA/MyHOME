@@ -168,9 +168,9 @@ Actively queries status across all configured subsystems (lighting, automation, 
 
 ### Gateway capabilities
 
-Unidentified and Generic gateways automatically run 28 additional read-only checks after the standard sweep. Set `probe_capabilities: true` to check a known gateway after a firmware update. This option is independent of `force`. ZigBee gateways use their existing inventory scan. The sweep skips the clock read on unidentified gateways and the L4686SDK, including its 3559 and 088230 aliases, even with both options enabled.
+Unidentified and Generic gateways automatically run 28 additional read-only checks. Set `probe_capabilities: true` to check a known gateway after a firmware update. The checks run after the general sweep and before the energy point queries, so queued energy polls cannot delay them. This option is independent of `force`. ZigBee gateways use their existing inventory scan. The sweep skips the clock read on unidentified gateways and the L4686SDK, including its 3559 and 088230 aliases, even with both options enabled.
 
-The checks cover gateway identity, heating controls, one local heating zone (zone 1 if none is known), lighting, automation, alarm, sound and energy. Each request can take up to 12 seconds, so allow several minutes. A request routed to a different gateway is marked `not_sent`.
+The checks cover gateway identity, heating controls, one local heating zone (zone 1 if none is known), lighting, automation, alarm, sound and energy. Each request can take up to 15 seconds, so allow several minutes. A request routed to a different gateway is marked `not_sent`.
 
 After the completion message in the log, download **Diagnostics** for the gateway from **Settings → Devices & services → MyHOME**. Attach the file to a GitHub issue with the gateway model, firmware and connected device types. The latest `capability_probe` contains per-frame outcomes, latency in milliseconds, reply counts, up to three scrubbed samples and advisory `inferred_hints`. A NACK on an empty bus can mean no device responded. The hints never change the active gateway profile.
 

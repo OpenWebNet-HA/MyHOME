@@ -11,13 +11,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import voluptuous as vol
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
+from OWNd.connection import COMMAND_TIMEOUT
 from OWNd.profiles import GenericGatewayProfile, get_gateway_profile
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome import capability_probe as probe
 from custom_components.myhome.const import CONF_STANDALONE_ZONES, DOMAIN
 from custom_components.myhome.diagnostics import async_get_config_entry_diagnostics
-from custom_components.myhome.gateway import MyHOMEGatewayHandler
+from custom_components.myhome.gateway import STATUS_TIMEOUT_BACKOFF, MyHOMEGatewayHandler
 from custom_components.myhome.services import (
     SERVICE_SWEEP_BUS,
     SWEEP_BUS_SCHEMA,
@@ -66,6 +67,9 @@ def test_probe_defaults_and_profile_detection():
     assert SWEEP_BUS_SCHEMA({})["probe_capabilities"] is False
     with pytest.raises(vol.Invalid, match="boolean"):
         SWEEP_BUS_SCHEMA({"probe_capabilities": "sometimes"})
+    # A probe can first wait out the pause after a timed-out read, then time out itself.
+    assert probe._PROBE_TIMEOUT == 15.0
+    assert probe._PROBE_TIMEOUT > STATUS_TIMEOUT_BACKOFF + COMMAND_TIMEOUT
     assert not probe._is_unknown_gateway_profile(MagicMock())
     assert probe._is_unknown_gateway_profile(SimpleNamespace(_model_key="", profile=None))
     for model in ("Generic", "Unknown", ""):
@@ -106,9 +110,10 @@ async def test_named_unprofiled_gateway_probes_without_reading_clock(hass, data)
         ("Unknown", {"force": True}),
         ("L4686SDK", {"force": True, "probe_capabilities": True}),
         ("F454", {"probe_capabilities": True}),
+        ("F455", {"force": True, "probe_capabilities": True}),
     ],
 )
-async def test_sweep_matrix_after_existing_queries(hass, model, data, monkeypatch, caplog):
+async def test_sweep_matrix_before_energy_queries(hass, model, data, monkeypatch, caplog):
     """Use real gateway profiles and OWNd parsing. Lock down the complete read allowlist."""
     await async_setup_services(hass)
     handler = _gateway(hass, model)
@@ -126,6 +131,9 @@ async def test_sweep_matrix_after_existing_queries(hass, model, data, monkeypatc
         "second": {"where": "9"},
     }
     handler.send_status_request.side_effect = lambda msg: _written()
+    order = MagicMock()
+    order.attach_mock(handler.send_status_request, "send_status_request")
+    order.attach_mock(handler.send_paced, "send_paced")
     monkeypatch.setattr(probe, "_PROBE_DELAY", 0)
     with (
         patch("custom_components.myhome.services.asyncio.sleep", new=AsyncMock()),
@@ -159,8 +167,14 @@ async def test_sweep_matrix_after_existing_queries(hass, model, data, monkeypatc
         "*#18*71#0*71##",
         "*#22*5#3#0#0*12##",
     ]
-    assert sent[-28:] == expected
-    if model == "F454":
+    # Right after the paced general sweep, ahead of every energy query: those are only queued,
+    # and on an F455 each one nothing answers would hold the checks back for 10 s.
+    paced_at = [call[0] for call in order.mock_calls].index("send_paced")
+    energy_at = paced_at + len(expected)
+    assert sent[paced_at:energy_at] == expected
+    assert len(sent) == energy_at + 45
+    assert all(query.startswith("*#18*") for query in sent[energy_at:])
+    if model in ("F454", "F455"):
         assert sent[2] == "*#13**0##"
     else:
         assert sent[:5] == IDENTITY
