@@ -183,6 +183,21 @@ After the completion message in the log, download **Diagnostics** for the gatewa
 | `force` | boolean | No | Force probe across all subsystems regardless of gateway profile restrictions, including the general requests the gateway firmware drops (`*#4*0##`, `*#16*0*5##` on most models; see [runtime behaviour](runtime_behaviour.md)). Defaults to `false`, which sends the same general requests as the startup sweep. | `true` |
 | `probe_capabilities` | boolean | No | Include read-only capability checks for a known gateway. Defaults to `false`. | `true` |
 
+### Energy devices (WHO 18)
+Independent gateways run their sweeps in parallel. Each gateway sends one WHO 18 query at a time so commands and other polls can run between queries. The action waits for the last sweep to finish. With `force: false`, the sweep selects queries in three steps.
+
+1. **Known devices first.** Every meter and load-control actuator with an enabled entity in Home Assistant is queried, also outside the default addresses (`Dimension 71` only for the actuators).
+2. **Then the remaining default addresses.** The sweep asks for power (`Dimension 113`) first so it can find meters that report power alone. For actuators it also asks for status (`Dimension 71`) when supported. It skips total energy (`Dimension 51`) only if each of those reads went unanswered for at least 0.75 seconds and the device sent no event. A Linux gateway without energy devices takes about 40 seconds for this.
+3. **Stop scanning on a slow gateway.** If an unanswered read at one of these addresses takes 5 seconds or more, or OWNd reports a command timeout, the sweep logs the delay and skips the remaining addresses. This also applies to unidentified and `Generic` gateways.
+
+The `F455` is known to take 10 seconds for each query that nothing answers. It skips step 2 and queries only known devices, or the factory meter address `51` when there are none.
+
+`force: true` queries all 18 default addresses and any known meters or actuators outside that range, such as `510`, `911` or `710#0`. Run it once to find new devices on an `F455` or another slow gateway. An `F455` needs about nine minutes for the default addresses. Commands still go out in between.
+
+With either setting, two consecutive transport failures stop the WHO 18 sweep on that gateway alone. These include requests that cannot be sent, lose their connection or still have no result after 25 seconds in the command worker. A busy reply resets the count.
+
+While a gateway is being swept, another `myhome.sweep_bus` call does not start a second sweep of it.
+
 ### Example YAML Call
 ```yaml
 action: myhome.sweep_bus

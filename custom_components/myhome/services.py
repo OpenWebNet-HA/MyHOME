@@ -7,8 +7,9 @@ import datetime as dt
 import logging
 import re
 import sys
-from collections.abc import Callable, Coroutine
-from typing import TYPE_CHECKING, Any, cast
+import time
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import OWNd.connection.command_session as _ownd_command_session
 import OWNd.message as _ownd_message
@@ -25,11 +26,14 @@ from homeassistant.core import (
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_platform
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import service as service_helper
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
+from . import gateway as gw_module
 from .capability_probe import (
     IDENTITY_REQUESTS,
     _is_handler_stopping,
@@ -92,6 +96,7 @@ from .trace_recorder import (
     scrub_bus_frame,
 )
 from .typing_compat import as_any
+from .where_grammar import expose_message_where
 
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
@@ -141,6 +146,38 @@ def destructive_frame_reason(frame: str) -> str | None:
 
 
 SERVICE_SWEEP_BUS = "sweep_bus"
+
+# The WHO 18 slots ``myhome.sweep_bus`` reads: meters ``51``..``59``, load-control actuators
+# ``71#0``..``79#0``.
+_DEFAULT_ENERGY_SWEEP_ADDRESSES: tuple[str, ...] = (
+    *(f"5{n}" for n in range(1, 10)),
+    *(f"7{n}#0" for n in range(1, 10)),
+)
+# WHERE families of a WHO 18 measurement: meter ``5N``, actuator ``7N#M``, extended meter ``91N``.
+_ENERGY_METER_5N_RE = re.compile(r"5([1-9][0-9]{0,2})(?:#0)?", re.ASCII)
+_ENERGY_ACTUATOR_7N_RE = re.compile(r"7([1-9][0-9]?)(?:#([0-3]))?", re.ASCII)
+_ENERGY_EXTENDED_91N_RE = re.compile(r"91([1-9][0-9]{0,2})", re.ASCII)
+# What follows ``{mac}-18-`` in the unique id of an energy sensor or a load-control binary sensor.
+_ENERGY_UNIQUE_ID_RE = re.compile(
+    r"([0-9#]+)-(?:power|total-energy|daily-energy|monthly-energy|load-control)", re.ASCII
+)
+# What it means that a gateway ended a WHO 18 read without a value depends on how long it took
+# (seconds measured on the emulated firmware of an F453AV, F454, F461, F455 and MH201):
+# - Below ``_WHO18_EMPTY_SLOT_MIN_WAIT_S``, nothing yet. An MH201 acknowledges every read at once,
+#   and a Linux gateway (``bt_supervisione``) counts its 1 s wait in whole seconds of the clock, so
+#   that it can end at any moment. The value still comes in on the event session: after 0.73 s at
+#   the latest in the live captures (``tests/fixtures/traces``).
+# - Above, that the address is empty, unless a device was heard from there. A Linux gateway takes up
+#   to 1.8 s over an empty address, and up to 2.8 s for dimension 71.
+# - From ``_SLOW_WHO18_UNANSWERED_THRESHOLD_S`` on, or after a command timeout, that the gateway is
+#   as slow as an F455 (10 s), which needs minutes for all 18 slots.
+_WHO18_EMPTY_SLOT_MIN_WAIT_S = 0.75
+# Leave room for a brief reconnect on top of a Linux gateway's 2.8 s wait.
+_SLOW_WHO18_UNANSWERED_THRESHOLD_S = 5.0
+# The worker can spend 10 s reopening the socket before OWNd's 10 s command timeout starts.
+_WHO18_QUERY_WAIT_TIMEOUT = 25.0
+# Allow one dropped connection, but avoid repeated connection attempts on a full MH201.
+_WHO18_TRANSPORT_FAILURE_LIMIT = 2
 
 # Closed schemas: a misspelt key such as `gw_mac` (#189) raises instead of being
 # dropped and the frame going to the default gateway.
@@ -360,6 +397,373 @@ def _require_gateway_handler(hass: HomeAssistant, gateway: str | None) -> MyHOME
         translation_key="gateway_not_found",
         translation_placeholders={"gateway": str(gateway)},
     )
+
+
+def _normalize_energy_sweep_address(raw: object) -> str | None:
+    """The WHERE a WHO 18 read of ``raw`` takes, or ``None`` when ``raw`` is no meter or actuator.
+
+    The ranges are the ones the gateway firmware accepts (own-firmware-oracle
+    ``who18_energy_management_backtrace.md``): ``5N`` with ``N`` 1..255, ``7N#M`` with ``N`` 1..63
+    and ``M`` 0..3, ``91N`` with ``N`` 1..256. Entities keep an actuator as ``71``; the wire form
+    is ``71#0``.
+    """
+    if not isinstance(raw, str):
+        return None
+    where = raw.strip()
+    if (meter := _ENERGY_METER_5N_RE.fullmatch(where)) is not None:
+        return f"5{meter[1]}" if int(meter[1]) <= 255 else None
+    if (actuator := _ENERGY_ACTUATOR_7N_RE.fullmatch(where)) is not None:
+        return f"7{actuator[1]}#{actuator[2] or 0}" if int(actuator[1]) <= 63 else None
+    if (extended := _ENERGY_EXTENDED_91N_RE.fullmatch(where)) is not None:
+        return f"91{extended[1]}" if int(extended[1]) <= 256 else None
+    return None
+
+
+def _energy_sweep_queries(addresses: Iterable[str], *, actuator_status: bool) -> list[str]:
+    """The WHO 18 reads of a sweep over ``addresses``.
+
+    DIM 51 = total active energy; DIM 113 = instantaneous active power (WHO 18 PDF &
+    bt_supervisione / F455 / MH201 backtrace; ``*#18*W*1200##`` is a read-NACKed write-only
+    subscription form, #1200). DIM 71 = F522/F523 load-control actuator status, on ``7N#M`` only.
+    """
+    wheres = tuple(addresses)
+    queries = [
+        query for where in wheres for query in (f"*#18*{where}*51##", f"*#18*{where}*113##")
+    ]
+    if actuator_status:
+        queries.extend(f"*#18*{where}*71##" for where in wheres if where.startswith("7"))
+    return queries
+
+
+def _known_energy_sweep_addresses_found(
+    hass: HomeAssistant, handler: MyHOMEGatewayHandler
+) -> list[str]:
+    """The WHO 18 meters and load-control actuators Home Assistant knows on the bus of ``handler``.
+
+    Taken from its loaded entities and its enabled registry entries, and from those of its
+    primary when it is a follower: what was found before WHO 18 was delegated keeps the
+    primary's MAC.
+    """
+    macs = {
+        mac
+        for mac in (getattr(handler, "mac", None), getattr(handler, "primary_gateway_mac", None))
+        if isinstance(mac, str) and mac
+    }
+    domains = ("sensor", "binary_sensor")
+    wheres: list[object] = []
+    for platform in entity_platform.async_get_platforms(hass, DOMAIN):
+        if platform.domain not in domains:
+            continue
+        for entity in platform.entities.values():
+            gateway = getattr(entity, "_gateway_handler", None)
+            if str(getattr(entity, "_who", "")) == "18" and (
+                gateway is handler or getattr(gateway, "mac", None) in macs
+            ):
+                wheres.append(getattr(entity, "_where", None))
+    for entry in er.async_get(hass).entities.values():
+        if entry.platform != DOMAIN or entry.domain not in domains or entry.disabled_by is not None:
+            continue
+        for mac in macs:
+            # Anchored on the whole ``{mac}-18-``: a MAC that contains ``-18-`` or a WHO 1 / 2
+            # device at WHERE 18 (``{mac}-1-18``) is not WHO 18.
+            prefix = f"{mac}-18-"
+            if entry.unique_id.startswith(prefix) and (
+                match := _ENERGY_UNIQUE_ID_RE.fullmatch(entry.unique_id[len(prefix) :])
+            ):
+                wheres.append(match[1])
+    known = {where for raw in wheres if (where := _normalize_energy_sweep_address(raw)) is not None}
+    return sorted(known)
+
+
+def _known_energy_sweep_addresses(
+    hass: HomeAssistant, handler: MyHOMEGatewayHandler
+) -> list[str]:
+    """The known WHO 18 addresses, or ``["51"]``, the factory address of a first meter, without any."""
+    return _known_energy_sweep_addresses_found(hass, handler) or ["51"]
+
+
+class _PointQueryOutcome(NamedTuple):
+    """What became of one WHO 18 read of a sweep."""
+
+    responded: bool
+    unanswered: bool
+    timed_out: bool
+    not_written: bool
+    busy: bool
+    elapsed_s: float
+
+    @property
+    def transport_failed(self) -> bool:
+        """Whether the read never went out or the connection was lost before a result."""
+        return self.not_written or not (self.responded or self.unanswered or self.busy)
+
+    @property
+    def waited_in_vain(self) -> bool:
+        """Whether the gateway gave a device enough time to answer, and none did."""
+        return self.unanswered and self.elapsed_s >= _WHO18_EMPTY_SLOT_MIN_WAIT_S
+
+    @property
+    def gateway_is_slow(self) -> bool:
+        """Whether an empty address holds this gateway so long that a scan is not worth it."""
+        return self.unanswered and (
+            self.timed_out or self.elapsed_s >= _SLOW_WHO18_UNANSWERED_THRESHOLD_S
+        )
+
+
+def _point_query_outcome(
+    written: asyncio.Future[Any], *, expired: bool, elapsed_s: float
+) -> _PointQueryOutcome:
+    """Read what the command worker noted on the delivery future of a WHO 18 read.
+
+    ``expired``: the sweep stopped waiting before the worker was done with the read.
+    """
+
+    def noted(mark: str) -> bool:
+        return getattr(written, mark, False) is True
+
+    collected = getattr(written, "_collected_responses", None)
+    responded = isinstance(collected, list) and len(collected) > 0
+    # The worker stamps _written_under before OWNd connects or retries. Only a command
+    # timeout confirms that the gateway itself took too long to answer.
+    timed_out = noted("_command_timeout")
+    not_written = noted("_not_written") or (expired and not timed_out)
+    busy = noted("_gateway_busy")
+    return _PointQueryOutcome(
+        responded=responded,
+        unanswered=not (responded or not_written or busy)
+        and (timed_out or noted("_empty_reply") or noted("_gateway_nack")),
+        timed_out=timed_out,
+        not_written=not_written,
+        busy=busy,
+        elapsed_s=elapsed_s,
+    )
+
+
+async def _send_point_query(
+    handler: MyHOMEGatewayHandler, query: str
+) -> _PointQueryOutcome | None:
+    """Send one WHO 18 read of a sweep and wait until the gateway is done with it.
+
+    Only one read of the sweep is in the send queue at a time, so that user commands and the
+    polls of the entities get their turn in between. ``None``: a gateway double that tells
+    nothing about the delivery.
+    """
+    outcome: _PointQueryOutcome | None = None
+    msg = _ownd_message.OWNMessage.parse(query, gateway=getattr(handler, "profile", None))
+    started = time.monotonic()
+    written: object = (
+        await handler.send_status_request(cast(_ownd_message.OWNCommand, msg))
+        if msg is not None
+        else None
+    )
+    if isinstance(written, asyncio.Future):
+        expired = False
+        try:
+            async with asyncio.timeout(gw_module.PACED_WRITE_TIMEOUT) as limit:
+                while (
+                    not written.done()
+                    and getattr(written, "_queued_in_pool", False) is True
+                    and getattr(written, "_written_under", None) is None
+                ):
+                    # Still behind other frames, which is no time the gateway takes to answer.
+                    started = time.monotonic()
+                    await asyncio.wait({written}, timeout=0.05)
+                limit.reschedule(asyncio.get_running_loop().time() + _WHO18_QUERY_WAIT_TIMEOUT)
+                # The worker cancels ``written`` on a NACK or a timeout: a result here, no error.
+                await asyncio.gather(written, return_exceptions=True)
+        except TimeoutError:
+            expired = True
+        finally:
+            # Nobody waits for it any more, also when the sweep is cancelled: not sent if still queued.
+            written.cancel()
+        if written.done() and not written.cancelled() and written.exception() is None:
+            # The worker returns the time just before send(), without the queue polling delay.
+            written_at = written.result()
+            if (
+                isinstance(written_at, (int, float))
+                and not isinstance(written_at, bool)
+                and written_at >= started
+            ):
+                started = written_at
+        outcome = _point_query_outcome(
+            written, expired=expired, elapsed_s=time.monotonic() - started
+        )
+    await asyncio.sleep(0.05)
+    return outcome
+
+
+def _is_sweep_handler_stopping(handler: MyHOMEGatewayHandler) -> bool:
+    """Whether nothing sent through ``handler`` is written any more.
+
+    It is being unloaded, or its gateway refused the password and no warm standby stands in.
+    """
+    entry = getattr(handler, "config_entry", None)
+    state = getattr(entry, "state", None)
+    if state is ConfigEntryState.UNLOAD_IN_PROGRESS or (
+        state is ConfigEntryState.NOT_LOADED
+        and getattr(getattr(entry, "runtime_data", None), "gateway", None) is not handler
+    ):
+        return True
+    if getattr(handler, "_auth_refused", False) is True:
+        # A connected standby can route requests even during the startup grace period,
+        # before failover_active is set. The primary's own command pool rejects new frames.
+        get_standby = defined_callable(handler, "_get_standby_gateway")
+        standby = get_standby() if get_standby else None
+        return not (
+            standby is not None
+            and standby is not handler
+            and getattr(standby, "is_connected", False) is True
+            and not _is_sweep_handler_stopping(standby)
+        )
+    return _is_handler_stopping(handler)
+
+
+def _transport_failure_streak(
+    handler: MyHOMEGatewayHandler, failures: int, outcome: _PointQueryOutcome | None
+) -> int | None:
+    """Count consecutive transport failures, returning None to end this gateway's sweep."""
+    if outcome is None or not outcome.transport_failed:
+        return 0
+    failures += 1
+    if failures >= _WHO18_TRANSPORT_FAILURE_LIMIT:
+        _LOGGER.info(
+            "%s WHO 18 sweep stopped because the gateway could not be reached",
+            sweep_log_id(handler),
+        )
+        return None
+    return failures
+
+
+async def _send_point_queries(handler: MyHOMEGatewayHandler, queries: Iterable[str]) -> int | None:
+    """Return the failure streak to carry into the scan, or None to skip it."""
+    failures = 0
+    for query in queries:
+        if _is_sweep_handler_stopping(handler):
+            return None
+        outcome = await _send_point_query(handler, query)
+        streak = _transport_failure_streak(handler, failures, outcome)
+        if streak is None:
+            return None
+        failures = streak
+    return failures
+
+
+@contextlib.contextmanager
+def _energy_addresses_heard(
+    hass: HomeAssistant, handler: MyHOMEGatewayHandler
+) -> Iterator[set[str | None]]:
+    """Collect the WHO 18 addresses a device reports from, on either session of ``handler``.
+
+    The end of a read on the command session does not tell whether a device answered it. An MH201
+    never returns the value there, and the Linux gateways lose it when their wait ends early, an
+    F453AV more often than not. It always comes in on the event session.
+    """
+    heard: set[str | None] = set()
+
+    @callback
+    def _note_sender(message: object) -> None:
+        if isinstance(message, _ownd_message.OWNEnergyEvent):
+            heard.add(_normalize_energy_sweep_address(expose_message_where(message)))
+
+    stop_listening = async_dispatcher_connect(
+        hass, f"myhome_message_{getattr(handler, 'mac', None)}", _note_sender
+    )
+    try:
+        yield heard
+    finally:
+        stop_listening()
+
+
+async def _scan_unconfirmed_energy_slots(
+    handler: MyHOMEGatewayHandler,
+    slots: Sequence[str],
+    heard: set[str | None],
+    *,
+    actuator_status: bool,
+    failures: int,
+) -> None:
+    """Look for WHO 18 devices on ``slots``, the addresses Home Assistant knows nothing about.
+
+    The last read of a slot is left out when its other reads show that no device is there. All the
+    slots that remain are left out once the gateway turns out to be as slow as an F455.
+    """
+    for where in slots:
+        # Ask for power first to find meters that never report a total (#863).
+        # An F523 may answer only its status (71), so try that before pruning the total.
+        dimensions: tuple[int, ...] = (
+            (113, 71, 51) if where.startswith("7") and actuator_status else (113, 51)
+        )
+        empty = True
+        for dimension in dimensions:
+            if dimension == dimensions[-1] and empty and where not in heard:
+                break
+            if _is_sweep_handler_stopping(handler):
+                return
+            query = f"*#18*{where}*{dimension}##"
+            outcome = await _send_point_query(handler, query)
+            if outcome is None:
+                # Nothing to go by: ask for everything, in the order of a full scan.
+                full_scan = _energy_sweep_queries(slots, actuator_status=actuator_status)
+                await _send_point_queries(handler, (read for read in full_scan if read != query))
+                return
+            streak = _transport_failure_streak(handler, failures, outcome)
+            if streak is None:
+                return
+            failures = streak
+            if outcome.gateway_is_slow:
+                _LOGGER.info(
+                    "%s WHO 18 sweep stopped scanning unconfirmed slots after slow unanswered "
+                    "read on %s (%.1fs); call myhome.sweep_bus with force: true to scan all 18 "
+                    "slots",
+                    sweep_log_id(handler),
+                    where,
+                    outcome.elapsed_s,
+                )
+                return
+            empty = empty and outcome.waited_in_vain
+
+
+@contextlib.contextmanager
+def _sweep_in_flight(handler: MyHOMEGatewayHandler) -> Iterator[None]:
+    """Mark ``handler`` as being swept, and end the sweep when its config entry is unloaded.
+
+    The unload cancels the running task, and that cancellation stays in here: the action was
+    called from a script or a dashboard, which would otherwise be cancelled along with it.
+    """
+    task = asyncio.current_task()
+    entry = getattr(handler, "config_entry", None)
+    running = True
+    unloaded = absorbed = False
+
+    def _cancel_sweep_on_unload() -> None:
+        nonlocal unloaded
+        if running and task is not None:
+            unloaded = True
+            task.cancel()
+
+    on_unload = getattr(entry, "async_on_unload", None)
+    if callable(on_unload):
+        on_unload(_cancel_sweep_on_unload)
+    handler._sweep_bus_in_flight = True
+    try:
+        yield
+    except asyncio.CancelledError:
+        if not unloaded or task is None:
+            raise
+        absorbed = True
+        if task.uncancel() > 0:
+            raise
+        _LOGGER.debug("%s Bus sweep ended by the unload of the gateway", sweep_log_id(handler))
+    finally:
+        running = False
+        if unloaded and not absorbed and task is not None:
+            # Another exception may have replaced CancelledError during cleanup.
+            task.uncancel()
+        handler._sweep_bus_in_flight = False
+        unload_list = getattr(entry, "_on_unload", None)
+        if isinstance(unload_list, list):
+            with contextlib.suppress(ValueError):
+                unload_list.remove(_cancel_sweep_on_unload)
 
 
 def _handler_refuses_frame(handler: MyHOMEGatewayHandler, frame: str) -> bool:
@@ -648,20 +1052,21 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             _LOGGER.warning("No active MyHOME gateways found to sweep.")
             return
 
-        # DIM 51 = total active energy; DIM 113 = instantaneous active power (WHO 18 PDF &
-        # bt_supervisione / F455 / MH201 backtrace; *#18*W*1200## is a read-NACKed write-only
-        # subscription form, #1200). DIM 71 = F522/F523 load-control actuator status on 7N#0
-        # (NACKed by Gen 1A F453, skipped unless force=True).
-        energy_queries = [
-            query
-            for addr in (*(f"5{i}" for i in range(1, 10)), *(f"7{i}#0" for i in range(1, 10)))
-            for query in (f"*#18*{addr}*51##", f"*#18*{addr}*113##")
-        ]
-        actuator_status_queries = [f"*#18*7{i}#0*71##" for i in range(1, 10)]
-
         force = bool(call.data.get("force", False))
 
-        for _gw_mac, handler in target_gateways.items():
+        async def _sweep_gateway(_gw_mac: str, handler: MyHOMEGatewayHandler) -> None:
+            if getattr(handler, "_sweep_bus_in_flight", False) is True:
+                _LOGGER.info(
+                    "%s Bus sweep already running on this gateway; not starting a second one",
+                    sweep_log_id(handler),
+                )
+                return
+            if _is_sweep_handler_stopping(handler):
+                _LOGGER.debug(
+                    "%s No bus sweep: the gateway is unloading or refused the password",
+                    sweep_log_id(handler),
+                )
+                return
             _LOGGER.info(
                 "Executing diagnostic bus sweep on gateway %s (force=%s)",
                 sweep_log_id(handler),
@@ -713,7 +1118,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
                         on_unload(_cancel_sweep_on_unload)
                         sweep_task.add_done_callback(_cleanup_sweep_unload)
-                continue
+                return
             # Decide before the identity reads can change an unidentified model.
             unknown_profile = _is_unknown_gateway_profile(handler)
             probe = unknown_profile or call.data.get("probe_capabilities") is True
@@ -750,14 +1155,40 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     return True
                 return _profile_supports(who) and not _handler_refuses_frame(handler, query)
 
+            # DIM 71 is NACKed by Gen 1A F453: skipped there unless force=True.
             include_actuator_dim71 = force or (
                 getattr(handler, "supports_who18_actuator_commands", True) is not False
             )
-            who18_queries = (
-                [*energy_queries, *actuator_status_queries]
-                if include_actuator_dim71
-                else energy_queries
-            )
+
+            def _who18_queries() -> tuple[list[str], list[str]]:
+                # The reads that are sent in any case, and the addresses to scan after them.
+                # Called only where WHO 18 is swept, so the limit is logged only when it applies.
+                unconfirmed: list[str] = []
+                if force:
+                    addresses = list(_DEFAULT_ENERGY_SWEEP_ADDRESSES)
+                    addresses.extend(
+                        where for where in _known_energy_sweep_addresses_found(hass, handler)
+                        if where not in _DEFAULT_ENERGY_SWEEP_ADDRESSES
+                    )
+                elif getattr(handler, "slow_energy_scan", False) is True:
+                    addresses = _known_energy_sweep_addresses(hass, handler)
+                    _LOGGER.info(
+                        "%s WHO 18 sweep limited to the known or default address(es) %s: %s "
+                        "takes 10 s to give up on each WHO 18 read that nothing answers (call "
+                        "myhome.sweep_bus with force: true to scan all 18 slots)",
+                        sweep_log_id(handler),
+                        ", ".join(addresses),
+                        handler._who18_target()._model_key or "this gateway",
+                    )
+                else:
+                    addresses = _known_energy_sweep_addresses_found(hass, handler)
+                    unconfirmed = [
+                        where for where in _DEFAULT_ENERGY_SWEEP_ADDRESSES if where not in addresses
+                    ]
+                return (
+                    _energy_sweep_queries(addresses, actuator_status=include_actuator_dim71),
+                    unconfirmed,
+                )
 
             if getattr(handler, "is_follower", False) is True:
                 delegated: set[int] = getattr(handler, "delegated_whos", set())
@@ -765,10 +1196,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     q for who, q in general_queries
                     if who in delegated and _general_sent(who, q)
                 ]
-                point_queries = (
-                    who18_queries
+                point_queries, unconfirmed_slots = (
+                    _who18_queries()
                     if 18 in delegated and _profile_supports(18)
-                    else []
+                    else ([], [])
                 )
             else:
                 delegated_away: object = getattr(handler, "delegated_away_whos", set())
@@ -778,43 +1209,55 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     q for who, q in general_queries
                     if who not in delegated_away and _general_sent(who, q)
                 ]
-                point_queries = (
-                    who18_queries
+                point_queries, unconfirmed_slots = (
+                    _who18_queries()
                     if 18 not in delegated_away and _profile_supports(18)
-                    else []
+                    else ([], [])
                 )
 
-            last_written: object = None
-            last_msg: object = None
-            for query in gateway_queries:
-                last_written, last_msg = await _send_query(handler, query)
-            # A general request is answered by every device on the bus over seconds;
-            # the next request has to wait for the last reply or it truncates it (#578).
-            await handler.send_paced(general)
-            # _send_query only queues: behind up to 45 energy queries that an F455 can hold
-            # for 10 s each, every probe would time out before it is written.
-            if probe:
-                wait_for_write = getattr(handler, "_wait_for_write", None)
-                if (
-                    not general
-                    and isinstance(last_written, asyncio.Future)
-                    and callable(wait_for_write)
-                    and not _is_handler_stopping(handler)
-                ):
-                    # send_paced() had nothing to wait for: the gateway queries are still queued.
-                    await wait_for_write(last_written, last_msg)
-                await _probe_until_unload(_gw_mac, handler)
-                if _is_handler_stopping(handler):
-                    # No worker is left to send the energy queries either.
-                    _LOGGER.info(
-                        "%s bus sweep stopped because the gateway connection was closed",
-                        sweep_log_id(handler),
+            with _sweep_in_flight(handler), _energy_addresses_heard(hass, handler) as heard:
+                last_written: object = None
+                last_msg: object = None
+                for query in gateway_queries:
+                    last_written, last_msg = await _send_query(handler, query)
+                # A general request is answered by every device on the bus over seconds;
+                # the next request has to wait for the last reply or it truncates it (#578).
+                await handler.send_paced(general)
+                # Probe before a potentially long energy scan. Its WHO 18 replies also
+                # count as evidence that a device is present when pruning that scan.
+                if probe:
+                    wait_for_write = getattr(handler, "_wait_for_write", None)
+                    if (
+                        not general
+                        and isinstance(last_written, asyncio.Future)
+                        and callable(wait_for_write)
+                        and not _is_handler_stopping(handler)
+                    ):
+                        # send_paced() had nothing to wait for: the gateway queries are still queued.
+                        await wait_for_write(last_written, last_msg)
+                    await _probe_until_unload(_gw_mac, handler)
+                    if _is_sweep_handler_stopping(handler):
+                        # No worker is left to send the energy queries either.
+                        _LOGGER.info(
+                            "%s bus sweep stopped because the gateway connection was closed",
+                            sweep_log_id(handler),
+                        )
+                        return
+                failures = await _send_point_queries(handler, point_queries)
+                if failures is not None:
+                    await _scan_unconfirmed_energy_slots(
+                        handler, unconfirmed_slots, heard,
+                        actuator_status=include_actuator_dim71, failures=failures,
                     )
-                    continue
-            for query in point_queries:
-                await _send_query(handler, query)
 
-        return
+        # Let the other buses finish before surfacing a gateway error to the caller.
+        results = await asyncio.gather(
+            *(_sweep_gateway(mac, gw) for mac, gw in target_gateways.items()),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def _probe_until_unload(mac: str, handler: MyHOMEGatewayHandler) -> None:
         """Run the capability checks until they are done or the config entry unloads.

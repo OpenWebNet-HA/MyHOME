@@ -29,7 +29,7 @@ import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
@@ -37,9 +37,15 @@ from homeassistant.core import State
 from OWNd.message import OWNHeatingEvent
 
 from custom_components.myhome.climate import MyHOMEClimate
-from custom_components.myhome.const import CONF_FIRMWARE
+from custom_components.myhome.const import (
+    CONF_FIRMWARE,
+    ROLE_SECONDARY,
+    ROLE_STANDBY,
+    TOPOLOGY_SHARED,
+)
 from custom_components.myhome.discovery import message_has_state
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
+from tests.test_multi_gateway import _create_mock_gateway
 
 MAC = "00:03:50:00:01:85"
 TRACES = Path(__file__).resolve().parent / "fixtures" / "traces"
@@ -166,6 +172,91 @@ async def test_sweep_bus_leaves_out_the_refused_requests_unless_forced(hass, att
     await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: MAC, "force": force}, blocking=True)
     handler.send_paced.assert_awaited_once_with(general)
 
+
+# ------------------------------------------------------------------ slow WHO 18 scan (F455)
+
+@pytest.mark.parametrize(
+    ("model", "slow"),
+    [
+        ("F455", True), ("BTicino F455", True),
+        ("F461", False), ("F454", False), ("MH201", False), ("3488", False), ("MyHomeServer1", False),
+        ("MH202", False), ("F459", False), ("F453AV", False), ("L4686SDK", False),
+    ],
+)
+def test_only_the_f455_is_slow_to_scan_for_energy_meters(hass, model, slow):
+    """The F455 holds a WHO 18 read of an empty address for 10 s; no other gateway holds it that long."""
+    assert _handler(hass, model).slow_energy_scan is slow
+
+
+@pytest.mark.parametrize(("primary", "secondary", "slow"), [("F461", "F455", True), ("F455", "F461", False)])
+def test_slow_energy_scan_is_the_one_of_the_gateway_who_18_is_delegated_to(hass, primary, secondary, slow):
+    """The reads go out on the secondary while it is connected, and back on the primary when it is not."""
+    _, gw_primary = _create_mock_gateway(hass, "00:03:50:aa:bb:01", name=primary, topology=TOPOLOGY_SHARED)
+    _, gw_secondary = _create_mock_gateway(
+        hass, "00:03:50:aa:bb:02", name=secondary, topology=TOPOLOGY_SHARED, role=ROLE_SECONDARY,
+        primary_gateway="00:03:50:aa:bb:01", delegated_whos=[18],
+    )
+    gw_primary.is_connected = gw_secondary.is_connected = True
+    with patch("custom_components.myhome.topology.LOGGER.debug") as send_log:
+        assert gw_primary._who18_target() is gw_secondary
+        assert gw_primary.slow_energy_scan is slow
+    send_log.assert_not_called()
+
+    gw_secondary.is_connected = False
+    assert gw_primary._who18_target() is gw_primary
+    assert gw_primary.slow_energy_scan is not slow
+
+
+def test_slow_energy_scan_is_the_one_of_the_standby_while_the_primary_is_down(hass):
+    _, gw_primary = _create_mock_gateway(hass, "00:03:50:aa:bb:01", name="F461", topology=TOPOLOGY_SHARED)
+    _, gw_standby = _create_mock_gateway(
+        hass, "00:03:50:aa:bb:02", name="F455", topology=TOPOLOGY_SHARED, role=ROLE_STANDBY,
+        primary_gateway="00:03:50:aa:bb:01",
+    )
+    gw_primary.is_connected = gw_standby.is_connected = True
+    assert gw_primary.slow_energy_scan is False
+
+    gw_primary.is_connected = False
+    with (
+        patch("custom_components.myhome.topology.LOGGER.debug") as send_log,
+        patch.object(gw_primary, "_evaluate_failover") as evaluate_failover,
+    ):
+        assert gw_primary._who18_target() is gw_standby
+        assert gw_primary.slow_energy_scan is True
+    send_log.assert_not_called()
+    evaluate_failover.assert_not_called()
+
+
+@pytest.mark.parametrize("role", [ROLE_STANDBY, ROLE_SECONDARY])
+def test_who18_actuator_support_follows_the_connected_gateway(hass, role):
+    """The Gen 1A F453 refuses DIM 71 while serving an F461's WHO 18 requests."""
+    _, primary = _create_mock_gateway(hass, MAC, name="F461", topology=TOPOLOGY_SHARED)
+    _, peer = _create_mock_gateway(
+        hass, "00:03:50:aa:bb:02", name="F453", topology=TOPOLOGY_SHARED, role=role,
+        primary_gateway=MAC, delegated_whos=[18] if role == ROLE_SECONDARY else None,
+    )
+    primary.is_connected = True
+    peer.is_connected = False
+    assert primary.supports_who18_actuator_commands is True
+
+    peer.is_connected = True
+    if role == ROLE_STANDBY:
+        assert primary.supports_who18_actuator_commands is True
+        primary.is_connected = False
+    assert primary.supports_who18_actuator_commands is False
+    peer.is_connected = False
+    assert primary.supports_who18_actuator_commands is True
+
+
+def test_who18_target_is_the_gateway_itself_without_a_frame_to_route(hass, monkeypatch):
+    """``OWNCommand.parse`` is typed to return ``None``; the gateway then answers for itself."""
+    handler = _handler(hass, "F455")
+    monkeypatch.setattr("custom_components.myhome.gateway.OWNCommand.parse", lambda _frame: None)
+    assert handler._who18_target() is handler
+    assert handler.slow_energy_scan is True
+
+
+# ------------------------------------------------------------------ model strings and profile flags
 
 @pytest.mark.parametrize(
     ("model", "profile_model", "zone_status", "temp_poll"),
