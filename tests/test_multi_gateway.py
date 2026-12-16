@@ -357,6 +357,7 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
     gw_b.send.reset_mock()
 
     # 3. sweep_bus filters queries: WHO=2/4/5/16/18 are delegated, so only the secondary sweeps them
+    gw_a.is_connected = True
     await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
     # Primary sends Model (*#13**15##), FW (*#13**16##), RTC (*#13**0##), Kernel (*#13**23##), Distro (*#13**24##), WHO 1013 (*#1013**1##);
     # covers/climate/audio/energy are delegated away, so it runs Lighting (*#1*0##) plus the per-area WHO=1 follow-up. All are status requests.

@@ -334,6 +334,9 @@ class LightingResyncManager:
             seen_entries.add(entry_id)
             if registry is None:
                 registry = er.async_get(self.hass)
+                # Early discovery can see a registry before its entries are loaded.
+                if not hasattr(registry, "entities"):
+                    return area_map
             owner_ignored = (
                 handler_ignored
                 if owner is self.handler

@@ -21,7 +21,7 @@ from homeassistant.const import (
     CONF_PASSWORD,
     CONF_PORT,
 )
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -82,7 +82,7 @@ from .identity import (
     read_who1013,
     resolve_gateway_identity,
 )
-from .lighting_discovery import async_sweep_who1_areas, observe_who1_scopes
+from .lighting_discovery import async_sweep_who1_areas, observe_who1_scopes, who1_area_target
 from .repairs import (
     async_create_identity_corrected_issue,
     async_create_identity_issue,
@@ -1292,6 +1292,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._zone_requests_again: set[tuple[str, int]] = set()
         self._zone_request_task: asyncio.Task[None] | None = None
         self._central_status_task: asyncio.Task[None] | None = None
+        self._setup_while_running: bool | None = None
+        self._who1_area_followup_epoch: int | None = None
         self._who1_area_followup_task: asyncio.Task[None] | None = None
         self._who4_startup_poll_lock: asyncio.Lock = asyncio.Lock()
         self._who4_paced_read_lock = asyncio.Lock()
@@ -3287,12 +3289,19 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if frame == CENTRAL_STATUS_REQUEST:
                     self._finish_central_discovery(task)
 
+    def _release_who1_area_followup(self, task: asyncio.Task[Any] | None) -> None:
+        """Release only this task's reservation, even when replaced within the same epoch."""
+        if task is self._who1_area_followup_task and self._who1_area_followup_epoch is not None:
+            self._end_sweep(self._who1_area_followup_epoch)
+            self._who1_area_followup_epoch = None
+
     def _cancel_who1_area_followup(self) -> None:
         """Cancel any active background WHO=1 per-area discovery follow-up task."""
         task = self._who1_area_followup_task
         if task is not None:
             if not task.done():
                 task.cancel()
+            self._release_who1_area_followup(task)
             self._who1_area_followup_task = None
 
     def _schedule_who1_area_followup(self, observed_scopes: set[str]) -> None:
@@ -3305,15 +3314,23 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         snapshot = frozenset(observed_scopes)
 
         async def _run_followup() -> None:
-            await async_sweep_who1_areas(self, observed_scopes=snapshot, force=False)
+            try:
+                await async_sweep_who1_areas(self, observed_scopes=snapshot, force=False)
+            finally:
+                self._release_who1_area_followup(asyncio.current_task())
 
         run = _run_followup()
         task: object = self.hass.async_create_background_task(
             run,
             name=f"myhome_{self.mac}_who1_area_followup",
+            eager_start=False,
         )
         if isinstance(task, asyncio.Task):
+            # Reserve the bus before discovery wakes zone requests and entity polls.
+            self._who1_area_followup_epoch = self._begin_sweep()
             self._who1_area_followup_task = task
+            # HA can cancel the task before the coroutine enters its try/finally.
+            task.add_done_callback(self._release_who1_area_followup)
         else:
             run.close()  # a hass double that schedules nothing
 
@@ -3333,6 +3350,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     async def initial_discovery(self) -> None:
         """Send the startup sweep that discovers devices missing from the config."""
+        setup_while_running = self._setup_while_running
+        if setup_while_running is None:
+            setup_while_running = getattr(self.hass, "state", None) is CoreState.running
         if self.zigbee_inventory is not None:
             try:
                 runtime = getattr(self.config_entry, "runtime_data", None)
@@ -3360,10 +3380,12 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         try:
             await self._run_startup_lock_reapply()
             frames = self._discovery_frames()
+            # The general sweep itself can register lights on a blank installation.
+            had_known_lights = "*#1*0##" in frames and bool(self._known_light_areas())
             observed_who1_scopes: set[str] = set()
             unsub_who1 = (
                 observe_who1_scopes(self.hass, self.mac, observed_who1_scopes)
-                if "*#1*0##" in frames
+                if "*#1*0##" in frames and (setup_while_running or not had_known_lights)
                 else None
             )
             deferred: list[str] = []
@@ -3381,6 +3403,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 deferred.append(ALL_ACTUATORS_REQUEST)
             self._startup_sweep_in_progress = True
             session = who4_session(self)
+            connections = self.event_connections if self.is_connected else None
             delivered = await self.send_paced([frame for frame in frames if frame not in deferred])
             # A serial sweep can be queued before its first listener opens.
             active = who4_session(self)
@@ -3391,6 +3414,18 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                         self._central_status_swept_at = time.monotonic()
                 if deferred:
                     self._start_deferred_sweep(deferred)
+            # A reconnect consumes the disconnect flag for lock resync, so also
+            # check that an established event session survived the sweep.
+            startup_disconnected = self._startup_sweep_disconnected
+            if (
+                unsub_who1 is not None
+                and not startup_disconnected
+                and (connections is None or self.event_connections == connections)
+                and isinstance(delivered, list)
+                and ("*#1*0##" in delivered or bool(observed_who1_scopes))
+                and who1_area_target(self) is not None
+            ):
+                self._schedule_who1_area_followup(observed_who1_scopes)
         finally:
             if unsub_who1 is not None:
                 unsub_who1()
@@ -3402,13 +3437,6 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if not defer_actuators or self._deferred_actuator_sweep_task is None:
                 self._actuator_sweep_done.set()
             self._initial_discovery_done.set()
-        if (
-            "*#1*0##" in frames
-            and not self._terminate_listener
-            and isinstance(delivered, list)
-            and ("*#1*0##" in delivered or bool(observed_who1_scopes))
-        ):
-            self._schedule_who1_area_followup(observed_who1_scopes)
         runtime = getattr(self.config_entry, "runtime_data", None)
         expose_mgr = getattr(runtime, "expose_manager", None)
         sync_fn = getattr(expose_mgr, "async_sync_all", None)
@@ -3864,7 +3892,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             async with asyncio.timeout(timeout):
                 if not self._initial_discovery_done.is_set():
                     await self._initial_discovery_done.wait()
-                if not self._sweep_idle.is_set():
+                # An explicit area sweep can start after send_paced sets the
+                # event but before this waiter resumes.
+                while not self._sweep_idle.is_set():
                     await self._sweep_idle.wait()
         except TimeoutError:
             LOGGER.debug("%s Timed out waiting for initial discovery", self.log_id)

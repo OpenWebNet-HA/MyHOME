@@ -211,6 +211,28 @@ class _PooledCommandSession(OWNCommandSession):
             return result
 
 
+def _all_sending_workers_done(handler: MyHOMEGatewayHandler) -> bool:
+    """A connection or negotiation refusal can end every worker with the queue still open."""
+    workers = getattr(handler, "sending_workers", None)
+    return (
+        isinstance(workers, list)
+        and bool(workers)
+        and all(isinstance(worker, asyncio.Task) and worker.done() for worker in workers)
+    )
+
+
+def _is_handler_stopping(handler: MyHOMEGatewayHandler) -> bool:
+    """Whether the gateway has stopped accepting or sending requests."""
+    return (
+        getattr(handler, "_terminate_listener", False) is True
+        or getattr(handler, "_auth_refused", False) is True
+        or getattr(handler, "_terminate_sender", False) is True
+        or getattr(getattr(handler, "_command_pool", None), "_terminate_sender", False) is True
+        or getattr(getattr(handler, "send_buffer", None), "_is_shutdown", False) is True
+        or _all_sending_workers_done(handler)
+    )
+
+
 def _resolve_written(task: dict[str, Any], when: float) -> None:
     """Complete a queued frame's delivery future with the write timestamp."""
     written = task.get("written")

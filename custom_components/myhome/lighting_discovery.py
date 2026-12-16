@@ -39,8 +39,11 @@ from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from OWNd.message import OWNLightingCommand
 
-from .const import BUS_ROUTING, LOGGER, normalize_where
+from .const import BUS_ROUTING, DOMAIN, LOGGER, normalize_where
+from .frame_safety import resolve_effective_target
 from .gateway_resync import LightingResyncManager
+from .gateway_sessions import _is_handler_stopping
+from .topology import defined_callable
 from .where_grammar import bus_interface_from_message
 
 if TYPE_CHECKING:
@@ -87,8 +90,8 @@ class _AreaProbeResult:
 
 
 def _parse_interface_token(raw: str) -> str | None:
-    """Validate and zero-pad an F422 bus interface identifier (``00``..``15``)."""
-    if raw.isascii() and raw.isdigit() and 1 <= len(raw) <= 2 and int(raw) <= 15:
+    """Validate and zero-pad an F422 bus interface identifier (``01``..``15``)."""
+    if raw.isascii() and raw.isdigit() and 1 <= len(raw) <= 2 and 1 <= int(raw) <= 15:
         return raw.zfill(2)
     return None
 
@@ -115,7 +118,7 @@ def who1_point_scope(message: Any) -> str | None:
     if not where_str or where_str.startswith("#"):
         return None
     valid_bus, msg_iface = bus_interface_from_message(message)
-    if not valid_bus:
+    if not valid_bus or msg_iface == "00":
         return None
     base_part, has_routing, embedded_iface = where_str.partition(BUS_ROUTING)
     if has_routing:
@@ -162,6 +165,11 @@ def _normalize_area_scope(scope: str) -> tuple[str, str | None] | None:
     return base_area, iface
 
 
+def _supported_areas(model_key: str, force: bool) -> tuple[str, ...]:
+    """Restrict Gen A requests to single-digit areas unless explicitly overridden."""
+    return WHO1_GEN_A_AREAS if not force and model_key in WHO1_NO_AREA00_100_MODELS else WHO1_ALL_AREAS
+
+
 def build_who1_area_plan(
     model_key: str,
     *,
@@ -174,11 +182,7 @@ def build_who1_area_plan(
     Populated main-bus areas are queried first, then populated F422 sub-bus scopes
     (omitted on ``H4684`` unless ``force=True``), then unseen main-bus areas.
     """
-    supported_main = (
-        WHO1_ALL_AREAS
-        if force or model_key not in WHO1_NO_AREA00_100_MODELS
-        else WHO1_GEN_A_AREAS
-    )
+    supported_main = _supported_areas(model_key, force)
     supported_main_set = set(supported_main)
     allow_subbus = force or model_key not in WHO1_BROKEN_SUBBUS_MODELS
 
@@ -209,22 +213,46 @@ def build_who1_area_plan(
     )
 
 
-def _is_handler_stopping(handler: MyHOMEGatewayHandler, *, start_connected: bool) -> bool:
-    """Return True when the gateway handler is unloading, disconnected, or shut down."""
-    if start_connected and getattr(handler, "is_connected", True) is False:
-        return True
-    workers = getattr(handler, "sending_workers", None)
+def _can_probe(handler: MyHOMEGatewayHandler, target: MyHOMEGatewayHandler) -> bool:
+    """Only the transmitting gateway needs a live connection during failover."""
     return (
-        getattr(handler, "_terminate_listener", False) is True
-        or getattr(handler, "_auth_refused", False) is True
-        or getattr(handler, "_terminate_sender", False) is True
-        or getattr(getattr(handler, "send_buffer", None), "_is_shutdown", False) is True
-        or (
-            isinstance(workers, list)
-            and bool(workers)
-            and all(isinstance(worker, asyncio.Task) and worker.done() for worker in workers)
-        )
+        getattr(target, "is_connected", True) is not False
+        and not _is_handler_stopping(handler)
+        and (target is handler or not _is_handler_stopping(target))
     )
+
+
+def who1_area_target(
+    handler: MyHOMEGatewayHandler, *, force: bool = False
+) -> MyHOMEGatewayHandler | None:
+    """Return the connected SCS transmitter, allowing an offline primary to use standby."""
+    resolved, _ = resolve_effective_target(handler, OWNLightingCommand.status("0"))
+    target: MyHOMEGatewayHandler = resolved or handler
+    if (
+        not _can_probe(handler, target)
+        or getattr(target, "is_zigbee_address_family", False) is True
+        or (not force and not target._profile_supports_who_tx(1))
+    ):
+        return None
+    return target
+
+
+def _register_area_sweep(
+    handler: MyHOMEGatewayHandler, target: MyHOMEGatewayHandler, scope: str, written: object
+) -> None:
+    """Suppress status echoes on every listener sharing the transmitting bus."""
+    peers = [handler, target]
+    groups = {getattr(peer, "bus_group", None) for peer in peers}
+    groups.discard(None)
+    if groups:
+        for entry in handler.hass.config_entries.async_entries(DOMAIN):
+            gateway = getattr(getattr(entry, "runtime_data", None), "gateway", None)
+            if gateway is not None and getattr(gateway, "bus_group", None) in groups:
+                peers.append(gateway)
+    managers = {getattr(peer, "_resync_manager", None) for peer in peers}
+    for manager in managers:
+        if isinstance(manager, LightingResyncManager):
+            manager.register_own_sweep(scope, written)
 
 
 def _classify_written(written: object, scope: str) -> tuple[bool, bool, bool, bool, float | None]:
@@ -264,16 +292,13 @@ async def _probe_who1_area(
     handler: MyHOMEGatewayHandler,
     scope: str,
     replies_by_scope: dict[str, int],
-    *,
-    start_connected: bool,
+    target: MyHOMEGatewayHandler,
 ) -> _AreaProbeResult:
     """Send one ``*#1*<scope>##`` query, wait for bus quiet, and classify the outcome."""
     before_count = replies_by_scope.get(scope, 0)
     cmd = OWNLightingCommand.status(scope)
     written: object = await handler.send_status_request(cmd)
-    resync_mgr = getattr(handler, "_resync_manager", None)
-    if isinstance(resync_mgr, LightingResyncManager):
-        resync_mgr.register_own_sweep(scope, written)
+    _register_area_sweep(handler, target, scope, written)
     await handler._wait_for_write(written, cmd)
 
     resolved_clean, transport_failed, command_timeout, collected_match, wire_elapsed = (
@@ -283,8 +308,8 @@ async def _probe_who1_area(
         getattr(written, "_gateway_busy", False) is True
     )
 
-    if not transport_failed and not _is_handler_stopping(handler, start_connected=start_connected):
-        await handler._wait_for_bus_quiet(time.monotonic())
+    if not transport_failed and _can_probe(handler, target):
+        await target._wait_for_bus_quiet(time.monotonic())
 
     responded = collected_match or replies_by_scope.get(scope, 0) > before_count
     slow_empty = (
@@ -316,16 +341,12 @@ async def async_sweep_who1_areas(
 
     Returns the list of area scopes queried during this pass.
     """
-    if getattr(handler, "is_zigbee_address_family", False) is True:
-        return []
-    if not force and not handler._profile_supports_who_tx(1):
-        return []
-    start_connected = getattr(handler, "is_connected", None) is True
-    if _is_handler_stopping(handler, start_connected=start_connected):
+    target = who1_area_target(handler, force=force)
+    if target is None:
         return []
 
     plan = build_who1_area_plan(
-        getattr(handler, "_model_key", ""),
+        getattr(target, "_model_key", ""),
         observed_scopes=observed_scopes,
         known_scopes=handler._known_light_areas(),
         force=force,
@@ -346,6 +367,11 @@ async def async_sweep_who1_areas(
     queried: list[str] = []
     consecutive_failures = 0
     saw_slow_empty = False
+    # Startup already reserved an epoch before it released discovery waiters.
+    begin = defined_callable(handler, "_begin_sweep")
+    end = defined_callable(handler, "_end_sweep")
+    reserved = getattr(handler, "_who1_area_followup_task", None) is asyncio.current_task()
+    epoch = begin() if not reserved and begin and end else None
     try:
         for is_unseen, scopes in (
             (False, (*plan.populated_main, *plan.populated_subbus)),
@@ -359,15 +385,18 @@ async def async_sweep_who1_areas(
                 )
                 break
             for scope in scopes:
-                if _is_handler_stopping(handler, start_connected=start_connected):
+                target = who1_area_target(handler, force=force)
+                if target is None:
                     return queried
+                # A switch to a Gen A transmitter can invalidate the original plan.
+                model = getattr(target, "_model_key", "")
+                area, routed, _ = scope.partition(BUS_ROUTING)
+                if area not in _supported_areas(model, force) or (
+                    routed and not force and model in WHO1_BROKEN_SUBBUS_MODELS
+                ):
+                    continue
                 queried.append(scope)
-                result = await _probe_who1_area(
-                    handler,
-                    scope,
-                    replies_by_scope,
-                    start_connected=start_connected,
-                )
+                result = await _probe_who1_area(handler, scope, replies_by_scope, target)
                 if result.transport_failed:
                     consecutive_failures += 1
                     if consecutive_failures >= WHO1_MAX_CONSECUTIVE_TRANSPORT_FAILURES:
@@ -392,4 +421,6 @@ async def async_sweep_who1_areas(
         return queried
     finally:
         unsub()
+        if epoch is not None and end:
+            end(epoch)
     return queried

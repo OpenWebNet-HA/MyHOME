@@ -10,11 +10,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from OWNd.message import OWNMessage
 
-from custom_components.myhome.const import ATTR_GATEWAY, DOMAIN
+from custom_components.myhome.const import (
+    ATTR_GATEWAY,
+    CONF_BUS_TOPOLOGY,
+    CONF_GATEWAY_ROLE,
+    CONF_PRIMARY_GATEWAY,
+    DOMAIN,
+    ROLE_SECONDARY,
+    ROLE_STANDBY,
+    TOPOLOGY_SHARED,
+)
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.lighting_discovery import (
     WHO1_ALL_AREAS,
@@ -48,7 +57,9 @@ def _make_handler(
     }
     entry.options = {}
     entry.runtime_data = None
-    return MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    handler.is_connected = True
+    return handler
 
 
 def _resolved_future(
@@ -628,3 +639,252 @@ async def test_f450_initial_discovery_skips_who1_observer(hass: HomeAssistant) -
 def test_gen_a_areas_constant_matches_expected() -> None:
     """Gen A area tuple covers areas 1..9 only (no 00 or 100)."""
     assert WHO1_GEN_A_AREAS == ("1", "2", "3", "4", "5", "6", "7", "8", "9")
+
+
+def test_zero_interface_is_not_a_lighting_subbus() -> None:
+    """Reject zero in both OWNd's split WHERE and an embedded F422 route."""
+    assert who1_point_scope(SimpleNamespace(who=1, where="06", interface="00")) is None
+    assert who1_point_scope(SimpleNamespace(who=1, where="06#4#0")) is None
+    plan = build_who1_area_plan("F461", observed_scopes=["1#4#00"], known_scopes=["2#4#15"])
+    assert plan.populated_subbus == ("2#4#15",)
+
+
+@pytest.mark.parametrize(
+    ("setup_running", "state", "known", "reply", "expected"),
+    [
+        (False, CoreState.running, ["2"], True, False),
+        (False, CoreState.starting, ["2#4#01"], True, False),
+        (None, CoreState.starting, ["2"], True, False),
+        (False, CoreState.starting, [], True, True),
+        (True, CoreState.running, ["2"], True, True),
+        (None, CoreState.running, ["2"], False, False),
+        (True, CoreState.running, ["2#4#01"], False, True),
+    ],
+)
+async def test_setup_snapshot_and_preexisting_lights(
+    hass: HomeAssistant, setup_running: bool | None, state: CoreState,
+    known: list[str], reply: bool, expected: bool,
+) -> None:
+    """HA can finish starting and register lights during the general sweep."""
+    gw = _make_handler(hass)
+    gw._setup_while_running = setup_running
+    areas = list(known)
+
+    async def general(frames: list[str]) -> list[str]:
+        hass.set_state(CoreState.running)
+        if reply:
+            areas.append("2")
+            async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNMessage.parse("*1*1*21##"))
+        return frames
+
+    hass.set_state(state)
+    with (
+        patch.object(gw, "_known_light_areas", return_value=areas),
+        patch.object(gw, "send_paced", side_effect=general),
+        patch("custom_components.myhome.gateway.async_sweep_who1_areas") as sweep,
+    ):
+        await gw.initial_discovery()
+        if gw._who1_area_followup_task is not None:
+            await gw._who1_area_followup_task
+        assert sweep.await_count == int(expected)
+    assert gw._sweep_idle.is_set()
+
+
+@pytest.mark.parametrize("reason", ["disconnected", "flag", "reconnected", "shutdown"])
+async def test_interrupted_general_sweep_skips_startup_followup(
+    hass: HomeAssistant, reason: str,
+) -> None:
+    """Neither an offline transmitter nor a new session inherits a partial startup sweep."""
+    gw = _make_handler(hass)
+
+    async def interrupted(frames: list[str]) -> list[str]:
+        async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNMessage.parse("*1*1*21##"))
+        if reason == "disconnected":
+            gw.is_connected = False
+        elif reason == "flag":
+            gw._startup_sweep_disconnected = True
+        elif reason == "reconnected":
+            gw.event_connections += 1
+        else:
+            gw._terminate_sender = True
+        return frames
+
+    with patch.object(gw, "send_paced", side_effect=interrupted):
+        await gw.initial_discovery()
+    assert gw._who1_area_followup_task is None
+    assert not gw._startup_sweep_disconnected
+    assert gw._sweep_idle.is_set()
+
+
+async def test_zone_requests_wait_for_startup_areas(hass: HomeAssistant) -> None:
+    """A queued WHO 4 zone cannot start while WHO 1 is waiting for bus quiet."""
+    gw = _make_handler(hass)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def general(frames: list[str]) -> list[str]:
+        if "*#1*0##" in frames:
+            async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNMessage.parse("*1*1*21##"))
+        return frames
+
+    async def quiet(_since: float) -> None:
+        assert gw._active_sweeps == 1
+        started.set()
+        await release.wait()
+
+    with (
+        patch.object(gw, "send_paced", side_effect=general) as paced,
+        patch.object(gw, "send_status_request", return_value=_resolved_future()),
+        patch.object(gw, "_wait_for_bus_quiet", side_effect=quiet),
+    ):
+        gw.request_zone_dimension("47", 0)
+        await gw.initial_discovery()
+        assert gw._initial_discovery_done.is_set() and not gw._sweep_idle.is_set()
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.sleep(0)
+        assert paced.await_count == 1
+        release.set()
+        assert gw._zone_request_task is not None
+        await asyncio.wait_for(gw._zone_request_task, 2)
+        assert paced.await_count == 2
+    assert gw._who1_area_followup_epoch is None and gw._sweep_idle.is_set()
+
+
+async def test_pre_tick_cancel_and_replacement_release_only_their_epoch(hass: HomeAssistant) -> None:
+    """An old done callback cannot release a replacement's sweep reservation."""
+    gw = _make_handler(hass)
+    blocker = asyncio.Event()
+    gw._schedule_who1_area_followup({"1"})
+    first = gw._who1_area_followup_task
+    assert first is not None and gw.sweep_active
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    assert gw._sweep_idle.is_set()
+
+    async def wait(*args: Any, **kwargs: Any) -> None:
+        await blocker.wait()
+
+    with patch("custom_components.myhome.gateway.async_sweep_who1_areas", side_effect=wait):
+        gw._schedule_who1_area_followup({"2"})
+        old = gw._who1_area_followup_task
+        assert old is not None
+        await asyncio.sleep(0)
+        gw._schedule_who1_area_followup({"3"})
+        await asyncio.gather(old, return_exceptions=True)
+        assert gw._active_sweeps == 1 and not gw._sweep_idle.is_set()
+        await gw.close_listener()
+        assert gw._who1_area_followup_epoch is None and gw._sweep_idle.is_set()
+
+
+async def test_standby_model_quiet_and_shared_bus_echo_guards(
+    hass: HomeAssistant, attach_gateway,
+) -> None:
+    """Failover uses the standby's firmware and every listener on this bus guards echoes."""
+    primary = _make_handler(hass)
+    primary.is_connected = False
+    standby = _make_handler(hass, "H4684", mac="00:03:50:11:12:01")
+    peer = _make_handler(hass, "F461", mac="00:03:50:11:12:02")
+    other = _make_handler(hass, "F461", mac="00:03:50:11:12:03")
+    for gw, role in ((standby, ROLE_STANDBY), (peer, ROLE_SECONDARY)):
+        gw.config_entry.options = {
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: role,
+            CONF_PRIMARY_GATEWAY: primary.mac,
+        }
+    for gw in (primary, standby, peer, other):
+        attach_gateway(gw.mac, gw)
+
+    async def echo(_written: Any, cmd: Any) -> None:
+        assert str(cmd) == "*#1*2##"
+        for listener in (primary, standby, peer):
+            assert "2" in listener._resync_manager._own_sweeps
+            listener._resync_manager.schedule_resync(OWNMessage.parse("*1*0*2##"))
+            assert not listener._resync_timers
+        assert not other._resync_manager._own_sweeps
+
+    async def drop(_since: float) -> None:
+        standby.is_connected = False
+
+    with (
+        patch.object(primary, "_evaluate_failover"),
+        patch.object(primary, "_wait_for_write", side_effect=echo),
+        patch.object(primary, "_wait_for_bus_quiet") as primary_quiet,
+        patch.object(standby, "send_status_request", return_value=_resolved_future()),
+        patch.object(standby, "_wait_for_bus_quiet", side_effect=drop) as standby_quiet,
+    ):
+        assert await async_sweep_who1_areas(primary, observed_scopes={"00", "2", "2#4#01"}) == ["2"]
+        primary_quiet.assert_not_awaited()
+        standby_quiet.assert_awaited_once()
+        assert await async_sweep_who1_areas(primary, force=True) == []
+
+
+async def test_target_change_rechecks_firmware_and_transport(hass: HomeAssistant) -> None:
+    """A weaker replacement cannot receive routed or unsupported queries from the old plan."""
+    gw = _make_handler(hass)
+    legacy = _make_handler(hass, "H4684")
+    unsupported = _make_handler(hass, "F450")
+    zigbee = _make_handler(hass, "3578")
+    target = gw
+
+    async def switch(_since: float) -> None:
+        nonlocal target
+        target = legacy if target is gw else unsupported
+
+    with (
+        patch.object(gw, "_peek_failover_target", side_effect=lambda cmd: target),
+        patch.object(gw, "send_status_request", return_value=_resolved_future()),
+        patch.object(gw, "_wait_for_bus_quiet", side_effect=switch),
+        patch.object(legacy, "_wait_for_bus_quiet", side_effect=switch),
+    ):
+        assert await async_sweep_who1_areas(gw, observed_scopes={"2", "100", "3#4#01"}) == ["2", "1"]
+        target = zigbee
+        assert await async_sweep_who1_areas(gw, force=True) == []
+        target = legacy
+        legacy._auth_refused = True
+        assert await async_sweep_who1_areas(gw, force=True) == []
+
+
+@pytest.mark.parametrize("reason", ["delivered", "answered", "offline", "stopping", "lost"])
+async def test_manual_sweep_delivery_and_poll_serialization(
+    hass: HomeAssistant, attach_gateway, reason: str,
+) -> None:
+    """An explicit sweep accepts a zero-reply delivery and holds new polls until areas finish."""
+    await async_setup_services(hass)
+    gw = _make_handler(hass)
+    gw._initial_discovery_done.set()
+    gw._setup_while_running = False
+    attach_gateway(gw.mac, gw)
+    polls: list[asyncio.Task[None]] = []
+
+    async def general(frames: list[str]) -> list[str]:
+        if reason == "answered":
+            epoch = gw._begin_sweep()
+            polls.append(hass.async_create_task(gw.wait_for_initial_discovery()))
+            await asyncio.sleep(0)
+            gw._end_sweep(epoch)
+            async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNMessage.parse("*1*1*21##"))
+        if reason == "offline":
+            gw.is_connected = False
+        if reason == "stopping":
+            gw._terminate_listener = True
+        return [] if reason in ("answered", "lost") else frames
+
+    async def quiet(_since: float) -> None:
+        if not polls:
+            polls.append(hass.async_create_task(gw.wait_for_initial_discovery()))
+        await asyncio.sleep(0)
+        assert gw.sweep_active and not polls[0].done()
+
+    with (
+        patch.object(gw, "profile_supports_who_tx", side_effect=lambda who: who == 1),
+        patch.object(gw, "_known_light_areas", return_value=["2"]),
+        patch.object(gw, "send_paced", side_effect=general),
+        patch.object(gw, "send_status_request", return_value=_resolved_future()),
+        patch.object(gw, "_wait_for_bus_quiet", side_effect=quiet) as wait,
+    ):
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: gw.mac}, blocking=True,
+        )
+        expected = len(WHO1_ALL_AREAS) if reason in ("delivered", "answered") else 0
+        assert wait.await_count == expected
+    assert gw._sweep_idle.is_set()
+    await asyncio.gather(*polls)

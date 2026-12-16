@@ -37,8 +37,6 @@ from homeassistant.util import dt as dt_util
 from . import gateway as gw_module
 from .capability_probe import (
     IDENTITY_REQUESTS,
-    _all_sending_workers_done,
-    _is_handler_stopping,
     _is_unknown_gateway_profile,
     async_probe_capabilities,
     sweep_log_id,
@@ -84,7 +82,8 @@ from .frame_safety import (
 from .frame_safety import (
     is_valid_ascii_own_frame as is_valid_ascii_own_frame,
 )
-from .lighting_discovery import observe_who1_scopes
+from .gateway_sessions import _all_sending_workers_done, _is_handler_stopping
+from .lighting_discovery import observe_who1_scopes, who1_area_target
 from .media_player_announce import AnnouncementRequest
 from .sound_source import uses_who22_commands, who22_zones_enabled
 from .topology import defined_callable
@@ -1295,6 +1294,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     and who1_sweep is not None
                     and isinstance(delivered_general, list)
                     and ("*#1*0##" in delivered_general or bool(who1_observed))
+                    and not _is_handler_stopping(handler)
+                    and who1_area_target(handler, force=force) is not None
                 ):
                     await who1_sweep(observed_scopes=who1_observed, force=force)
                 # Identity and probe replies can reveal the model and new energy devices.
