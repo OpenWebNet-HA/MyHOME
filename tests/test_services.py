@@ -23,6 +23,7 @@ from custom_components.myhome.const import (
     ROLE_STANDBY,
     TOPOLOGY_SHARED,
 )
+from custom_components.myhome.expose import ExposeManager
 from custom_components.myhome.services import (
     _DEFAULT_ENERGY_SWEEP_ADDRESSES,
     SERVICE_SEND_MESSAGE,
@@ -683,7 +684,7 @@ async def test_sweep_bus_on_an_f455_reads_the_known_who_18_addresses_only(hass: 
             "*#18*71#0*71##", "*#18*72#0*71##", "*#18*73#0*71##", "*#18*74#0*71##",
         ]
         # Without the actuator commands there is no actuator status to read either.
-        with patch.object(type(f455), "supports_who18_actuator_commands", False):
+        with patch.object(type(f455), "live_supports_who18_actuator_commands", False):
             assert not any(frame.endswith("*71##") for frame in await _sweep_who18(hass, f455))
 
 
@@ -725,6 +726,21 @@ async def test_sweep_bus_on_a_delegated_f455_reads_what_its_primary_found(
         assert f461.slow_energy_scan is True
         assert await _sweep_who18(hass, f461) == []
         assert _limit_logs(caplog) == []
+
+
+async def test_sweep_bus_skips_dim71_only_while_an_f453_stands_in(hass: HomeAssistant) -> None:
+    _, primary = _create_mock_gateway(hass, PRIMARY_MAC, name="F461", topology=TOPOLOGY_SHARED)
+    _, standby = _create_mock_gateway(
+        hass, "00:03:50:aa:bb:53", name="F453", topology=TOPOLOGY_SHARED,
+        role=ROLE_STANDBY, primary_gateway=PRIMARY_MAC,
+    )
+    _recorded(primary).is_connected = False
+    standby.is_connected = True
+    assert primary.supports_who18_actuator_commands is True
+    assert await _sweep_who18(hass, primary) == UNCONFIRMED_READS[:-len(ACTUATOR_READS)]
+    assert await _sweep_who18(hass, primary, force=True) == ENERGY_READS + ACTUATOR_READS
+    primary.is_connected = True
+    assert await _sweep_who18(hass, primary) == UNCONFIRMED_READS
 
 
 async def test_sweep_bus_through_an_f455_standby_reads_what_the_primary_found(hass: HomeAssistant, caplog) -> None:
@@ -1062,6 +1078,18 @@ async def test_energy_addresses_are_heard_while_the_sweep_runs(hass: HomeAssista
     assert heard == {"52", "73#0", "74#0"}
 
 
+async def test_sweep_bus_continues_after_an_exposed_meter_nacks(hass: HomeAssistant, caplog) -> None:
+    """The open command session resolves both reads at virtual meter 51 without reply marks."""
+    entry, gateway = _create_mock_gateway(hass, GATEWAY_MAC, name="F461")
+    entry.runtime_data.expose_manager = ExposeManager(
+        hass, entry, yaml_configs=[{"who": 18, "where": "51", "dimension": 113, "entity_id": "sensor.power"}]
+    )
+    far_end = _FarEnd(_nobody_answers(NACK, 0.01))
+    with caplog.at_level("INFO", logger="custom_components.myhome"):
+        assert await _sweep_through_worker(hass, gateway, far_end) == WHOLE_SCAN
+    assert _stop_logs(caplog) == []
+
+
 async def test_sweep_bus_leaves_the_actuator_status_out_where_the_gateway_refuses_it(hass: HomeAssistant) -> None:
     """An F453 has no dimension 71: the power alone tells whether an actuator address is in use."""
     _, gateway = _create_mock_gateway(hass, GATEWAY_MAC, name="F453")
@@ -1250,6 +1278,21 @@ async def test_sweep_bus_discovers_an_actuator_that_answers_one_read_only(hass: 
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+@pytest.mark.parametrize("mark", [None, "_gateway_desync", "_not_written", "_command_timeout", "expired", "exception"])
+async def test_point_query_without_collected_responses(mark: str | None) -> None:
+    written = asyncio.get_running_loop().create_future()
+    if mark == "exception":
+        written.set_exception(ConnectionError())
+    else:
+        if mark is not None and mark.startswith("_"):
+            setattr(written, mark, True)
+        written.set_result(1.0)
+    outcome = _point_query_outcome(written, expired=mark == "expired", elapsed_s=0.1)
+    assert outcome.responded is False
+    assert outcome.unanswered is (mark in (None, "_command_timeout"))
+    assert outcome.transport_failed is (mark is not None)
+
+
 @pytest.mark.parametrize(
     ("marks", "expired", "expected"),
     [
@@ -1268,12 +1311,16 @@ async def test_sweep_bus_discovers_an_actuator_that_answers_one_read_only(hass: 
         ({}, True, {"not_written"}),
     ],
 )
-def test_point_query_outcome(marks: dict, expired: bool, expected: set[str]) -> None:
+async def test_point_query_outcome(marks: dict, expired: bool, expected: set[str]) -> None:
     """The marks of the command worker on a delivery future, and what they say about a read."""
-    outcome = _point_query_outcome(SimpleNamespace(**marks), expired=expired, elapsed_s=2.5)  # type: ignore[arg-type]
+    written = asyncio.get_running_loop().create_future()
+    for mark, value in marks.items():
+        setattr(written, mark, value)
+    written.cancel()
+    outcome = _point_query_outcome(written, expired=expired, elapsed_s=2.5)
     assert {name for name in outcome._fields if getattr(outcome, name) is True} == expected
     assert outcome.elapsed_s == 2.5
-    assert outcome.transport_failed is (not expected or "not_written" in expected)
+    assert outcome.transport_failed is (not expected or "not_written" in expected or "timed_out" in expected)
     # A command timeout shows a slow gateway by itself, anything else by its time.
     assert outcome.gateway_is_slow is ({"unanswered", "timed_out"} <= expected)
 
@@ -1657,6 +1704,24 @@ async def test_a_cancelled_action_stays_cancelled_when_its_gateway_is_unloaded(h
         with pytest.raises(asyncio.CancelledError):
             await sweep
     assert gateway._sweep_bus_in_flight is False
+
+
+async def test_duplicate_unload_cancels_the_sweep_only_once(hass: HomeAssistant) -> None:
+    entry, gateway = _create_mock_gateway(hass, GATEWAY_MAC, name="F461")
+
+    async def sweep() -> None:
+        with services._sweep_in_flight(gateway):
+            unload, = entry._on_unload
+            unload()
+            unload()
+            assert task.cancelling() == 1
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(sweep())
+    await task
+    assert task.cancelling() == 0
+    assert gateway._sweep_bus_in_flight is False
+    assert entry._on_unload == []
 
 
 async def test_the_unload_callback_of_a_finished_sweep_cancels_nothing() -> None:

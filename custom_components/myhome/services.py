@@ -494,8 +494,8 @@ class _PointQueryOutcome(NamedTuple):
 
     @property
     def transport_failed(self) -> bool:
-        """Whether the read never went out or the connection was lost before a result."""
-        return self.not_written or not (self.responded or self.unanswered or self.busy)
+        """Whether delivery failed, timed out or ended without a result."""
+        return self.not_written or self.timed_out or not (self.responded or self.unanswered or self.busy)
 
     @property
     def waited_in_vain(self) -> bool:
@@ -508,6 +508,11 @@ class _PointQueryOutcome(NamedTuple):
         return self.unanswered and (
             self.timed_out or self.elapsed_s >= _SLOW_WHO18_UNANSWERED_THRESHOLD_S
         )
+
+
+def _written_successfully(written: asyncio.Future[Any]) -> bool:
+    """Whether the command worker resolved the delivery future normally."""
+    return written.done() and not written.cancelled() and written.exception() is None
 
 
 def _point_query_outcome(
@@ -530,8 +535,10 @@ def _point_query_outcome(
     busy = noted("_gateway_busy")
     return _PointQueryOutcome(
         responded=responded,
-        unanswered=not (responded or not_written or busy)
-        and (timed_out or noted("_empty_reply") or noted("_gateway_nack")),
+        # An exposed address can NACK on an open session. The worker resolves
+        # the future without either a reply list or an explicit NACK mark.
+        unanswered=not (responded or not_written or busy or noted("_gateway_desync"))
+        and (timed_out or noted("_empty_reply") or noted("_gateway_nack") or _written_successfully(written)),
         timed_out=timed_out,
         not_written=not_written,
         busy=busy,
@@ -576,7 +583,7 @@ async def _send_point_query(
         finally:
             # Nobody waits for it any more, also when the sweep is cancelled: not sent if still queued.
             written.cancel()
-        if written.done() and not written.cancelled() and written.exception() is None:
+        if _written_successfully(written):
             # The worker returns the time just before send(), without the queue polling delay.
             written_at = written.result()
             if (
@@ -622,7 +629,9 @@ def _transport_failure_streak(
     handler: MyHOMEGatewayHandler, failures: int, outcome: _PointQueryOutcome | None
 ) -> int | None:
     """Count consecutive transport failures, returning None to end this gateway's sweep."""
-    if outcome is None or not outcome.transport_failed:
+    # A command timeout identifies a slow gateway in the scan. The known and forced
+    # reads still run because the gateway accepted the frame for transmission.
+    if outcome is None or outcome.timed_out or not outcome.transport_failed:
         return 0
     failures += 1
     if failures >= _WHO18_TRANSPORT_FAILURE_LIMIT:
@@ -737,7 +746,7 @@ def _sweep_in_flight(handler: MyHOMEGatewayHandler) -> Iterator[None]:
 
     def _cancel_sweep_on_unload() -> None:
         nonlocal unloaded
-        if running and task is not None:
+        if running and not unloaded and task is not None:
             unloaded = True
             task.cancel()
 
@@ -1157,7 +1166,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
             # DIM 71 is NACKed by Gen 1A F453: skipped there unless force=True.
             include_actuator_dim71 = force or (
-                getattr(handler, "supports_who18_actuator_commands", True) is not False
+                getattr(handler, "live_supports_who18_actuator_commands", True) is not False
             )
 
             def _who18_queries() -> tuple[list[str], list[str]]:

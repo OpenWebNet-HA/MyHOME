@@ -788,7 +788,7 @@ class _LoadControlButtonBase(ButtonEntity, MyHOMEEntity):
         """Return True when WHO=18 is available and the gateway supports WHO=18 actuator commands."""
         return (
             self._gateway_handler.is_who_available(18)
-            and getattr(self._gateway_handler, "supports_who18_actuator_commands", True) is not False
+            and getattr(self._gateway_handler, "live_supports_who18_actuator_commands", True) is not False
         )
 
     async def async_added_to_hass(self) -> None:

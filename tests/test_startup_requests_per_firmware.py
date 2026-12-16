@@ -34,11 +34,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
 from homeassistant.core import State
+from homeassistant.helpers import entity_registry as er
 from OWNd.message import OWNHeatingEvent
 
+from custom_components.myhome.binary_sensor import MyHOMELoadControlBinarySensor
+from custom_components.myhome.button import (
+    LoadControlEnableButtonEntity,
+    prune_who18_actuator_buttons,
+)
 from custom_components.myhome.climate import MyHOMEClimate
 from custom_components.myhome.const import (
     CONF_FIRMWARE,
+    DOMAIN,
     ROLE_SECONDARY,
     ROLE_STANDBY,
     TOPOLOGY_SHARED,
@@ -237,15 +244,59 @@ def test_who18_actuator_support_follows_the_connected_gateway(hass, role):
     )
     primary.is_connected = True
     peer.is_connected = False
-    assert primary.supports_who18_actuator_commands is True
+    assert primary.supports_who18_actuator_commands is (role == ROLE_STANDBY)
+    assert primary.live_supports_who18_actuator_commands is True
 
     peer.is_connected = True
     if role == ROLE_STANDBY:
-        assert primary.supports_who18_actuator_commands is True
+        assert primary.live_supports_who18_actuator_commands is True
         primary.is_connected = False
-    assert primary.supports_who18_actuator_commands is False
+    assert primary.supports_who18_actuator_commands is (role == ROLE_STANDBY)
+    assert primary.live_supports_who18_actuator_commands is False
     peer.is_connected = False
+    assert primary.live_supports_who18_actuator_commands is True
+
+
+@pytest.mark.parametrize("role", [ROLE_STANDBY, ROLE_SECONDARY])
+async def test_who18_buttons_survive_a_disconnected_f461(hass, role):
+    """Keep the registered button while only an F453 can take the request."""
+    delegated = role == ROLE_SECONDARY
+    entry, primary = _create_mock_gateway(
+        hass, MAC, name="F453" if delegated else "F461", topology=TOPOLOGY_SHARED
+    )
+    _, peer = _create_mock_gateway(
+        hass, "00:03:50:aa:bb:02", name="F461" if delegated else "F453", topology=TOPOLOGY_SHARED,
+        role=role, primary_gateway=MAC, delegated_whos=[18] if delegated else None,
+    )
+    f461, f453 = (peer, primary) if delegated else (primary, peer)
+    f453.is_connected = f453._available = True
+    f461.is_connected = f461._available = False
+    primary.send_status_request = AsyncMock()
+    registry = er.async_get(hass)
+    button = registry.async_get_or_create("button", DOMAIN, f"{MAC}-18-72-enable", config_entry=entry)
+    assert prune_who18_actuator_buttons(hass, entry, primary) == 0
+    assert registry.async_get(button.entity_id) is button
     assert primary.supports_who18_actuator_commands is True
+    assert primary.live_supports_who18_actuator_commands is False
+    assert primary.is_who_available(18)
+    enable = LoadControlEnableButtonEntity(
+        hass=hass, name="Oven", device_id="72", where="72", manufacturer="BTicino", model="F523", gateway=primary
+    )
+    sensor = MyHOMELoadControlBinarySensor(
+        hass=hass, name="Oven", entity_name=None, device_id="72", where="72",
+        manufacturer="BTicino", model="F523", gateway=primary,
+    )
+    assert sensor._poll_on_add is True
+    assert enable.available is False
+    await sensor.async_update()
+    primary.send_status_request.assert_not_awaited()
+
+    f461.is_connected = f461._available = True
+    assert primary.live_supports_who18_actuator_commands is True
+    assert enable.available is True
+    await sensor.async_update()
+    primary.send_status_request.assert_awaited_once()
+    assert str(primary.send_status_request.await_args.args[0]) == "*#18*72#0*71##"
 
 
 def test_who18_target_is_the_gateway_itself_without_a_frame_to_route(hass, monkeypatch):

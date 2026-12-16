@@ -1584,7 +1584,16 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     @property
     def supports_who18_actuator_commands(self) -> bool:
-        """Whether the gateway serving WHO 18 supports actuator commands and Dimension 71."""
+        """Whether the configured WHO 18 gateway supports load-control entities.
+
+        Button creation and pruning must survive disconnects and temporary failover.
+        """
+        target = self._get_secondary_for_who(18) or self
+        return target._own_supports_who18_actuator_commands
+
+    @property
+    def live_supports_who18_actuator_commands(self) -> bool:
+        """Whether the current WHO 18 route accepts actuator commands and Dimension 71."""
         return self._who18_target()._own_supports_who18_actuator_commands
 
     @property
