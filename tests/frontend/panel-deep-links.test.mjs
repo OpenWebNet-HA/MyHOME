@@ -1956,3 +1956,152 @@ test("In-flight _layerPop timeout adopts existing layer without stacking duplica
     await tick(4);
   }
 });
+
+test("In-flight history.back() popstate defers _deferredLayerPush out of active popstate dispatch across detach/re-attach, close+reconnect, and synchronous cancel", async () => {
+  const data = baseInventory();
+  const makeHass = (connection) => ({
+    language: "en",
+    states: {
+      "cover.cucina": { state: "open", attributes: { friendly_name: "Tapparella cucina" } },
+    },
+    connection,
+    callWS: async (message) => {
+      if (message.type === "myhome/panel/inventory") return structuredClone(data);
+      if (message.type === "myhome/cover_profiles/overview") {
+        return {
+          entry_id: message.entry_id,
+          revision: 1,
+          capabilities: { profile_management: true, profile_assignment: true },
+          profiles: [],
+          covers: [{
+            entity_id: "cover.cucina",
+            name: "Tapparella cucina",
+            available: true,
+            advanced: false,
+            overrides: {},
+            effective: {
+              opening: { value: 24, origin: "native", provenance: { source: "automatic" } },
+              closing: { value: 23, origin: "native", provenance: { source: "automatic" } },
+            },
+          }],
+        };
+      }
+      if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+      return { session: null };
+    },
+  });
+  const makeConn = () => ({ subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} });
+
+  // 1. Detach + immediate re-attach while history.back() from disconnectedCallback is still in flight
+  window.history.replaceState(null, "", "/config/repairs");
+  window.history.pushState({ from: "/config/repairs" }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  const panel = document.createElement("myhome-panel");
+  panel.panel = { url_path: "myhome" };
+  panel.hass = makeHass(makeConn());
+  document.body.append(panel);
+  try {
+    await tick(8);
+    const root = panel.shadowRoot;
+    const tab = panel._calibrationTab;
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    assert.ok(tab._layer != null && window.history.state?.myhomeCalibration === tab._layer);
+
+    // Detach triggers _layerPop() -> async history.back(); immediate re-attach re-registers CalibrationTab._popped after onPop
+    panel.remove();
+    assert.ok(tab._inflightLayerPop != null, "detach started in-flight history.back()");
+    document.body.append(panel);
+    await tick(10);
+
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina", "reopened cover card must not be killed by settled popstate");
+    assert.ok(tab._layer != null, "reopened cover card must hold an active layer id");
+    assert.equal(window.history.state?.myhomeCalibration, tab._layer, "history state must match active layer without orphan");
+    assert.equal(window.history.state?.from, "/config/repairs");
+    assert.equal(tab._inflightLayerPop, null);
+    assert.equal(tab._deferredLayerPush, null);
+
+    // Direct Browser Back from the reopened card closes it and strips &cover=, and a 2nd Back returns to /config/repairs
+    window.history.back();
+    await tick(10);
+    assert.equal(openCard(root), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+    assert.equal(window.history.state?.from, "/config/repairs");
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/config/repairs");
+
+    // 2. Closing the cover card immediately followed by hass.connection reconnect before popstate settles
+    window.history.pushState({ from: "/config/repairs" }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(8);
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    assert.ok(tab._layer != null && window.history.state?.myhomeCalibration === tab._layer);
+
+    root.querySelector(".cal-page-close").click();
+    assert.ok(tab._inflightLayerPop != null, "close started in-flight history.back()");
+    // Reconnect synchronously before history.back()'s popstate settles
+    panel.hass = makeHass(makeConn());
+    await tick(10);
+
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina", "reconnected cover card must stay open without orphaning layer");
+    assert.ok(tab._layer != null);
+    assert.equal(window.history.state?.myhomeCalibration, tab._layer);
+    assert.equal(window.history.state?.from, "/config/repairs");
+
+    // Closing cleanly strips &cover=, then a single Back returns straight to /config/repairs (never reopening the closed card)
+    root.querySelector(".cal-page-close").click();
+    await tick(10);
+    assert.equal(openCard(root), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/config/repairs");
+    assert.equal(openCard(root), null);
+
+    // 3. Synchronous cancellation during popstate aborts the microtask-deferred push cleanly via identity guard
+    window.history.pushState({ from: "/config/repairs" }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(8);
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    assert.ok(tab._layer != null);
+
+    const origPushState = window.history.pushState.bind(window.history);
+    let pushCalls = 0;
+    let layerDuringPop = "unset";
+    let pushCallsDuringPop = -1;
+    window.history.pushState = (...args) => {
+      pushCalls += 1;
+      return origPushState(...args);
+    };
+    const cancelDuringPop = () => {
+      window.removeEventListener("popstate", cancelDuringPop);
+      layerDuringPop = tab._layer;
+      pushCallsDuringPop = pushCalls;
+      tab.clear();
+    };
+    try {
+      tab._layerPop();
+      assert.ok(tab._inflightLayerPop != null);
+      tab._layerPush();
+      assert.ok(tab._deferredLayerPush != null);
+      window.addEventListener("popstate", cancelDuringPop);
+      await tick(8);
+    } finally {
+      window.removeEventListener("popstate", cancelDuringPop);
+      window.history.pushState = origPushState;
+    }
+
+    assert.equal(layerDuringPop, null, "deferred push must not run synchronously during popstate dispatch");
+    assert.equal(pushCallsDuringPop, 0, "history.pushState must not fire synchronously during popstate dispatch");
+    assert.equal(pushCalls, 0, "cancelled microtask-deferred push must never call history.pushState");
+    assert.equal(tab._layer, null);
+    assert.equal(tab._deferredLayerPush, null);
+    assert.equal(tab._inflightLayerPop, null);
+    assert.equal(window.history.state?.myhomeCalibration, undefined, "cancelled deferred push must not leave an orphaned history layer");
+  } finally {
+    panel.remove();
+    document.body.replaceChildren();
+    await tick(4);
+  }
+});

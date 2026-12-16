@@ -2569,23 +2569,32 @@ export class CalibrationTab {
             if (this._inflightLayerPop !== inflight) return;
             this._clearInflightLayerPop();
             const deferred = this._deferredLayerPush;
-            this._deferredLayerPush = null;
             if (!deferred) return;
-            if (timedOut && view.history.state?.myhomeCalibration === id) {
-              if (!this._layer && this._context && (this._page || this._assign || this._mode.kind !== "list")) {
-                if (view.location.href === at) {
-                  this._layer = id;
-                  this._layerAt = at;
+            if (timedOut) {
+              this._deferredLayerPush = null;
+              if (view.history.state?.myhomeCalibration === id) {
+                if (!this._layer && this._context && (this._page || this._assign || this._mode.kind !== "list")) {
+                  if (view.location.href === at) {
+                    this._layer = id;
+                    this._layerAt = at;
+                    return;
+                  }
+                  const { myhomeCalibration, ...rest } = view.history.state;
+                  void myhomeCalibration;
+                  try { view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href); } catch { /* no history */ }
+                } else {
                   return;
                 }
-                const { myhomeCalibration, ...rest } = view.history.state;
-                void myhomeCalibration;
-                try { view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href); } catch { /* no history */ }
-              } else {
-                return;
               }
+              deferred();
+              return;
             }
-            deferred();
+            // Defer out of the active popstate dispatch so any _popped listener registered after onPop still sees _layer === null.
+            queueMicrotask(() => {
+              if (this._deferredLayerPush !== deferred) return;
+              this._deferredLayerPush = null;
+              deferred();
+            });
           };
           const onPop = () => {
             if (view.history.state?.myhomeCalibration === id) return;
