@@ -14,8 +14,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from OWNd.message import OWNMessage
 from OWNd.profiles import Legrand3578Profile
+from OWNd.transport.serial import SerialException
 from pytest_homeassistant_custom_component.common import MockConfigEntry
-from serialx import SerialException
 
 from custom_components.myhome.config_flow import (
     MyhomeConfigFlow,
