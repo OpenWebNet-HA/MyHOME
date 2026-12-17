@@ -1599,6 +1599,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#lighting-area-discovery" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Lighting area discovery
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2622,6 +2633,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#lighting-area-discovery" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Lighting area discovery
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2877,9 +2899,9 @@
 <tbody>
 <tr>
 <td style="text-align: left;"><strong>Lighting (WHO 1)</strong></td>
-<td style="text-align: center;">✅ Yes (<code>*#1*0##</code> on SCS; <code>.storage</code> + <code>WHO 13</code> dim <code>65/66</code> on <code>3578</code>)</td>
+<td style="text-align: center;">✅ Yes (<code>*#1*0##</code> + conditional per-area <code>*#1*&lt;A&gt;##</code> follow-up on SCS; <code>.storage</code> + <code>WHO 13</code> dim <code>65/66</code> on <code>3578</code>)</td>
 <td style="text-align: center;">Optional (custom names / classes)</td>
-<td style="text-align: left;">Point-to-point lights (<code>11</code>–<code>99</code>), <code>#4#&lt;Int&gt;</code> routed addresses, and <code>#9</code> OpenZigBee lights (omitted on <code>WHO 4</code>-only <code>F450</code> and LAN-blocked <code>F460</code>). Area/general broadcasts (<code>WHERE="0"</code> / <code>"00"</code>) do not create entities.</td>
+<td style="text-align: left;">Point-to-point lights (<code>01</code>–<code>09</code>, <code>0010</code>–<code>0015</code>, <code>10</code>–<code>99</code>, <code>1000</code>–<code>1015</code>), <code>#4#&lt;Int&gt;</code> routed addresses, and <code>#9</code> OpenZigBee lights (omitted on <code>WHO 4</code>-only <code>F450</code> and LAN-blocked <code>F460</code>). See <a href="#lighting-area-discovery">lighting area discovery</a> for the startup and reload rules. Area/general broadcasts (<code>WHERE="0"</code> / <code>"00"</code>) do not create entities.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>Automation / Covers (WHO 2)</strong></td>
@@ -2925,6 +2947,11 @@
 </tr>
 </tbody>
 </table>
+<h3 id="lighting-area-discovery">Lighting area discovery<a class="headerlink" href="#lighting-area-discovery" title="Permanent link">&para;</a></h3>
+<p>On SCS gateways, the general lighting request (<code>*#1*0##</code>) can miss individual lights on a busy bus. MyHOME checks for registered lights <strong>before</strong> sending the discovery requests. On a normal Home Assistant restart with known lights, it skips all main-bus area probes. The general request cannot reach lights behind an F422 interface, so after delivery MyHOME queries only the known sub-bus areas (<code>*#1*&lt;area&gt;#4#&lt;Int&gt;##</code>) that the gateway supports.</p>
+<p>MyHOME can run the follow-up on a <strong>blank start</strong> (no known lights) or when you <strong>reload the integration or add a gateway</strong> while Home Assistant is running. The general request must return at least one point-to-point lighting status, or it must be delivered and the gateway must have known F422 sub-bus lights (<code>#4#&lt;Int&gt;</code>). A partial reply counts even if the request times out. Zone requests and deferred entity polls wait for the follow-up to finish.</p>
+<p>To check all areas explicitly, run <a href="../services/#6-myhomesweep_bus"><code>myhome.sweep_bus</code></a>. It runs the follow-up whenever the general request was delivered or answered, even with no replies or registered lights. The transmitting gateway must remain connected and able to send.</p>
+<p>During a full follow-up, MyHOME queries populated areas first (<code>00</code>, <code>1</code>–<code>9</code>, <code>100</code>, then known or observed F422 areas), followed by unseen main-bus areas. By default, it skips <code>00</code> and <code>100</code> on <code>H4684</code> and <code>MH200</code>, skips F422 areas on <code>H4684</code>, and stops probing unseen areas after a slow empty response (at least 5 seconds or a timeout).</p>
 <hr />
 <h2 id="broadcast-re-sync-group-area-general">🔁 Broadcast re-sync (group / area / general)<a class="headerlink" href="#broadcast-re-sync-group-area-general" title="Permanent link">&para;</a></h2>
 <p>A group (<code>*1*x*#G##</code>), area (<code>*1*x*A##</code>) or general (<code>*1*x*0##</code>) command comes from a
