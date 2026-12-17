@@ -3256,7 +3256,7 @@
 <td style="text-align: left;"><strong>Always echoed</strong> — synthesized locally by <code>coso</code> even on an empty bus (including <code>#4#&lt;Int&gt;</code> local-bus frames).</td>
 </tr>
 <tr>
-<td style="text-align: left;"><strong><code>F460</code>, <code>F461</code> (<code>2.0.11</code>), <code>MyHomeServer1</code>, <code>3488</code></strong> (<code>bt_luci</code> + <code>empty_bus_txack</code>)</td>
+<td style="text-align: left;"><strong><code>F461</code> (<code>2.0.11</code>), <code>MyHomeServer1</code>, <code>3488</code></strong> (<code>bt_luci</code> + <code>empty_bus_txack</code>)</td>
 <td style="text-align: left;"><code>*#*1##</code> ACK in <code>~90–127 ms</code> when populated; <strong><code>*#*0##</code> NACK after <code>~2.05 s</code></strong> (<code>3×</code> retry) on unpopulated addresses</td>
 <td style="text-align: left;"><code>*#*0##</code> NACK (<code>50–52 ms</code> on live <code>F461</code>, zero SCS traffic)</td>
 <td style="text-align: left;"><strong>Actuator / local-bus dependent</strong> — echoed only when the target emits SCS <code>B8 &lt;addr&gt; 11/10 00</code> (echoed on <code>F411/2</code>, <code>F411/4</code>, General <code>0</code>; <strong>omitted</strong> behind <code>F422</code> <code>#4#II</code> local-bus interfaces and on 1st-gen actuators).</td>
@@ -3396,9 +3396,9 @@
 </tr>
 <tr>
 <td><strong>F460</strong> <em>(Unsupported over LAN)</em></td>
-<td>OpenWebNet / HMAC</td>
-<td>4 workers</td>
-<td>50 ms</td>
+<td>HMAC / identification only</td>
+<td>—</td>
+<td>—</td>
 <td>❌ Manual</td>
 <td>❌ <strong>Not supported over LAN</strong> — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (<code>BlockWho</code>, confirmed live on fw 2.0.18, #1080). Use <strong>F461</strong> instead (F460 &amp; F461 are mutually exclusive).</td>
 </tr>

@@ -2554,9 +2554,9 @@
 </tr>
 <tr>
 <td><strong>F460</strong> <em>(Unsupported over LAN)</em></td>
-<td>OpenWebNet / HMAC</td>
-<td>4 workers</td>
-<td>50 ms</td>
+<td>HMAC / identification only</td>
+<td>—</td>
+<td>—</td>
 <td>❌ Manual</td>
 <td>❌ <strong>Not supported over LAN</strong> — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (<code>BlockWho</code>, confirmed live on fw 2.0.18, #1080). Use <strong>F461</strong> instead (F460 &amp; F461 are mutually exclusive).</td>
 </tr>
@@ -2774,7 +2774,7 @@
 </div>
 <hr />
 <h2 id="gateway-startup-discovery-capabilities">Gateway Startup Discovery Capabilities<a class="headerlink" href="#gateway-startup-discovery-capabilities" title="Permanent link">&para;</a></h2>
-<p>During startup initial discovery, status queries are gated by the gateway profile (the WHOs it advertises) and then by what the gateway firmware actually forwards: a general request the firmware drops before the bus (<code>*#4*0##</code>, <code>*#16*0*5##</code> on the models noted below) is left out even though the profile advertises its WHO, and the climate zones of the SCS-only models among them ask <code>*#4*&lt;WHERE&gt;*0##</code> themselves. The second column is the profile, the third what the sweep sends:</p>
+<p>During startup initial discovery, status queries are gated by the gateway profile (the WHOs it advertises) and then by what the gateway firmware actually forwards: a general request the firmware drops before the bus (<code>*#4*0##</code>, <code>*#16*0*5##</code> on the models noted below) is left out even though the profile advertises its WHO, and the climate zones of the SCS-only models among them ask <code>*#4*&lt;WHERE&gt;*0##</code> themselves. The second column shows the profile’s discovery subsystems after LAN restrictions. The third shows what the sweep sends.</p>
 <!-- GATEWAY_DISCOVERY_START -->
 <table>
 <thead>
@@ -2830,9 +2830,9 @@
 </tr>
 <tr>
 <td style="text-align: left;"><strong>F460</strong> <em>(Unsupported over LAN)</em></td>
-<td style="text-align: left;">WHO 1, 2, 4, 18</td>
-<td style="text-align: left;">WHO 1, 2, 18 (firmware drops <code>*#4*0##</code>; inline <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>, <code>*#4*0*60##</code>)</td>
-<td style="text-align: left;">❌ <strong>Not supported over LAN</strong>: BTicino restricts F460 exclusively to Home + Control — stock <code>cfg/openserver</code> sets <code>BlockWho=0,1,2,9,4,14,15,18,22,29</code> on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN (the WHO list above applies to localhost/<code>127.0.0.1</code> emulation only). Replace with <strong>F461</strong> (mutually exclusive with F460 per <code>ST-00002702</code>) or another supported OpenWebNet gateway.</td>
+<td style="text-align: left;">none</td>
+<td style="text-align: left;">none</td>
+<td style="text-align: left;">❌ <strong>Not supported over LAN</strong>: BTicino restricts F460 exclusively to Home + Control — stock <code>cfg/openserver</code> sets <code>BlockWho=0,1,2,9,4,14,15,18,22,29</code> on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN. Replace with <strong>F461</strong> (mutually exclusive with F460 per <code>ST-00002702</code>) or another supported OpenWebNet gateway.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>F461</strong></td>

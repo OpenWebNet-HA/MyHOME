@@ -3311,9 +3311,9 @@
 </tr>
 <tr>
 <td><strong>F460</strong> <em>(Unsupported over LAN)</em></td>
-<td>OpenWebNet / HMAC</td>
-<td>4 workers</td>
-<td>50 ms</td>
+<td>HMAC / identification only</td>
+<td>—</td>
+<td>—</td>
 <td>❌ Manual</td>
 <td>❌ <strong>Not supported over LAN</strong> — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (<code>BlockWho</code>, confirmed live on fw 2.0.18, #1080). Use <strong>F461</strong> instead (F460 &amp; F461 are mutually exclusive).</td>
 </tr>
@@ -3549,7 +3549,7 @@
 <td style="text-align: left;"><code>command_worker_count</code></td>
 <td style="text-align: center;">Integer</td>
 <td style="text-align: center;"><code>1</code> (<code>2</code> on F455 and MyHomeServer1, via <code>command_session_default</code>)</td>
-<td style="text-align: left;">Range 1–4 capped by model (<code>1</code> on single-session models, <code>2</code> on 3488/MH202, <code>4</code> on F454/F455/F459/F460/F461/MyHomeServer1; <code>1–10</code> on Generic)</td>
+<td style="text-align: left;">Range 1–4 capped by model (<code>1</code> on single-session models, <code>2</code> on 3488/MH202, <code>4</code> on F454/F455/F459/F461/MyHomeServer1; <code>1–10</code> on Generic)</td>
 <td style="text-align: left;">Number of concurrent asynchronous command sessions (<code>*99*0##</code>) dispatched to the gateway.</td>
 </tr>
 <tr>
@@ -3779,7 +3779,7 @@
 <ul>
 <li>Boolean switch (Default: <code>False</code>; shown on standalone and shared-bus primary gateways, and inherited automatically by <code>secondary</code> and <code>standby</code> followers).</li>
 <li>Because BTicino/Legrand actuators store <code>WHO = 14</code> locks in volatile RAM and gateways do not support <code>*#14*&lt;WHERE&gt;##</code> status queries (<code>F461</code>, <code>MH200</code>, <code>MH201</code>, <code>MH200N</code>, <code>F450</code>, and <code>F455</code> return <code>*#*0##</code> <code>NACK</code>, while <code>MH202</code> silently stalls for <code>~8 s</code> without replying), cutting SCS bus power clears physical locks without notifying Home Assistant.</li>
-<li>When enabled on a gateway with <code>WHO = 14</code> command TX support (standalone <code>F450</code>, <code>F455</code>, <code>L4686SDK</code>, and non-loopback <code>F460</code> under <code>BlockWho</code> refuse outbound <code>WHO = 14</code> and never emit NACK bursts unless delegated to a capable shared-bus secondary), the integration re-sends <code>*14*0*&lt;WHERE&gt;##</code> on startup (before the initial bus sweep) and on every event-session reconnect for every non-exposed actuator tracked as <code>actuator_locked: true</code> (idempotent when the actuator stayed locked across a gateway-only restart, and re-locks actuators that lost power). Leave off if external clients unlock actuators while Home Assistant is disconnected.</li>
+<li>When enabled on a gateway with <code>WHO = 14</code> command TX support (standalone <code>F450</code>, <code>F455</code>, <code>L4686SDK</code>, and LAN-blocked <code>F460</code> refuse outbound <code>WHO = 14</code> and never emit NACK bursts unless delegated to a capable shared-bus secondary), the integration re-sends <code>*14*0*&lt;WHERE&gt;##</code> on startup (before the initial bus sweep) and on every event-session reconnect for every non-exposed actuator tracked as <code>actuator_locked: true</code> (idempotent when the actuator stayed locked across a gateway-only restart, and re-locks actuators that lost power). Leave off if external clients unlock actuators while Home Assistant is disconnected.</li>
 </ul>
 <h3 id="6-multi-room-audio-routing-tuners-dynamic-proxy-decoders-who-16-who-22">6. Multi-Room Audio Routing, Tuners &amp; Dynamic Proxy Decoders (<code>WHO = 16</code> / <code>WHO = 22</code>)<a class="headerlink" href="#6-multi-room-audio-routing-tuners-dynamic-proxy-decoders-who-16-who-22" title="Permanent link">&para;</a></h3>
 <ul>
