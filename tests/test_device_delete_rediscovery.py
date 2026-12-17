@@ -195,8 +195,9 @@ async def test_zigbee_2unit_switch_delete_and_sweep_bus_rediscovery(
             return _TierSendOutcome(True, False, False, False, [])
         return _TierSendOutcome(True, False, False, False, [])
 
-    with patch.object(
-        gw.zigbee_inventory, "_send_lowest_tier", side_effect=_fake_scan_send
+    with (
+        patch.object(gw._command_pool, "sending_workers", []),
+        patch.object(gw.zigbee_inventory, "_send_lowest_tier", side_effect=_fake_scan_send),
     ):
         await hass.services.async_call(DOMAIN, "sweep_bus", {}, blocking=True)
         await hass.async_block_till_done()

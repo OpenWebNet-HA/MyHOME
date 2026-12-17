@@ -612,9 +612,10 @@ async def test_gateway_resync_zigbee_services_and_init(hass) -> None:
     # and send_message uses gateway=handler.profile so ZigBee frames parse cleanly.
     await async_setup_services(hass)
     hass.data.setdefault(DOMAIN, {})[gw.mac] = {"entity": gw}
-    with patch.object(
-        gw.zigbee_inventory, "async_run_scan", new=AsyncMock()
-    ) as spy_sweep:
+    with (
+        patch.object(gw._command_pool, "sending_workers", []),
+        patch.object(gw.zigbee_inventory, "async_run_scan", new=AsyncMock()) as spy_sweep,
+    ):
         await hass.services.async_call(
             DOMAIN, "sweep_bus", {"gateway": gw.mac}, blocking=True
         )

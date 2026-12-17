@@ -551,6 +551,15 @@ WHO14_COMMANDS_REFUSED = frozenset({"F450", "F455", "L4686SDK"})
 # All 12 other emulated gateways (F453AV, MH200N, MH202, F454, F459, MyHomeServer1, 3488,
 # F461, F460 localhost, F455, MH201, L4686SDK) support DIM 71 + WHAT 71/73/74 on 7N#0 (N=1..63).
 WHO18_ACTUATOR_COMMANDS_REFUSED = frozenset({"F450", "F453", "H4684", "MH200"})
+# Gateways that hold a WHO 18 dimension read that nothing answers (``*#18*52*51##``,
+# ``*#18*52*113##``, ``*#18*71#0*71##``) for 10 s before the NACK: F455, per-WHO bus timeout
+# table ``0x08045f74`` = 10,000 ms for WHO 18 (own-firmware-oracle
+# ``findings/backtraces/baremetal/f455_baremetal_backtrace.md``) and live F455 1.0.76, where
+# the 43 unanswered reads of one ``myhome.sweep_bus`` held the command queue for 430 s. The
+# Linux gateways (``bt_supervisione``) ACK within 2 s (3 s for dimension 71), the MH201 at once.
+# Listed here, a gateway is not asked for an unknown address at all. One that is not listed and as
+# slow is found out by the sweep at its first unanswered read (``services.py``).
+SLOW_ENERGY_SCAN_GATEWAYS = frozenset({"F455"})
 # Gateways confirmed to forward WHO=2 Dimension 10 (*#2*WHERE*10##) shutter status reads:
 # - 7 Linux coso automation gateways in own-firmware-oracle (3488, F454, F459, F460, F461,
 #   MH202, MyHomeServer1: verdict=out on *#2*31*10## and *#2*11#4#02*10##).
@@ -575,6 +584,7 @@ _ZONE_REQUEST_MODELS = sorted(
     | ZONE_ACTUATOR_REQUEST_REFUSED
     | WHO14_COMMANDS_REFUSED
     | WHO18_ACTUATOR_COMMANDS_REFUSED
+    | SLOW_ENERGY_SCAN_GATEWAYS
     | WHO2_DIM10_REQUEST_SUPPORTED
     | ILLUMINANCE_REQUEST_REFUSED
     | COVER_PRE_MOVE_STOP_EMITTED
@@ -814,6 +824,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     _event_trace_open: bool = False
     _event_trace_disconnects: int = 0
     _remote_blocked_warned: bool = False
+    # Whether a ``myhome.sweep_bus`` of this gateway is running (``services._sweep_in_flight``).
+    _sweep_bus_in_flight: bool = False
     connected_since: datetime | None = None
     event_connections: int = 0
 
@@ -1183,6 +1195,13 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if probe is None:  # pragma: no cover - a fixed, well-formed frame
             return self
         return self._delegated_target(probe) or self._failover_target(probe) or self
+
+    def _who18_target(self) -> MyHOMEGatewayHandler:
+        """The gateway a WHO 18 status request goes through, the way ``send_status_request`` routes it."""
+        probe = OWNCommand.parse("*#18*51*113##")
+        if probe is None:
+            return self
+        return self._peek_delegated_target(probe) or self._peek_failover_target(probe) or self
 
     @property
     def actuator_request_refused(self) -> bool:
@@ -1565,11 +1584,22 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     @property
     def supports_who18_actuator_commands(self) -> bool:
-        """Whether this gateway (or its WHO=18 shared-bus secondary) supports WHO=18 actuator commands."""
-        sec = self._get_secondary_for_who(18)
-        if sec is not None and sec is not self:
-            return sec._own_supports_who18_actuator_commands
-        return self._own_supports_who18_actuator_commands
+        """Whether the configured WHO 18 gateway supports load-control entities.
+
+        Button creation and pruning must survive disconnects and temporary failover.
+        """
+        target = self._get_secondary_for_who(18) or self
+        return target._own_supports_who18_actuator_commands
+
+    @property
+    def live_supports_who18_actuator_commands(self) -> bool:
+        """Whether the current WHO 18 route accepts actuator commands and Dimension 71."""
+        return self._who18_target()._own_supports_who18_actuator_commands
+
+    @property
+    def slow_energy_scan(self) -> bool:
+        """Whether each WHO 18 read of an empty address holds the gateway that serves it for 10 s (F455)."""
+        return self._who18_target()._model_key in SLOW_ENERGY_SCAN_GATEWAYS
 
     @property
     def zone_actuator_request_refused(self) -> bool:

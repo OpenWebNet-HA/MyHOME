@@ -268,6 +268,7 @@ async def test_services(hass: HomeAssistant, fast_bus_pacing):
         gateway = hass.data[DOMAIN]["00:03:50:00:12:34"]["entity"]
         gateway.send = AsyncMock()
         gateway.send_status_request = AsyncMock()
+        gateway.sending_workers = []  # The send mocks replace the finished setup workers.
 
         # Test sync_time service (sends combined datetime *#13**#22... and time *#13**#0...)
         await hass.services.async_call(

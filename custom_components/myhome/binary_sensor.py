@@ -1972,7 +1972,7 @@ class MyHOMELoadControlBinarySensor(MyHOMEEntity, BinarySensorEntity):
 
     async def async_update(self) -> None:
         """Request Dimension 71 status (``*#18*7N#0*71##``) when supported by the gateway."""
-        if getattr(self._gateway_handler, "supports_who18_actuator_commands", True) is False:
+        if getattr(self._gateway_handler, "live_supports_who18_actuator_commands", True) is False:
             return
         cmd = build_request_actuator_status(self._where)
         if cmd is not None:
