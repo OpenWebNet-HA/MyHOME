@@ -22,6 +22,7 @@ from OWNd.profiles import GenericGatewayProfile, get_gateway_profile
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome import capability_probe as probe
+from custom_components.myhome import gateway
 from custom_components.myhome.const import CONF_STANDALONE_ZONES, DOMAIN
 from custom_components.myhome.diagnostics import async_get_config_entry_diagnostics
 from custom_components.myhome.gateway import (
@@ -42,6 +43,8 @@ IDENTITY = ["*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##
 # Probes of zone 1 whose replies can go on after the command session closed the request.
 MULTI_REPLY = (
     "*#4*0##",
+    "*#4*#0##",
+    "*#4*#0#1##",
     "*#4*0#0*20##",
     "*#4*0#1*20##",
     "*#4*0*60##",
@@ -141,13 +144,32 @@ def test_probe_defaults_and_profile_detection():
         assert probe._is_unknown_gateway_profile(
             SimpleNamespace(_model_key="", profile=get_gateway_profile(model))
         )
-    for model in ("F454", "3578", "L4686SDK", "3559", "088230"):
+    for model in (
+        "3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
+        "H4684", "L4686SDK", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
+        "3578", "3559", "088230",
+    ):
         assert not probe._is_unknown_gateway_profile(
             SimpleNamespace(_model_key=model, profile=None)
         )
     assert not probe._is_unknown_gateway_profile(
         SimpleNamespace(_model_key="", profile=None, is_zigbee_address_family=True)
     )
+    for model, unknown in (("F454", False), ("F452", True), ("FutureGW999", True)):
+        assert probe._is_unknown_gateway_profile(
+            SimpleNamespace(profile=SimpleNamespace(model_name=model))
+        ) is unknown
+
+
+@pytest.mark.parametrize("model", ["F452", "F452V", "F458", "H4890", "067292"])
+async def test_unemulated_gateway_probes_on_first_sweep(hass, no_delays, model):
+    """Even a named OWNd profile can lack firmware-oracle results."""
+    await async_setup_services(hass)
+    handler = _gateway(hass, model)
+    assert probe._is_unknown_gateway_profile(handler)
+    await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
+    assert "*#13**0##" not in _sent(handler)
+    assert len(handler.last_capability_probe["frames"]) == 28
 
 
 @pytest.mark.parametrize("data", [{}, {"force": True}, {"probe_capabilities": True}])
@@ -256,6 +278,16 @@ async def test_sweep_matrix_before_energy_queries(hass, model, data, monkeypatch
     assert any(
         "Download Diagnostics" in line and "192.0.2.1" not in line for line in caplog.messages
     )
+
+
+@pytest.mark.parametrize(("latency", "slow"), [(2999.9, False), (3000.0, True), (10000.0, True)])
+async def test_central_timeout_still_measures_latency(hass, monkeypatch, latency, slow):
+    handler = _gateway(hass)
+    monkeypatch.setattr(probe, "_PROBE_DELAY", 0)
+    central = _written("_command_timeout", latency=latency)
+    handler.send_status_request.side_effect = lambda msg: central if str(msg) == "*#4*#0##" else None
+    await probe.async_probe_capabilities(handler)
+    assert handler.last_capability_probe["inferred_hints"]["who4_central_probe_slow"] is slow
 
 
 async def test_probe_wire_outcomes_and_diagnostics(hass, monkeypatch):
@@ -622,6 +654,70 @@ async def test_cancelled_service_call_stops_the_probe(hass, no_delays):
     assert not handler._capability_probe_in_flight
     assert not handler.sweep_active
     assert handler.config_entry._on_unload == []
+
+
+async def test_who4_turn_excludes_lock_and_pacing_from_probe_timeout(hass, monkeypatch):
+    """Simulate a gateway that paces direct WHO 4 calls inline unless the caller owns the wire."""
+    handler = _gateway(hass)
+    handler.sending_workers = [asyncio.current_task()]
+    handler._who4_wire_owner = None
+    monkeypatch.setattr(probe, "_PROBE_DELAY", 0)
+    monkeypatch.setattr(probe, "_PROBE_TIMEOUT", 0.05)
+    ack = _written(replies=["*#4*1*0*0210##"], latency=None)
+    timeout = _written("_command_timeout", latency=10000.0)
+    responses = {"*#4*#0##": ack, "*#4*1*0##": timeout}
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(probe, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    turns = []
+
+    @contextlib.asynccontextmanager
+    async def read_turn(target):
+        assert target is handler and target._who4_wire_owner is None
+        clock.now += 16  # Time spent waiting for a previous reader.
+        target._who4_wire_owner = asyncio.current_task()
+        try:
+            yield target
+        finally:
+            target._who4_wire_owner = None
+
+    async def slow_pacing(_written, _msg):
+        await asyncio.Event().wait()  # The probe deadline would expire before pacing finishes.
+
+    async def send(msg):
+        if msg.who != 4:
+            assert handler._who4_wire_owner is None
+            return None
+        turns.append(str(msg))
+        clock.now += 0.25
+        written = responses.get(str(msg))
+        if handler._who4_wire_owner is not asyncio.current_task() and handler.sending_workers:
+            async with read_turn(handler):
+                await handler.pace_startup_status_write(written, msg)
+        return written
+
+    def quiet(_since):
+        assert handler._who4_wire_owner is asyncio.current_task()
+        clock.now += 16
+
+    def recover(_written):
+        assert handler._who4_wire_owner is asyncio.current_task()
+
+    monkeypatch.setattr(gateway, "who4_read_turn", read_turn, raising=False)
+    handler.pace_startup_status_write = AsyncMock(side_effect=slow_pacing)
+    handler.send_status_request.side_effect = send
+    handler._wait_for_bus_quiet.side_effect = quiet
+    handler._wait_for_who4_recovery = AsyncMock(side_effect=recover)
+    await probe.async_probe_capabilities(handler)
+    frames = handler.last_capability_probe["frames"]
+    assert frames["*#4*#0##"]["outcome"] == "ack_replies"
+    assert frames["*#4*#0##"]["reply_count"] == 1
+    assert frames["*#4*#0##"]["latency_ms"] == 250.0
+    assert frames["*#4*1*0##"]["outcome"] == "timeout"
+    assert turns == [frame for frame in frames if frame.startswith("*#4*")]
+    handler.pace_startup_status_write.assert_not_awaited()
+    handler._wait_for_bus_quiet.assert_awaited_once()
+    assert handler._wait_for_who4_recovery.await_args_list == [call(ack), call(timeout)]
+    assert handler._who4_wire_owner is None
 
 
 async def test_probe_is_paced_like_a_sweep(hass, monkeypatch):

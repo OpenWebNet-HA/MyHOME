@@ -168,9 +168,11 @@ Actively queries status across all configured subsystems (lighting, automation, 
 
 ### Gateway capabilities
 
-Unidentified and Generic gateways automatically run 28 additional read-only checks. Set `probe_capabilities: true` to check a known gateway after a firmware update. The checks run after the general sweep and before the energy point queries, so queued energy polls cannot delay them. This option is independent of `force`. ZigBee gateways use their existing inventory scan. The sweep skips the clock read on unidentified gateways and the L4686SDK, including its 3559 and 088230 aliases, even with both options enabled.
+The sweep automatically runs 28 additional read-only checks on SCS gateways whose firmware has not been emulated. These include F452, F452V, F458, H4890, Generic and unidentified models. The sweep skips the clock read on all of them and on the L4686SDK (including its 3559 and 088230 aliases), even with `force: true`.
 
-The checks cover gateway identity, heating controls, one local heating zone (zone 1 if none is known), lighting, automation, alarm, sound and energy. Each request can take up to 15 seconds, and after a request that several devices answer, the next one waits until the bus is quiet, so allow several minutes. Entities discovered meanwhile are polled once the checks are over.
+For emulated models (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, L4686SDK, MH200, MH200N, MH201, MH202 and MyHomeServer1), set `probe_capabilities: true` to run the checks, for example after a firmware update. This option is independent of `force`. ZigBee gateways (3578) use their existing inventory scan.
+
+The checks run after the general sweep and before the energy point queries. They cover gateway identity, heating controls, one local heating zone (zone 1 if none is known), lighting, automation, alarm, sound and energy. Each request has up to 15 seconds for queuing and a response. Waiting for a heating read turn and for the bus to settle after multi-frame replies, including central unit replies, can take additional time. Allow several minutes. Entities discovered meanwhile are polled once the checks are over.
 
 `timeout` means that the gateway received the request and did not answer. A request that never left the send queue, or that is routed to a different gateway, is marked `not_sent`. A dropped or interrupted command session can leave a request marked `cancelled`. The checks stop without publishing results if the gateway is unloaded or reloaded, refuses the password, or refuses all command connections. Reloading also clears the results of earlier runs, so download Diagnostics first.
 
@@ -181,7 +183,7 @@ After the completion message in the log, download **Diagnostics** for the gatewa
 | :--- | :---: | :---: | :--- | :--- |
 | `gateway` | string | No | Target gateway MAC address. By default, the sweep skips followers on a shared bus. Specify a follower explicitly to include it. | `"00:03:50:20:00:01"` |
 | `force` | boolean | No | Force probe across all subsystems regardless of gateway profile restrictions, including the general requests the gateway firmware drops (`*#4*0##`, `*#16*0*5##` on most models; see [runtime behaviour](runtime_behaviour.md)). Defaults to `false`, which sends the same general requests as the startup sweep. | `true` |
-| `probe_capabilities` | boolean | No | Include read-only capability checks for a known gateway. Defaults to `false`. | `true` |
+| `probe_capabilities` | boolean | No | Include read-only checks on emulated SCS gateways. Defaults to `false`. Other SCS gateways always run the checks. | `true` |
 
 ### Example YAML Call
 ```yaml

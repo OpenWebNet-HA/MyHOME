@@ -113,9 +113,13 @@ async def test_setup_entry_generic_test_failure_retries(hass: HomeAssistant):
             unique_id="00:03:50:00:12:36",
         )
         config_entry.add_to_hass(hass)
+        # A previous setup may have published an alias containing imported YAML.
+        mac = config_entry.data["mac"]
+        hass.data.setdefault(DOMAIN, {})[mac] = {CONF_PLATFORMS: {"climate": {"1": {"zone": "1"}}}}
         assert not await hass.config_entries.async_setup(config_entry.entry_id)
         await hass.async_block_till_done()
         assert config_entry.state is ConfigEntryState.SETUP_RETRY
+        assert CONF_PLATFORMS not in hass.data[DOMAIN][mac]
         assert not hass.config_entries.flow.async_progress_by_handler(DOMAIN)
 
 

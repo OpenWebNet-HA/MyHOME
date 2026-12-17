@@ -50,6 +50,7 @@ from .panel import (
     async_set_panel_sidebar,
     panel_gateway_path,
 )
+from .repairs import async_delete_legacy_yaml_imported_issue
 from .topology import (
     entry_for_mac,
     entry_is_follower,
@@ -210,6 +211,7 @@ class MyhomeOptionsFlowHandler(
                 )
                 if has_snapshot and user_input.get(CONF_CLEAR_MIGRATED_YAML) is True:
                     self.options.pop(CONF_MIGRATED_YAML_PLATFORMS, None)
+                    async_delete_legacy_yaml_imported_issue(self.hass, self.config_entry.entry_id)
                 if is_serial:
                     self.options.pop(CONF_TRANSITION_MODE, None)
                     self.options.pop(CONF_REAPPLY_ACTUATOR_LOCKS, None)

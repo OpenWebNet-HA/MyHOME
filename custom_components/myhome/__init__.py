@@ -547,6 +547,7 @@ async def _async_cleanup_failed_setup(
     stale = hass.data.get(DOMAIN, {}).get(entry.data.get(CONF_MAC))
     if isinstance(stale, dict):
         stale.pop(CONF_ENTITY, None)
+        stale.pop(CONF_PLATFORMS, None)
         stale.pop("bus_monitor", None)
 
 

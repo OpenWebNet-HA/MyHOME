@@ -96,6 +96,11 @@ def async_create_legacy_yaml_imported_issue(
     )
 
 
+def async_delete_legacy_yaml_imported_issue(hass: HomeAssistant, entry_id: str) -> None:
+    """Remove the import warning when the saved YAML snapshot is cleared."""
+    async_delete_issue(hass, DOMAIN, f"{ISSUE_LEGACY_YAML_IMPORTED}_{entry_id}")
+
+
 def async_create_unknown_model_issue(hass: HomeAssistant, entry_id: str, code: str) -> None:
     """Create a repair issue asking the user to report an unknown WHO=13 code."""
     async_create_issue(
