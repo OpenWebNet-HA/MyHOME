@@ -4048,25 +4048,22 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         )
         return written
 
-    async def send(self, message: OWNCommand, *, is_cancel: bool = False) -> asyncio.Future[float]:
-        """Queue a command; the returned future resolves to the monotonic write time."""
-        delegated = self._delegated_target(message)
-        if delegated is not None:
-            # Read by ``command_in_flight``: the gateway that writes it, whatever the options say later.
-            setattr(message, "_myhome_handed_to", delegated)
-            if is_cancel:
-                return await delegated.send(message, is_cancel=True)
-            return await delegated.send(message)
-        standby = self._failover_target(message)
-        if standby is not None:
-            # Read by ``command_in_flight``: the gateway that writes it, whatever the options say later.
-            setattr(message, "_myhome_handed_to", standby)
-            if is_cancel:
-                return await standby.send(message, is_cancel=True)
-            return await standby.send(message)
+    async def send(
+        self, message: OWNCommand, *, is_cancel: bool = False, guard: Callable[[], bool] | None = None
+    ) -> asyncio.Future[float]:
+        """Queue a command with an optional last-moment check on the writing gateway."""
+        target = self._delegated_target(message)
+        if target is None:
+            target = self._failover_target(message)
+        if target is not None:
+            # Read by command_in_flight even if the routing options subsequently change.
+            setattr(message, "_myhome_handed_to", target)
+        sender = target if target is not None else self._command_pool
+        if guard is not None:
+            return await sender.send(message, is_cancel=is_cancel, guard=guard)
         if is_cancel:
-            return await self._command_pool.send(message, is_cancel=True)
-        return await self._command_pool.send(message)
+            return await sender.send(message, is_cancel=True)
+        return await sender.send(message)
 
     async def send_fade_step(self, message: OWNCommand) -> asyncio.Future[float]:
         """Queue an intermediate software fade step; superseded by newer steps or commands."""

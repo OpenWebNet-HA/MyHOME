@@ -2113,6 +2113,8 @@ async def test_audit_items_6_8_9_10_area0_canonical_advanced_restore_short_runs_
                 # (b) Started pulse locked 1.0s into a 2.0s slat rotation -> freezes at ~50%
                 #     and claims *#2*38*10*10*1*001*12## (0 -> 1) instead of snapping to 100%!
                 await cov_f401._async_start_tilt(80)
+                cov_f401.handle_event(OWNEvent.parse("*2*1*38##"))
+                assert cov_f401._move_confirmed
                 cov_f401._tilt_start_time = time.monotonic() - 1.0
                 cov_f401.handle_event(OWNEvent.parse("*#2*38*10*10*1*001*12##"))
                 assert cov_f401.actuator_locked is True
