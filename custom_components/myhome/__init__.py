@@ -13,7 +13,7 @@ from homeassistant.config_entries import (
     ConfigEntryState,
 )
 from homeassistant.const import CONF_HOST, CONF_MAC
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import CoreState, Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
@@ -269,6 +269,8 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bool:
     """Set up a MyHOME gateway from a config entry."""
+    # Setup can span the transition from starting to running.
+    setup_while_running = hass.state is CoreState.running
     # Yield once so an eager reload task spawned by ConfigSubentryFlow.async_step_user
     # (before ConfigSubentryFlowManager.async_finish_flow commits async_add_subentry)
     # observes the newly added subentry in entry.subentries.
@@ -317,6 +319,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         broadcast_resync=_broadcast_resync,
         reapply_actuator_locks=_reapply_actuator_locks,
     )
+    gateway._setup_while_running = setup_while_running
     # Clear any stale F460 unsupported-gateway repair before gateway.test() so
     # switching to a supported model or loopback does not leave an ERROR repair
     # stuck if the replacement unit initially fails auth or is unreachable.

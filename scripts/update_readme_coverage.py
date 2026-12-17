@@ -93,6 +93,7 @@ COMPONENT_NOTES = {
     "custom_components/myhome/light_dali.py": "DALI DT8 feature-lock and Home Assistant colour-mode mutual exclusion helpers",
     "custom_components/myhome/light_fade.py": "Software-stepped dimmer brightness fade interpolation and cancellation engine",
     "custom_components/myhome/light_group.py": "Declared physical SCS lighting group entities (WHO=1, WHERE=#G) with member rollup",
+    "custom_components/myhome/lighting_discovery.py": "WHO=1 per-area lighting discovery follow-up recovering actuators dropped by *#1*0##",
     "custom_components/myhome/load_control.py": "WHO=18 load-control actuator (F522/F523) addressing, Dimension 71 parser, and command builders",
     "custom_components/myhome/lock.py": "WHO=6 video door-entry electric strikes with constant-time PIN verification",
     "custom_components/myhome/media_player.py": "WHO=16 / WHO=22 F441/F441M audio zones, WHO=16/22 FM RDS tuners, and dynamic streaming proxy",

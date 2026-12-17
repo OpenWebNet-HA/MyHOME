@@ -51,6 +51,7 @@ REVIEWED: dict[str, str] = {
     "cover.py::MyHOMECover._is_own_point_message": "WHO 2 Dimension 10: promotion and completeness apply only on the cover's own point-to-point WHERE",
     "gateway_resync.py::LightingResyncManager.handle_ptp_echo": "WHO 1 point-to-point echo: WHERE is the APL address",
     "gateway_resync.py::LightingResyncManager.schedule_resync": "WHO 1 point-to-point echo: WHERE is the APL address",
+    "lighting_discovery.py::who1_point_scope": "WHO 1 point-to-point lighting scope: validates non-ZigBee APL WHERE (+ optional F422 interface)",
     "topology.py::GatewayTopologyMixin._correlate_shared_bus_traffic": "general-frame test for shared-bus correlation",
     "device_health.py::message_where": "WHO 1 / 1001 point frames: WHERE (+ F422 interface) is the actuator address",
     "gateway_sessions.py::_extract_target_key": "FrameScheduler target key: (WHO, WHERE) serialization key across all subsystems",
