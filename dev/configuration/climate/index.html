@@ -956,6 +956,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#home-control-weekly-schedules-myhomeserver1-f460" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ☁️ Home + Control Weekly Schedules (MyHomeServer1 / F460)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="☁️ Home + Control Weekly Schedules (MyHomeServer1 / F460)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#recommended-architecture-resilience-trade-off" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Recommended Architecture &amp; Resilience Trade-Off
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#push-driven-secondary-probes-where-100" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2590,6 +2618,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#home-control-weekly-schedules-myhomeserver1-f460" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ☁️ Home + Control Weekly Schedules (MyHomeServer1 / F460)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="☁️ Home + Control Weekly Schedules (MyHomeServer1 / F460)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#recommended-architecture-resilience-trade-off" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Recommended Architecture &amp; Resilience Trade-Off
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#push-driven-secondary-probes-where-100" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2662,6 +2718,10 @@
 <h1 id="climate-heating-who-4">Climate &amp; Heating (WHO = 4)<a class="headerlink" href="#climate-heating-who-4" title="Permanent link">&para;</a></h1>
 <p>The <strong>MyHOME</strong> integration provides full control for heating, cooling, central thermoregulation units, and zone thermostats operating on OpenWebNet <strong>WHO = 4</strong>.</p>
 <p>In v2, setup and management are <strong>100% UI-first</strong>: climate zones and central units are automatically discovered over the SCS bus without manual YAML configuration files.</p>
+<div class="admonition important">
+<p class="admonition-title">Important</p>
+<p><strong>Using the Home + Control app (<code>MyHomeServer1</code> or <code>F460</code>)?</strong> Weekly thermostat schedules and the per-zone <em>"Manual until changed"</em> setting are <strong>managed by the Legrand / Netatmo Home + Control cloud</strong>, not by OpenWebNet <code>WHO = 4</code>. Setpoints written from Home Assistant (<code>climate.set_temperature</code>) hold until Home + Control's scheduler pushes its next time slot or weekly reset. See <a href="#home-control-weekly-schedules">Home + Control Weekly Schedules (<code>MyHomeServer1</code> / <code>F460</code>)</a> below for protocol boundaries and recommended architecture.</p>
+</div>
 <hr />
 <h2 id="auto-discovery">🚀 Auto-Discovery<a class="headerlink" href="#auto-discovery" title="Permanent link">&para;</a></h2>
 <p>When your gateway connects to Home Assistant:</p>
@@ -2751,6 +2811,41 @@
 * <strong>How a central unit is recognised</strong>: by a frame of the 99-zone central unit itself (such as <code>*4*WHAT*#0##</code>; a 4-zone central unit's <code>*4*WHAT*#0#N##</code> is not one, see section 2) or by a seasonal status or a dimension the central unit sends for one of its zones (<code>*4*110*#Z##</code>, <code>*#4*#Z*14*TTTT*M##</code>). A report that comes through an interface (a WHERE ending in <code>#4#II</code>) is another bus's central unit: the zones of the gateway's own bus stay what they are, nothing is asked on that bus and its season is not taken. Likewise a zone behind an interface and the local zone with the same number are two zones: each takes only its own frames. An actuator status (dimension 20) is never one, and with WHERE <code>#0</code> it creates no entity and reaches none: an F461 2.0.11 on a plant with no central unit answered the all-zone actuator request <code>*#4*#0*20##</code> with <code>*#4*#0*20*1##</code> (#944), and its zones stay standalone (<code>*#4*Z*#14*TTTT*M##</code>).</p>
 </li>
 </ul>
+<hr />
+<p><a id="home-control-weekly-schedules"></a></p>
+<h2 id="home-control-weekly-schedules-myhomeserver1-f460">☁️ Home + Control Weekly Schedules (<code>MyHomeServer1</code> / <code>F460</code>)<a class="headerlink" href="#home-control-weekly-schedules-myhomeserver1-f460" title="Permanent link">&para;</a></h2>
+<p>On installations managed with the <strong>Legrand / BTicino Home + Control</strong> app — through either a <strong>MyHomeServer1</strong> or a <strong>BTicino F460</strong> (<code>MyHOME Server</code>, which is Home + Control only and blocks remote LAN OpenWebNet per <a href="https://github.com/OpenWebNet-HA/MyHOME/issues/1080">#1080</a>, so Home Assistant talks OpenWebNet via <code>MyHomeServer1</code> or another supported OpenWebNet gateway on the plant) — thermostat weekly schedules are <strong>managed by the Home + Control cloud</strong> rather than through OpenWebNet <code>WHO = 4</code>:</p>
+<ul>
+<li><strong>OpenWebNet <code>WHO = 4</code> Protocol Boundary</strong>: OpenWebNet <code>WHO = 4</code> (both the published protocol and the gateway <code>bt_termo</code> translator) has <strong>no command</strong> to switch Home + Control's scheduler into <em>"Manual until changed"</em> and <strong>no command</strong> to create or edit weekly schedules. Over OpenWebNet <code>WHO = 4</code>, Home Assistant can only:<ul>
+<li>write a setpoint (<code>*#4*Z*#14*TTTT*M##</code> / <code>*#4*#Z*#14*TTTT*M##</code>) or zone mode (<code>*4*0/1/303*Z##</code>) to the SCS thermostat on the bus, or</li>
+<li>select an existing pre-programmed schedule (<code>1..3</code>) or scenario (<code>1..16</code>) on a physical <code>3550</code> (<code>#0</code>) or <code>4695</code> (<code>#0#N</code>) central unit.</li>
+</ul>
+</li>
+<li><strong>What Happens on <code>climate.set_temperature</code></strong>: Calling <code>climate.set_temperature</code> writes <code>*#4*Z*#14*TTTT*M##</code> directly to the SCS thermostat. That manual override holds only until <strong>Home + Control's weekly scheduler</strong> pushes the next scheduled time slot (or weekly/Monday schedule transition), unless that zone has been individually set to <em>"Manual until changed"</em> in the <strong>Home + Control</strong> app.</li>
+<li><strong>Programmatic Schedule Control</strong>: Toggling <em>"Manual until changed"</em> or editing weekly schedules programmatically on a Home + Control plant (<code>MyHomeServer1</code> or <code>F460</code>) requires the <strong>Legrand / Netatmo Home + Control cloud API</strong>, not local OpenWebNet <code>WHO = 4</code>.</li>
+</ul>
+<h3 id="recommended-architecture-resilience-trade-off">Recommended Architecture &amp; Resilience Trade-Off<a class="headerlink" href="#recommended-architecture-resilience-trade-off" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Approach</th>
+<th style="text-align: left;">How It Works</th>
+<th style="text-align: left;">Trade-Off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>1. Hardware / Home + Control Fallback Schedule + HA Overrides <em>(Recommended)</em></strong></td>
+<td style="text-align: left;">Keep a sensible baseline weekly schedule in <strong>Home + Control</strong> (or on a physical <code>3550</code> / <code>4695</code> central unit) and let Home Assistant send temporary overrides for occupancy, open windows, away mode, or boost.</td>
+<td style="text-align: left;"><strong>Single-point failure isolation:</strong> if Home Assistant restarts or goes offline, the heating/cooling plant still follows a safe weekly schedule instead of staying frozen indefinitely at the last manual temperature.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>2. Permanent Manual Mode (<code>"Manual until changed"</code>) Driven by HA</strong></td>
+<td style="text-align: left;">Individually set each thermostat to <em>"Manual until changed"</em> in the <strong>Home + Control</strong> app (or via the Legrand / Netatmo Home + Control API) and drive every schedule transition from Home Assistant automations or the HA <a href="https://www.home-assistant.io/integrations/schedule/">Schedule</a> integration.</td>
+<td style="text-align: left;"><strong>Dual-failure risk:</strong> if Home Assistant stops or loses network connectivity, no scheduled temperature transitions occur until Home Assistant recovers.</td>
+</tr>
+</tbody>
+</table>
 <hr />
 <h2 id="push-driven-secondary-probes-where-100">🌡️ Push-Driven Secondary Probes (<code>WHERE ≥ 100</code>)<a class="headerlink" href="#push-driven-secondary-probes-where-100" title="Permanent link">&para;</a></h2>
 <p>In plants with secondary temperature sensors (e.g. BTicino <code>3455</code> radio probes connected via <code>L4577</code> radio interfaces), sensor addresses have 3 digits (e.g. <code>WHERE = 105</code> corresponds to the first secondary probe of Zone 5).</p>

@@ -1587,6 +1587,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#thermostat-setpoint-reverts-to-a-weekly-schedule-or-resets-every-monday-on-home-control-myhomeserver1-f460" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Thermostat setpoint reverts to a weekly schedule (or resets every Monday) on Home + Control (MyHomeServer1 / F460)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#cover-position-is-wrong" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2999,6 +3010,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#thermostat-setpoint-reverts-to-a-weekly-schedule-or-resets-every-monday-on-home-control-myhomeserver1-f460" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Thermostat setpoint reverts to a weekly schedule (or resets every Monday) on Home + Control (MyHomeServer1 / F460)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#cover-position-is-wrong" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3306,6 +3328,15 @@
 <li><strong>Ghost Zone 99</strong>: If a user configured <code>zone: 99</code> or <code>zone: "99"</code> in <code>myhome.yaml</code> based on the commercial product name, Home Assistant created and persisted <code>&lt;mac&gt;-4-99</code> in the Entity Registry. Because zone 99 does not physically exist on that bus, its Dimension 14 query (<code>*#4*99*14##</code>) failed, raising an <code>unresponsive_zone</code> repair alert.</li>
 <li><strong>Resolution</strong>: Delete the phantom entity in <strong>Settings → Devices &amp; services → Entities</strong>. Removing the entity deletes its entry from Home Assistant's Entity Registry; Home Assistant then invokes <code>async_will_remove_from_hass()</code>, which confirms the registry entry is gone and permanently clears the repair issue from the Issue Registry. Because physical 3550 traffic is addressed to <code>#0</code>, bus sweeps will never resurrect or invent Zone 99. (If an installation physically contains a 99th zone thermostat, genuine traffic addressed to zone 99 will discover and manage it normally).</li>
 <li><strong>YAML &amp; Bus Coalescing</strong>: When configured in <code>myhome.yaml</code> (e.g. <code>zone: "#0"</code> named <code>Centrale termoregolazione</code>), the YAML device and bus discovery coalesce cleanly on address <code>#0</code>, routing all broadcast traffic to the configured entity without creating a duplicate <code>Central Unit 0</code> entity (the default name of a central unit found on the bus; older versions called it <code>Climate Zone 0</code> until the first restart, and an entity created then keeps the id <code>climate.climate_zone_0</code>).</li>
+</ul>
+</li>
+</ul>
+<h3 id="thermostat-setpoint-reverts-to-a-weekly-schedule-or-resets-every-monday-on-home-control-myhomeserver1-f460">Thermostat setpoint reverts to a weekly schedule (or resets every Monday) on Home + Control (<code>MyHomeServer1</code> / <code>F460</code>)<a class="headerlink" href="#thermostat-setpoint-reverts-to-a-weekly-schedule-or-resets-every-monday-on-home-control-myhomeserver1-f460" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Cause</strong>: On plants configured with the <strong>Home + Control</strong> app (<code>MyHomeServer1</code> or <code>F460</code>), weekly thermostat schedules are <strong>managed by the Legrand / Netatmo Home + Control cloud</strong>, not by OpenWebNet <code>WHO = 4</code>. Calling <code>climate.set_temperature</code> writes <code>*#4*Z*#14*TTTT*M##</code> to the SCS thermostat, which stays active only until Home + Control's scheduler pushes its next scheduled slot or weekly reset. OpenWebNet <code>WHO = 4</code> has no command to switch Home + Control zones into <em>"Manual until changed"</em> or to write/edit weekly schedules.</li>
+<li><strong>Resolution</strong>:<ul>
+<li><strong>Recommended</strong>: Keep a safe fallback weekly schedule in <strong>Home + Control</strong> and send temporary overrides from Home Assistant (if Home Assistant goes offline, the plant still follows the weekly schedule instead of freezing at the last manual setpoint).</li>
+<li><strong>Permanent manual control</strong>: Switch each thermostat individually to <em>"Manual until changed"</em> in the <strong>Home + Control</strong> app, or manage schedule/manual state through the <strong>Legrand / Netatmo Home + Control cloud API</strong>. See <a href="../climate/#home-control-weekly-schedules">Home + Control Weekly Schedules</a>.</li>
 </ul>
 </li>
 </ul>

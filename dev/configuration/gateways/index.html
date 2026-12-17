@@ -3415,6 +3415,10 @@
 </div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
+<p><strong>Home + Control Weekly Climate Schedules (<code>MyHomeServer1</code> / <code>F460</code>)</strong>: When <strong>Home + Control</strong> is used (<code>MyHomeServer1</code>, or <code>F460</code> alongside another OpenWebNet gateway — note <code>F460</code> blocks LAN OpenWebNet per <a href="https://github.com/OpenWebNet-HA/MyHOME/issues/1080">#1080</a>), weekly thermostat schedules and the per-zone <em>"Manual until changed"</em> mode are managed by the <strong>Legrand / Netatmo Home + Control cloud</strong> outside OpenWebNet <code>WHO = 4</code>. Local OpenWebNet setpoint writes (<code>climate.set_temperature</code>) act as overrides until the next scheduled transition; see <a href="../climate/#home-control-weekly-schedules">Home + Control Weekly Schedules</a>.</p>
+</div>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
 <p><strong>MH201 Configuration &amp; Firmware Updates</strong>: Because the <strong>MH201</strong> belongs to Legrand / BTicino's hotel product line (<em>MH201 hotel room scenario manager</em>), updating its firmware (for example to <code>3.6.44</code>) requires <strong>MyHotelSuite</strong> — plain <strong>MyHOME_Suite</strong> fails with a null-reference error when attempting to update an MH201.</p>
 </div>
 <div class="admonition tip">
