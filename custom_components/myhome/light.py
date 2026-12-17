@@ -6,16 +6,10 @@ import time
 from typing import Any, cast
 
 from homeassistant.components.light import (  # type: ignore[attr-defined, unused-ignore]
-    ATTR_BRIGHTNESS,
-    ATTR_BRIGHTNESS_PCT,
-    ATTR_COLOR_TEMP_KELVIN,
-    ATTR_FLASH,
-    ATTR_HS_COLOR,
-    ATTR_RGB_COLOR,
-    ATTR_TRANSITION,
     FLASH_LONG,
     FLASH_SHORT,
     LightEntity,
+    LightEntityStateAttribute,
 )
 from homeassistant.components.light.const import (
     DOMAIN as PLATFORM,
@@ -93,6 +87,15 @@ from .light_fade import DEFAULT_FIRST_ECHO_TIMEOUT, SoftwareFadeEngine
 from .light_group import MyHOMELightGroup, _color_modes_from_flags
 from .myhome_device import MyHOMEEntity
 from .services import async_register_turn_on_timed_service
+from .typing_compat import (
+    LIGHT_SERVICE_ARG_BRIGHTNESS,
+    LIGHT_SERVICE_ARG_BRIGHTNESS_PCT,
+    LIGHT_SERVICE_ARG_COLOR_TEMP_KELVIN,
+    LIGHT_SERVICE_ARG_FLASH,
+    LIGHT_SERVICE_ARG_HS_COLOR,
+    LIGHT_SERVICE_ARG_RGB_COLOR,
+    LIGHT_SERVICE_ARG_TRANSITION,
+)
 from .where_grammar import (
     bus_interface_from_message,
     canonical_point_spelling,
@@ -786,7 +789,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             self._attr_color_mode = ColorMode(last_mode)
 
         # 2. Restore brightness
-        last_brightness = last_state.attributes.get(ATTR_BRIGHTNESS)
+        last_brightness = last_state.attributes.get(LightEntityStateAttribute.BRIGHTNESS)
         if isinstance(last_brightness, (int, float)):
             self._attr_brightness = int(last_brightness)
             self._attr_brightness_pct = eight_bits_to_percent(self._attr_brightness)
@@ -795,7 +798,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 self._last_brightness_pct = self._attr_brightness_pct
 
         # 3. Restore color temperature (Kelvin / mireds)
-        last_kelvin = last_state.attributes.get(ATTR_COLOR_TEMP_KELVIN)
+        last_kelvin = last_state.attributes.get(LightEntityStateAttribute.COLOR_TEMP_KELVIN)
         last_mired = last_state.attributes.get(ATTR_COLOR_TEMP)
         if isinstance(last_kelvin, (int, float)):
             self._attr_color_temp_kelvin = int(last_kelvin)
@@ -807,14 +810,14 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             self._color_temp_restored = True
 
         # 4. Restore HS / RGB color
-        last_hs = last_state.attributes.get(ATTR_HS_COLOR)
+        last_hs = last_state.attributes.get(LightEntityStateAttribute.HS_COLOR)
         if isinstance(last_hs, (list, tuple)) and len(last_hs) == 2:
             self._attr_hs_color = (float(last_hs[0]), float(last_hs[1]))
             r, g, b = color_hs_to_RGB(self._attr_hs_color[0], self._attr_hs_color[1])
             self._attr_rgb_color = (r, g, b)
             self._hs_color_restored = True
         else:
-            last_rgb = last_state.attributes.get(ATTR_RGB_COLOR)
+            last_rgb = last_state.attributes.get(LightEntityStateAttribute.RGB_COLOR)
             if isinstance(last_rgb, (list, tuple)) and len(last_rgb) == 3:
                 self._attr_rgb_color = (int(last_rgb[0]), int(last_rgb[1]), int(last_rgb[2]))
                 self._attr_hs_color = color_RGB_to_hs(*self._attr_rgb_color)
@@ -1238,32 +1241,32 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
     async def _async_turn_on(self, **kwargs: Any) -> None:
         """Send the switch-on Home Assistant asked for."""
         self._reset_brightness_refresh_guard()
-        if ATTR_FLASH in kwargs and self._attr_supported_features & LightEntityFeature.FLASH:
-            if kwargs[ATTR_FLASH] == FLASH_SHORT:
+        if LIGHT_SERVICE_ARG_FLASH in kwargs and self._attr_supported_features & LightEntityFeature.FLASH:
+            if kwargs[LIGHT_SERVICE_ARG_FLASH] == FLASH_SHORT:
                 await self._send_switch_on(OWNLightingCommand.flash(self._full_where, 0.5))
                 return
-            elif kwargs[ATTR_FLASH] == FLASH_LONG:
+            elif kwargs[LIGHT_SERVICE_ARG_FLASH] == FLASH_LONG:
                 await self._send_switch_on(OWNLightingCommand.flash(self._full_where, 1.5))
                 return
 
         # HS / HSV color control (DALI F429)
-        if (ATTR_HS_COLOR in kwargs or ATTR_RGB_COLOR in kwargs) and (
+        if (LIGHT_SERVICE_ARG_HS_COLOR in kwargs or LIGHT_SERVICE_ARG_RGB_COLOR in kwargs) and (
             ColorMode.HS in self._attr_supported_color_modes
             or ColorMode.RGB in self._attr_supported_color_modes
         ):
-            if ATTR_HS_COLOR in kwargs:
-                h, s = kwargs[ATTR_HS_COLOR]
+            if LIGHT_SERVICE_ARG_HS_COLOR in kwargs:
+                h, s = kwargs[LIGHT_SERVICE_ARG_HS_COLOR]
                 r, g, b = color_hs_to_RGB(h, s)
             else:
-                r, g, b = kwargs[ATTR_RGB_COLOR]
+                r, g, b = kwargs[LIGHT_SERVICE_ARG_RGB_COLOR]
                 h, s = color_RGB_to_hs(r, g, b)
 
             # Determine Value (brightness 0-100%)
             pending = self._pending_cmd_brightness_pct
-            if ATTR_BRIGHTNESS in kwargs:
-                v = eight_bits_to_min_percent(kwargs[ATTR_BRIGHTNESS])
-            elif ATTR_BRIGHTNESS_PCT in kwargs:
-                v = kwargs[ATTR_BRIGHTNESS_PCT]
+            if LIGHT_SERVICE_ARG_BRIGHTNESS in kwargs:
+                v = eight_bits_to_min_percent(kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS])
+            elif LIGHT_SERVICE_ARG_BRIGHTNESS_PCT in kwargs:
+                v = kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS_PCT]
             elif pending is not None and time.monotonic() < pending[1]:
                 v = pending[0]
             elif self._attr_brightness_pct is not None and self._attr_brightness_pct > 0:
@@ -1287,7 +1290,10 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 await self._send_switch_on(cmd)
             return
 
-        has_brightness_kwarg = ATTR_BRIGHTNESS in kwargs or ATTR_BRIGHTNESS_PCT in kwargs
+        has_brightness_kwarg = (
+            LIGHT_SERVICE_ARG_BRIGHTNESS in kwargs
+            or LIGHT_SERVICE_ARG_BRIGHTNESS_PCT in kwargs
+        )
         combined_ct_brightness = False
         prev_pending_br = self._pending_cmd_brightness_pct
         tok_ct_br: list[Any] | None = None
@@ -1302,10 +1308,10 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
 
         # Color temperature control (DALI Tunable White)
         if (
-            ATTR_COLOR_TEMP_KELVIN in kwargs or ATTR_COLOR_TEMP in kwargs
+            LIGHT_SERVICE_ARG_COLOR_TEMP_KELVIN in kwargs or ATTR_COLOR_TEMP in kwargs
         ) and ColorMode.COLOR_TEMP in self._attr_supported_color_modes:
-            if ATTR_COLOR_TEMP_KELVIN in kwargs:
-                target_kelvin = int(kwargs[ATTR_COLOR_TEMP_KELVIN])
+            if LIGHT_SERVICE_ARG_COLOR_TEMP_KELVIN in kwargs:
+                target_kelvin = int(kwargs[LIGHT_SERVICE_ARG_COLOR_TEMP_KELVIN])
                 target_mireds = color_temperature_kelvin_to_mired(target_kelvin)
             else:
                 target_mireds = int(kwargs[ATTR_COLOR_TEMP])
@@ -1320,9 +1326,9 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 )
             if has_brightness_kwarg:
                 raw_br = (
-                    int(kwargs[ATTR_BRIGHTNESS_PCT])
-                    if ATTR_BRIGHTNESS_PCT in kwargs
-                    else eight_bits_to_min_percent(int(kwargs[ATTR_BRIGHTNESS]))
+                    int(kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS_PCT])
+                    if LIGHT_SERVICE_ARG_BRIGHTNESS_PCT in kwargs
+                    else eight_bits_to_min_percent(int(kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS]))
                 )
                 if raw_br > 0:
                     combined_ct_brightness = True
@@ -1365,18 +1371,18 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 or ColorMode.RGB in self._attr_supported_color_modes
             )
         ) or (
-            ATTR_TRANSITION in kwargs
+            LIGHT_SERVICE_ARG_TRANSITION in kwargs
             and self._attr_supported_features & LightEntityFeature.TRANSITION
         ):
-            transition = float(kwargs.get(ATTR_TRANSITION, 0.0))
+            transition = float(kwargs.get(LIGHT_SERVICE_ARG_TRANSITION, 0.0))
 
             if has_brightness_kwarg:
                 target_pct = (
-                    int(kwargs[ATTR_BRIGHTNESS_PCT])
-                    if ATTR_BRIGHTNESS_PCT in kwargs
-                    else eight_bits_to_percent(int(kwargs[ATTR_BRIGHTNESS]))
+                    int(kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS_PCT])
+                    if LIGHT_SERVICE_ARG_BRIGHTNESS_PCT in kwargs
+                    else eight_bits_to_percent(int(kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS]))
                 )
-                if target_pct == 0 and int(kwargs.get(ATTR_BRIGHTNESS, 0)) > 0:
+                if target_pct == 0 and int(kwargs.get(LIGHT_SERVICE_ARG_BRIGHTNESS, 0)) > 0:
                     target_pct = 1  # brightness 1..2 of 255 is "on at minimum", not off
 
                 if target_pct == 0:
@@ -1467,7 +1473,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                     OWNLightingCommand.set_brightness(
                         self._full_where, clamped_target, int(transition)
                     )
-                    if ATTR_TRANSITION in kwargs
+                    if LIGHT_SERVICE_ARG_TRANSITION in kwargs
                     else OWNLightingCommand.set_brightness(self._full_where, clamped_target)
                 )
                 await self._send_with_pending_brightness(
@@ -1535,10 +1541,10 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
 
         try:
             if (
-                ATTR_TRANSITION in kwargs
+                LIGHT_SERVICE_ARG_TRANSITION in kwargs
                 and self._attr_supported_features & LightEntityFeature.TRANSITION
             ):
-                transition = float(kwargs[ATTR_TRANSITION])
+                transition = float(kwargs[LIGHT_SERVICE_ARG_TRANSITION])
                 start_pct = (
                     self._attr_brightness_pct
                     if self._attr_is_on and self._attr_brightness_pct is not None
@@ -1564,11 +1570,11 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 )
                 return
 
-            if ATTR_FLASH in kwargs and self._attr_supported_features & LightEntityFeature.FLASH:
-                if kwargs[ATTR_FLASH] == FLASH_SHORT:
+            if LIGHT_SERVICE_ARG_FLASH in kwargs and self._attr_supported_features & LightEntityFeature.FLASH:
+                if kwargs[LIGHT_SERVICE_ARG_FLASH] == FLASH_SHORT:
                     await self._gateway_handler.send(OWNLightingCommand.flash(self._full_where, 0.5))
                     return
-                elif kwargs[ATTR_FLASH] == FLASH_LONG:
+                elif kwargs[LIGHT_SERVICE_ARG_FLASH] == FLASH_LONG:
                     await self._gateway_handler.send(OWNLightingCommand.flash(self._full_where, 1.5))
                     return
 
