@@ -1369,7 +1369,7 @@ def _validate_expose_action(val: typing.Any) -> list[dict[str, typing.Any]]:
 
 
 # Master probe Z of zone 1..99 (required for #0 temperature writes on bt_termo
-# gateways: F461 020011, F460 020012, and MyHomeServer1 028206 translate 1..99
+# gateways: F461 020011 and MyHomeServer1 028206 translate 1..99
 # to SCS D1 <ZZ> 03 02 F0 <TT> <TT> 00 and silently NACK >= 100), external probe
 # N00 (N = 1..9), or individual probe PZZ (P = 1..8, ZZ = 01..99).
 # 0 and 001..099 address all probes and all probes of a zone, and #Z addresses

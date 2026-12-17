@@ -4980,7 +4980,7 @@ def test_prune_who14_lock_buttons_handles_uninitialized_entity_registry_and_remo
             assert prune_who14_lock_buttons(MagicMock(), entry, gw_f450) == 0
 
     # 2. peer_handles_who(peer, 14) enforces remote_blocked_who (e.g. F460 over LAN in #1039)
-    #    without mutating MagicMock peers, while allowing loopback / non-blocked peers.
+    #    without mutating MagicMock peers or treating RX as TX support.
     f460_like_profile = SimpleNamespace(remote_blocked_who=(0, 1, 2, 4, 9, 14, 15, 18, 22, 29))
     peer_lan_effective = SimpleNamespace(
         _effective_profile=lambda: f460_like_profile,
@@ -4997,12 +4997,13 @@ def test_prune_who14_lock_buttons_handles_uninitialized_entity_registry_and_remo
     )
     assert peer_handles_who(peer_lan_direct, 14) is False
 
-    peer_loopback = SimpleNamespace(
-        _effective_profile=lambda: f460_like_profile,
-        _profile_supports_who=lambda w: True,
-        _own_supports_who14_commands=True,
+    # Without a transport predicate the RX check can pass, but TX must still be refused.
+    rx_only_peer = SimpleNamespace(
+        _effective_profile=lambda: SimpleNamespace(remote_blocked_who=(14,)),
+        _profile_supports_who=lambda w: w == 14,
+        _own_supports_who14_commands=False,
     )
-    assert peer_handles_who(peer_loopback, 14) is True
+    assert peer_handles_who(rx_only_peer, 14) is False
 
     # MagicMock peer without _effective_profile / gateway must not synthesize those attributes
     mock_peer = MagicMock()

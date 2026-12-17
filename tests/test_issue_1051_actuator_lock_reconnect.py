@@ -4,7 +4,7 @@ Covers:
 1. Replay of @ermanno00's MH201 (3.6.44) + L4671/2 Area 6 (61-64) logs and Review #2 `1.3`/`4.1`
    delayed scope end-stop self-heal & false-positive guards.
 2. Dimension 10 (`F401` / `K4672M2S`) reconnect re-read (`*#2*<WHERE>*10##`), strictly gated to
-   gateways supporting WHO 2 Dimension 10 (`3488`, `F454`, `F459`, `F460`, `F461`, `MH202`,
+   gateways supporting WHO 2 Dimension 10 (`3488`, `F454`, `F459`, `F461`, `MH202`,
    `MyHomeServer1`, `MH201`, `L4686SDK`) with `WHO = 2` TX allowed (`2 not in remote_blocked_who`),
    explicitly excluding `F455` and legacy `bt_luci` (`H4684`, `MH200`, `F453`, `F453AV`, `MH200N`).
 3. Opt-in `reapply_actuator_locks=True` gateway option:
@@ -2489,9 +2489,8 @@ async def test_who14_tx_capability_dim10_model_gates_remote_blocked_and_multi_ga
        yet DOES poll `*#2*W*10##` on reconnect.
     2. Standalone `F455` and `F450` send neither `*14*0*W##` nor `*#2*W*10##`.
     3. `F460` over remote LAN (`BlockWho`) sends neither `*14*0*W##` nor `*#2*W*10##` and reports
-       `is_who_available(14) is False` / `peer_handles_who(..., 14) is False`, whereas `F460` over
-       loopback (`127.0.0.1`) allows both!
-    4. `*#2*W*10##` reconnect polls run strictly on the 9 Dimension 10-capable models and are
+       `is_who_available(14) is False` / `peer_handles_who(..., 14) is False`.
+    4. `*#2*W*10##` reconnect polls run strictly on the 8 Dimension 10-capable models and are
        skipped on `F455`, `F450`, `Generic`, and legacy `bt_luci` (`H4684`, `MH200`, `F453`,
        `F453AV`, `MH200N`).
     5. Tier 1 (`delegated_whos={14}`), Tier 3 (WHO 14-refusing primary + capable secondary),
@@ -2499,7 +2498,7 @@ async def test_who14_tx_capability_dim10_model_gates_remote_blocked_and_multi_ga
        send `*14*0*W##` exactly once without duplicating or NACKing."""
     assert WHO14_COMMANDS_REFUSED == frozenset({"F450", "F455", "L4686SDK"})
     assert WHO2_DIM10_REQUEST_SUPPORTED == frozenset(
-        {"3488", "F454", "F459", "F460", "F461", "L4686SDK", "MH201", "MH202", "MYHOMESERVER1"}
+        {"3488", "F454", "F459", "F461", "L4686SDK", "MH201", "MH202", "MYHOMESERVER1"}
     )
     for sdk_alias in ("L4686SDK", "3559", "088230", "N4686SDK"):
         assert 14 not in gateway_delegatable_whos(sdk_alias)
@@ -2541,39 +2540,35 @@ async def test_who14_tx_capability_dim10_model_gates_remote_blocked_and_multi_ga
     assert sdk_reqs == ["*#2*21*10##"]
     await sdk_gw.close_listener()
 
-    # 2. F460 remote LAN vs F460 loopback (127.0.0.1)
-    for host, expect_allowed, mac_sfx in (
-        ("192.168.1.60", False, "02"),
-        ("127.0.0.1", True, "03"),
-    ):
-        f460_entry, f460_gw = _make_gateway(
-            hass,
-            model="F460",
-            mac=f"00:03:50:10:52:{mac_sfx}",
-            host=host,
-            reapply_actuator_locks=True,
-            platforms={
-                COVER_PLATFORM: {
-                    "21": {CONF_WHERE: "21", CONF_NAME: "F460 Dim10", CONF_ADVANCED_SHUTTER: True},
-                }
-            },
-        )
-        assert f460_gw._own_supports_who14_commands is expect_allowed
-        assert peer_handles_who(f460_gw, 14) is expect_allowed
-        assert peer_handles_who_tx(f460_gw, 14) is expect_allowed
-        assert f460_gw.is_who_available(14) is expect_allowed
-        await _setup_covers(hass, f460_entry, f460_gw)
-        f460_gw._actuator_locks.set_point_lock("21", None, True, observed=True)
-        cmds: list[str] = []
-        reqs: list[str] = []
-        f460_gw.send = AsyncMock(side_effect=lambda c, **_kw: cmds.append(str(c)))
-        f460_gw.send_status_request = AsyncMock(side_effect=lambda r: reqs.append(str(r)))
-        f460_gw._on_event_connection_state_change(False)
-        f460_gw._on_event_connection_state_change(True)
-        await hass.async_block_till_done()
-        assert cmds == (["*14*0*21##"] if expect_allowed else [])
-        assert reqs == (["*#2*21*10##"] if expect_allowed else [])
-        await f460_gw.close_listener()
+    # 2. F460 BlockWho refuses both WHO 14 and Dimension 10 over LAN.
+    f460_entry, f460_gw = _make_gateway(
+        hass,
+        model="F460",
+        mac="00:03:50:10:52:02",
+        host="192.168.1.60",
+        reapply_actuator_locks=True,
+        platforms={
+            COVER_PLATFORM: {
+                "21": {CONF_WHERE: "21", CONF_NAME: "F460 Dim10", CONF_ADVANCED_SHUTTER: True},
+            }
+        },
+    )
+    assert f460_gw._own_supports_who14_commands is False
+    assert peer_handles_who(f460_gw, 14) is False
+    assert peer_handles_who_tx(f460_gw, 14) is False
+    assert f460_gw.is_who_available(14) is False
+    await _setup_covers(hass, f460_entry, f460_gw)
+    f460_gw._actuator_locks.set_point_lock("21", None, True, observed=True)
+    cmds: list[str] = []
+    reqs: list[str] = []
+    f460_gw.send = AsyncMock(side_effect=lambda c, **_kw: cmds.append(str(c)))
+    f460_gw.send_status_request = AsyncMock(side_effect=lambda r: reqs.append(str(r)))
+    f460_gw._on_event_connection_state_change(False)
+    f460_gw._on_event_connection_state_change(True)
+    await hass.async_block_till_done()
+    assert cmds == []
+    assert reqs == []
+    await f460_gw.close_listener()
 
     # 3. Exhaustive Dim 10 model gate check across supported vs excluded models
     for idx, (model, should_poll_dim10) in enumerate(

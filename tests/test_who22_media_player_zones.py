@@ -441,8 +441,6 @@ def test_validate_media_player_schema_rejects_invalid(bad_entry: dict) -> None:
         ("MyHomeServer1", SYNTHETIC_HOST, set(), True),
         ("F461", SYNTHETIC_HOST, set(), True),
         ("F460", SYNTHETIC_HOST, set(), False),  # Remote LAN F460 BlockWho drops WHO=22
-        ("F460", "127.0.0.1", set(), True),  # Loopback F460 bypasses BlockWho
-        ("F460", "127.0.0.1", {22}, False),  # Loopback F460 delegating WHO=22 away
         ("3488", SYNTHETIC_HOST, set(), True),
         ("MyHomeServer1", SYNTHETIC_HOST, {16}, False),  # Shared-bus WHO=16 delegated away
         ("MyHomeServer1", SYNTHETIC_HOST, {22}, False),  # Shared-bus WHO=22 delegated away
@@ -505,11 +503,9 @@ def test_gateway_should_discover_who22_zones_all_branches(hass: HomeAssistant) -
     ):
         assert mhs1._should_discover_who22_zones() is True
 
-    # Remote F460 LAN TCP drops WHO 22 TX via BlockWho; loopback 127.0.0.1 runs discovery
+    # F460 BlockWho prevents LAN discovery.
     f460_lan = _make_real_handler(hass, "F460", host=SYNTHETIC_HOST)
     assert f460_lan._should_discover_who22_zones() is False
-    f460_local = _make_real_handler(hass, "F460", host="127.0.0.1")
-    assert f460_local._should_discover_who22_zones() is True
 
 
 @pytest.mark.asyncio
@@ -2446,21 +2442,15 @@ async def test_remote_f460_blocks_who22_zones_and_shared_bus_who22_delegation(
     from custom_components.myhome.media_player import async_setup_entry
     from custom_components.myhome.services import SERVICE_SWEEP_BUS, async_setup_services
 
-    # 1. Remote LAN F460 vs loopback 127.0.0.1 F460
+    # 1. F460 blocks WHO 22 over LAN.
     f460_lan = _make_real_handler(hass, "F460", host=SYNTHETIC_HOST, mac="00:03:50:f4:60:11")
     f460_lan.send = AsyncMock()
     f460_lan.send_status_request = AsyncMock()
     f460_lan.send_paced = AsyncMock()
-    f460_local = _make_real_handler(hass, "F460", host="127.0.0.1", mac="00:03:50:f4:60:12")
-    f460_local.send = AsyncMock()
-    f460_local.send_status_request = AsyncMock()
-    f460_local.send_paced = AsyncMock()
 
     assert is_who_remote_blocked(f460_lan, 22) is True
-    assert is_who_remote_blocked(f460_local, 22) is False
     assert is_who_remote_blocked(_make_gateway(), 22) is False
     assert who22_zones_enabled(f460_lan) is False
-    assert who22_zones_enabled(f460_local) is True
 
     # Stub gateway without profile_supports_who_tx falls back to profile_supports_who
     stub_ok = SimpleNamespace(profile_supports_who=lambda w: w == 22)
@@ -2515,22 +2505,14 @@ async def test_remote_f460_blocks_who22_zones_and_shared_bus_who22_delegation(
         await async_setup_entry(hass, entry_pri, added_pri.extend)  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player entity setup callback
     assert added_pri == []
 
-    # 3. myhome.sweep_bus skips WHO=22 on remote LAN F460 (force=False), sends on loopback F460
+    # 3. myhome.sweep_bus skips all discovery on LAN F460.
     await async_setup_services(hass)
     attach_gateway(f460_lan.mac, f460_lan)
-    attach_gateway(f460_local.mac, f460_local)
 
     await hass.services.async_call(
         DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: f460_lan.mac, "force": False}, blocking=True
     )
     assert f460_lan.send_paced.await_args.args[0] == []
-
-    await hass.services.async_call(
-        DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: f460_local.mac, "force": False}, blocking=True
-    )
-    local_sent = f460_local.send_paced.await_args.args[0]
-    assert "*#22*5#3#0#0*12##" in local_sent
-    assert "*#22*5#3#0#0*1##" in local_sent
 
 
 @pytest.mark.asyncio

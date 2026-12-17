@@ -1924,10 +1924,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # 13 ($0499ZZ3000 / 12 / 0E / 0D in trace-corpus.tsv). The 10 s socket hang of #674 was an F455,
             # not in the oracle, on actuator-only channels (*#4*Z*19*0*0##) where nothing answered. F454
             # (up to 4 command sessions) answers *#4*Z## in ~1.3 s and MH202 in ~160-250 ms with all five
-            # frames on both central units (#629) and standalone thermostats (#866); F460, F461 and
+            # frames on both central units (#629) and standalone thermostats (#866); F461 and
             # MyHomeServer1 expand it onto the SCS bus (trace-corpus.tsv:53: $0499013000 on MyHomeServer1,
-            # $00499013000, one more 0, on F460 and F461) and answer all five frames in
-            # ~1.3-1.9 s (#649, #714, #886): those five keep the poll. Where an SCS-only gateway also drops
+            # $00499013000, one more 0, on F461) and answer all five frames in
+            # ~1.3-1.9 s (#649, #714, #886): those gateways keep the poll. Where an SCS-only gateway also drops
             # the general request *#4*0##, the zone asks for its temperature below (_polls_temperature);
             # everywhere else it waits for the sweep replies or for the thermostat's own reports. What a
             # zone of any gateway has still not reported SILENT_ZONE_GRACE seconds after the sweep, it

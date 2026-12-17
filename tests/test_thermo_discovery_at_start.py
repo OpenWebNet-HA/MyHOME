@@ -48,7 +48,7 @@ ZONE_3_TEMPERATURE = "*#4*3*0*0255##"
         ("F459", ["*#4*#0##", "*#4*0#0*20##", "*#4*0*60##"]),
         ("L4686SDK", ["*#4*#0##", "*#4*0#0*20##"]),
         ("3488", ["*#4*#0##", "*#4*0#0*20##", "*#4*0*60##"]),
-        ("F460", ["*#4*#0##", "*#4*0#0*20##", "*#4*0*60##"]),
+        ("F460", []),  # BlockWho rejects WHO 4 over LAN.
         ("H4684", ["*#4*#0##"]),
         ("MH200", ["*#4*#0##"]),
         ("MH202", []),
@@ -60,10 +60,6 @@ ZONE_3_TEMPERATURE = "*#4*3*0*0255##"
 )
 def test_what_replaces_the_general_request_at_start(hass: HomeAssistant, model: str, who4: list[str]) -> None:
     handler = _handler(hass, model)
-    if model == "F460":
-        # Stock F460 BlockWho blocks WHO 4 on remote LAN clients; loopback (127.0.0.1) runs the sweep.
-        assert [frame for frame in handler._discovery_frames() if frame.startswith("*#4*")] == []
-        handler.gateway.host = "127.0.0.1"
     frames = handler._discovery_frames()
     assert [frame for frame in frames if frame.startswith("*#4*")] == who4
 
@@ -73,7 +69,6 @@ def test_every_all_actuator_request_is_the_published_form() -> None:
     assert {model: dims[20] for model, dims in ALL_ZONE_REQUESTS.items() if 20 in dims} == {
         "3488": "*#4*0#0*20##",
         "F455": "*#4*0#0*20##",
-        "F460": "*#4*0#0*20##",
         "F461": "*#4*0#0*20##",
         "L4686SDK": "*#4*0#0*20##",
         "MH201": "*#4*0#0*20##",

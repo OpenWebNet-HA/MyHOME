@@ -3243,10 +3243,10 @@ async def test_timed_cover_stop_reanchor_with_firmware_oracle_translation_frames
     oracle_path = Path(__file__).resolve().parent / "golden" / "firmware_oracle.json"
     verdicts = json.loads(oracle_path.read_text(encoding="utf-8"))["verdicts"]
 
-    # On F454, F459, F460, F461, MH202, MyHomeServer1, sending *2*0*31## immediately
+    # On F454, F459, F461, MH202, MyHomeServer1, sending *2*0*31## immediately
     # emits *2*1000#0*31## (is_translation=True) before the physical actuator stops.
     stop_by_prod = {e["product"]: e for e in verdicts["*2*0*31##"]}
-    for prod in ("F454", "F459", "F460", "F461", "MH202", "MyHomeServer1"):
+    for prod in ("F454", "F459", "F461", "MH202", "MyHomeServer1"):
         assert stop_by_prod[prod]["verdict"] == "out"
         assert stop_by_prod[prod]["emitted_own"] == ["*2*1000#0*31##"]
 

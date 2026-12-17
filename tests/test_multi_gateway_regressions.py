@@ -520,7 +520,7 @@ def test_profile_who_support_ipv6_door_entry_and_fallback_stubs(hass: HomeAssist
         rx_only_who=(),
         remote_blocked_who=(18,),
     )
-    with patch.object(type(gw), "_model_key", new_callable=lambda: property(lambda self: "F460")):
+    with patch.object(type(gw), "_model_key", new_callable=lambda: property(lambda self: "CUSTOM")):
         assert gw._profile_supports_who_tx(18) is False
         gw.gateway.host = "127.0.0.1"
         assert gw._profile_supports_who_tx(18) is True

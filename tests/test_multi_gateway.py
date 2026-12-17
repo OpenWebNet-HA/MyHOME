@@ -3720,9 +3720,9 @@ def test_f460_blockwho_never_wins_primary_and_directional_tx_rx_routing(hass: Ho
         peer_handles_who_tx,
     )
 
-    # 1. F460 is Tier 3 with only WHO 25 available over remote LAN TCP
+    # 1. Tier 3 election and LAN BlockWho exclusions
     assert gateway_tier("F460") == 3
-    assert gateway_supported_whos("F460") == {25}
+    assert gateway_supported_whos("F460").isdisjoint({0, 1, 2, 4, 9, 14, 15, 18, 22, 29})
     assert 9 not in gateway_supported_whos("H4684")
     assert 15 not in gateway_supported_whos("MH201")
     assert 8 in gateway_supported_whos("3488")
@@ -3773,7 +3773,7 @@ def test_f460_blockwho_never_wins_primary_and_directional_tx_rx_routing(hass: Ho
     assert peer_handles_who(gw_mh201, 15) is True
     assert peer_handles_who_tx(gw_mh201, 15) is False
 
-    # 4. Remote F460 standby rejects failover for BlockWho WHO 1, while localhost F460 accepts it
+    # 4. F460 standby rejects failover for blocked WHO 1.
     _, pri_f461 = _create_mock_gateway(hass, "000350bb0001", name="F461", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY)
     _, sb_f460 = _create_mock_gateway(
         hass, "000350bb0002", name="F460", topology=TOPOLOGY_SHARED, role=ROLE_STANDBY,
@@ -3786,11 +3786,6 @@ def test_f460_blockwho_never_wins_primary_and_directional_tx_rx_routing(hass: Ho
     sb_f460.gateway.host = "192.168.1.60"
     assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is None
     assert pri_f461.is_who_available(1) is False
-    assert pri_f461.is_who_available(25) is True
-    # Loopback F460 (SSH tunnel) bypasses BlockWho
-    sb_f460.gateway.host = "127.0.0.1"
-    assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is sb_f460
-    assert pri_f461.is_who_available(1) is True
 
     # 5. End-to-end _delegated_target blocks TX to H4684 (WHO 9) and MH201 (WHO 15)
     _, pri_aux = _create_mock_gateway(hass, "000350cc0001", name="F450", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY)
@@ -3848,7 +3843,7 @@ def test_brand_prefixed_models_enforce_rx_only_and_remote_blocked_who_without_mu
     assert peer_handles_who(gw_mh201, 15) is True
     assert peer_handles_who_tx(gw_mh201, 15) is False
 
-    # 4. BTicino F460 over remote LAN enforces BlockWho (and allows loopback)
+    # 4. Brand-prefixed BTicino F460 over LAN enforces BlockWho.
     _, pri_f461 = _create_mock_gateway(
         hass, "000350e30001", name="F461", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY
     )
@@ -3866,23 +3861,13 @@ def test_brand_prefixed_models_enforce_rx_only_and_remote_blocked_who_without_mu
     sb_f460.is_connected = True
     sb_f460._available = True
     sb_f460.gateway.host = "192.168.1.50"
-    for blocked in (1, 2, 4, 9, 14, 15, 18, 22):
+    for blocked in (0, 1, 2, 4, 9, 14, 15, 18, 22, 29):
         assert sb_f460.profile_supports_who(blocked) is False, blocked
         assert sb_f460.profile_supports_who_tx(blocked) is False, blocked
         assert peer_handles_who(sb_f460, blocked) is False, blocked
         assert peer_handles_who_tx(sb_f460, blocked) is False, blocked
-    assert sb_f460.profile_supports_who(25) is True
-    assert sb_f460.profile_supports_who_tx(25) is True
     assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is None
     assert pri_f461.is_who_available(1) is False
-    assert pri_f461.is_who_available(25) is True
-
-    sb_f460.gateway.host = "127.0.0.1"
-    assert sb_f460.profile_supports_who(1) is True
-    assert sb_f460.profile_supports_who_tx(1) is True
-    assert peer_handles_who(sb_f460, 1) is True
-    assert peer_handles_who_tx(sb_f460, 1) is True
-    assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is sb_f460
 
     # 5. Legrand 0 035 97 (F450): WHO 4 only
     _, gw_f450 = _create_mock_gateway(hass, "000350e40001", name="Legrand 0 035 97")

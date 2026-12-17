@@ -109,7 +109,7 @@ Per BTicino official documentation and developer support, the **F460** is exclus
 2. Remove the F460 gateway entry from **Settings → Devices & Services → MyHOME** (or update its host/model if you replaced the unit at the same IP).
 
 ### How it clears
-Automatically, once the F460 entry is removed, or when its configured gateway model is updated to a supported OpenWebNet gateway (or connected over loopback `127.0.0.1` in local test environments).
+Automatically, once the F460 entry is removed, or when its configured gateway model is updated to a supported OpenWebNet gateway.
 
 ---
 

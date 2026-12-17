@@ -994,7 +994,7 @@ class ExposeManager:
                 self._tx_echo_guard[f"*{who}*1000#{what}*{msg_where}##"] = trans_entry
                 entries.append(trans_entry)
                 if who == 2 and what in (1, 2):
-                    # 10 gateways (F453, F453AV, F454, F459, F460, F461, H4684,
+                    # 9 gateways (F453, F453AV, F454, F459, F461, H4684,
                     # MH200, MH200N, MyHomeServer1; MH202 emits 1 frame) emit a
                     # one-shot pre-move STOP (*2*1000#0*W##) before a WHO=2 UP/DOWN move frame.
                     stop_entry = _EchoGuardEntry(seq=seq, target=target, expiry=expiry)
@@ -1008,7 +1008,7 @@ class ExposeManager:
             ):
                 vals = getattr(frame, "dimension_value", None) or []
                 if vals:
-                    # 6 gateways (F454, F459, F460, F461, MH202, MyHomeServer1)
+                    # 5 gateways (F454, F459, F461, MH202, MyHomeServer1)
                     # translate *#2*W*#11#001*LEVEL## into *#2*W*#11#001#1*LEVEL## on the monitor session.
                     lvl_entry = _EchoGuardEntry(seq=seq, target=target, expiry=expiry)
                     self._tx_echo_guard[f"*#2*{msg_where}*#11#001#1*{vals[0]}##"] = (

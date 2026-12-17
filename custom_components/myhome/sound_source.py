@@ -150,7 +150,7 @@ def supports_who22(gateway: Any) -> bool:
 
 
 def uses_who22_commands(gateway: Any) -> bool:
-    """Return True on WHO=22-only gateways (MyHomeServer1, 3488, F460, F461)."""
+    """Return True on WHO=22-only gateways (MyHomeServer1, 3488, F461)."""
     supports = defined_callable(gateway, "profile_supports_who")
     if supports is None:
         return False
@@ -158,8 +158,8 @@ def uses_who22_commands(gateway: Any) -> bool:
         return False
     if supports(22) is True:
         return True
-    # Remote LAN F460 blocks WHO 22 under BlockWho so profile_supports_who(22) is False
-    # even though F460 is intrinsically WHO=22-only (and may delegate WHO 22 to a secondary).
+    # A remote block can make both checks fail. Use the profile to select
+    # the command format when a secondary handles transmission.
     profile = effective_peer_profile(gateway)
     supported_who = getattr(profile, "supported_who", None)
     if isinstance(supported_who, (tuple, list, set, frozenset)):
@@ -215,9 +215,7 @@ def who22_zones_enabled(gateway: Any) -> bool:
     """Return True when ``gateway`` should manage room audio zones via WHO=22.
 
     True on WHO=22-only gateways whose active connection can receive and
-    transmit WHO=22 traffic (``MyHomeServer1``, ``3488``, ``F461``, and
-    loopback ``127.0.0.1`` ``F460``; excluded on remote LAN ``F460`` whose
-    stock ``cfg/openserver`` ``BlockWho`` drops WHO=22), unless sound
+    transmit WHO=22 traffic (``MyHomeServer1``, ``3488``, ``F461``), unless sound
     diffusion is delegated away to a shared-bus secondary
     (``16 in delegated_away_whos`` or ``22 in delegated_away_whos``) or the
     gateway is a shared-bus follower on a bus that already has a WHO=16
@@ -367,7 +365,7 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
     _WHO22_POWER_AREA = 1
 
     def _uses_who22_commands(self) -> bool:
-        """Return True on WHO=22-only gateways (MyHomeServer1, 3488, F460, F461)."""
+        """Return True on WHO=22-only gateways (MyHomeServer1, 3488, F461)."""
         return uses_who22_commands(self._gateway_handler)
 
     @property
@@ -797,7 +795,7 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
         run both ``bt_difson`` (WHO=16) and ``bt_multi`` (WHO=22), emitting both families
         in non-deterministic order for every SCS tuner frame; each update is
         idempotent, so the repeat changes nothing. On WHO=22-only gateways
-        (MyHomeServer1, 3488, F460, F461), ``bt_multi`` is the sole translator
+        (MyHomeServer1, 3488, F461), ``bt_multi`` is the sole translator
         of the tuner's power state, frequency, stored preset and RDS text.
         """
         raw_dim = getattr(message, "dimension", None)

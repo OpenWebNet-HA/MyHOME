@@ -136,7 +136,7 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         return self._where
 
     def _uses_who22_commands(self) -> bool:
-        """Return True when this zone uses WHO=22 commands (MyHomeServer1, 3488, F461; loopback F460)."""
+        """Return True when this zone uses WHO=22 commands (MyHomeServer1, 3488, F461)."""
         return self._who == "22"
 
     def _uses_who22_fallback_area(self) -> bool:

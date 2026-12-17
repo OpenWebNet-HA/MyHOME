@@ -45,9 +45,10 @@ from tests.test_startup_requests_per_firmware import MAC, _handler, _zone
         ("F454", "020051", False, False, None),
         ("MH200", None, True, True, False),
         ("Generic", "2.0.1", None, None, None),
+        ("F460", None, None, None, None),
         *[(m, None, False, True, None) for m in ("F453", "F453AV", "MH200N", "L4686SDK")],
         *[(m, None, False, False, None) for m in (
-            "3488", "F450", "F455", "F459", "F460", "F461", "MH201", "MH202", "MyHomeServer1"
+            "3488", "F450", "F455", "F459", "F461", "MH201", "MH202", "MyHomeServer1"
         )],
     ],
 )

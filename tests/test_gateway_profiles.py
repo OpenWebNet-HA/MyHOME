@@ -5,6 +5,7 @@ import copy
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -73,6 +74,7 @@ def test_generate_gateway_profiles_table():
     assert "| **MH200** *(Legacy)* | OpenWebNet | 1 worker | 150 ms | ✅ SSDP |" in table
     assert "| **H4890 / AM4890** | OpenWebNet | 1 worker | 50 ms | ✅ SSDP |" in table
     assert "| **Legrand 3578 / BTicino 3578** | Serial (USB) | 1 worker | 50 ms | ❌ Serial (USB) |" in table
+    assert "| **F460** *(Unsupported over LAN)* | HMAC / identification only | — | — |" in table
 
     for gw in GATEWAY_METADATA:
         assert gw["model"] in table
@@ -203,7 +205,7 @@ def test_generate_gateway_discovery_table_and_verify_oracle():
     assert "| **F452 / F452V** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 4, 16, 18 |" in block
     assert "| **F453 / F453AV** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; deferred `*#4*#0##`, `*#4*0#0*20##`) |" in block
     assert "| **3488 / 067259** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) |" in block
-    assert "| **F460** *(Unsupported over LAN)* | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) |" in block
+    assert "| **F460** *(Unsupported over LAN)* | none | none |" in block
     assert "| **F455** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*0#0*20##`; deferred `*#4*#0##`) |" in block
     assert "| **F450** | WHO 4 | none (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
     assert "| **MH200** *(Legacy)* | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`; deferred `*#4*#0##`) |" in block
@@ -248,6 +250,9 @@ def test_discovery_whos_follow_the_runtime_gate():
     for name in ("F454", "F455", "F461", "L4686SDK", "MH200N", "MH202", "MyHomeServer1"):
         prof = get_gateway_profile(name)
         assert ugp.discovery_whos_for(prof) == [w for w in ugp.STARTUP_DISCOVERY_WHOS if prof.supports_who(w)]
+    partial = SimpleNamespace(supports_who=lambda w: w in (1, 2, 4), remote_blocked_who=(2,))
+    assert ugp.discovery_whos_for(partial) == [1, 4]
+    assert ugp.discovery_whos_for(get_gateway_profile("F460")) == []
     assert ugp.discovery_whos_for(None) == []
     assert ugp.discovery_whos_for(object()) == []
 
@@ -311,10 +316,8 @@ def test_discovery_table_without_ownd_uses_the_pinned_rows(monkeypatch: pytest.M
         assert row["queried_whos"] == pinned[model]
         assert "pinned_whos" not in row
         assert "notes_without_who16" not in row
-    # Whether the F461 / MyHomeServer1 rows carry WHO 16 is the pin's business (the committed
-    # docs pin it, see the next test), not this test's: it stays right across the pin bump.
-    assert all(row["queried_whos"] for row in rows.values())
-    assert "| none |" not in ugp.generate_gateway_discovery_table()
+    assert [row["profile_name"] for row in rows.values() if not row["queried_whos"]] == ["F460"]
+    assert "| **F460** *(Unsupported over LAN)* | none | none |" in ugp.generate_gateway_discovery_table()
 
 
 def test_discovery_table_without_ownd_matches_the_committed_docs(monkeypatch: pytest.MonkeyPatch):
