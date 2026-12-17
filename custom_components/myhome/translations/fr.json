@@ -1099,6 +1099,15 @@
     "fan_speed_no_fancoil_in_cooling_season": {
       "message": "{name} n'a pas de ventilo-convecteur en saison de climatisation"
     },
+    "four_zone_master_write": {
+      "message": "{name} est la zone maître intégrée de la centrale à 4 zones {controller}. Réglez la température ou le mode sur la centrale."
+    },
+    "four_zone_slave_auto": {
+      "message": "{name} suit la centrale à 4 zones {controller}. Sélectionnez AUTO sur la centrale pour éviter une dérogation manuelle."
+    },
+    "four_zone_candidate_auto": {
+      "message": "{name} peut dépendre de la centrale à 4 zones {controller}. Avant de sélectionner AUTO, attendez un rapport #Z#C ou indiquez la topologie en YAML avec zone: \"#Z#C\" ou standalone: true."
+    },
     "auto_standalone_zone": {
       "message": "{name} est un thermostat autonome : la centrale n'a pas de programme pour lui"
     },
@@ -1108,8 +1117,20 @@
     "setpoint_refused": {
       "message": "{name} : la passerelle a refusé l'écriture de la consigne ({frame})"
     },
+    "local_offset_uncertain": {
+      "message": "{name} : le décalage local de la molette n'est pas confirmé. Attendez que la zone signale sa consigne et réessayez"
+    },
+    "invalid_temperature": {
+      "message": "{name} : la température cible doit être un nombre fini"
+    },
+    "setpoint_out_of_offset_range": {
+      "message": "{name} : une consigne de {requested} °C avec un décalage local de {offset} °C nécessite une valeur nominale de {nominal} °C hors de la plage bus 5.0–40.0 °C (plage effective atteignable : {min_reachable}–{max_reachable} °C ; la régulation matérielle au-delà de 5.0–40.0 °C n'est pas vérifiée)"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} n'a pas encore signalé de consigne : définissez d'abord une température"
+    },
+    "zone_delivery_timeout": {
+      "message": "{name} : le délai d’attente a expiré et la commande a été retirée de la file avant son envoi"
     },
     "zone_command_refused": {
       "message": "{name} : la passerelle a refusé {frame}"
@@ -1122,6 +1143,36 @@
     },
     "central_command_unconfirmed": {
       "message": "{name} : la passerelle n'a pas confirmé {frame} ; la commande a peut-être tout de même atteint la centrale"
+    },
+    "central_remote_control_disabled": {
+      "message": "{name} : la commande à distance (Telegestione) est désactivée sur la centrale ; activez-la sur l'appareil avant d'envoyer des commandes"
+    },
+    "central_turn_on_season_conflict": {
+      "message": "{name} est en saison {season}, qui est désactivée dans sa configuration"
+    },
+    "gateway_direct_zone_write_unsupported": {
+      "message": "La passerelle ne peut pas modifier directement la consigne, le mode ou la saison de {name}. Utilisez une passerelle compatible ou réglez le thermostat sur place."
+    },
+    "gateway_fan_speed_write_unsupported": {
+      "message": "La passerelle ne peut pas régler la vitesse du ventilateur de {name}. Réglez-la sur le thermostat."
+    },
+    "central_discovery_pending": {
+      "message": "La passerelle recherche encore une centrale. Attendez la fin de la détection et réessayez."
+    },
+    "central_address_collapsed": {
+      "message": "Impossible de commander {name} en toute sécurité. Le micrologiciel de cette passerelle remplace #0#N par #0 sur le bus SCS. Utilisez une passerelle qui conserve l’adresse de la centrale."
+    },
+    "central_season_unsupported": {
+      "message": "Impossible de changer la saison de {name} car le micrologiciel de cette passerelle refuse *4*1*#0## et *4*0*#0##. Changez la saison directement sur la centrale."
+    },
+    "central_state_unconfirmed": {
+      "message": "Impossible de confirmer la saison et le mode de fonctionnement de la centrale pour {name}. Vérifiez la centrale et réessayez."
+    },
+    "central_turn_on_season_unknown": {
+      "message": "{name} : la saison active est inconnue et la centrale n'a pas répondu à la demande d'état ; sélectionnez Chauffage ou Climatisation explicitement"
+    },
+    "slave_turn_on_season_unknown": {
+      "message": "{name} suit la centrale 4 zones {controller}, dont la saison active est inconnue ; sélectionnez Chauffage ou Climatisation ou attendez un rapport de la centrale"
     },
     "setpoint_not_taken_via_central": {
       "message": "{name} n'a pas pris en compte la consigne de {temperature} °C envoyée via la centrale ({frame}) : il signale toujours {reported} °C. S'il s'agit d'un thermostat autonome, ajoutez sa zone dans « Thermostats autonomes » dans les options de la passerelle (ou définissez `standalone: true` dans myhome.yaml)"

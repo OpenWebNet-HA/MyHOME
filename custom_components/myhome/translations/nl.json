@@ -1099,6 +1099,15 @@
     "fan_speed_no_fancoil_in_cooling_season": {
       "message": "{name} heeft geen ventilatorconvector in het koelseizoen"
     },
+    "four_zone_master_write": {
+      "message": "{name} is de geïntegreerde hoofdzone van de 4-zonecentrale {controller}. Stel de temperatuur of modus in op de centrale."
+    },
+    "four_zone_slave_auto": {
+      "message": "{name} volgt de 4-zonecentrale {controller}. Kies AUTO op de centrale om een handmatige wijziging te voorkomen."
+    },
+    "four_zone_candidate_auto": {
+      "message": "{name} hoort mogelijk bij de 4-zonecentrale {controller}. Wacht vóór het kiezen van AUTO op een #Z#C-melding of geef de topologie in YAML op met zone: \"#Z#C\" of standalone: true."
+    },
     "auto_standalone_zone": {
       "message": "{name} is een zelfstandige thermostaat: de centrale heeft er geen programma voor"
     },
@@ -1108,8 +1117,20 @@
     "setpoint_refused": {
       "message": "{name}: de gateway heeft het schrijven van het setpoint geweigerd ({frame})"
     },
+    "local_offset_uncertain": {
+      "message": "{name}: de lokale draaiknop-offset is niet bevestigd. Wacht tot de zone haar setpoint meldt en probeer opnieuw"
+    },
+    "invalid_temperature": {
+      "message": "{name}: de doeltemperatuur moet een eindig getal zijn"
+    },
+    "setpoint_out_of_offset_range": {
+      "message": "{name}: doel {requested} °C met lokale draaiknop-offset {offset} °C vereist nominaal {nominal} °C buiten het busbereik 5.0–40.0 °C (bereikbaar effectief bereik: {min_reachable}–{max_reachable} °C; fysieke hardwareregeling buiten 5.0–40.0 °C is niet geverifieerd)"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} heeft nog geen setpoint gemeld: stel eerst een temperatuur in"
+    },
+    "zone_delivery_timeout": {
+      "message": "{name}: de wachttijd is verstreken en de opdracht is vóór verzending uit de wachtrij verwijderd"
     },
     "zone_command_refused": {
       "message": "{name}: de gateway heeft {frame} geweigerd"
@@ -1122,6 +1143,36 @@
     },
     "central_command_unconfirmed": {
       "message": "{name}: de gateway heeft {frame} niet bevestigd; de opdracht heeft de centrale mogelijk toch bereikt"
+    },
+    "central_remote_control_disabled": {
+      "message": "{name}: afstandsbediening (Telegestione) is uitgeschakeld op de centrale eenheid; schakel deze op het apparaat in voordat je opdrachten verzendt"
+    },
+    "central_turn_on_season_conflict": {
+      "message": "{name} staat in het seizoen {season}, dat in de configuratie is uitgeschakeld"
+    },
+    "gateway_direct_zone_write_unsupported": {
+      "message": "De gateway kan de ingestelde temperatuur, modus of het seizoen van {name} niet rechtstreeks wijzigen. Gebruik een compatibele gateway of pas de instellingen op de thermostaat aan."
+    },
+    "gateway_fan_speed_write_unsupported": {
+      "message": "De gateway kan de ventilatorsnelheid van {name} niet instellen. Stel de snelheid op de thermostaat in."
+    },
+    "central_discovery_pending": {
+      "message": "De gateway zoekt nog naar een centrale. Wacht tot het zoeken is voltooid en probeer het opnieuw."
+    },
+    "central_address_collapsed": {
+      "message": "{name} kan niet veilig worden aangestuurd. De firmware van deze gateway vervangt #0#N door #0 op de SCS-bus. Gebruik een gateway die het adres van de centrale behoudt."
+    },
+    "central_season_unsupported": {
+      "message": "Het seizoen van {name} kan niet worden gewijzigd omdat de firmware van deze gateway *4*1*#0## en *4*0*#0## weigert. Wijzig het seizoen op de centrale zelf."
+    },
+    "central_state_unconfirmed": {
+      "message": "Het seizoen en de bedrijfsmodus van de centrale konden voor {name} niet worden bevestigd. Controleer de centrale en probeer het opnieuw."
+    },
+    "central_turn_on_season_unknown": {
+      "message": "{name}: het actieve seizoen is onbekend en de centrale eenheid heeft niet op de statusaanvraag gereageerd; kies expliciet Verwarmen of Koelen"
+    },
+    "slave_turn_on_season_unknown": {
+      "message": "{name} volgt de 4-zone centrale {controller}, waarvan het actieve seizoen onbekend is; kies Verwarmen of Koelen of wacht op een rapport van de centrale"
     },
     "setpoint_not_taken_via_central": {
       "message": "{name} heeft het setpoint {temperature} °C dat via de centrale is verzonden ({frame}) niet overgenomen: deze meldt nog steeds {reported} °C. Als dit een zelfstandige thermostaat is, vermeld de zone dan onder \"Zelfstandige thermostaten\" in de gateway-opties (of stel `standalone: true` in myhome.yaml in)"

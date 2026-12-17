@@ -181,6 +181,7 @@ from .where_grammar import (
     parse_zigbee_where,
     split_zone_routing,
     validate_thermo_trigger_command,
+    zone_number,
 )
 
 
@@ -467,22 +468,30 @@ class MyHomeDeviceSchema(Schema):
                 _rekeyed_data[f"{data[device][CONF_WHO]}-{data[device][CONF_WHERE]}{routing}"] = data[device]
             elif CONF_ZONE in data[device]:
                 raw_base, raw_routing = split_zone_routing(str(data[device][CONF_ZONE]), routing)
-                _new_key = f"{data[device][CONF_WHO]}-{raw_base}{raw_routing}"
                 zone = str(data[device][CONF_ZONE])
-                if data[device][CONF_CENTRAL] or is_four_zone_central_where(zone):
-                    # 0, #0 and #0#0 are the 99-zone central unit (#0); #0#N / #0#0N is the
-                    # 4-zone one (canonicalized and marked central even when ``central: true``
-                    # is omitted); an interface written inside the zone (0#4#01) stays behind it.
+                if (
+                    data[device][CONF_CENTRAL]
+                    or is_four_zone_central_where(zone)
+                    or raw_base in ("0", "#0")
+                ):
+                    # Infer the central unit for 0 and #0, never for a broadcast 00
+                    # or hand-typed #0#0. Explicit central entries also accept #0#0.
+                    # Keep an inline interface behind the canonical address.
                     zone = canonical_central_zone(zone)
                     data[device][CONF_CENTRAL] = True
                 base_zone, eff_routing = split_zone_routing(zone, routing)
                 full_zone = f"{base_zone}{eff_routing}"
+                _new_key = (
+                    f"{data[device][CONF_WHO]}-{full_zone}"
+                    if base_zone == "#0"
+                    else f"{data[device][CONF_WHO]}-{raw_base}{raw_routing}"
+                )
                 data[device][CONF_ZONE] = base_zone if routing else full_zone
                 data[device][CONF_NAME] = (
                     data[device][CONF_NAME] if CONF_NAME in data[device] else "Central unit" if data[device][CONF_ZONE].startswith("#0") else f"Zone {data[device][CONF_ZONE]}"
                 )
                 _rekeyed_data[str(device)] = data[device]
-                clean_zone = base_zone.split("#")[-1]
+                clean_zone = base_zone.removeprefix("#0#") if base_zone.startswith("#0#") else zone_number(base_zone)
                 _rekeyed_data[full_zone] = data[device]
                 _zone_aliases = [_new_key, f"{clean_zone}{eff_routing}"]
                 if not eff_routing:
@@ -567,6 +576,14 @@ class MyHomeSensorSchema(Schema):
         return _rekeyed_data
 
 
+def _device_metadata(value: object) -> str | None:
+    """Preserve nulls for the platform defaults, including YAML's literal None."""
+    return None if value in (None, "None") else str(value)
+
+
+_manufacturer = All(Any(None, str), _device_metadata)
+
+
 light_schema = MyHomeDeviceSchema(
     {
         Required(str): {
@@ -595,8 +612,8 @@ light_schema = MyHomeDeviceSchema(
             Optional(CONF_RGB): Boolean(),
             Optional(CONF_HS): Boolean(),
             Optional(CONF_LOCK_FEATURES): Boolean(),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL): _device_metadata,
             Optional(CONF_MEMBERS): [All(Coerce(str), PointToPoint())],
         }
     }
@@ -689,8 +706,8 @@ switch_schema = MyHomeDeviceSchema(
                         SwitchDeviceClass.SWITCH,
                     ]
                 ),
-                Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-                Optional(CONF_DEVICE_MODEL): Coerce(str),
+                Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+                Optional(CONF_DEVICE_MODEL): _device_metadata,
             },
             _validate_switch_entry,
         )
@@ -828,8 +845,8 @@ cover_schema = MyHomeDeviceSchema(
             ),
             Optional(CONF_MIN_POSITION_DELTA): All(Coerce(int), Range(min=1, max=MAX_MIN_POSITION_DELTA)),
             Optional(CONF_STOP_BEFORE_MOVE): Boolean(),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL): _device_metadata,
             Optional(CONF_MEMBERS): [All(Coerce(str), PointToPoint())],
         }
     }
@@ -1100,8 +1117,8 @@ binary_sensor_schema = MyHomeDeviceSchema(
                     BinarySensorDeviceClass.WINDOW,
                 ]
             ),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL): _device_metadata,
         }, _validate_binary_sensor_entry)
     }
 )
@@ -1148,8 +1165,8 @@ sensor_schema = MyHomeSensorSchema(
                     SensorDeviceClass.ILLUMINANCE,
                 ]
             ),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL): _device_metadata,
         }, _validate_sensor_entry)
     }
 )
@@ -1163,12 +1180,12 @@ climate_schema = MyHomeDeviceSchema(
             Optional(CONF_NAME): str,
             Optional(CONF_HEATING_SUPPORT, default=True): Boolean(),
             Optional(CONF_COOLING_SUPPORT): Boolean(),
-            Optional(CONF_FAN_SUPPORT, default=False): Boolean(),
+            Optional(CONF_FAN_SUPPORT): Boolean(),
             Optional(CONF_HUMIDITY_SUPPORT, default=False): Boolean(),
             Optional(CONF_STANDALONE): Boolean(),
             Optional(CONF_CENTRAL, default=False): Boolean(),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL): _device_metadata,
         }
     }
 )
@@ -1189,8 +1206,8 @@ alarm_control_panel_schema = MyHomeDeviceSchema(
             ),
             Required(CONF_NAME): str,
             Optional(CONF_ENTITY_NAME): str,
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL, default="F4201"): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL, default="F4201"): _device_metadata,
         }
     }
 )
@@ -1231,8 +1248,8 @@ lock_schema = MyHomeDeviceSchema(
             Optional(CONF_PULSE_DURATION, default=5.0): All(
                 Coerce(float), Range(min=0.1, max=10.0)
             ),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL, default="Door Entry Lock"): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL, default="Door Entry Lock"): _device_metadata,
         }
     }
 )
@@ -1295,8 +1312,8 @@ media_player_schema = MyHomeDeviceSchema(
                 Required(CONF_WHERE): Coerce(str),
                 Required(CONF_NAME): str,
                 Optional(CONF_OUTPUT_AREA): All(_non_bool_int, Range(min=1, max=9)),
-                Optional(CONF_MANUFACTURER, default="BTicino"): str,
-                Optional(CONF_DEVICE_MODEL): Coerce(str),
+                Optional(CONF_MANUFACTURER, default="BTicino"): _manufacturer,
+                Optional(CONF_DEVICE_MODEL): _device_metadata,
             },
             _validate_media_player_entry,
         )

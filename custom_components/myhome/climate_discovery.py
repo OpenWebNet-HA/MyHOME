@@ -25,6 +25,7 @@ import inspect
 import re
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 from homeassistant.components.climate.const import HVACMode
@@ -42,6 +43,7 @@ from .const import (
     CONF_CENTRAL,
     CONF_DEVICE_MODEL,
     CONF_MANUFACTURER,
+    CONF_STANDALONE,
     CONF_STANDALONE_ZONES,
     CONF_WHERE,
     CONF_WHO,
@@ -59,11 +61,16 @@ from .discovery import (
     prune_entity,
 )
 from .expose import is_exposed_on_bus
+from .gateway import who4_session, who4_stopped
+from .gateway_events import ambiguous_central_report
 from .migrate import can_remove_entry_device
 from .myhome_device import MyHOMEEntity
+from .topology import defined_callable
 from .where_grammar import (
     canonical_central_zone,
     canonical_thermo_zone,
+    controlled_zone_address,
+    controlled_zone_parts,
     four_zone_central_where,
     four_zone_central_zone,
     is_central_thermo_where,
@@ -116,6 +123,8 @@ ACTUATOR_ONLY_ZONE_MISSES = 2
 # Suppress identical raw repeats from gateways like MyHomeServer1 within this window unless
 # an active confirmation read is currently in flight for that zone (#966).
 CANDIDATE_ECHO_WINDOW = 5.0
+# Let a cold-start actuator burst reveal its integrated master before adding zone N.
+MASTER_DISCOVERY_GRACE = 0.35
 # Maximum lifetime of an unconfirmed candidate zone before its held frame expires (#966).
 CANDIDATE_MAX_AGE = 3600.0
 # The states of a climate entity that only a thermostat's own frames produce.
@@ -130,6 +139,10 @@ _SAVED_CENTRAL_DOUBLED = re.compile(
     r"|(#0(?:#[1-9]\d?)?)(#4#\d)"
     r")"
 )
+# Climate entity saved under bare zone 0 (``zone: "0"`` without ``central: true``):
+# ``<mac>-4-0`` / ``<mac>-4-0#4#II`` -> canonical ``<mac>-4-#0`` (#F-16(3)).
+# ``00`` is broadcast WHERE and stays pruned by ``duplicate`` / ``is_broadcast_where``.
+_SAVED_CENTRAL_ZERO = re.compile(r"#?0(?:#4#(?:0?[0-9]|1[0-5]))?")
 _ACTUATOR_OUTPUT_SUFFIX_RE = re.compile(
     r"^4-([1-9][0-9]?)#[1-9](?:#4#(0?[0-9]|1[0-5]))?-output-level$",
     re.ASCII,
@@ -155,8 +168,8 @@ def _zone_config(configured: dict[str, Any], address: Address, key: str) -> dict
     A routed zone only matches interface-qualified spellings: zone 1 exists
     on every bus, so the bare ones name the local bus's zone (#408).
     """
-    where, clean = address.where, address.clean_where
-    zone = zone_number(where) if "#" not in clean.removeprefix("#") else clean
+    where = address.where
+    zone = zone_number(where)
     if address.interface:
         routing = f"{BUS_ROUTING}{address.interface}"
         return _own_entry(
@@ -293,6 +306,8 @@ def _zone_route_keys(message: Any, address: Address | None) -> list[str]:
     Under both, the temperature, the mode and the valve status of the zone behind the
     interface were written into the local zone with the same number.
     """
+    if address is not None and controlled_zone_parts(address.clean_where):
+        return [address.clean_key]
     zones, interface = _calling_zones(message)
     zone = _bus_zone(message)
     keys: list[str] = []
@@ -474,6 +489,46 @@ class ZoneDiscovery:
         # the zone): not read again; they wait for a second frame or CANDIDATE_MAX_AGE.
         self._candidates_unanswered: set[ZonePair] = set()
 
+        # Compound YAML/registry identities stay distinct from both Z and C. A
+        # bare telemetry frame can be assigned only when there is a single owner.
+        self._compound: dict[ZonePair, dict[str, Address]] = {}
+        self._plain: set[ZonePair] = set()
+        self.replay: Callable[[Any], None] | None = None
+        self._deferred: dict[ZonePair, asyncio.Task[None]] = {}
+
+    def _cancel_deferred(self) -> None:
+        """Withdraw outstanding discovery callbacks on unload."""
+        for task in self._deferred.values():
+            task.cancel()
+
+    def address(self, message: Any) -> Address | None:
+        """Route #Z#C to its exact configured identity, or learn it on plain Z."""
+        if ambiguous_central_report(self._gateway, message):
+            return None
+        address = _zone_address(message)
+        if address is None or (pair := _zone_pair(address)) not in self._compound:
+            return address
+        choices = self._compound[pair]
+        if (compound := controlled_zone_address(message)) is not None:
+            return choices.get(compound, address)
+        if pair not in self._plain and len(choices) == 1:
+            return next(iter(choices.values()))
+        return address
+
+    async def _release_zone(self, pair: ZonePair, slot: str) -> None:
+        """Replay the latest confirmation once, unless #0#N already consumed it."""
+        try:
+            await asyncio.sleep(MASTER_DISCOVERY_GRACE)
+            if (
+                self.replay is not None
+                and (message := self._held.get(pair, {}).pop(slot, None)) is not None
+            ):
+                self.replay(message)
+        finally:
+            # Registry removal can start a new grace period before cancellation runs.
+            if self._deferred.get(pair) is asyncio.current_task():
+                del self._deferred[pair]
+
     def start_reads(self) -> None:
         """Ask the zones known only from their actuators, once the start-up sweep is over.
 
@@ -481,13 +536,47 @@ class ZoneDiscovery:
         as the sweep's own frames are: the model may be corrected in band after the entities
         were set up.
         """
+        self._config_entry.async_on_unload(self._cancel_deferred)
         if inspect.iscoroutinefunction(getattr(self._gateway, "read_zone_temperature", None)):
-            run = self._ask_actuator_only_zones()
-            task: object = self._config_entry.async_create_background_task(
-                self._hass, run, name=f"myhome_{self._gateway.mac}_actuator_only_zones"
+            self._schedule_reads(candidates=False)
+
+    def _schedule_reads(self, *, candidates: bool) -> None:
+        """Reserve the serving target before scheduling, even before the startup barrier opens."""
+        target, _ = who4_session(self._gateway)
+        reserve = defined_callable(target, "reserve_who4_discovery")
+        release = reserve() if reserve else lambda: None
+
+        def finish(task: asyncio.Future[Any] | None) -> None:
+            # Each generation closes over its own idempotent reservation. A late
+            # callback from a cancelled generation cannot disown a new one.
+            release()
+            if candidates and self._candidate_task is task:
+                self._candidate_task = None
+
+        async def run() -> None:
+            try:
+                if candidates:
+                    await self._confirm_candidates()
+                else:
+                    await self._ask_actuator_only_zones()
+            finally:
+                finish(asyncio.current_task())
+
+        pending = run()
+        suffix = "confirm_zones" if candidates else "actuator_only_zones"
+        task: object = None
+        try:
+            task = self._config_entry.async_create_background_task(
+                self._hass, pending, name=f"myhome_{self._gateway.mac}_{suffix}"
             )
-            if not isinstance(task, asyncio.Future):
-                run.close()  # a config entry double that schedules nothing
+        finally:
+            if isinstance(task, asyncio.Future):
+                if candidates:
+                    self._candidate_task = task
+                task.add_done_callback(finish)  # includes cancellation before coroutine entry
+            else:
+                pending.close()
+                release()
 
     def _has_separate_master_zone(self, zone: str, interface: str | None) -> bool:
         """Whether master zone ``zone`` (on ``interface``) stays separate from ``#0#N``.
@@ -548,10 +637,28 @@ class ZoneDiscovery:
             ctx, _zone_config(self._configured, ctx.address, ctx.key) or _own_entry(ctx.address, ctx.cfg or {})
         )
         pair = _zone_pair(ctx.address)
+        if pair is not None:
+            if parts := controlled_zone_parts(ctx.address.clean_where):
+                self._compound.setdefault(pair, {})[f"#{parts[0]}#{parts[1]}"] = ctx.address
+            else:
+                self._plain.add(pair)
         if pair is None and (master := four_zone_central_zone(ctx.address.clean_where)) is not None:
-            if not self._has_separate_master_zone(master, ctx.address.interface):
+            if self._has_separate_master_zone(master, ctx.address.interface):
+                address = Address(master, ctx.address.interface)
+                if (address.interface or master not in self._standalone_zones) and not _zone_config(
+                    self._configured, address, address.key
+                ).get(CONF_STANDALONE):
+                    LOGGER.warning(
+                        "Zone %s is the integrated master of %s; its separate climate entity is read-only "
+                        "for temperature and mode, use the central unit for these writes",
+                        master, ctx.address.key,
+                    )
+            else:
                 pair = (master, _two_digit_interface(ctx.address.interface))
         if pair is not None:
+            deferred = self._deferred.pop(pair, None)
+            if deferred is not None and deferred is not asyncio.current_task():
+                deferred.cancel()
             self._candidates.pop(pair, None)
             self._candidates_unanswered.discard(pair)
             for held in self._held.pop(pair, {}).values():
@@ -578,10 +685,20 @@ class ZoneDiscovery:
                 dst._enable_humidity()
             dst._attr_current_humidity = src._attr_current_humidity
             dst._humidity_reported = True
-        if not getattr(dst, "_local_offset_reported", False) and getattr(src, "_local_offset_reported", False):
+        if (
+            not getattr(dst, "_local_offset_reported", False)
+            and not getattr(dst, "_local_offset_numeric_known", False)
+            and (getattr(src, "_local_offset_reported", False) or getattr(src, "_local_offset_numeric_known", False))
+        ):
             dst._local_offset = src._local_offset
-            dst._local_offset_reported = True
+            dst._local_offset_reported = src._local_offset_reported
+            dst._local_offset_dim13_numeric = getattr(src, "_local_offset_dim13_numeric", False)
+            dst._local_offset_numeric_known = getattr(src, "_local_offset_numeric_known", False)
+            dst._local_offset_reconcile_needed = getattr(src, "_local_offset_reconcile_needed", False)
+            dst._local_offset_reconcile_sent = getattr(src, "_local_offset_reconcile_sent", False)
             dst._knob_pos = src._knob_pos
+            if dst._local_offset_reconcile_needed:
+                dst._local_offset_reconcile_event.clear()
         if (
             not getattr(dst, "_local_target_reported", False)
             and getattr(src, "_local_target_reported", False)
@@ -923,19 +1040,25 @@ class ZoneDiscovery:
             self._candidates_unanswered.discard(expired)
             self._drop_candidate_held(expired)
         raw = "" if ctx.message is None else str(ctx.message)
+        held = self._held.get(pair, {})
+        if pair in self._deferred:
+            if self._deferred[pair] is asyncio.current_task():
+                return True  # the grace period elapsed after an independent confirmation
+            held[_thermo_hold_slot(ctx.message)] = ctx.message
+            return False
         if pair in self._candidates:
             first_at, first_raw = self._candidates[pair]
             if (
-                self._confirming_pair == pair
-                or raw != first_raw
-                or (now - first_at) >= CANDIDATE_ECHO_WINDOW
+                self._confirming_pair != pair
+                and raw == first_raw
+                and (now - first_at) < CANDIDATE_ECHO_WINDOW
             ):
-                self._candidates.pop(pair, None)
-                self._candidates_unanswered.discard(pair)
-                return True
-            return False
-        if any(s.startswith(("act:", "dim19")) for s in self._held.get(pair, ())):
-            return True
+                return False
+            self._candidates.pop(pair, None)
+            self._candidates_unanswered.discard(pair)
+            return self._accept_confirmed(pair, ctx.message)
+        if any(s.startswith(("act:", "dim19")) for s in held):
+            return self._accept_confirmed(pair, ctx.message)
         self._held.setdefault(pair, {})[_thermo_hold_slot(ctx.message)] = ctx.message
         self._candidates_unanswered.discard(pair)
         self._candidates[pair] = (now, raw)
@@ -946,10 +1069,23 @@ class ZoneDiscovery:
         )
         return False
 
-
+    def _accept_confirmed(self, pair: ZonePair, message: OWNHeatingEvent) -> bool:
+        """Briefly defer an actuator-first zone, only after it passes the echo guard."""
+        held = self._held[pair]
+        if (
+            self.replay is None
+            or pair in self._switch_actuator_zones
+            or getattr(self._gateway, "initial_discovery_pending", None) is False
+            or not any(s.startswith(("act:", "fancoil:")) for s in held)
+        ):
+            return True
+        slot = _thermo_hold_slot(message)
+        held[slot] = message
+        self._deferred[pair] = self._hass.async_create_task(self._release_zone(pair, slot))
+        return False
 
     def correct_saved_central_address(self) -> None:
-        """Give a central unit that 2.0.0 saved as ``#0#0`` its address ``#0`` back.
+        """Give a central unit saved as ``0`` or ``#0#0`` its address ``#0`` back.
 
         ``zone: "0"`` with ``central: true`` was filed under ``#0#0`` (``#0#0#4#II`` behind an
         interface), an address the WHERE table does not have (WHO 4 PDF p. 6: ``#0`` Central
@@ -965,43 +1101,71 @@ class ZoneDiscovery:
         except Exception:  # registry not loaded in some harnesses (as ``PlatformDiscovery.registry_entries``)
             return
         configured = {Address.from_config(key, cfg).key for key, cfg in self._configured.items() if isinstance(cfg, dict)}
-        for entry in entries:
-            match = _SAVED_CENTRAL_DOUBLED.fullmatch(str(entry.unique_id))
-            if entry.domain != Platform.CLIMATE or match is None:
+        mac = str(self._gateway.mac)
+        # Normalize a saved #0's MAC before folding bare zero into it, in either registry order.
+        climates = (e for e in entries if e.domain == Platform.CLIMATE and e.platform == DOMAIN)
+        for entry in sorted(climates, key=lambda e: not e.unique_id.rpartition("-4-")[2].startswith("#0")):
+            uid = entry.unique_id
+            prefix, _, raw_addr = uid.rpartition("-4-")
+            if dr.format_mac(prefix) != dr.format_mac(mac):
                 continue
-            prefix = match[1]
-            raw_addr = f"{match[2]}{match[3]}" if match[2] is not None else f"{match[4]}{match[5]}"
-            if raw_addr in configured:
+            if not _SAVED_CENTRAL_ZERO.fullmatch(raw_addr) and (
+                raw_addr in configured or not _SAVED_CENTRAL_DOUBLED.fullmatch(uid)
+            ):
                 continue
             fixed_addr = canonical_central_zone(raw_addr)
-            corrected = f"{prefix}{fixed_addr}"
-            if corrected == str(entry.unique_id):
+            corrected = f"{mac}-4-{fixed_addr}"
+            if corrected == uid:
                 continue
             kept = registry.async_get_entity_id(entry.domain, entry.platform, corrected)
-            if kept and kept != entry.entity_id:
-                removed_device_id = entry.device_id
-                self._hand_over_device_settings(removed_device_id, getattr(registry.async_get(kept), "device_id", None))
+            kept_entry = registry.async_get(kept) if kept else None
+            if kept_entry is not None and kept_entry.config_entry_id != self._config_entry.entry_id:
+                continue
+            devices = dr.async_get(self._hass)
+            target = devices.async_get_device_by_identifier(
+                (DOMAIN, corrected), config_entry_id=self._config_entry.entry_id
+            )
+            target_id = target.id if target else kept_entry.device_id if kept_entry else None
+            updates: dict[str, Any] = {}
+            if kept_entry is not None:
+                for field in ("name", "icon", "area_id", "disabled_by", "hidden_by"):
+                    value = getattr(entry, field)
+                    if value and not getattr(kept_entry, field):
+                        updates[field] = value
+                # HA seeds new entries with a computed name, not a user alias.
+                if any(isinstance(alias, str) for alias in entry.aliases) and not any(
+                    isinstance(alias, str) for alias in kept_entry.aliases
+                ):
+                    updates["aliases"] = entry.aliases
+            else:
+                updates["new_unique_id"] = corrected
+            if target_id is None:
+                target_id = self._move_device_identifier(entry.device_id, uid, corrected)
+            elif target_id != entry.device_id:
+                self._hand_over_device_settings(entry.device_id, target_id)
+            survivor = kept_entry or entry
+            # For a bare zero, a device can already own #0 even before its entity is restored.
+            if target_id and target_id != survivor.device_id and (not survivor.device_id or raw_addr.startswith("0")):
+                updates["device_id"] = target_id
+            if updates:
+                registry.async_update_entity(survivor.entity_id, **updates)
+            if kept_entry is not None:
                 registry.async_remove(entry.entity_id)
-                if removed_device_id:
-                    devices = dr.async_get(self._hass)
-                    removed_dev = devices.async_get(removed_device_id)
-                    if can_remove_entry_device(
-                        removed_dev, self._config_entry.entry_id
-                    ) and not er.async_entries_for_device(
-                        registry, removed_device_id, include_disabled_entities=True
-                    ):
-                        devices.async_remove_device(removed_device_id)
                 LOGGER.info(
                     "climate: %s was saved as central unit %s next to the central unit %s; removed",
                     entry.entity_id, raw_addr, fixed_addr,
                 )
             else:
-                registry.async_update_entity(entry.entity_id, new_unique_id=corrected)
-                self._move_device_identifier(entry.device_id, str(entry.unique_id), corrected)
                 LOGGER.info(
                     "climate: %s was saved as central unit %s; it is the central unit %s",
                     entry.entity_id, raw_addr, fixed_addr,
                 )
+            if entry.device_id and can_remove_entry_device(
+                devices.async_get(entry.device_id), self._config_entry.entry_id
+            ) and not er.async_entries_for_device(
+                registry, entry.device_id, include_disabled_entities=True
+            ):
+                devices.async_remove_device(entry.device_id)
 
     def _hand_over_device_settings(self, removed_id: str | None, kept_id: str | None) -> None:
         """The name and the area the user gave a removed central unit go to the one that stays.
@@ -1018,19 +1182,23 @@ class ZoneDiscovery:
         if removed.area_id and not kept.area_id:
             devices.async_update_device(kept.id, area_id=removed.area_id)
 
-    def _move_device_identifier(self, device_id: str | None, old: str, new: str) -> None:
-        """The device of a renamed entity follows it: its name, area and settings stay with the entity.
-
-        A device is identified by the unique id of its entity (``MyHOMEEntity``). Left as it is
-        where the entity has no device, or another device already holds the new identifier.
-        """
+    def _move_device_identifier(self, device_id: str | None, old: str, new: str) -> str | None:
+        """Keep the original device and settings even if its MAC spelling differs from the entity's."""
         devices = dr.async_get(self._hass)
         device = devices.async_get(device_id) if device_id else None
-        if device is None or (DOMAIN, old) not in device.identifiers:
-            return
-        if any((DOMAIN, new) in other.identifiers for other in dr.async_entries_for_config_entry(devices, self._config_entry.entry_id)):
-            return
-        devices.async_update_device(device.id, new_identifiers=(set(device.identifiers) - {(DOMAIN, old)}) | {(DOMAIN, new)})
+        if device is None or not can_remove_entry_device(device, self._config_entry.entry_id):
+            return None
+        mac, _, address = old.rpartition("-4-")
+        matching = {
+            (domain, identifier)
+            for domain, identifier in device.identifiers
+            if domain == DOMAIN and identifier.endswith(f"-4-{address}")
+            and dr.format_mac(identifier.rpartition("-4-")[0]) == dr.format_mac(mac)
+        }
+        if not matching:
+            return None
+        devices.async_update_device(device.id, new_identifiers=(set(device.identifiers) - matching) | {(DOMAIN, new)})
+        return device.id
 
     def duplicate(self, entry: er.RegistryEntry, ctx: DeviceContext) -> bool:
         """Whether a registry entry is not a zone of its own and is removed."""
@@ -1132,8 +1300,20 @@ class ZoneDiscovery:
         report, as before. Not asked: a zone behind an
         interface, and a zone that has a thermo switch configured.
         """
+        await self._read_actuator_only_zones()
+
+    async def _read_actuator_only_zones(self) -> None:
+        """Wait for late actuator events even if the deferred Gen B request NACKs."""
         gateway = self._gateway
-        await gateway.wait_for_initial_discovery()
+        session = who4_session(gateway)
+        wait_actuators = defined_callable(gateway, "wait_for_actuator_sweep")
+        if wait_actuators is not None:
+            await wait_actuators()
+        else:
+            await gateway.wait_for_initial_discovery()
+        # Generation zero may advance once as the initial event session opens.
+        if (session[1] and session != who4_session(gateway)) or who4_stopped(who4_session(gateway)):
+            return
         if getattr(gateway, "asks_every_actuator_at_start", False) is not True:
             # Only where the sweep asks every actuator in place of the general request the
             # firmware drops. Where that request is forwarded every thermostat has answered it,
@@ -1143,57 +1323,53 @@ class ZoneDiscovery:
         running = getattr(gateway, "actuator_only_reads", lambda _running: None)  # absent on a bare double
         running(True)  # the zones created here take the kept actuator frames: no second request
         try:
-            await self._read_actuator_only_zones()
+            await self._scan_held_zones()
         finally:
             running(False)
 
-    async def _read_actuator_only_zones(self) -> None:
-        """The reads of ``_ask_actuator_only_zones``, one zone at a time."""
+    async def _scan_held_zones(self) -> None:
+        """Re-scan held actuator-only addresses after every reply."""
         gateway = self._gateway
         asked: set[tuple[str, str | None]] = set()
         silent = 0
         every_zone = getattr(gateway, "unanswered_zone_read_is_cheap", False) is True
-        lock = getattr(gateway, "_who4_startup_poll_lock", None)
-        while every_zone or silent < ACTUATOR_ONLY_ZONE_MISSES:
-            pair = next(
-                (
-                    known
-                    for known, events in self._held.items()
-                    if known not in asked
-                    and known not in self._candidates
-                    and known[1] is None
-                    and known not in self._switch_zones
-                    and known not in self._switch_actuator_zones
-                    # An address exposed on the bus as a virtual probe: its own temperature frame
-                    # is held like the actuator frames (``accept``), so the read would count
-                    # as one nothing answered.
-                    and not is_exposed_on_bus(self._hass, self._config_entry, 4, known[0])
-                    and events
-                    and all(slot.startswith(("act:", "dim19")) for slot in events)
-                ),
-                None,
+        session = who4_session(gateway)
+        lock = getattr(session[0], "_who4_startup_poll_lock", None)
+
+        def eligible(key: ZonePair) -> bool:
+            events = self._held.get(key)
+            return (
+                key not in self._candidates and key[1] is None
+                and key not in self._switch_zones and key not in self._switch_actuator_zones
+                and not is_exposed_on_bus(self._hass, self._config_entry, 4, key[0])
+                and events is not None and bool(events) and all(slot.startswith(("act:", "dim19")) for slot in events)
             )
+
+        while every_zone or silent < ACTUATOR_ONLY_ZONE_MISSES:
+            pair = next((key for key in self._held if key not in asked and eligible(key)), None)
             if pair is None:
                 return
             asked.add(pair)
             answered: bool | None = None
-            exposed = False
             for _attempt in range(2):
-                if isinstance(lock, asyncio.Lock):
-                    async with lock:
-                        # The address can become exposed on the bus while the read waits for the lock,
-                        # or its thermostat can report and build the zone (it leaves ``_held``).
-                        exposed = is_exposed_on_bus(self._hass, self._config_entry, 4, pair[0])
-                        if not exposed and pair in self._held:
-                            answered = await gateway.read_zone_temperature(pair[0])
-                else:
-                    answered = await gateway.read_zone_temperature(pair[0])
-                if exposed or answered is not None or pair not in self._held:
+                async with lock if isinstance(lock, asyncio.Lock) else nullcontext():
+                    if who4_stopped(session) or session != who4_session(gateway):
+                        return
+                    if not eligible(pair):
+                        break
+                    read = gateway.read_zone_temperature
+                    if "eligible" in inspect.signature(read).parameters:
+                        answered = await read(pair[0], eligible=lambda key=pair: eligible(key))
+                    else:
+                        answered = await read(pair[0])
+                if who4_stopped(session) or session != who4_session(gateway):
+                    return
+                if answered is not None or not eligible(pair):
                     break
-            if exposed:
-                continue  # not read: it counts neither as a zone that did not answer nor as a busy gateway
             if pair not in self._held:
                 silent = 0  # built from its answer
+                continue
+            if not eligible(pair):
                 continue
             if answered is None:
                 LOGGER.debug(
@@ -1215,14 +1391,7 @@ class ZoneDiscovery:
             or not inspect.iscoroutinefunction(getattr(self._gateway, "read_zone_temperature", None))
         ):
             return
-        run = self._confirm_candidates()
-        task: object = self._config_entry.async_create_background_task(
-            self._hass, run, name=f"myhome_{self._gateway.mac}_confirm_zones"
-        )
-        if isinstance(task, asyncio.Future):
-            self._candidate_task = task
-        else:
-            run.close()
+        self._schedule_reads(candidates=True)
 
     async def _read_under_confirm(self, pair: ZonePair) -> bool | None:
         """Read ``pair``'s temperature while allowing identical reply frames to confirm it.
@@ -1232,7 +1401,14 @@ class ZoneDiscovery:
         armed after the pre-read quiet wait when the gateway supports ``before_send`` so a
         duplicate echo arriving before the read goes out cannot falsely confirm the candidate.
         """
-        if pair not in self._candidates or is_exposed_on_bus(self._hass, self._config_entry, 4, pair[0]):
+        candidate = self._candidates.get(pair)
+
+        def eligible() -> bool:
+            return candidate is not None and self._candidates.get(pair) is candidate and not is_exposed_on_bus(
+                self._hass, self._config_entry, 4, pair[0]
+            )
+
+        if not eligible():
             return None
         read_fn = self._gateway.read_zone_temperature
 
@@ -1240,8 +1416,10 @@ class ZoneDiscovery:
             self._confirming_pair = pair
 
         try:
-            if "before_send" in inspect.signature(read_fn).parameters:
-                result: bool | None = await read_fn(pair[0], before_send=_arm)
+            if "eligible" in inspect.signature(read_fn).parameters:
+                result: bool | None = await read_fn(pair[0], before_send=_arm, eligible=eligible)
+            elif "before_send" in inspect.signature(read_fn).parameters:
+                result = await read_fn(pair[0], before_send=_arm)
             else:
                 self._confirming_pair = pair
                 result = await read_fn(pair[0])
@@ -1257,6 +1435,7 @@ class ZoneDiscovery:
         """
         gateway = self._gateway
         running = getattr(gateway, "candidate_reads", lambda _running: None)
+        session = who4_session(gateway)
         started_reads = False
         try:
             await asyncio.sleep(0)
@@ -1272,11 +1451,14 @@ class ZoneDiscovery:
                 waiting = wait()
                 if inspect.isawaitable(waiting):
                     await waiting
+            if session[1] and session != who4_session(gateway):
+                return
+            session = who4_session(gateway)
             running(True)
             started_reads = True
             asked: set[ZonePair] = set()
-            lock = getattr(gateway, "_who4_startup_poll_lock", None)
-            while True:
+            lock = getattr(session[0], "_who4_startup_poll_lock", None)
+            while not who4_stopped(session) and session == who4_session(gateway):
                 candidate = next(
                     (
                         (cand_pair, data[0])
@@ -1300,11 +1482,14 @@ class ZoneDiscovery:
                         continue
                 answered: bool | None = None
                 for _attempt in range(2):
-                    if isinstance(lock, asyncio.Lock):
-                        async with lock:
-                            answered = await self._read_under_confirm(pair)
-                    else:
+                    async with lock if isinstance(lock, asyncio.Lock) else nullcontext():
+                        if who4_stopped(session) or session != who4_session(gateway):
+                            return
+                        if self._candidates.get(pair, (None,))[0] != first_at:
+                            break
                         answered = await self._read_under_confirm(pair)
+                    if who4_stopped(session) or session != who4_session(gateway):
+                        return
                     if (
                         pair not in self._candidates
                         or answered is not None
@@ -1330,9 +1515,8 @@ class ZoneDiscovery:
                         getattr(gateway, "log_id", gateway.mac),
                         pair[0],
                     )
+                    return
         finally:
             if started_reads:
                 running(False)
             self._confirming_pair = None
-            self._candidate_task = None
-

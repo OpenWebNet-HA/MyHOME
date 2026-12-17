@@ -40,21 +40,22 @@ ZONE_3_TEMPERATURE = "*#4*3*0*0255##"
 @pytest.mark.parametrize(
     ("model", "who4"),
     [
-        ("F461", ["*#4*#0##", "*#4*0#0*20##"]),
-        ("MyHomeServer1", ["*#4*#0##", "*#4*0#0*20##"]),
-        ("F455", ["*#4*0#0*20##"]),  # no central status: it holds an unanswered WHO 4 read for about 9 s
-        ("F454", ["*#4*0#0*20##"]),
-        ("F450", ["*#4*0#0*20##"]),
-        ("F459", ["*#4*0#0*20##"]),
-        ("3488", ["*#4*#0##", "*#4*0#0*20##"]),
-        ("F460", ["*#4*#0##", "*#4*0#0*20##"]),
-        ("H4684", []),  # the oracle shows the request dropped
-        ("MH200", []),
+        ("F461", ["*#4*#0##", "*#4*0#0*20##", "*#4*0*60##"]),
+        ("MyHomeServer1", ["*#4*#0##", "*#4*0#0*20##", "*#4*0*60##"]),
+        ("F455", ["*#4*#0##", "*#4*0#0*20##"]),
+        ("F454", ["*#4*#0##", "*#4*0#0*20##"]),
+        ("F450", ["*#4*#0##", "*#4*0#0*20##"]),
+        ("F459", ["*#4*#0##", "*#4*0#0*20##", "*#4*0*60##"]),
+        ("L4686SDK", ["*#4*#0##", "*#4*0#0*20##"]),
+        ("3488", ["*#4*#0##", "*#4*0#0*20##", "*#4*0*60##"]),
+        ("F460", ["*#4*#0##", "*#4*0#0*20##", "*#4*0*60##"]),
+        ("H4684", ["*#4*#0##"]),
+        ("MH200", ["*#4*#0##"]),
         ("MH202", []),
-        ("MH201", ["*#4*0#0*20##"]),  # bare-metal 3.6.44 0x08044eb2 translates *#4*0#0*20## -> B9 00 30 10
-        ("MH200N", ["*#4*0#0*20##"]),  # Gen B *#4*0## polls zone 0 (QUIRK-15); oracle forwards *#4*0#0*20##
-        ("F453", ["*#4*0#0*20##"]),
-        ("F453AV", ["*#4*0#0*20##"]),
+        ("MH201", ["*#4*#0##", "*#4*0#0*20##"]),
+        ("MH200N", ["*#4*#0##", "*#4*0#0*20##"]),
+        ("F453", ["*#4*#0##", "*#4*0#0*20##"]),
+        ("F453AV", ["*#4*#0##", "*#4*0#0*20##"]),
     ],
 )
 def test_what_replaces_the_general_request_at_start(hass: HomeAssistant, model: str, who4: list[str]) -> None:
@@ -74,6 +75,7 @@ def test_every_all_actuator_request_is_the_published_form() -> None:
         "F455": "*#4*0#0*20##",
         "F460": "*#4*0#0*20##",
         "F461": "*#4*0#0*20##",
+        "L4686SDK": "*#4*0#0*20##",
         "MH201": "*#4*0#0*20##",
         "MYHOMESERVER1": "*#4*0#0*20##",
     }
@@ -236,7 +238,10 @@ async def test_a_valve_only_zone_is_created_once_its_thermostat_answers(hass: Ho
     assert zone3.extra_state_attributes["actuators"] == {"1": "off", "2": "off"}  # the kept frames
 
 
-async def test_an_address_with_no_thermostat_stays_as_it_is_and_two_in_a_row_end_the_run(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize("model", ["F455", "L4686SDK", "F450", "F454", "F459", "MH201"])
+async def test_an_address_with_no_thermostat_stays_as_it_is_and_two_in_a_row_end_the_run(
+    hass: HomeAssistant, model: str
+) -> None:
     """A towel warmer answers nothing: no zone, and after two such addresses the rest is left alone."""
     asked: list[str] = []
 
@@ -244,7 +249,8 @@ async def test_an_address_with_no_thermostat_stays_as_it_is_and_two_in_a_row_end
         asked.append(where)
         return False  # NACK: nothing answers for that zone
 
-    handler, zones = await _plant(hass, read, model="F455")  # an unanswered read holds it for about 9 s
+    handler, zones = await _plant(hass, read, model=model)
+    assert not handler.unanswered_zone_read_is_cheap
     await _receive(hass, handler, ["*#4*7#1*20*0##", "*#4*8#1*20*1##", "*#4*9#1*20*0##"])  # BUILT: valves of zones with no thermostat
     await _after_the_sweep(hass, handler)
     assert asked == ["7", "8"]

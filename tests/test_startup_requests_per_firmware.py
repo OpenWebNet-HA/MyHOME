@@ -97,7 +97,7 @@ def _zone(hass, handler, where="3", fan=False, **kwargs) -> MyHOMEClimate:
     [
         ("F461", False, False), ("MyHomeServer1", False, False), ("3488", False, False),
         ("F460", False, False), ("F450", False, False), ("MH201", False, False),
-        ("MH202", False, True), ("F459", False, True),
+        ("MH202", False, True), ("F459", False, True), ("L4686SDK", False, True),
         ("F454", False, True), ("MH200", False, True),
         ("H4684", False, True), ("HL4684", False, True), ("H/L4684", False, True),
         ("F453", False, True), ("F453AV", False, True), ("MH200N", False, True), ("Generic", True, True),
@@ -108,14 +108,14 @@ def test_sweep_skips_requests_the_gateway_refuses(hass, model, zone_sweep, sound
     assert ("*#4*0##" in frames) is zone_sweep
     assert ("*#16*0*5##" in frames) is sound
     if model == "F450":
-        assert frames == ["*#4*0#0*20##"]
+        assert frames == ["*#4*#0##", "*#4*0#0*20##"]
     elif model == "F460":
         # Remote LAN TCP hits cfg/openserver BlockWho=0,1,2,9,4,14,15,18,22,29;
         # loopback (127.0.0.1 / SSH tunnel) bypasses BlockWho and runs the full sweep.
         assert frames == []
         local_frames = _handler(hass, model, host="127.0.0.1")._discovery_frames()
         assert local_frames == [
-            "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##",
+            "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##", "*#4*0*60##",
             "*#18*51*51##", "*#18*51*113##", "*#22*5#3#0#0*12##",
         ]
     else:
@@ -131,23 +131,35 @@ def test_hardware_compatibility_table_matches_the_sweep(hass):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
     import update_gateway_profiles as ugp
 
-    from custom_components.myhome.gateway import DISCOVERY_REQUESTS
+    from custom_components.myhome.gateway import (
+        ALL_ACTUATORS_REQUEST,
+        CENTRAL_STATUS_REQUEST,
+        DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST,
+        DISCOVERY_REQUESTS,
+    )
 
-    assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 17
+    assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 18
     for row in ugp.calibrate_discovery_with_ownd():
         # F460's shipped translator table corresponds to loopback (127.0.0.1), where
         # openserver skips BlockWho; non-localhost LAN sweeps are explicitly tested above.
         host = "127.0.0.1" if str(row["profile_name"]) == "F460" else "192.0.2.185"
-        frames = _handler(hass, str(row["profile_name"]), host=host)._discovery_frames()
+        handler = _handler(hass, str(row["profile_name"]), host=host)
+        frames = handler._discovery_frames()
+        deferred = [
+            frame for frame in frames
+            if (frame == CENTRAL_STATUS_REQUEST and handler._defer_central_status)
+            or (frame == ALL_ACTUATORS_REQUEST and handler._model_key in DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST)
+        ]
+        assert deferred == row.get("sweep_deferred", []), row["model"]
         omitted = [frame for who, frame in DISCOVERY_REQUESTS if who in row["queried_whos"] and frame not in frames]
         assert omitted == list(row["sweep_omits"]), row["model"]
         assert sorted({who for who, frame in DISCOVERY_REQUESTS if frame in frames}) == ugp.sweep_whos(row), row["model"]
 
 
 def test_f461_sweep_in_full(hass):
-    """In the place of the dropped ``*#4*0##``: the central unit's status, actuators, and WHO=22 zones."""
+    """In the place of the dropped ``*#4*0##``: the central unit's status, actuators, humidity, and WHO=22 zones."""
     assert _handler(hass, "F461")._discovery_frames() == [
-        "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##",
+        "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##", "*#4*0*60##",
         "*#18*51*51##", "*#18*51*113##", "*#22*5#3#0#0*12##",
     ]
 
@@ -377,7 +389,7 @@ def test_profile_without_who_16_skips_the_sound_request(hass):
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
-        ("MH201", True), ("F450", True), ("MH200", True), ("H4684", True),
+        ("L4686SDK", True), ("MH201", True), ("F450", True), ("MH200", True), ("H4684", True),
         ("HL4684", True), ("H/L4684", True), ("F459", True),
         ("F453", True), ("F453AV", True), ("MH200N", True),
         ("F455", False),  # F455 defers to silent-zone poll
@@ -388,7 +400,7 @@ def test_which_gateways_need_a_zone_temperature_poll(hass, model, expected):
     assert _handler(hass, model).zone_temperature_poll_needed is expected
 
 
-@pytest.mark.parametrize("model", ["MH201", "MH200"])
+@pytest.mark.parametrize("model", ["MH201", "MH200", "L4686SDK"])
 async def test_scs_only_zone_asks_for_its_temperature(hass, model):
     handler = _handler(hass, model)
     handler.send_status_request = AsyncMock()
@@ -530,6 +542,7 @@ async def test_a_malformed_restored_temperature_is_ignored(hass):
     ("model", "flag", "expected"),
     [
         ("MH200", True, False),  # listed in the fallback table, but the profile says the sweep is answered
+        ("L4686SDK", True, False),
         ("MH201", True, False),  # the #185 field-report entry yields to a stated profile flag too
         ("F452", False, True),  # not in the table; the profile says the sweep is refused
         ("F461", False, False),  # polled with *#4*Z##: never a temperature poll

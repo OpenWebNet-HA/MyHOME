@@ -12,7 +12,7 @@ import contextlib
 import itertools
 import re
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 import OWNd.connection.command_session as _ownd_command_session
@@ -1854,9 +1854,11 @@ class CommandWorkerPool:
         val = self.handler.command_session_idle_timeout
         return float(val) if val is not None else None
 
-    async def send(self, message: OWNCommand, *, is_cancel: bool = False) -> asyncio.Future[float]:
+    async def send(
+        self, message: OWNCommand, *, is_cancel: bool = False, guard: Callable[[], bool] | None = None
+    ) -> asyncio.Future[float]:
         """Queue a command; the returned future resolves to the monotonic write time."""
-        return await self._enqueue(message, is_status_request=False, is_cancel=is_cancel)
+        return await self._enqueue(message, is_status_request=False, is_cancel=is_cancel, guard=guard)
 
     async def send_fade_step(self, message: OWNCommand) -> asyncio.Future[float]:
         """Queue an intermediate software fade step; superseded by newer steps or commands."""
@@ -1873,6 +1875,7 @@ class CommandWorkerPool:
         is_status_request: bool,
         is_fade_step: bool = False,
         is_cancel: bool = False,
+        guard: Callable[[], bool] | None = None,
     ) -> asyncio.Future[float]:
         """Put a frame on the send queue and hand back its delivery future."""
         written: asyncio.Future[float] = asyncio.get_running_loop().create_future()
@@ -1895,6 +1898,10 @@ class CommandWorkerPool:
             "is_status_request": is_status_request,
             "written": written,
         }
+        # The worker checks pre_check before reconnect and commits the guard
+        # under the command lock immediately before transmission.
+        if guard is not None:
+            envelope["guard"] = guard
         if is_fade_step:
             envelope["is_fade_step"] = True
         if is_cancel:
@@ -2263,6 +2270,11 @@ class CommandWorkerPool:
                                 parsed=tx_parsed,
                             )
                         written_at = time.monotonic()
+                        event_session = getattr(self.handler, "event_connections", 0)
+                        read_session = (
+                            gw_module.who4_session(self.handler)
+                            if task["is_status_request"] and getattr(task["message"], "who", None) == 4 else None
+                        )
                         zb_inv = (
                             getattr(self.handler, "zigbee_inventory", None)
                             if is_zigbee and not task["is_status_request"]
@@ -2490,9 +2502,21 @@ class CommandWorkerPool:
                                 # a setpoint write and an action that reports the failure
                                 # (command_delivery.py) tell the two apart.
                                 setattr(written, "_gateway_nack", True)
-                                if getattr(last_error, "busy", False) is True:
-                                    setattr(written, "_gateway_busy", True)
                                 err_responses = getattr(last_error, "responses", None)
+                                if reason == "busy_nack" or getattr(last_error, "busy", False) is True:
+                                    setattr(written, "_gateway_busy", True)
+                                elif (
+                                    getattr(last_error, "busy", None) is False
+                                    and err_responses == []
+                                    and session_is_open(_command_session)
+                                    and getattr(_command_session, "is_connected", None) is not False
+                                    and getattr(_command_session, "_stream_writer", None) is prev_writer
+                                    and getattr(self.handler, "is_connected", False) is True
+                                    and event_session == getattr(self.handler, "event_connections", 0)
+                                ):
+                                    # Only a plain refusal on an uninterrupted connection
+                                    # can establish absence of a local thermostat dial.
+                                    setattr(written, "_clean_refusal", True)
                                 if isinstance(err_responses, list) and err_responses:
                                     setattr(written, "_collected_responses", list(err_responses))
                             not_written = reason in _PRE_WIRE_SEND_REASONS
@@ -2508,6 +2532,16 @@ class CommandWorkerPool:
                                 # OWNd returns True for an ACK that closed the request with no frame
                                 # on the command session. The silent-zone poll reads this mark.
                                 setattr(written, "_empty_reply", True)
+                                if read_session is not None and getattr(sent_msg, "dimension", None) == 13:
+                                    # A successful send may have reopened its streams.
+                                    # Keep the ACK for polling, but never infer dial absence.
+                                    setattr(written, "_dial_interrupted", not (
+                                        had_open_streams and session_is_open(_command_session)
+                                        and getattr(_command_session, "is_connected", None) is not False
+                                        and getattr(_command_session, "_stream_writer", None) is prev_writer
+                                        and self.handler.is_connected is True
+                                        and read_session == gw_module.who4_session(self.handler)
+                                    ))
                             if isinstance(written, asyncio.Future) and not written.done():
                                 setattr(written, "_collected_responses", collected)
                             _resolve_written(task, written_at)
@@ -2562,6 +2596,17 @@ class CommandWorkerPool:
                                         setattr(resp, "_op_epoch", task_epoch)
                                     if owned_dim66:
                                         setattr(resp, "_zigbee_owned_dim66", True)
+                                    # Tag collected replies before serial dispatch or TCP
+                                    # deduplication. An event copy alone cannot identify a poll.
+                                    if getattr(resp, "_source_gateway", None) is None:
+                                        setattr(resp, "_source_gateway", self.handler)
+                                    if task["is_status_request"]:
+                                        setattr(resp, "_from_status_request", True)
+                                        setattr(resp, "_status_request_frame", str(task["message"]))
+                                        setattr(resp, "_status_request_session", event_session)
+                                        if read_session is not None:
+                                            setattr(resp, "_who4_read_session", read_session)
+                                        setattr(resp, "_status_request_at", time.monotonic())
                                 if is_serial:
                                     if isinstance(resp, OWNMessage):
                                         self._dispatch_collected_message(
@@ -2571,16 +2616,32 @@ class CommandWorkerPool:
                                         )
                                     continue
                                 raw_resp = str(resp)
-                                if self.bus_monitor.has_frame_since(
+                                duplicate = self.bus_monitor.has_frame_since(
                                     task_start, direction="rx", raw=raw_resp
-                                ):
-                                    continue
-                                frame = self.bus_monitor.record_frame(
-                                    direction="rx",
-                                    raw=raw_resp,
-                                    parsed=resp if isinstance(resp, OWNMessage) else None,
                                 )
-                                if not getattr(frame, "is_duplicate", False) and isinstance(resp, OWNMessage):
+                                if not duplicate:
+                                    frame = self.bus_monitor.record_frame(
+                                        direction="rx",
+                                        raw=raw_resp,
+                                        parsed=resp if isinstance(resp, OWNMessage) else None,
+                                    )
+                                    duplicate = getattr(frame, "is_duplicate", False)
+                                if duplicate:
+                                    # Only the CU that saw the event copy needs the missing
+                                    # provenance. Never dispatch a second general bus event.
+                                    if (
+                                        task["is_status_request"]
+                                        and isinstance(resp, OWNMessage)
+                                        and str(task["message"]).startswith("*#4*#0#")
+                                    ):
+                                        source = getattr(resp, "_source_gateway")
+                                        listeners = gw_module.four_zone_topology(source).poll_listeners
+                                        ref = listeners.get(str(task["message"]))
+                                        if ref is not None and (notify := ref()) is not None:
+                                            setattr(resp, "_status_request_duplicate", True)
+                                            notify(resp)
+                                    continue
+                                if isinstance(resp, OWNMessage):
                                     self._dispatch_collected_message(
                                         resp,
                                         dispatcher_send,

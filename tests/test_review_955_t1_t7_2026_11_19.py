@@ -510,11 +510,13 @@ async def test_a_command_that_cannot_be_built_sends_nothing(no_entity_base: None
     assert plant.sent == []
 
 
-async def test_a_configured_standalone_zone_is_not_waited_for(no_entity_base: None) -> None:
+async def test_a_configured_standalone_zone_reports_off_refusal_without_retry(no_entity_base: None) -> None:
     plant = _f454()
     plant.nack.add("*4*303*3##")
     zone3 = _zone(plant, "3", standalone=True)
-    await zone3.async_set_hvac_mode(HVACMode.OFF)
+    with pytest.raises(HomeAssistantError) as error:
+        await zone3.async_set_hvac_mode(HVACMode.OFF)
+    assert error.value.translation_key == "zone_command_refused"
     assert plant.sent == ["*4*303*3##"]
 
 

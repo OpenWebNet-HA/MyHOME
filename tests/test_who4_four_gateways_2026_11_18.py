@@ -98,7 +98,7 @@ def test_a_3488_answers_what_the_sweep_asks_under_the_name_the_setup_form_sugges
 
     handler = _handler(hass, "MyHomeServer1")
     who4 = [frame for frame in handler._discovery_frames() if frame.startswith("*#4*")]
-    assert who4 == ["*#4*#0##", "*#4*0#0*20##"]  # not the refused `*#4*0##`
+    assert who4 == ["*#4*#0##", "*#4*0#0*20##", "*#4*0*60##"]  # not the refused `*#4*0##`
     assert handler.unanswered_zone_read_is_cheap is True
     assert handler.all_zone_request(20) == "*#4*0#0*20##" and handler.all_zone_request(60) == "*#4*0*60##"
 

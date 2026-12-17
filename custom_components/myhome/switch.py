@@ -80,7 +80,7 @@ from .discovery import (
     prune_entity,
 )
 from .expose import is_exposed_on_bus
-from .gateway import MyHOMEGatewayHandler
+from .gateway import MyHOMEGatewayHandler, actuator_status_frame
 from .ignored import IgnoredAddresses
 from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .services import async_register_turn_on_timed_service
@@ -172,7 +172,7 @@ async def async_setup_entry(
             else "BTicino"
         )
         manufacturer = str(cfg.get(CONF_MANUFACTURER) or default_mfg)
-        model = str(cfg.get(CONF_DEVICE_MODEL, "Switch / Relay"))
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Switch / Relay")
         return MyHOMESwitch(
             hass=hass,
             name=name,
@@ -541,8 +541,8 @@ async def async_setup_entry(
             where=bs_addr.key,
             device_id=str(dev_id),
             name=str(bs_cfg.get(CONF_NAME) or default_name),
-            manufacturer=str(bs_cfg.get(CONF_MANUFACTURER, "BTicino")),
-            model=str(bs_cfg.get(CONF_DEVICE_MODEL, default_model)),
+            manufacturer=str(bs_cfg.get(CONF_MANUFACTURER) or "BTicino"),
+            model=str(bs_cfg.get(CONF_DEVICE_MODEL) or default_model),
             cfg=bs_cfg,
         )
         if inv is None:
@@ -986,19 +986,16 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
         """Request Dimension 20 actuator status from gateways that forward it."""
         # By the form the read takes: ``*#4*Z#N*20##`` is forwarded by more gateways than
         # ``*#4*Z*20##``, which an F455 refuses too (``actuator_read_refused``).
-        read_refused = getattr(self._gateway_handler, "actuator_read_refused", None)
-        refused = read_refused(self._full_where) if callable(read_refused) else None
-        if not isinstance(refused, bool):  # a gateway double without the method
-            refused = getattr(self._gateway_handler, "actuator_request_refused", False) is True
-        if refused:
-            return
         if (
             self._interface is not None
             and getattr(self._gateway_handler, "interface_zone_request_refused", False)
             is True
         ):
             return
-        cmd = cast(OWNCommand, OWNCommand.parse(f"*#4*{self._full_where}*20##"))
+        frame = actuator_status_frame(self._gateway_handler, self._full_where)
+        if frame is None:
+            return
+        cmd = cast(OWNCommand, OWNCommand.parse(frame))
         await self._gateway_handler.send_status_request(cmd)
 
     async def async_turn_on_timed(  # pylint: disable=unused-argument
@@ -1222,7 +1219,6 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
                 if dim20_active is None:
                     return
                 dim20_level = thermo_dim20_level(message)
-                prev_on = self._attr_is_on
                 self._actuator_states[pump_id] = dim20_active
                 if dim20_level is not None:
                     self._actuator_levels[pump_id] = dim20_level
@@ -1231,7 +1227,7 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
                         self._actuator_levels.pop(pump_id, None)
                     else:
                         self._actuator_levels[pump_id] = 0
-                if prev_on is True and not dim20_active:
+                if not dim20_active:
                     self._requesting_zones.clear()
                 self._active_source = "actuators"
                 self._bus_state_complete = True

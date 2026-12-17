@@ -343,10 +343,9 @@ async def async_setup_entry(
             where=ctx.address.where,
             interface=ctx.address.interface,
             dimmable=dimmable,
-            manufacturer=cfg.get(
-                CONF_MANUFACTURER, "Legrand / BTicino" if is_zb_gw else "BTicino"
-            ),
-            model=cfg.get(CONF_DEVICE_MODEL, "Lighting Device"),
+            manufacturer=cfg.get(CONF_MANUFACTURER)
+            or ("Legrand / BTicino" if is_zb_gw else "BTicino"),
+            model=cfg.get(CONF_DEVICE_MODEL) or "Lighting Device",
             gateway=gateway,
             **kwargs,
         )

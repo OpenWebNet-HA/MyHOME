@@ -124,9 +124,9 @@ async def test_initial_discovery_skips_non_delegated_on_secondary(hass: HomeAssi
     gw_primary.send_status_request = AsyncMock()
 
     await gw_primary.initial_discovery()
-    # Primary (MH201) queries WHO=1 (*#1*0##), WHO=2 (*#2*0##), WHO=4 (*#4*0#0*20## in place of
+    # Primary (MH201) queries WHO=1 (*#1*0##), WHO=2 (*#2*0##), WHO=4 (central status and actuators in place of
     # dropped *#4*0##), WHO=18 (*#18*51*51##, *#18*51*113##); MH201 omits WHO 16 sound.
-    assert gw_primary.send_status_request.call_count == 5
+    assert gw_primary.send_status_request.call_count == 6
 
     # Secondary (MH200N, supports WHO 16) with WHO=16 delegated only
     _, gw_secondary = _create_mock_gateway(

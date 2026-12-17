@@ -1099,6 +1099,15 @@
     "fan_speed_no_fancoil_in_cooling_season": {
       "message": "{name} non ha un ventilconvettore nella stagione di condizionamento"
     },
+    "four_zone_master_write": {
+      "message": "{name} è la zona principale integrata della centrale a 4 zone {controller}. Imposta la temperatura o la modalità sulla centrale."
+    },
+    "four_zone_slave_auto": {
+      "message": "{name} segue la centrale a 4 zone {controller}. Seleziona AUTO sulla centrale per evitare una forzatura manuale."
+    },
+    "four_zone_candidate_auto": {
+      "message": "{name} potrebbe appartenere alla centrale a 4 zone {controller}. Prima di selezionare AUTO, attendi un messaggio #Z#C o specifica la topologia in YAML con zone: \"#Z#C\" o standalone: true."
+    },
     "auto_standalone_zone": {
       "message": "{name} è un termostato autonomo: la centrale non ha un programma per esso"
     },
@@ -1108,8 +1117,20 @@
     "setpoint_refused": {
       "message": "{name}: il gateway ha rifiutato la scrittura del setpoint ({frame})"
     },
+    "local_offset_uncertain": {
+      "message": "{name}: l'offset locale della manopola non è confermato. Attendi che la zona segnali il setpoint e riprova"
+    },
+    "invalid_temperature": {
+      "message": "{name}: la temperatura obiettivo deve essere un numero finito"
+    },
+    "setpoint_out_of_offset_range": {
+      "message": "{name}: un target di {requested} °C con offset locale {offset} °C richiede un setpoint nominale di {nominal} °C fuori dall'intervallo bus 5.0–40.0 °C (intervallo effettivo raggiungibile: {min_reachable}–{max_reachable} °C; la regolazione hardware oltre 5.0–40.0 °C non è verificata)"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} non ha ancora segnalato alcun setpoint: imposta prima una temperatura"
+    },
+    "zone_delivery_timeout": {
+      "message": "{name}: il tempo di attesa è scaduto e il comando è stato rimosso dalla coda prima dell’invio"
     },
     "zone_command_refused": {
       "message": "{name}: il gateway ha rifiutato {frame}"
@@ -1122,6 +1143,36 @@
     },
     "central_command_unconfirmed": {
       "message": "{name}: il gateway non ha confermato {frame}; potrebbe comunque aver raggiunto la centrale"
+    },
+    "central_remote_control_disabled": {
+      "message": "{name}: la telegestione è disabilitata sulla centrale; abilita la telegestione sul dispositivo prima di inviare comandi"
+    },
+    "central_turn_on_season_conflict": {
+      "message": "{name} è nella stagione {season}, che è disabilitata nella sua configurazione"
+    },
+    "gateway_direct_zone_write_unsupported": {
+      "message": "Il gateway non può modificare direttamente la temperatura impostata, la modalità o la stagione di {name}. Usa un gateway compatibile o regola il termostato sul posto."
+    },
+    "gateway_fan_speed_write_unsupported": {
+      "message": "Il gateway non può impostare la velocità della ventola di {name}. Regolala sul termostato."
+    },
+    "central_discovery_pending": {
+      "message": "Il gateway sta ancora cercando una centrale. Attendi il termine del rilevamento e riprova."
+    },
+    "central_address_collapsed": {
+      "message": "Impossibile controllare {name} in sicurezza. Il firmware di questo gateway sostituisce #0#N con #0 sul bus SCS. Usa un gateway che mantenga l’indirizzo della centrale."
+    },
+    "central_season_unsupported": {
+      "message": "Impossibile cambiare la stagione di {name} perché il firmware di questo gateway rifiuta *4*1*#0## e *4*0*#0##. Cambia la stagione direttamente sulla centrale."
+    },
+    "central_state_unconfirmed": {
+      "message": "Impossibile confermare la stagione e la modalità di funzionamento della centrale per {name}. Controlla la centrale e riprova."
+    },
+    "central_turn_on_season_unknown": {
+      "message": "{name}: la stagione attiva è sconosciuta e la centrale non ha risposto alla richiesta di stato; seleziona esplicitamente Riscaldamento o Raffrescamento"
+    },
+    "slave_turn_on_season_unknown": {
+      "message": "{name} segue la centrale a 4 zone {controller}, la cui stagione attiva è sconosciuta; seleziona Riscaldamento o Raffrescamento o attendi un report dalla centrale"
     },
     "setpoint_not_taken_via_central": {
       "message": "{name} non ha accettato il setpoint di {temperature} °C inviato tramite la centrale ({frame}): segnala ancora {reported} °C. Se si tratta di un termostato autonomo, elenca la sua zona in \"Termostati autonomi\" nelle opzioni del gateway (oppure imposta `standalone: true` in myhome.yaml)"

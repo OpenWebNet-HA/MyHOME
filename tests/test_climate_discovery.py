@@ -1,18 +1,23 @@
-"""Unit tests for climate_discovery single-owner / non-composite device removal guards."""
+"""Unit tests for climate discovery, deferred confirmations and device removal guards."""
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 from homeassistant.const import CONF_MAC, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from OWNd.message import OWNEvent
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.myhome import climate_discovery
 from custom_components.myhome.climate_discovery import ZoneDiscovery
 from custom_components.myhome.const import DOMAIN
+from custom_components.myhome.discovery import Address, DeviceContext
 from tests.conftest import attach_runtime
 
 MAC = "00:03:50:44:55:77"
@@ -36,6 +41,33 @@ def _make_zone_discovery(
         runtime,
         build_zone=lambda _ctx, _cfg: MagicMock(),
     )
+
+
+@pytest.mark.parametrize("build_master", [True, False])
+async def test_deferred_confirmation_withdrawn(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, build_master: bool
+) -> None:
+    """Building the master cancels its timer. Pruning just the slot skips replay."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: MAC}, unique_id=MAC)
+    entry.add_to_hass(hass)
+    discovery = _make_zone_discovery(hass, entry)
+    discovery.replay = MagicMock()
+    monkeypatch.setattr(climate_discovery, "MASTER_DISCOVERY_GRACE", 0)
+    pair = ("1", None)
+    for raw in ("*#4*1#1*20*1##", "*#4*1*0*0200##"):
+        assert not discovery.accept(DeviceContext(Address("1"), "4", message=OWNEvent.parse(raw)))
+    task = discovery._deferred[pair]
+    if build_master:
+        discovery.build(DeviceContext(Address("#0#1"), "4"))
+        assert pair not in discovery._deferred
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        discovery._drop_candidate_held(pair)
+        await task
+        assert list(discovery._held[pair]) == ["act:1"]
+    assert pair not in discovery._deferred
+    discovery.replay.assert_not_called()
 
 
 def test_rehome_master_output_sensors_removes_sole_owner_device_only(

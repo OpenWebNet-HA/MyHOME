@@ -121,6 +121,18 @@ async def test_a_frame_from_the_zone_recovers_it(hass):
     gateway.send_status_request.assert_called()
 
 
+async def test_pump_call_clears_the_repair_before_the_next_temperature(hass):
+    zone, gateway = _zone(hass)
+    for _ in range(2):
+        await _poll(hass, zone, gateway, "nack")
+    assert _issue(hass, zone) is not None
+    zone.handle_event(OWNHeatingEvent("*4*4001#71*0#1##"))
+    assert not zone._poll_health.unresponsive
+    assert _issue(hass, zone) is None
+    zone.handle_event(OWNHeatingEvent("*#4*71*0*0210##"))
+    assert _issue(hass, zone) is None
+
+
 async def test_an_answered_poll_resets_the_count(hass):
     zone, gateway = _zone(hass)
     await _poll(hass, zone, gateway, "nack")

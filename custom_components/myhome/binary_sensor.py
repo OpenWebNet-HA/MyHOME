@@ -74,7 +74,7 @@ from .discovery import (
     is_motion_end,
     prune_companions_for_removed_entity,
 )
-from .gateway import MyHOMEGatewayHandler
+from .gateway import MyHOMEGatewayHandler, actuator_status_frame
 from .load_control import (
     SIGNAL_NEW_LOAD_CONTROL_ACTUATOR,
     LoadControlStatus,
@@ -249,8 +249,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             entity_name=cfg.get(CONF_ENTITY_NAME),
             inverted=resolve_binary_sensor_inverted(config_entry, "25", where, cfg),
             device_class=device_class or BinarySensorDeviceClass.OPENING,
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
-            model=cfg.get(CONF_DEVICE_MODEL, model),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            model=cfg.get(CONF_DEVICE_MODEL) or model,
             gateway=gateway,
         )
         if ctx.registry_entry is not None:
@@ -282,8 +282,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             entity_name=cfg.get(CONF_ENTITY_NAME),
             inverted=resolve_binary_sensor_inverted(config_entry, "9", where, cfg),
             device_class=device_class,
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
-            model=cfg.get(CONF_DEVICE_MODEL, "Auxiliary Channel"),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            model=cfg.get(CONF_DEVICE_MODEL) or "Auxiliary Channel",
             gateway=gateway,
         )
         if ctx.registry_entry is not None:
@@ -331,7 +331,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             inverted=cfg.get(CONF_INVERTED, False),
             device_class=BinarySensorDeviceClass.MOTION,
             manufacturer=cfg.get(CONF_MANUFACTURER) or default_mfg,
-            model=cfg.get(CONF_DEVICE_MODEL, "Motion Sensor"),
+            model=cfg.get(CONF_DEVICE_MODEL) or "Motion Sensor",
             gateway=gateway,
         )
         if ctx.registry_entry is not None:
@@ -1763,19 +1763,16 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
 
     async def async_update(self) -> None:
         """Request Dimension 20 status of this pump (``*#4*0#N*20##``) when forwarded."""
-        read_refused = getattr(self._gateway_handler, "actuator_read_refused", None)
-        refused = read_refused(self._full_where) if callable(read_refused) else None
-        if not isinstance(refused, bool):
-            refused = getattr(self._gateway_handler, "actuator_request_refused", False) is True
-        if refused:
-            return
         if (
             self._interface is not None
             and getattr(self._gateway_handler, "interface_zone_request_refused", False)
             is True
         ):
             return
-        cmd = cast(OWNCommand, OWNCommand.parse(f"*#4*{self._full_where}*20##"))
+        frame = actuator_status_frame(self._gateway_handler, self._full_where)
+        if frame is None:
+            return
+        cmd = cast(OWNCommand, OWNCommand.parse(frame))
         await self._gateway_handler.send_status_request(cmd)
 
     @callback
@@ -1793,7 +1790,6 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
             if dim20_active is None:
                 return
             dim20_level = thermo_dim20_level(message)
-            prev_on = self._attr_is_on
             self._attr_is_on = dim20_active
             if dim20_level is not None:
                 self._output_level = dim20_level
@@ -1802,7 +1798,7 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
                     self._output_level = None
                 else:
                     self._output_level = 0
-            if prev_on is True and not dim20_active:
+            if not dim20_active:
                 self._requesting_zones.clear()
             self._bus_state_complete = True
             LOGGER.debug(

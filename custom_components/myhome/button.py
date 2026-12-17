@@ -294,8 +294,8 @@ async def async_setup_entry(
             where=address.where,
             interface=address.interface,
             name=cfg.get(CONF_NAME, f"Device {address.where}"),
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
-            model=cfg.get(CONF_DEVICE_MODEL, "Actuator"),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            model=cfg.get(CONF_DEVICE_MODEL) or "Actuator",
             gateway=gateway,
         )
         pair: list[ButtonEntity] = [

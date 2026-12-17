@@ -210,6 +210,8 @@ __all__ = [
     "central_unit_season",
     "central_unit_where",
     "contact_where_aliases",
+    "controlled_zone_address",
+    "controlled_zone_parts",
     "diagnose_apl_where",
     "effective_message_where",
     "encode_apl_where",
@@ -374,8 +376,22 @@ def is_actuator_where(where: str) -> bool:
 
 
 def zone_number(where: str) -> str:
-    """The zone without a legacy ``4-`` prefix or ``#``: ``"#0"`` -> ``"0"``, ``"4-12"`` -> ``"12"``."""
-    return where.removeprefix("4-").replace("#", "")
+    """Keep compound identities intact. Only simple zones lose their leading hash."""
+    clean = where.removeprefix("4-")
+    return clean if "#" in clean.removeprefix("#") else clean.removeprefix("#")
+
+
+def controlled_zone_parts(where: str) -> tuple[str, str] | None:
+    """Canonical (zone, controller) for a compound WHO 4 zone without routing."""
+    match = re.fullmatch(r"#(0?[1-9]|[1-9][0-9])#(0?[1-9]|[1-9][0-9])", where.removeprefix("4-"))
+    return (str(int(match[1])), str(int(match[2]))) if match else None
+
+
+def controlled_zone_address(message: Any) -> str | None:
+    """Reassemble the compound identity split across WHERE and its parameters by OWNd."""
+    if (zone := four_zone_controlled_zone(message)) is None:
+        return None
+    return f"#{zone}#{int(_where_params(message)[0])}"
 
 
 def canonical_thermo_zone(where: str) -> str | None:

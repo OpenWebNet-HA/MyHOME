@@ -7,9 +7,10 @@ import contextlib
 import inspect
 import re
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
+from weakref import WeakMethod
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import (
@@ -122,6 +123,7 @@ __all__ = [
     "EVENT_STALL_TIMEOUT",
     "EventSessionRunner",
     "FrameScheduler",
+    "FourZoneTopology",
     "GatewayEventDispatcher",
     "GatewayIdentityEvidence",
     "GatewayIdentityMixin",
@@ -155,6 +157,7 @@ __all__ = [
     "command_session_limit",
     "dr",
     "er",
+    "four_zone_topology",
     "gateway_emits_cover_pre_move_stop",
     "gateway_remote_blocked_whos",
     "get_gateway_profile",
@@ -164,6 +167,19 @@ __all__ = [
     "resolve_gateway_identity",
     "time",
 ]
+
+
+def _who4_firmware(version: object) -> tuple[int, int, int] | None:
+    """Parse a reported V.R.B or a six-digit firmware image identifier."""
+    if not isinstance(version, str):
+        return None
+    version = version.strip()
+    if re.fullmatch(r"[0-9]{6}", version):
+        return int(version[:2]), int(version[2:4]), int(version[4:])
+    if re.fullmatch(r"[0-9]{1,3}(?:[.][0-9]{1,3}){2}", version):
+        major, release, build = version.split(".")
+        return int(major), int(release), int(build)
+    return None
 
 
 def _call_get_gateway_profile(
@@ -315,12 +331,14 @@ WHO22_GENERAL_STATUS_REQUEST = "*#22*5#3#0#0*12##"
 GENERAL_ZONE_REQUEST_REFUSED = frozenset(
     {
         "3488", "F450", "F453", "F453AV", "F454", "F455", "F459",
-        "F460", "F461", "H4684", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
+        "F460", "F461", "H4684", "L4686SDK", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )  # *#4*0## (trace-corpus.tsv); Gen B (F453, F453AV, MH200N) forwards *#4*0## only because
 # its zone check omits zone > 0, emitting point-to-point $04 99 00 30 {00,12,0E,0D} to
 # non-existent zone 0 (thermo-four-zone-central.tsv:41, findings/bt-termo.md QUIRK-15) and
 # stalling 1.3-8.8 s with 0 replies on physical plants (discussion_856, issue_466, issue_619).
+# L4686SDK (PIC18 012001) also unicasts to absent zone 0. Its per-zone status returns
+# temperature alone, so request dimension 0 explicitly.
 # The MH201 is not in the oracle: a physical MH201 3.3.6 sent *#4*0## and got no zone frame
 # back although zones 2, 3 and 4 report on that plant (tests/fixtures/traces/issue_466,
 # sweep 19-11-35 frame 11 against trace 19-05-42 frames 0-10). The F455 is not in the oracle
@@ -344,7 +362,7 @@ SOUND_STATUS_REQUEST_REFUSED = frozenset(
 # $0499013000 in trace-corpus.tsv and answer all five frames on the SCS bus in ~1.3-1.9 s,
 # #649 / #714 / #886), so their zones keep the zone status poll and are not listed here.
 ZONE_TEMPERATURE_POLL = frozenset(
-    {"F450", "F453", "F453AV", "F459", "H4684", "MH200", "MH200N", "MH201"}
+    {"F450", "F453", "F453AV", "F459", "H4684", "L4686SDK", "MH200", "MH200N", "MH201"}
 )
 # The silent-zone poll (#466, #932), on every gateway. Whether a gateway answers the general
 # request (*#4*0##) or the zone status request (*#4*Z##) with the state of a zone is known for
@@ -430,7 +448,8 @@ PUMP_ACTUATOR_REQUEST_REFUSED = frozenset({"F450", "F454", "F459", "H4684", "MH2
 # Gateways that refuse the zone form of that request at once (``*#4*Z*20##`` requires 2 `#`-parts)
 # while answering ``*#4*Z#N*20##`` and ``*#4*0#0*20##``: physical F455 1.0.76 + 1.1.2 (0x08023814)
 # and bare-metal MH201 3.6.44 (0x08044eb2: cmp r1, #2 -> B9 00 30 10 for 0#0, 99 for Z#N).
-ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "MH201"})
+# PIC18 L4686SDK also requires an explicit actuator or the all-actuator form.
+ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "L4686SDK", "MH201"})
 # One request for every zone, by dimension.
 # Actuators (dimension 20): the published form, ``*#4*0#0*20##`` ("All the actuators [0#0]",
 # WHO 4 p. 22 and p. 62). 2.0.0 asked the F461 and the MyHomeServer1 with ``*#4*#0*20##``,
@@ -456,14 +475,16 @@ ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "MH201"})
 # in 0.50 s with all 17 humidity-probe zones answering (myhomeserver1_live_2026-10-24, #886),
 # and the live F461 2.0.11 answered it in 2.13 s (f461_live_2026-10-23).
 ALL_ACTUATORS_REQUEST = "*#4*0#0*20##"
+ALL_HUMIDITY_REQUEST = "*#4*0*60##"
 ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
-    "3488": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "3488": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
     "F455": {20: ALL_ACTUATORS_REQUEST},
-    "F459": {60: "*#4*0*60##"},
-    "F460": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
-    "F461": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "F459": {60: ALL_HUMIDITY_REQUEST},
+    "F460": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
+    "F461": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
+    "L4686SDK": {20: ALL_ACTUATORS_REQUEST},
     "MH201": {20: ALL_ACTUATORS_REQUEST},
-    "MYHOMESERVER1": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "MYHOMESERVER1": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
 }
 # What a gateway that drops the general request (``GENERAL_ZONE_REQUEST_REFUSED``) is asked at
 # start instead. Without it nothing asks a thermostat on those gateways, and a freshly added
@@ -479,22 +500,37 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   sent where the oracle shows it dropped (H4684, MH200, MH202). Every actuator answers as
 #   ``Z#N``: a fan coil creates its zone at once, a plain valve is kept until the zone is known
 #   to be a thermostat (#785), see ``climate._ask_actuator_only_zones``.
-# - The central unit's status, ``*#4*#0##``, where an unanswered request is cheap: the F461
-#   answered it in 0.16 s with the 3550's state, and a MyHomeServer1 with no central unit
-#   NACKed it after 2.09 s. Not on the F455: it answered in 1.07 s on a plant with a 3550, but
-#   it holds a WHO 4 read that nothing answers for about 9 s (``*#4*9*0##``: NACK after
-#   8.95 s), the reason ``*#4*0##`` is not sent there. Not in the sweep of the models nobody
-#   tried it on. On every model the same request is sent once later, when a report about a
-#   zone shows that a central unit is there to answer it (``request_central_status``).
+# - Central status runs inline or in the background according to the cost of a
+#   missing CU. On MH202 (010024), *#4*#0## after a cold boot on an empty bus
+#   returned only *#*1## in 2.018 s. With a 3550 it returned *4*1101*#0## and
+#   *4*21*#0## before the ACK in 116 ms. After removal, coso replayed #0 state
+#   retained in RAM (*4*1100*#0## and *4*21*#0##, then ACK in 106 ms).
+#   Keep automatic #0 probing disabled. Still poll known units and follow up
+#   independent evidence of a central unit.
 # Note on Gen B (`F453`, `F453AV`, `MH200N`): per own-firmware-oracle `findings/bt-termo.md` §7.2
 # (`plant-cu4695.tsv:47`), Gen B executes `*#4*0#0*20##` in Mode `0` (`cmd:` NACKs after ~7-8 s
 # without a `0#N` pump, or ACKs immediately after `0#1` dropping `1..99` from `cmd:`). That is safe
 # for this one-shot startup sweep (actuators `1..99` arrive on `evt:` and `send_paced()` drains
 # late replies), but Gen B must NOT be added to `ALL_ZONE_REQUESTS[20]`.
 STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
-    {"3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "MH200N", "MH201", "MYHOMESERVER1"}
+    {
+        "3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
+        "L4686SDK", "MH200N", "MH201", "MYHOMESERVER1",
+    }
 )
-STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"3488", "F460", "F461", "MYHOMESERVER1"})
+# Gen B gateways execute ``*#4*0#0*20##`` in Mode 0, stalling ``cmd:`` for ~8 s -> NACK when
+# no zone-0 pump is present (Phase 0.5 MH200N 010108: 8.02 s). Defer it behind critical startup
+# readiness so platforms and status polls unblock immediately while actuator-only discovery
+# still awaits its completion (``wait_for_actuator_sweep``).
+DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST = frozenset({"F453", "F453AV", "MH200N"})
+# Startup coverage says nothing about the cost of an unanswered per-zone read.
+UNANSWERED_ZONE_READ_CHEAP = frozenset({"3488", "F460", "F461", "MYHOMESERVER1"})
+# F460 supports the sweep on loopback only. F454 before 2.0 defers central
+# status. H4684 from 6.0 has no verified automatic central probe.
+STARTUP_CENTRAL_STATUS_REQUEST = frozenset(
+    {"3488", "F450", "F454", "F459", "F460", "F461", "L4686SDK", "MH201", "MYHOMESERVER1"}
+)
+DEFERRED_STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"F453", "F453AV", "F455", "H4684", "MH200", "MH200N"})
 # A zone created from the answers to the sweep's all-actuator request asks for its actuators as
 # it is added (``watch_zone_actuators``). For this long after the sweep sent that request the
 # zone is taken as served: on a live F461 the zones found that way put the same request on the
@@ -637,6 +673,44 @@ _NETWORK_ADDR_RE = re.compile(
     r"|[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]+)?",
     re.ASCII,
 )
+
+
+# These models pass fan speed reads and writes even when they reject direct
+# thermostat overrides. Unmeasured capabilities must remain unknown.
+_DIRECT_ZONE_REFUSED = frozenset({"F453", "F453AV", "MH200N", "L4686SDK"})
+_DIRECT_ZONE_SUPPORTED = frozenset(
+    {"3488", "F450", "F455", "F459", "F460", "F461", "MH201", "MH202", "MYHOMESERVER1"}
+)
+
+
+def who4_capability(
+    handler: MyHOMEGatewayHandler,
+    flag: Literal[
+        "supports_central_season_commands", "supports_four_zone_central",
+        "direct_zone_write_refused",
+        "fan_speed_read_refused", "fan_speed_write_refused",
+    ],
+) -> bool | None:
+    """Resolve one flag on this physical receiver or transmitter, without re-routing."""
+    profile = getattr(handler, "profile", None)
+    value = getattr(profile, flag, None)
+    if type(value) is bool:
+        return value
+    model = _resolve_model_key(getattr(handler, "model", None), profile=profile)
+    version = _who4_firmware(getattr(handler, "firmware", None) or getattr(profile, "firmware_version", None))
+    gen_a = model == "MH200" or (model == "H4684" and (version is None or version < (6, 0, 0)))
+    if flag in ("supports_central_season_commands", "supports_four_zone_central"):
+        return False if gen_a else None
+    if gen_a:
+        return True
+    if flag == "direct_zone_write_refused":
+        if model == "F454" and version is not None:
+            return version < (2, 0, 0)
+        if model in _DIRECT_ZONE_REFUSED:
+            return True
+    elif model in _DIRECT_ZONE_REFUSED or model in ("F454", "H4684"):
+        return False
+    return False if model in _DIRECT_ZONE_SUPPORTED else None
 
 
 def _alnum(name: object) -> str:
@@ -809,6 +883,241 @@ def _is_pump_actuator_where(where: str) -> bool:
     return sep == "#" and zone in ("0", "00") and len(actuator) == 1 and "1" <= actuator <= "9"
 
 
+class FourZoneTopology:
+    """Evidence per F422 bus and 4695 controller. Adjacent slots can be disabled."""
+
+    def __init__(self) -> None:
+        self.masters: set[tuple[str | None, str]] = set()
+        # One listener per canonical CU status request (including the interface).
+        # The receiver may be a standby serving an entity on the primary.
+        self.poll_listeners: dict[str, WeakMethod[Callable[[Any], None]]] = {}
+        # A local 3550's #Z report resolves a candidate even before discovery.
+        self.reported_by_3550: set[str] = set()
+        self.slaves: dict[tuple[str | None, str], set[str]] = {}
+
+    def confirm(self, interface: str | None, zone: str, controller: str) -> None:
+        """Only explicit compound addresses identify an enabled slot."""
+        self.slaves.setdefault((interface, controller), set()).add(zone)
+
+    def owner(self, interface: str | None, zone: str) -> str | None:
+        """Return the controller reporting this zone, independent of any 3550."""
+        return next((cu for (bus, cu), zones in self.slaves.items() if bus == interface and zone in zones), None)
+
+    def candidate(self, interface: str | None, zone: str) -> str | None:
+        """The nearest observed master whose optional slots could include this zone."""
+        for offset in range(1, 4):
+            controller = str(int(zone) - offset)
+            if (interface, controller) in self.masters:
+                return controller
+        return None
+
+
+def four_zone_topology(gateway: Any) -> FourZoneTopology:
+    """Share the topology across entities, also for handlers created before climate setup."""
+    topology = getattr(gateway, "four_zone_topology", None)
+    if not isinstance(topology, FourZoneTopology):
+        gateway.four_zone_topology = topology = FourZoneTopology()
+    return topology
+
+
+type Who4Epoch = int | tuple[int, Any, int]
+type Who4Session = tuple[Any, Who4Epoch]
+
+
+def who4_session(handler: Any, message: Any = None) -> Who4Session:
+    """Identity and connection generation of the serving or reporting gateway."""
+    route = defined_callable(handler, "_who4_target")
+    metadata = getattr(message, "__dict__", {})
+    if (collected := metadata.get("_who4_read_session")) is not None:
+        return collected[0], collected[1]
+    target = route() if route else handler
+    source = metadata.get("_source_gateway") or target
+    epoch = metadata.get("_status_request_session", getattr(source, "event_connections", 0))
+    # Standby events retain their physical provenance. On a delegated bus
+    # either live receiver can supply the report for the secondary's write.
+    if source is not target and (source is not handler or getattr(target, "is_standby", False) is True):
+        return source, epoch
+    primary = handler if handler is not target else None
+    if getattr(target, "is_secondary", False) is True:
+        primary = target._get_primary_gateway() or primary
+    if primary is not None and primary.event_connections and getattr(target, "is_standby", False) is not True:
+        tx = epoch if source is target else target.event_connections
+        rx = epoch if source is primary else primary.event_connections
+        return target, (tx, primary, rx)
+    return target, epoch
+
+
+def actuator_status_frame(handler: Any, where: str) -> str | None:
+    """Resolve a local actuator refresh, including Gen C's pump broadcast."""
+    read_refused = getattr(handler, "actuator_read_refused", None)
+    refused = read_refused(where) if callable(read_refused) else None
+    if not isinstance(refused, bool):
+        refused = getattr(handler, "actuator_request_refused", False) is True
+    if not refused:
+        return f"*#4*{where}*20##"
+    target, _ = who4_session(handler)
+    all_zones = defined_callable(target, "all_zone_request")
+    if BUS_ROUTING not in where and (
+        (all_zones and all_zones(20) == ALL_ACTUATORS_REQUEST)
+        or (getattr(target, "_model_key", None) in {"F450", "F454", "F459"} and _is_pump_actuator_where(where))
+    ):
+        return ALL_ACTUATORS_REQUEST
+    return None
+
+
+def who4_stopped(session: Who4Session) -> bool:
+    """A disconnected, replaced or stopped event session cannot confirm another read."""
+    target, epoch = session
+    if isinstance(epoch, tuple):
+        epoch, primary, rx = epoch
+        if who4_stopped((primary, rx)):
+            return True
+    return (
+        getattr(target, "event_connections", 0) != epoch
+        or getattr(target, "_terminate_listener", False) is True
+        or any(
+            isinstance(event, asyncio.Event) and event.is_set()
+            for event in (getattr(target, "_sender_stop", None), getattr(target, "_startup_catchup_abort", None))
+        )
+    )
+
+
+class ZoneOffsetRead:
+    """One dial observation, shared by a zone's pollers and service calls."""
+
+    def __init__(self, session: Who4Session) -> None:
+        self.session = session
+        self.state: Literal[
+            "queued", "in_flight", "resolved_numeric", "resolved_nonnumeric",
+            "confirmed_unsupported", "transient_failed",
+        ] = "queued"
+        loop = asyncio.get_running_loop()
+        self.started: asyncio.Future[None] = loop.create_future()
+        self.reported: asyncio.Future[None] = loop.create_future()
+        self.task: asyncio.Task[asyncio.Future[float] | None]
+        # A delegated owner may leave while another owner of the same
+        # physical zone is still waiting. Only live waiters can vouch for it.
+        self.waiters: set[Callable[[bool], bool]] = set()
+        self.writers = 0
+        self.clean_absence = False
+
+    def dispatch(self) -> None:
+        """Only evidence after the worker's final check belongs to this read."""
+        self.state = "in_flight"
+        self.started.set_result(None)
+
+    def report(self, numeric: bool) -> None:
+        """Wake writers immediately, leaving the paced sender to drain the reply."""
+        if self.state == "in_flight":
+            self.state = "resolved_numeric" if numeric else "resolved_nonnumeric"
+            self.reported.set_result(None)
+
+    def prioritize(self, delta: int) -> None:
+        """Promote even an already queued startup read while a writer needs it."""
+        self.writers += delta
+        target = self.session[0]
+        if self.writers:
+            target._who4_urgent.add(self)
+        else:
+            target._who4_urgent.discard(self)
+        target._who4_priority_changed.set()
+        target._who4_priority_changed = asyncio.Event()
+
+
+@contextlib.asynccontextmanager
+async def who4_read_turn(
+    handler: Any, *, hydration: bool = False, extra: bool = False,
+    offset: ZoneOffsetRead | None = None, probe: str | None = None,
+) -> AsyncIterator[Any]:
+    """Hold the serving gateway through one reply and its quiet window.
+
+    Discovery can arrive while a poll waits on either lock. Drop both before
+    waiting for it. The dimension sender and read-backs take only the wire lock.
+    """
+    while True:
+        target, _ = who4_session(handler)
+        startup = getattr(target, "_who4_startup_poll_lock", None)
+        wire = getattr(target, "_who4_paced_read_lock", None)
+        defer = (hydration or extra) and isinstance(wire, asyncio.Lock)
+        if defer:
+            if target._who4_urgent and offset not in target._who4_urgent:
+                await target._who4_priority_changed.wait()
+                continue
+            if offset is None:
+                await target.wait_for_who4_discovery_idle()
+            elif not offset.writers and target._who4_discovery_active:
+                # A writer can join this startup dial read while discovery is busy.
+                async with asyncio.TaskGroup() as group:
+                    idle = group.create_task(target.wait_for_who4_discovery_idle())
+                    changed = group.create_task(target._who4_priority_changed.wait())
+                    _, pending = await asyncio.wait((idle, changed), return_when=asyncio.FIRST_COMPLETED)
+                    for waiter in pending:
+                        waiter.cancel()
+                continue
+
+        def deferred() -> bool:
+            return defer and (
+                (bool(target._who4_urgent) and offset not in target._who4_urgent)
+                or (bool(target._who4_discovery_active) and not (offset and offset.writers))
+            )
+
+        use_startup = hydration and not (offset is not None and offset.writers)
+        async with startup if use_startup and isinstance(startup, asyncio.Lock) else contextlib.nullcontext():
+            if deferred():
+                continue
+            async with wire if isinstance(wire, asyncio.Lock) else contextlib.nullcontext():
+                if target is not who4_session(handler)[0] or deferred():
+                    continue
+                if isinstance(wire, asyncio.Lock):
+                    target._who4_wire_owner = asyncio.current_task()
+                    if probe is not None:
+                        target._who4_probe = (probe, who4_session(handler), asyncio.Event())
+                try:
+                    yield target
+                finally:
+                    if isinstance(wire, asyncio.Lock):
+                        target._who4_wire_owner = None
+                        if probe is not None:
+                            target._who4_probe[2].set()
+                            target._who4_probe = None
+                return
+
+
+class ZoneReadGuard:
+    """Separate the worker's pre-connect check from actual wire dispatch."""
+
+    required: bool = False
+
+    def __init__(
+        self, eligible: Callable[[], bool], dispatch: Callable[[], None], finish: Callable[[bool], None]
+    ) -> None:
+        self.dispatched = False
+        self.pre_check = eligible
+        self.dispatch = dispatch
+        self.finish = finish
+
+    def __call__(self) -> bool:
+        if not self.pre_check():
+            return False
+        self.dispatched = True
+        self.dispatch()
+        return True
+
+
+class _RequiredZoneReadGuard(ZoneReadGuard):
+    """Keep an unguarded read mandatory while its observer can still withdraw."""
+
+    required = True
+
+    def __init__(self, inner: ZoneReadGuard) -> None:
+        self.inner = inner
+
+        def dispatch() -> None:
+            inner()
+
+        super().__init__(lambda: True, dispatch, lambda delivered: inner.finish(delivered and inner.dispatched))
+
+
 class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     """Manages a single MyHOME Gateway."""
 
@@ -913,6 +1222,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._startup_sweep_disconnected: bool = False
         self._failover_locks_resynced: bool = False
         self.has_central_unit = False
+        self.four_zone_topology = FourZoneTopology()
         # The season the central unit last reported about itself (``*4*102*#0##`` heating,
         # ``*4*202*#0##`` conditioning); None until it reports one. A thermostat that keeps
         # reporting the other season is not following it (climate ``_check_season_against_central``).
@@ -957,6 +1267,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._recent_ptp: collections.deque[tuple[float, str, str | None]] = self._resync_manager.recent_ptp
         self._sender_stop: asyncio.Event = self._command_pool.sender_stop
         self._initial_discovery_done: asyncio.Event = asyncio.Event()
+        self._actuator_sweep_done: asyncio.Event = asyncio.Event()
+        self._actuator_sweep_done.set()  # No pending actuator read until a discovery starts.
+        self._deferred_actuator_sweep_task: asyncio.Task[None] | None = None
         # Told of every automation (WHO 2) status request sent through this handler, once queued, so that a
         # calibration run can tell the actuator's reply to a request from the motor stopping.
         self.automation_status_listeners: set[Callable[[OWNCommand], None]] = set()
@@ -975,16 +1288,47 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         # and the (zone, dimension) requests waiting for the next paced run.
         self._actuator_zones: dict[str, int] = {}
         self._zone_requests: set[tuple[str, int]] = set()
-        # Zones whose actuator request goes out although every actuator was asked a moment ago.
-        self._zone_requests_again: set[str] = set()
+        # Forced refreshes bypass a recent sweep for this address and dimension only.
+        self._zone_requests_again: set[tuple[str, int]] = set()
         self._zone_request_task: asyncio.Task[None] | None = None
         self._central_status_task: asyncio.Task[None] | None = None
         self._who4_startup_poll_lock: asyncio.Lock = asyncio.Lock()
+        self._who4_paced_read_lock = asyncio.Lock()
+        self._who4_probe: tuple[str, Who4Session, asyncio.Event] | None = None
+        self._write_probes: dict[tuple[str, Who4Session], asyncio.Task[bool | None]] = {}
+        self._who4_offset_reads: dict[str, ZoneOffsetRead] = {}
+        self._who4_urgent: set[ZoneOffsetRead] = set()
+        self._who4_priority_changed = asyncio.Event()
+        self._who4_wire_owner: asyncio.Task[Any] | None = None
+        self._who4_discovery_active = 0
+        self._who4_discovery_idle = asyncio.Event()
+        self._who4_discovery_idle.set()
+        self._silent_zone_lock = asyncio.Lock()
+        self._silent_probes = 0
+        self._silent_probes_done = asyncio.Event()
+        self._silent_probes_done.set()
+        self._zone_bootstrap_idle = asyncio.Event()
+        self._zone_bootstrap_idle.set()
+        self._zone_batch_done = asyncio.Event()
+        self._zone_batch: set[tuple[str, int]] = set()
+        self._zone_followups: set[str] = set()
+        self._zone_guards: dict[str, ZoneReadGuard] = {}
+        self._batch_guards: dict[str, ZoneReadGuard] = {}
+        self._who4_session_cleanup: set[Callable[[], object]] = set()
         # When the startup sweep last asked every actuator (monotonic), 0 before it did.
         self._all_actuators_swept_at: float = 0.0
-        # The same for the central unit's status (``CENTRAL_STATUS_REQUEST``), asked by the
-        # sweep or by ``request_central_status``.
+        # A Gen C pump fallback is not a new startup sweep of zones 1..99.
+        self._pump_fallback_at = 0.0
+        # The last delivered local #0 status read, shared by discovery and entity polls.
         self._central_status_swept_at: float = 0.0
+        self._central_discovery_done = asyncio.Event()
+        self._central_discovery_done.set()
+        self._central_status_in_flight: asyncio.Task[Any] | None = None
+        self._central_status_in_flight_session: Who4Session | None = None
+        self._all_humidity_swept_at = 0.0
+        self.humidity_sweep_started_at = 0.0
+        # Known local #0 central unit (from registry or YAML) to poll once ahead of the sweep.
+        self._known_central_status = False
         # Zones (number, interface) found not to be run by the plant's central unit
         # (``climate._mark_standalone_detected``), for what else hangs on the zone's device.
         self.standalone_detected_zones: set[tuple[str, str | None]] = set()
@@ -1111,7 +1455,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Whether ``handler`` itself supports point-to-point zone status queries (*#4*Z##)."""
         profile = getattr(getattr(handler, "gateway", None), "profile", None)
         supported = getattr(profile, "supports_heating_zone_status", None)
-        if isinstance(supported, bool):
+        if type(supported) is bool:
             return supported
         # Check the configured model string, its alphanumeric form (so "BTicino H/L4684" matches
         # "HL4684"), and the profile model _profile_for_model resolves it to (L4684, NT4684,
@@ -1135,6 +1479,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 "F458",
                 "F459",
                 "H4684",
+                "L4686SDK",
             )
         )
 
@@ -1177,6 +1522,37 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             target.model,
             profile=getattr(target.gateway, "profile", None),
         )
+
+    @property
+    def supports_central_season_commands(self) -> bool | None:
+        """Season selectors on the actual WHO 4 transmitter, if verified."""
+        return who4_capability(self._who4_target(), "supports_central_season_commands")
+
+    @property
+    def supports_four_zone_central(self) -> bool | None:
+        """Whether the transmitter preserves #0#N on the SCS bus."""
+        return who4_capability(self._who4_target(), "supports_four_zone_central")
+
+    @property
+    def fan_speed_request_refused(self) -> bool | None:
+        """Whether the serving gateway drops dimension 11 reads."""
+        return who4_capability(self._who4_target(), "fan_speed_read_refused")
+
+    @property
+    def fan_speed_write_refused(self) -> bool | None:
+        """Whether the serving gateway drops dimension #11 writes."""
+        return who4_capability(self._who4_target(), "fan_speed_write_refused")
+
+    @property
+    def direct_zone_write_refused(self) -> bool | None:
+        """Whether the transmitter rejects direct setpoint, mode and season changes."""
+        return who4_capability(self._who4_target(), "direct_zone_write_refused")
+
+    @property
+    def has_four_zone_c1_program_offset_quirk(self) -> bool | None:
+        """QUIRK-10 belongs to the receiver, even on warm standby."""
+        quirk = getattr(self.profile, "has_four_zone_c1_program_offset_quirk", None)
+        return quirk if isinstance(quirk, bool) else None
 
     def _who4_target(self) -> MyHOMEGatewayHandler:
         """The gateway a WHO 4 status request goes through, the way ``send_status_request`` routes it.
@@ -1268,8 +1644,40 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
         return _unwatch
 
+    def reserve_who4_discovery(self) -> Callable[[], None]:
+        """Reserve priority synchronously, including the interval before task start."""
+        self._who4_discovery_active += 1
+        self._who4_discovery_idle.clear()
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._who4_discovery_active -= 1
+                if not self._who4_discovery_active:
+                    self._who4_discovery_idle.set()
+
+        return release
+
+    async def wait_for_who4_discovery_idle(self) -> None:
+        """Wait outside the startup lock, including deferred actuator discovery."""
+        while self._who4_discovery_active:
+            await self._who4_discovery_idle.wait()
+
+    def _reset_who4_session(self) -> None:
+        """Withdraw guarded reads and retire timers when the reporting session ends."""
+        self._all_humidity_swept_at = 0.0
+        self._all_actuators_swept_at = self._pump_fallback_at = 0.0
+        self._central_status_swept_at = 0.0
+        self._who4_offset_reads.clear()
+        for cancel in tuple(self._who4_session_cleanup):
+            cancel()
+
     @callback
-    def request_zone_dimension(self, where: str, dimension: int, *, again: bool = False) -> None:
+    def request_zone_dimension(
+        self, where: str, dimension: int, *, again: bool = False, guard: ZoneReadGuard | None = None
+    ) -> None:
         """Ask a heating zone for one dimension once the startup sweep is over.
 
         Zones asking together share one paced run; where the gateway answers one request
@@ -1285,162 +1693,280 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             # the installed OWNd (>= 2.0.0b12) can tell the forms apart.
             raise ValueError("WHO 4 dimension 22 is never requested for a zone")
         where = _validate_zone_where(where)
+        if not again and self.startup_sweep_covers(where, dimension):
+            if (where, dimension) not in self._zone_requests_again:
+                self._finish_swept_read(where, dimension)
+            if guard is not None:
+                guard.finish(False)
+            return
+        self._merge_zone_guard(where, dimension, guard)
         self._zone_requests.add((where, dimension))
         if again:
-            self._zone_requests_again.add(where)
+            self._zone_requests_again.add((where, dimension))
+        if self._bootstrap_read(where, dimension):
+            self._zone_bootstrap_idle.clear()
         if self._zone_request_task is None or self._zone_request_task.done():
+            self._zone_batch_done = asyncio.Event()
             self._zone_request_task = self.hass.async_create_background_task(
                 self._send_zone_requests(), name=f"myhome_{self.mac}_zone_requests"
             )
+            self._zone_request_task.add_done_callback(self._finish_zone_requests)
+
+    def _merge_zone_guard(self, where: str, dimension: int, guard: ZoneReadGuard | None) -> None:
+        """Coalesce one observer with any unconditional caller in the pending queue."""
+        frame = _zone_request_frame(where, dimension)
+        previous = self._zone_guards.get(frame)
+        observer = previous.inner if isinstance(previous, _RequiredZoneReadGuard) else previous
+        if guard is None:
+            if observer is None:
+                return
+            if not observer.pre_check():
+                self._zone_guards.pop(frame).finish(False)
+            elif previous is observer:
+                self._zone_guards[frame] = _RequiredZoneReadGuard(observer)
+            return
+
+        # A queued key without a guard already has an unconditional caller.
+        required = previous.required if previous is not None else (where, dimension) in self._zone_requests
+        self._zone_guards[frame] = _RequiredZoneReadGuard(guard) if required else guard
+        if observer is not None and observer is not guard:
+            observer.finish(False)
+
+    def _finish_zone_requests(self, task: asyncio.Task[None]) -> None:
+        """Wake scoped waiters even on cancellation before the first batch."""
+        if self._zone_request_task is task:
+            if task.cancelled():
+                # A cancelled run may never have taken its first snapshot.
+                # Retire queued observers without dropping unrelated pending reads.
+                for where, dim in tuple(self._zone_requests):
+                    if guard := self._zone_guards.pop(_zone_request_frame(where, dim), None):
+                        if not guard.required:
+                            self._zone_requests.remove((where, dim))
+                            self._zone_requests_again.discard((where, dim))
+                        guard.finish(False)
+            self._zone_bootstrap_idle.set()
+            self._zone_batch_done.set()
+
+    def _all_zone_coalesced(self, where: str, dimension: int) -> bool:
+        """Whether one broadcast can serve this local zone read."""
+        return (
+            dimension in (20, 60) and BUS_ROUTING not in where
+            and (dimension == 60 or _is_zone_level_where(where))
+            and self._who4_target().all_zone_request(dimension) is not None
+        )
+
+    def _bootstrap_read(self, where: str, dimension: int) -> bool:
+        """Only startup sweeps hold back point-to-point hydration (#886)."""
+        return (
+            (where, dimension) not in self._zone_requests_again
+            and self._all_zone_coalesced(where, dimension)
+        )
+
+    def _next_zone_batch(self) -> set[tuple[str, int]]:
+        """Prioritize startup sweeps, dial pairs, runtime sweeps, then bounded extras."""
+        bootstrap = {key for key in self._zone_requests if self._bootstrap_read(*key)}
+        if bootstrap:
+            return bootstrap
+        self._zone_bootstrap_idle.set()
+        core = {key for key in self._zone_requests if key[1] in (12, 14)}
+        if core:
+            where, _ = min(core)
+            batch = {key for key in core if key[0] == where}
+            # WHAT 40 asks for the dial first. Match the entire routed WHERE.
+            if len(batch) == 2 and (where, 13) in self._zone_requests:
+                batch.add((where, 13))
+            return batch
+        coalesced = {key for key in self._zone_requests if self._all_zone_coalesced(*key)}
+        if coalesced:
+            return coalesced
+        followups = {key for key in self._zone_requests if key[0] in self._zone_followups}
+        # If both are pending for one zone, its side probe precedes speed.
+        extras = sorted(followups or self._zone_requests, key=lambda key: (key[0], key[1] == 11, key[1]))
+        return set(extras[:4])
+
+    async def promote_offset_pair(self, where: str) -> None:
+        """Move a queued writer's pair past discovery without duplicating either read."""
+        keys = {(where, 12), (where, 14)}
+        frames = [_zone_request_frame(where, dim) for dim in (12, 14)]
+        if not keys <= self._zone_requests or not set(frames) <= self._zone_guards.keys():
+            return  # already dispatched or withdrawn
+        self._zone_requests.difference_update(keys)
+        self._zone_requests_again.difference_update(keys)
+        guards = {frame: self._zone_guards.pop(frame) for frame in frames}
+        try:
+            await self.send_paced(frames, hold_sweep=False, urgent_guards=guards)
+        finally:
+            for guard in guards.values():
+                guard.finish(False)
 
     async def _send_zone_requests(self) -> None:
         """Send the waiting zone requests through the paced sender, until none is left."""
         coalesce = self._initial_discovery_done.is_set()
         await self.wait_for_initial_discovery()
         while self._zone_requests:
-            # Zones added in the same pass join this run; after the sweep, zones discovered
-            # from the bus over the next tenth of a second do too instead of each sweeping on
-            # its own, and so do zones that arrived while the previous batch was being sent.
             await asyncio.sleep(ZONE_REQUEST_COALESCE if coalesce else 0)
-            coalesce = True
-            pending, self._zone_requests = self._zone_requests, set()
-            again, self._zone_requests_again = self._zone_requests_again, set()
-            frames: list[str] = []
-            target = self._who4_target()
-            for dimension in sorted({dim for _where, dim in pending}):
-                wheres = sorted(where for where, dim in pending if dim == dimension)
-                if target.interface_zone_request_refused:
-                    routed = [where for where in wheres if BUS_ROUTING in where]
-                    if routed:
-                        LOGGER.debug(
-                            "%s Zones %s: %s does not route WHO 4 dimension %s behind an interface; not asking",
-                            self.log_id,
-                            routed,
-                            target.model,
-                            dimension,
-                        )
-                        wheres = [where for where in wheres if BUS_ROUTING not in where]
-                        if not wheres:
-                            continue
-                if dimension == 20 and target.actuator_request_refused:
-                    # The zone form is dropped; an actuator named by a thermo switch (``Z#N``)
-                    # is still asked where the firmware forwards that form.
-                    asked = (
-                        []
-                        if target.actuator_form_request_refused
-                        else [where for where in wheres if not _is_zone_level_where(where)]
-                    )
-                    LOGGER.debug(
-                        "%s Zones %s: %s refuses the actuator request; not asking",
-                        self.log_id,
-                        [where for where in wheres if where not in asked],
-                        target.model,
-                    )
-                    if not asked:
-                        continue
-                    wheres = asked
-                if dimension == 60 and target.humidity_request_refused:
-                    LOGGER.debug(
-                        "%s Zones %s: %s refuses the humidity request; not asking", self.log_id, wheres, target.model
-                    )
+            await self._who4_target().wait_for_who4_discovery_idle()
+            if not self._zone_requests:
+                break
+            pending = self._next_zone_batch()
+            self._zone_batch = pending
+            self._zone_requests.difference_update(pending)
+            coalesce = not self._zone_requests
+            again = self._zone_requests_again.intersection(pending)
+            self._zone_requests_again.difference_update(again)
+            for where, dim in pending:
+                try:
+                    frame = _zone_request_frame(where, dim)
+                except ValueError:
+                    # The batch sender logs rejected addresses and continues.
                     continue
-                # The one request for every zone first: it also serves a gateway that refuses
-                # the zone form (the F455 and MH201 answer *#4*0#0*20## with every actuator).
-                # Left to ask on their own: zones behind an interface, and on a gateway that refuses
-                # the zone form an actuator named by a thermo switch (``Z#N``, #873), which alone
-                # does not call for every actuator of the plant.
-                all_zones = target.all_zone_request(dimension)
-                own_actuators = dimension == 20 and target.zone_actuator_request_refused
+                if guard := self._zone_guards.pop(frame, None):
+                    self._batch_guards[frame] = guard
+            try:
+                await self._send_zone_batch(pending, again)
+            finally:
+                for guard in self._batch_guards.values():
+                    guard.finish(False)
+                self._batch_guards.clear()
+                self._zone_batch = set()
+                self._zone_batch_done.set()
+                self._zone_batch_done = asyncio.Event()
+                if not any(self._bootstrap_read(*key) for key in self._zone_requests):
+                    self._zone_bootstrap_idle.set()
+
+    async def _send_zone_batch(self, pending: set[tuple[str, int]], again: set[tuple[str, int]]) -> None:
+        """Apply the serving gateway's coalescing and refusal rules to this batch."""
+        frames: list[str] = []
+        target = self._who4_target()
+        dimensions = {dim for _where, dim in pending}
+        for dimension in ([13, 12, 14] if dimensions == {12, 13, 14} else sorted(dimensions)):
+            # Recheck at snapshot time, before Gen C rewrites local pumps into a
+            # broadcast. The serving gateway may have swept since enqueue.
+            wheres = sorted(
+                where for where, dim in pending
+                if dim == dimension and ((where, dim) in again or not self.startup_sweep_covers(where, dim))
+            )
+            if not wheres:
+                continue
+            if target.interface_zone_request_refused:
+                routed = [where for where in wheres if BUS_ROUTING in where]
+                if routed:
+                    LOGGER.debug(
+                        "%s Zones %s: %s does not route WHO 4 dimension %s behind an interface; not asking",
+                        self.log_id,
+                        routed,
+                        target.model,
+                        dimension,
+                    )
+                    wheres = [where for where in wheres if BUS_ROUTING not in where]
+                    if not wheres:
+                        continue
+            if dimension == 20 and target.actuator_request_refused:
+                # The zone form is dropped; an actuator named by a thermo switch (``Z#N``)
+                # is still asked where the firmware forwards that form.
+                asked = (
+                    []
+                    if target.actuator_form_request_refused
+                    else [where for where in wheres if not _is_zone_level_where(where)]
+                )
+                LOGGER.debug(
+                    "%s Zones %s: %s refuses the actuator request; not asking",
+                    self.log_id,
+                    [where for where in wheres if where not in asked],
+                    target.model,
+                )
+                if not asked:
+                    continue
+                wheres = asked
+            if dimension == 11 and self.fan_speed_request_refused is True:
+                continue
+            if dimension == 60 and target.humidity_request_refused:
+                LOGGER.debug(
+                    "%s Zones %s: %s refuses the humidity request; not asking", self.log_id, wheres, target.model
+                )
+                continue
+            # The one request for every zone first: it also serves a gateway that refuses
+            # the zone form (the F455 and MH201 answer *#4*0#0*20## with every actuator).
+            # Keep normal Gen D coalescing outside startup. An explicit Z#N
+            # after a sweep remains a point read, never a second broadcast.
+            all_zones = target.all_zone_request(dimension)
+            own_actuators = dimension == 20 and (
+                target.zone_actuator_request_refused or self._recent_sweep(target, 20)
+            )
+            served = [
+                where for where in wheres
+                if BUS_ROUTING not in where
+                and not (own_actuators and not _is_zone_level_where(where))
+                and not (dimension == 20 and _is_pump_actuator_where(where))
+            ]
+            # Gen C gateways (F450, F454, F459) drop direct ``*#4*0#N*20##`` before the bus
+            # (thermo-four-zone-central.tsv:42) and do not coalesce regular zone queries into
+            # ``*#4*0#0*20##``, yet forward ``*#4*0#0*20##`` (thermo-zone-requests.tsv:17).
+            # Serve local zone-0 pumps via ``*#4*0#0*20##`` without coalescing regular zones.
+            if (
+                all_zones is None
+                and dimension == 20
+                and target.pump_actuator_request_refused
+                and target._model_key in STARTUP_ALL_ACTUATORS_REQUEST
+            ):
                 served = [
                     where
                     for where in wheres
-                    if BUS_ROUTING not in where
-                    and not (own_actuators and not _is_zone_level_where(where))
-                    and not (
-                        dimension == 20
-                        and _is_pump_actuator_where(where)
-                        and not target.pump_actuator_request_refused
-                    )
+                    if BUS_ROUTING not in where and _is_pump_actuator_where(where)
                 ]
-                # Gen C gateways (F450, F454, F459) drop direct ``*#4*0#N*20##`` before the bus
-                # (thermo-four-zone-central.tsv:42) and do not coalesce regular zone queries into
-                # ``*#4*0#0*20##``, yet forward ``*#4*0#0*20##`` (thermo-zone-requests.tsv:17).
-                # Serve local zone-0 pumps via ``*#4*0#0*20##`` without coalescing regular zones.
-                if (
-                    all_zones is None
-                    and dimension == 20
-                    and target.pump_actuator_request_refused
-                    and target._model_key in STARTUP_ALL_ACTUATORS_REQUEST
-                ):
-                    served = [
-                        where
-                        for where in wheres
-                        if BUS_ROUTING not in where and _is_pump_actuator_where(where)
-                    ]
-                    if served:
-                        all_zones = ALL_ACTUATORS_REQUEST
-                if all_zones is not None and served:
-                    # 0 is "no sweep asked yet", not a time: on a host whose monotonic clock is
-                    # itself under ALL_ACTUATORS_SWEEP_FRESH it would read as a sweep just sent.
-                    # Every actuator of the bus was asked, by this gateway or by the one that
-                    # serves WHO 4 for it (a delegated secondary, the warm standby): the answers
-                    # reached this entry's zones either way, so both gateways' marks count.
-                    swept_at = max(self._all_actuators_swept_at, getattr(target, "_all_actuators_swept_at", 0.0))
-                    reads_running = (
-                        self._actuator_only_reads_running
-                        or getattr(target, "_actuator_only_reads_running", False) is True
+                if served:
+                    all_zones = ALL_ACTUATORS_REQUEST
+            if all_zones is not None and served:
+                frames.append(all_zones)
+                wheres = [where for where in wheres if where not in served]
+            if dimension == 20 and target.zone_actuator_request_refused:
+                zones = [where for where in wheres if _is_zone_level_where(where)]
+                if zones:
+                    LOGGER.debug(
+                        "%s Zones %s: %s refuses the zone form of the actuator request; asking only actuators",
+                        self.log_id,
+                        zones,
+                        target.model,
                     )
-                    just_swept = (
-                        all_zones == ALL_ACTUATORS_REQUEST
-                        and swept_at > 0
-                        and (time.monotonic() - swept_at < ALL_ACTUATORS_SWEEP_FRESH or reads_running)
-                        and again.isdisjoint(served)
+                    wheres = [where for where in wheres if not _is_zone_level_where(where)]
+            if dimension == 20 and target.pump_actuator_request_refused:
+                pumps = [where for where in wheres if _is_pump_actuator_where(where)]
+                if pumps:
+                    LOGGER.debug(
+                        "%s Pumps %s: %s drops direct zone-0 pump actuator requests; not asking",
+                        self.log_id,
+                        pumps,
+                        target.model,
                     )
-                    if not just_swept:
-                        frames.append(all_zones)
-                    wheres = [where for where in wheres if where not in served]
-                if dimension == 20 and target.zone_actuator_request_refused:
-                    zones = [where for where in wheres if _is_zone_level_where(where)]
-                    if zones:
-                        LOGGER.debug(
-                            "%s Zones %s: %s refuses the zone form of the actuator request; asking only actuators",
-                            self.log_id,
-                            zones,
-                            target.model,
-                        )
-                        wheres = [where for where in wheres if not _is_zone_level_where(where)]
-                if dimension == 20 and target.pump_actuator_request_refused:
-                    pumps = [where for where in wheres if _is_pump_actuator_where(where)]
-                    if pumps:
-                        LOGGER.debug(
-                            "%s Pumps %s: %s drops direct zone-0 pump actuator requests; not asking",
-                            self.log_id,
-                            pumps,
-                            target.model,
-                        )
-                        wheres = [where for where in wheres if not _is_pump_actuator_where(where)]
-                if not wheres:
-                    continue
-                for where in wheres:
-                    # One zone the builder rejects must not drop the others of the batch.
-                    try:
-                        frames.append(_zone_request_frame(where, dimension))
-                    except ValueError as err:
-                        LOGGER.warning("%s Zone %s: dimension %s not requested: %s", self.log_id, where, dimension, err)
-            if not frames:
-                continue  # every item skipped (refusing gateway): no empty sweep
-            try:
-                if self._last_event_frame_at > 0:
-                    await self._wait_for_bus_quiet(self._last_event_frame_at)
-                delivered = await self.send_paced(frames)
-                if isinstance(delivered, list) and ALL_ACTUATORS_REQUEST in delivered:
-                    # Asked for every zone: the zones added in the next moments are served too.
+                    wheres = [where for where in wheres if not _is_pump_actuator_where(where)]
+            if not wheres:
+                continue
+            for where in wheres:
+                # One zone the builder rejects must not drop the others of the batch.
+                try:
+                    frames.append(_zone_request_frame(where, dimension))
+                except ValueError as err:
+                    LOGGER.warning("%s Zone %s: dimension %s not requested: %s", self.log_id, where, dimension, err)
+        if not frames:
+            return  # every item skipped (refusing gateway): no empty sweep
+        if any(dim == 19 for _, dim in pending):
+            frames.sort(key=lambda frame: frame.endswith("*11##"))
+        try:
+            if target._last_event_frame_at > 0:
+                await target._wait_for_bus_quiet(target._last_event_frame_at)
+            delivered = await self.send_paced(frames)
+            if isinstance(delivered, list) and ALL_ACTUATORS_REQUEST in delivered:
+                # Asked for every zone: the zones added in the next moments are served too.
+                if target.all_zone_request(20) == ALL_ACTUATORS_REQUEST:
                     self._all_actuators_swept_at = target._all_actuators_swept_at = time.monotonic()
-            except Exception:  # a transport error must not end the task silently (#593)
-                LOGGER.exception("%s Zone requests %s could not be sent", self.log_id, frames)
+                else:
+                    self._pump_fallback_at = target._pump_fallback_at = time.monotonic()
+        except Exception:  # frenck-ignore: FRENCK-STY-04 - keep later zone batches running after a send failure (#593)
+            LOGGER.exception("%s Zone requests %s could not be sent", self.log_id, frames)
 
     async def read_zone_temperature(
-        self, where: str, *, before_send: Callable[[], None] | None = None
+        self, where: str, *, before_send: Callable[[], None] | None = None,
+        eligible: Callable[[], bool] | None = None,
     ) -> bool | None:
         """Ask one heating zone for its temperature (``*#4*Z*0##``) once the bus is quiet.
 
@@ -1458,23 +1984,145 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         cmd = OWNCommand.parse(_zone_request_frame(where, 0))
         if cmd is None:  # pragma: no cover - a validated, well-formed frame
             return None
-        if self._last_event_frame_at > 0:
-            await self._wait_for_bus_quiet(self._last_event_frame_at)
-        if before_send is not None:
-            before_send()
-        written: object = await self.send_status_request(cmd)
-        await self._wait_for_write(written, cmd)
-        if not isinstance(written, asyncio.Future):
-            return None  # a gateway double without delivery information
-        if written.done() and not written.cancelled() and written.exception() is None:
-            await self._wait_for_bus_quiet(time.monotonic())
-            return True
-        if getattr(written, "_gateway_nack", False):
-            return False
-        await self._wait_for_who4_recovery(written)
-        return None
+        session = who4_session(self)
+        async with who4_read_turn(self, probe=where) as target:
+            if target._last_event_frame_at > 0:
+                await target._wait_for_bus_quiet(target._last_event_frame_at)
 
-    async def wait_for_zone_requests(self) -> None:
+            def valid() -> bool:
+                return session == who4_session(self) and not who4_stopped(session) and (eligible is None or eligible())
+
+            guard = ZoneReadGuard(valid, before_send or (lambda: None), lambda _: None)
+            written = await self.send_guarded_status(cmd, guard)
+            await self._await_resync_write(written, cmd)
+            if not isinstance(written, asyncio.Future):
+                return None
+            await target._wait_for_bus_quiet(time.monotonic())
+            if not written.cancelled() and written.exception() is None:
+                return True
+            if getattr(written, "_gateway_nack", False):
+                return False
+            await target._wait_for_who4_recovery(written)
+            return None
+
+    async def probe_for_zone_write(self, where: str, *, timeout: float) -> None:
+        """Join a live Pass A read or request a single urgent temperature read."""
+        session = who4_session(self)
+        target = session[0]
+        active = target._who4_probe
+        if active is not None and active[:2] == (where, session):
+            await active[2].wait()
+            return
+        if not target.is_connected:
+            return
+        key = (where, session)
+        probes = target._write_probes
+        if key not in probes:
+            async def probe() -> bool | None:
+                async with asyncio.timeout(timeout):
+                    return await self.read_zone_temperature(where, eligible=lambda: session == who4_session(self))
+
+            def finish(done: asyncio.Task[bool | None]) -> None:
+                target._who4_session_cleanup.discard(done.cancel)
+                if probes.get(key) is done:
+                    probes.pop(key, None)
+                # The last shielded waiter may already have timed out.
+                if not done.cancelled() and (exc := done.exception()) is not None:
+                    LOGGER.debug("%s Zone %s temperature probe failed", self.log_id, where, exc_info=exc)
+
+            task = self.hass.async_create_task(
+                probe(),
+                name=f"myhome_write_probe_{where}", eager_start=False,
+            )
+            probes[key] = task
+            target._who4_session_cleanup.add(task.cancel)
+            task.add_done_callback(finish)
+        await asyncio.shield(probes[key])
+
+    async def async_read_zone_local_offset(
+        self, where: str, attempt: ZoneOffsetRead, settle: float,
+    ) -> asyncio.Future[float] | None:
+        """Read a dial once. Delivery and even a bare ACK are not dial reports."""
+        session = attempt.session
+
+        def valid(require_probe: bool = False) -> bool:
+            return (
+                who4_session(self) == session and not who4_stopped(session)
+                and session[0]._who4_offset_reads.get(where) is attempt
+                and any(eligible(require_probe or self.knob_read_in_silent_zone_poll) for eligible in attempt.waiters)
+            )
+
+        try:
+            async with who4_read_turn(self, hydration=True, offset=attempt):
+                if not valid():
+                    return None
+                cmd = OWNHeatingCommand(_zone_request_frame(where, 13))
+                guard = ZoneReadGuard(valid, attempt.dispatch, lambda _: None)
+                written = await self.send_guarded_status(cmd, guard)
+                if isinstance(written, asyncio.Future) and (attempt.writers or self._has_status_consumer(cmd)):
+                    await self._await_resync_write(written, cmd)
+                await self.pace_startup_status_write(written, cmd)
+                # thermo-dim13-forms.tsv: these gateways ACK an unanswered
+                # zone read. Allow its event-channel report to arrive first.
+                empty = (
+                    session[0]._model_key in {"MH202", "MH201", "L4686SDK"}
+                    and isinstance(written, asyncio.Future) and written.done()
+                    and not written.cancelled() and written.exception() is None
+                    and getattr(written, "_empty_reply", False) is True
+                    and not any(getattr(written, flag, False) is True for flag in (
+                        "_dial_interrupted", "_gateway_busy", "_gateway_desync", "_command_timeout",
+                    ))
+                )
+                if not attempt.reported.done() and (attempt.writers or empty):
+                    await asyncio.wait([attempt.reported], timeout=settle)
+                if (
+                    not attempt.reported.done() and guard.dispatched and valid()
+                    and isinstance(written, asyncio.Future)
+                    and (empty or (written.cancelled() and getattr(written, "_clean_refusal", False) is True))
+                    and getattr(written, "_written_under", None) in (
+                        session, (session[0], session[0].event_connections)
+                    )
+                ):
+                    attempt.clean_absence = True
+                    if valid(require_probe=True):
+                        attempt.state = "confirmed_unsupported"
+                return written
+        except (OSError, RuntimeError, ValueError):
+            LOGGER.exception("%s Zone %s: dial read failed", self.log_id, where)
+            return None
+        finally:
+            if attempt.state in ("queued", "in_flight"):
+                attempt.state = "transient_failed"
+
+    async def send_guarded_zone_command(
+        self, message: OWNCommand, guard: ZoneReadGuard
+    ) -> asyncio.Future[float] | None:
+        """Carry the intent to the serving worker, or dispatch inline for custom senders."""
+        if getattr(self.send, "__func__", None) is not MyHOMEGatewayHandler.send:
+            return await self.send(message) if guard() else None
+        target = self._who4_target()
+        if target is not self:
+            setattr(message, "_myhome_handed_to", target)
+        return await target._command_pool.send(message, guard=guard)
+
+    async def send_guarded_status(self, cmd: OWNCommand, guard: ZoneReadGuard) -> asyncio.Future[float] | None:
+        """Use the command worker's pre-connect and pre-wire guards for a status read."""
+        target = self._who4_target()
+        if getattr(self.send_status_request, "__func__", None) is not MyHOMEGatewayHandler.send_status_request:
+            return await self.send_status_request(cmd) if guard() else None
+        if not guard.pre_check() or target._auth_refused:
+            return None
+        written = await target._command_pool._enqueue(cmd, is_status_request=True, guard=guard)
+        target._who4_session_cleanup.add(written.cancel)
+        written.add_done_callback(lambda _: target._who4_session_cleanup.discard(written.cancel))
+        return written
+
+    async def wait_for_zone_bootstrap(self) -> None:
+        """Let same-turn humidity and actuator watches join the bootstrap sweeps."""
+        await asyncio.sleep(0)
+        await self._zone_bootstrap_idle.wait()
+
+    async def wait_for_zone_requests(self, *, where: str | None = None) -> None:
         """Let same-turn zone dimension requests coalesce and wait for their paced run.
 
         The run is shared by every zone, so a waiter only watches it: ``asyncio.wait`` leaves
@@ -1484,7 +2132,16 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """
         await asyncio.sleep(0)
         while (task := self._zone_request_task) is not None and not task.done():
-            await asyncio.wait({task})
+            if where is None:
+                await asyncio.wait({task})
+                continue
+            if not any(zone == where for zone, _ in self._zone_requests | self._zone_batch):
+                return
+            self._zone_followups.add(where)
+            try:
+                await self._zone_batch_done.wait()
+            finally:
+                self._zone_followups.discard(where)
 
     def _has_status_consumer(self, message: OWNCommand) -> bool:
         """Whether ``send_status_request(message)`` has an active worker, target, or test double."""
@@ -1499,9 +2156,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Wait for a startup WHO 4 status query and bus quiet when a consumer is active."""
         if not self._has_status_consumer(message):
             return
-        await self._wait_for_write(written, message)
-        await self._wait_for_bus_quiet(time.monotonic())
-        await self._wait_for_who4_recovery(written)
+        target = self._who4_target()
+        await self._await_resync_write(written, message)
+        await target._wait_for_bus_quiet(time.monotonic())
+        await target._wait_for_who4_recovery(written)
 
     @property
     def humidity_request_refused(self) -> bool:
@@ -1787,9 +2445,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 # actuator requests that follow are not taken as served by the startup sweep,
                 # and the central unit's season is not known until it reports again (a zone is
                 # not compared with a season that may have changed meanwhile).
-                self._all_actuators_swept_at = 0.0
-                self._central_status_swept_at = 0.0
                 self.central_season = None
+                self._reset_who4_session()
                 self.event_connections += 1
                 self.connected_since = dt_util.utcnow()
             if became_available:
@@ -1802,14 +2459,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if not was_connected and self._initial_discovery_done.is_set():
                 if self.zigbee_inventory is not None and self.is_zigbee_address_family:
                     self.zigbee_inventory.schedule_background_refresh()
-                runtime = getattr(self.config_entry, "runtime_data", None)
-                expose_mgr = getattr(runtime, "expose_manager", None)
-                sync_fn = getattr(expose_mgr, "async_sync_all", None)
-                if inspect.iscoroutinefunction(sync_fn):
-                    self.hass.async_create_task(sync_fn())
-                # Actuators that switched while the session was down sent their frame to nobody.
-                for where in list(self._actuator_zones):
-                    self.request_zone_dimension(where, 20)
+                self._resync_event_consumers()
                 if getattr(self, "is_zigbee_address_family", False) is not True:
                     self._schedule_actuator_lock_resync(startup=False)
             elif (
@@ -1825,7 +2475,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
         _sync_event_session_trace(self, False)
         self._event_session_ready.clear()
+        self._reset_who4_session()
         self._startup_catchup_abort.set()
+        self._cancel_deferred_actuator_sweep()
         if was_connected and self._startup_sweep_in_progress:
             self._startup_sweep_disconnected = True
         lock_resync_task = getattr(self, "_lock_resync_task", None)
@@ -1861,14 +2513,30 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if not self._auth_refused and callable(on_ssdp_disconnect):
             on_ssdp_disconnect()
 
+    def _resync_event_consumers(self) -> None:
+        """Restore state that may have changed during an event stream gap."""
+        runtime = getattr(self.config_entry, "runtime_data", None)
+        expose_mgr = getattr(runtime, "expose_manager", None)
+        sync_fn = getattr(expose_mgr, "async_sync_all", None)
+        if inspect.iscoroutinefunction(sync_fn):
+            self.hass.async_create_task(sync_fn())
+        # Actuators that switched while the session was down sent their frame to nobody.
+        for where in list(self._actuator_zones):
+            self.request_zone_dimension(where, 20)
+
     @callback
     def _on_event_inband_reconnect(self) -> None:
         """Handle an in-band OWNd event-session reconnect where ``is_connected`` stayed True."""
         if self._auth_refused or self._terminate_listener:
             return
+        self._reset_who4_session()
         self.event_connections += 1
         self.connected_since = dt_util.utcnow()
         self._notify_connection_state()
+        self._cancel_deferred_actuator_sweep()
+        self.central_season = None
+        if self._initial_discovery_done.is_set():
+            self._resync_event_consumers()
         if self._initial_discovery_done.is_set() or self._startup_sweep_in_progress:
             self._schedule_actuator_lock_resync(startup=False)
         elif not self._awaiting_startup_event_session and (
@@ -1895,6 +2563,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if self._auth_refused or self._terminate_listener:
             return
         self._auth_refused = True
+        self._reset_who4_session()
         self._auth_refused_session = session
         LOGGER.error(
             "%s The gateway refused the OpenWebNet password (%s) on the %s session. "
@@ -1925,6 +2594,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self.is_connected = False
         self._event_runner.is_connected = False
         self._startup_catchup_abort.set()
+        self._cancel_deferred_actuator_sweep()
         self._mark_unavailable(None, auth_refused=True)
         entry = getattr(self, "config_entry", None)
         if entry is None or entry.state is ConfigEntryState.UNLOAD_IN_PROGRESS:
@@ -2207,34 +2877,72 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 return
             await self._wait_for_bus_quiet(self._last_event_frame_at)
 
-    async def send_paced(self, frames: Iterable[str], *, status_request: bool = True) -> list[str]:
+    async def send_paced(
+        self,
+        frames: Iterable[str],
+        *,
+        status_request: bool = True,
+        hold_sweep: bool = True,
+        urgent_guards: dict[str, ZoneReadGuard] | None = None,
+    ) -> list[str]:
         """Send general requests one at a time, each once the bus finished answering the last.
 
         Returns the frames the gateway did not refuse or lose: acknowledged, or written through
-        a sender that tells nothing about the delivery.
+        a sender that tells nothing about the delivery. When ``hold_sweep`` is False, the paced
+        drain runs in the background without blocking ``wait_for_initial_discovery``.
         """
-        epoch = self._begin_sweep()
+        # A low-priority slice must never hold the initial-discovery barrier.
+        zone_batch = asyncio.current_task() is self._zone_request_task
+        if zone_batch:
+            # Bootstrap has its own barrier. Discovery must never be waiting
+            # on a sweep that is itself yielding to a discovery reservation.
+            hold_sweep = False
+        epoch = self._begin_sweep() if hold_sweep else None
         delivered: list[str] = []
+        # _next_zone_batch groups one WHERE's 12+14 and optional leading
+        # dial read. Hold the serving gateway through the entire group.
+        pair = urgent_guards is not None or (zone_batch and {12, 14} <= {dim for _, dim in self._zone_batch})
+        guards = urgent_guards if urgent_guards is not None else self._batch_guards if zone_batch else {}
         try:
-            for frame in frames:
-                cmd = OWNCommand.parse(frame, gateway=self.profile)
-                if cmd is None:
-                    continue
-                written: object = await (self.send_status_request(cmd) if status_request else self.send(cmd))
-                await self._wait_for_write(written, cmd)
-                if not isinstance(written, asyncio.Future) or (
-                    written.done() and not written.cancelled() and written.exception() is None
-                ):
-                    delivered.append(frame)
-                # Wait for the bus to go quiet before the next request. This also drains
-                # late replies 9..N after bt_termo's 8-reply cap (findings/bt-termo.md
-                # QUIRK-08: *#4*0#0*20## and *#4*0*60## return *#*1## after reply #8
-                # while replies 9..N continue arriving on the event session).
-                await self._wait_for_bus_quiet(time.monotonic())
-                if getattr(cmd, "who", None) == 4:
-                    await self._wait_for_who4_recovery(written)
+            async with who4_read_turn(self, extra=not guards) if pair else contextlib.nullcontext(self) as owner:
+                for frame in frames:
+                    cmd = OWNCommand.parse(frame, gateway=self.profile)
+                    if cmd is None:
+                        continue
+                    who4 = cmd.who == 4 and status_request
+                    turn = (
+                        who4_read_turn(self, extra=zone_batch)
+                        if who4 and not pair else contextlib.nullcontext(owner)
+                    )
+                    async with turn as target:
+                        if who4 and cmd.dimension == 11 and cmd.is_request and self.fan_speed_request_refused is True:
+                            continue
+                        guard = guards.get(frame)
+                        written: object
+                        if guard is not None:
+                            written = await self.send_guarded_status(cmd, guard)
+                            if written is None and not guard.dispatched:
+                                continue
+                        else:
+                            written = await (self.send_status_request(cmd) if status_request else self.send(cmd))
+                        await self._await_resync_write(written, cmd)
+                        if not isinstance(written, asyncio.Future) or (
+                            written.done() and not written.cancelled() and written.exception() is None
+                        ):
+                            delivered.append(frame)
+                        # Drain replies beyond bt_termo's eight-reply command-session cap.
+                        await target._wait_for_bus_quiet(time.monotonic())
+                        if who4:
+                            await target._wait_for_who4_recovery(written)
+                        if guard is not None:
+                            # A command timeout after dispatch is still an unanswered
+                            # probe. Only explicit refusal or withdrawal forbids fallback.
+                            unanswered = cmd.dimension == 19 and getattr(written, "_command_timeout", False) is True
+                            empty_speed = cmd.dimension == 11 and getattr(written, "_empty_reply", False) is True
+                            guards.pop(frame).finish((frame in delivered and not empty_speed) or unanswered)
         finally:
-            self._end_sweep(epoch)
+            if epoch is not None:
+                self._end_sweep(epoch)
         return delivered
 
     def _refused_by_gateway(self, frame: str) -> bool:
@@ -2247,12 +2955,12 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     @property
     def unanswered_zone_read_is_cheap(self) -> bool:
-        """Whether a WHO 4 read nothing answers costs about 2 s here (``STARTUP_CENTRAL_STATUS_REQUEST``).
+        """Whether a WHO 4 read nothing answers costs about 2 s here.
 
         An F461 and a MyHomeServer1 NACK it after 2.1 s; an F455 holds the command session for
         about 9 s; the other models were not measured.
         """
-        return self._model_key in STARTUP_CENTRAL_STATUS_REQUEST
+        return self._who4_target()._model_key in UNANSWERED_ZONE_READ_CHEAP
 
     @property
     def asks_every_actuator_at_start(self) -> bool:
@@ -2263,7 +2971,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         forwarded every thermostat has answered it, and an address still known only from its
         actuator has none.
         """
-        return self._model_key in STARTUP_ALL_ACTUATORS_REQUEST
+        return self._who4_target()._model_key in STARTUP_ALL_ACTUATORS_REQUEST
 
     @property
     def central_status_just_asked(self) -> bool:
@@ -2303,44 +3011,106 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Start or end candidate confirmation reads without refreshing ``_all_actuators_swept_at``."""
         self._candidate_reads_running = running
 
+    def _has_live_central_status_in_flight(self) -> bool:
+        """A waiter from an expired session cannot serve the current gateway."""
+        task = self._central_status_in_flight
+        session = self._central_status_in_flight_session
+        return (
+            task is not None and not task.done() and not task.cancelling()
+            and (session is None or not who4_stopped(session))
+        )
+
     @callback
     def request_central_status(self) -> None:
         """Ask the central unit's status once a report about one of its zones shows it is there.
 
-        The sweep asks it only where a request nothing answers is cheap
-        (``STARTUP_CENTRAL_STATUS_REQUEST``). Elsewhere the central unit becomes known from its
-        report about a zone (``*4*110*#3##``), and its quarter-hour push names zones only: on
-        a live F455 alone on the bus, 2026-11-18, zones 2, 3 and 4 were found, no ``#0`` frame
-        came, and the central unit had no entity. Once it is known to exist the request is
-        answered (the F455 in 1.07 s on that plant; every emulated firmware puts it on the
-        bus, own-firmware-oracle trace-corpus.tsv:50), and the answer creates its entity. Not
-        sent when the sweep, or an earlier call, has just asked.
+        On a plant with no known central status, a report about a zone can be
+        the first evidence of a CU. Share the request with startup and poll-on-add.
         """
-        if self._central_status_task is None or self._central_status_task.done():
+        target = self._who4_target()
+        if target._has_live_central_status_in_flight():
+            return
+        # A task still waiting for discovery can serve this request. A poll
+        # already waiting on the lock for an expired session cannot.
+        task = self._central_status_task
+        if task is None or task.done() or task is target._central_status_in_flight:
             run = self._ask_central_status()
-            task: object = self.hass.async_create_background_task(run, name=f"myhome_{self.mac}_central_status")
-            if isinstance(task, asyncio.Task):
-                self._central_status_task = task
+            scheduled: object = self.hass.async_create_background_task(run, name=f"myhome_{self.mac}_central_status")
+            if isinstance(scheduled, asyncio.Task):
+                self._central_status_task = scheduled
             else:
                 run.close()  # a hass double that schedules nothing
 
     async def _ask_central_status(self) -> None:
         """After the sweep, under the start-up poll lock (an F455 mixes up crossing WHO 4 reads)."""
         await self.wait_for_initial_discovery()
-        async with self._who4_startup_poll_lock:
-            if self.central_status_just_asked:
-                return
-            delivered = await self.send_paced([CENTRAL_STATUS_REQUEST])
-            if CENTRAL_STATUS_REQUEST in delivered:
-                self._central_status_swept_at = time.monotonic()
+        await self.poll_central_status()
+
+    async def poll_central_status(self) -> None:
+        """Share the serving gateway's local #0 read with discovery and entity adds."""
+        target = self._who4_target()
+        if (
+            target._has_live_central_status_in_flight() or target.central_status_just_asked
+            or self.central_status_just_asked or target._refused_by_gateway(CENTRAL_STATUS_REQUEST)
+        ):
+            return
+        session = who4_session(self)
+        current = asyncio.current_task()
+        target._central_status_in_flight = current
+        target._central_status_in_flight_session = session
+        try:
+            async with target._who4_startup_poll_lock:
+                if who4_stopped(session):
+                    return
+                delivered = await self.send_paced([CENTRAL_STATUS_REQUEST], hold_sweep=False)
+                if CENTRAL_STATUS_REQUEST in delivered and not who4_stopped(session):
+                    target._central_status_swept_at = time.monotonic()
+        finally:
+            # A replacement poll may have inherited the cancelled startup read's barrier.
+            target._finish_central_discovery(current)
+
+    @property
+    def central_discovery_pending(self) -> bool:
+        """Whether implicit zone addressing still awaits the local CU probe."""
+        return not self._central_discovery_done.is_set()
+
+    def central_unit_reported(self) -> None:
+        """A validated local report resolves routing even while the read drains."""
+        self._central_discovery_done.set()
+
+    async def wait_for_central_discovery(self, timeout: float | None = None) -> bool:
+        """Wait for evidence or terminal drain, independently of Gen B actuators."""
+        if timeout is None:
+            timeout = PACED_WRITE_TIMEOUT + (1 + WHO4_RECOVERY_QUIET_WINDOWS) * BUS_QUIET_CAP
+        try:
+            async with asyncio.timeout(timeout):
+                while self.central_discovery_pending:
+                    await self._central_discovery_done.wait()
+        except TimeoutError:
+            return False
+        return True
+
+    @property
+    def _defer_central_status(self) -> bool:
+        """Apply firmware exceptions before partitioning the gated startup schedule."""
+        target = self._who4_target()
+        version = _who4_firmware(target.firmware or getattr(target.profile, "firmware_version", None))
+        if target._model_key == "F454":
+            return version is not None and version < (2, 0, 0)
+        if target._model_key == "H4684" and version is not None and version >= (6, 0, 0):
+            return False
+        return target._model_key in DEFERRED_STARTUP_CENTRAL_STATUS_REQUEST
 
     def _heating_startup_requests(self) -> list[str]:
-        """What replaces ``*#4*0##`` at start on a gateway that drops it."""
+        """What replaces *#4*0## before slow probes are moved to the background."""
         frames: list[str] = []
-        if self._model_key in STARTUP_CENTRAL_STATUS_REQUEST:
+        target = self._who4_target()
+        if target._model_key in STARTUP_CENTRAL_STATUS_REQUEST or self._defer_central_status:
             frames.append(CENTRAL_STATUS_REQUEST)
-        if self._model_key in STARTUP_ALL_ACTUATORS_REQUEST:
+        if self.asks_every_actuator_at_start:
             frames.append(ALL_ACTUATORS_REQUEST)
+        if target.all_zone_request(60) == ALL_HUMIDITY_REQUEST and not target.humidity_request_refused:
+            frames.append(ALL_HUMIDITY_REQUEST)
         return frames
 
     def _should_discover_who22_zones(self) -> bool:
@@ -2370,15 +3140,150 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     self.gateway.model_name,
                 )
                 continue
-            if self._refused_by_gateway(frame):
+            refused = self._refused_by_gateway(frame)
+            if frame == "*#4*0##":
+                replacements = self._heating_startup_requests() if refused else []
+                if (
+                    (self._known_central_status or CENTRAL_STATUS_REQUEST in replacements)
+                    and not self.central_status_just_asked
+                    and not self._has_live_central_status_in_flight()
+                    and not self._refused_by_gateway(CENTRAL_STATUS_REQUEST)
+                ):
+                    if self._known_central_status:
+                        frames.insert(0, CENTRAL_STATUS_REQUEST)
+                    else:
+                        frames.append(CENTRAL_STATUS_REQUEST)
+                frames.extend(
+                    request for request in replacements
+                    if request != CENTRAL_STATUS_REQUEST and not self._refused_by_gateway(request)
+                )
+            if refused:
                 LOGGER.debug("%s Skipping `%s`: %s firmware refuses it.", self.log_id, frame, self.gateway.model_name)
-                if frame == "*#4*0##":
-                    frames.extend(self._heating_startup_requests())
                 continue
             frames.append(frame)
         if self._should_discover_who22_zones():
             frames.append(WHO22_GENERAL_STATUS_REQUEST)
         return frames
+
+    @callback
+    def register_known_central_status(self, where: str) -> None:
+        """Record a known local #0 central unit (registry/YAML) to poll once ahead of the sweep."""
+        clean = where.strip().removeprefix("4-")
+        if clean in ("#0", "0"):
+            self._known_central_status = True
+
+    def startup_sweep_covers(self, where: str, dimension: int) -> bool:
+        """Whether a recent broadcast already served this local zone request.
+
+        A DIM 60 broadcast covers the queued broadcast only. A configured
+        probe without a live value can still ask for its own humidity.
+        """
+        if dimension not in (20, 60) or BUS_ROUTING in where:
+            return False
+        target = self._who4_target()
+        pump = dimension == 20 and _is_pump_actuator_where(where)
+        if dimension == 20:
+            if target._model_key in DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST:
+                return False  # Mode 0 does not guarantee replies from zones 1..99.
+            if not _is_zone_level_where(where) and not (pump and target.pump_actuator_request_refused):
+                return False
+        return self._recent_sweep(target, dimension, pump=pump)
+
+    def _recent_sweep(self, target: MyHOMEGatewayHandler, dimension: int, *, pump: bool = False) -> bool:
+        """Both gateway entries can receive the same broadcast on a shared bus."""
+        if dimension == 60:
+            swept_at = max(self._all_humidity_swept_at, target._all_humidity_swept_at)
+        else:
+            swept_at = max(self._all_actuators_swept_at, target._all_actuators_swept_at)
+            if pump:
+                swept_at = max(swept_at, self._pump_fallback_at, target._pump_fallback_at)
+        return swept_at > 0 and (
+            self._actuator_only_reads_running or target._actuator_only_reads_running
+            or time.monotonic() - swept_at < ALL_ACTUATORS_SWEEP_FRESH
+        )
+
+    def _finish_swept_read(self, where: str, dimension: int) -> None:
+        """Release an observer whose point read was replaced by a sweep."""
+        self._zone_requests.discard((where, dimension))
+        if guard := self._zone_guards.pop(_zone_request_frame(where, dimension), None):
+            guard.finish(False)
+
+    def _note_startup_sweeps(self, delivered: list[str]) -> None:
+        """Prune only covered dimensions, leaving explicit refreshes in the queue."""
+        if ALL_ACTUATORS_REQUEST in delivered:
+            self._all_actuators_swept_at = time.monotonic()
+        if ALL_HUMIDITY_REQUEST in delivered:
+            self._all_humidity_swept_at = time.monotonic()
+        for key in self._zone_requests - self._zone_requests_again:
+            if self.startup_sweep_covers(*key):
+                self._finish_swept_read(*key)
+        if not self._zone_requests:
+            self._zone_bootstrap_idle.set()
+
+    def _cancel_deferred_actuator_sweep(self) -> None:
+        """Withdraw a pending read, even when the task has not started yet."""
+        if (task := self._deferred_actuator_sweep_task) is not None:
+            task.cancel()
+
+    def _finish_central_discovery(self, task: asyncio.Task[Any] | None) -> None:
+        """Release only the generation that owns the pending central read."""
+        if self._central_status_in_flight is task:
+            self._central_status_in_flight = None
+            self._central_status_in_flight_session = None
+            self._central_discovery_done.set()
+
+    @callback
+    def _finish_actuator_sweep(self, task: asyncio.Task[None]) -> None:
+        """Also runs on cancellation before the first background turn."""
+        if self._deferred_actuator_sweep_task is task:
+            self._deferred_actuator_sweep_task = None
+            self._finish_central_discovery(task)
+            self._actuator_sweep_done.set()
+
+    def _start_deferred_sweep(self, frames: list[str]) -> None:
+        """Reserve discovery before opening the initial barrier, including on slow F455."""
+        release = self._who4_target().reserve_who4_discovery()
+        run = self._run_deferred_actuator_sweep(frames)
+        task: object = None
+        try:
+            task = self.hass.async_create_background_task(
+                run, name=f"myhome_{self.mac}_deferred_who4", eager_start=False
+            )
+        finally:
+            if isinstance(task, asyncio.Task):
+                self._deferred_actuator_sweep_task = task
+                if CENTRAL_STATUS_REQUEST in frames:
+                    self._central_status_in_flight = task
+                    self._central_status_in_flight_session = who4_session(self)
+                task.add_done_callback(self._finish_actuator_sweep)
+                task.add_done_callback(lambda _: release())
+            else:
+                release()
+                run.close()
+
+    async def _run_deferred_actuator_sweep(self, frames: list[str]) -> None:
+        """Drain central status first. Its failure must not suppress the actuator read."""
+        task = asyncio.current_task()
+        for frame in frames:
+            if (
+                task is None or task is not self._deferred_actuator_sweep_task
+                or task.cancelling() or who4_stopped(who4_session(self))
+            ):
+                return
+            try:
+                delivered = await self.send_paced([frame], hold_sweep=False)
+                if task is not self._deferred_actuator_sweep_task or task.cancelling():
+                    return
+                if isinstance(delivered, list) and frame in delivered:
+                    if frame == CENTRAL_STATUS_REQUEST:
+                        self._central_status_swept_at = time.monotonic()
+                    else:
+                        self._note_startup_sweeps(delivered)
+            except Exception:  # frenck-ignore: FRENCK-STY-04 - independent background read boundary
+                LOGGER.exception("%s Deferred WHO 4 read %s failed", self.log_id, frame)
+            finally:
+                if frame == CENTRAL_STATUS_REQUEST:
+                    self._finish_central_discovery(task)
 
     async def initial_discovery(self) -> None:
         """Send the startup sweep that discovers devices missing from the config."""
@@ -2392,37 +3297,54 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._initial_discovery_done.set()
             self.zigbee_inventory.schedule_background_refresh()
             return
-        frames = self._discovery_frames()
+        self._cancel_deferred_actuator_sweep()
+        if self._central_status_in_flight is self._deferred_actuator_sweep_task:
+            self._central_status_in_flight = None
+            self._central_status_in_flight_session = None
+        self._deferred_actuator_sweep_task = None  # Disown the cancelled task's done callback.
+        self._actuator_sweep_done.clear()
+        self._initial_discovery_done.clear()
+        self._all_actuators_swept_at = self._all_humidity_swept_at = self._pump_fallback_at = 0.0
+        self.humidity_sweep_started_at = time.monotonic()
         self._startup_reapplied_keys.clear()
+        current = asyncio.current_task()
+        defer_actuators = False
         try:
             await self._run_startup_lock_reapply()
+            frames = self._discovery_frames()
+            deferred: list[str] = []
+            if CENTRAL_STATUS_REQUEST in frames:
+                self._central_status_in_flight = current
+                self._central_status_in_flight_session = None
+                self._central_discovery_done.clear()
+                if self._defer_central_status:
+                    deferred.append(CENTRAL_STATUS_REQUEST)
+            defer_actuators = (
+                self._who4_target()._model_key in DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST
+                and ALL_ACTUATORS_REQUEST in frames
+            )
+            if defer_actuators:
+                deferred.append(ALL_ACTUATORS_REQUEST)
             self._startup_sweep_in_progress = True
-            delivered = await self.send_paced(frames)
-            # Only a request the gateway took counts as asked: after a refused or lost one the
-            # zones' own actuator requests still go out.
-            swept = isinstance(delivered, list) and ALL_ACTUATORS_REQUEST in delivered
-            if swept:
-                self._all_actuators_swept_at = time.monotonic()
-            if isinstance(delivered, list) and CENTRAL_STATUS_REQUEST in delivered:
-                self._central_status_swept_at = time.monotonic()
-            if swept and self.all_zone_request(20) == ALL_ACTUATORS_REQUEST:
-                # The sweep has just asked every actuator: the zones that were waiting for it
-                # with their own actuator request (``watch_zone_actuators``) are served, and a
-                # second burst is not put on the bus (43 actuators on one MyHomeServer1 plant).
-                # Still asked: a zone behind an interface, and an actuator named by a thermo
-                # switch where the zone form is refused, as in ``_send_zone_requests``.
-                own_actuators = self.zone_actuator_request_refused
-                self._zone_requests = {
-                    (where, dimension)
-                    for where, dimension in self._zone_requests
-                    if dimension != 20
-                    or BUS_ROUTING in where
-                    or (_is_pump_actuator_where(where) and not self.pump_actuator_request_refused)
-                    or (own_actuators and not _is_zone_level_where(where))
-                }
+            session = who4_session(self)
+            delivered = await self.send_paced([frame for frame in frames if frame not in deferred])
+            # A serial sweep can be queued before its first listener opens.
+            active = who4_session(self)
+            if (session == active or (session[1] == 0 and active == (session[0], 1))) and not who4_stopped(active):
+                if isinstance(delivered, list):
+                    self._note_startup_sweeps(delivered)
+                    if CENTRAL_STATUS_REQUEST in delivered:
+                        self._central_status_swept_at = time.monotonic()
+                if deferred:
+                    self._start_deferred_sweep(deferred)
         finally:
             self._startup_sweep_in_progress = False
             self._startup_sweep_disconnected = False
+            self._finish_central_discovery(current)
+            if not self._has_live_central_status_in_flight():
+                self._central_discovery_done.set()
+            if not defer_actuators or self._deferred_actuator_sweep_task is None:
+                self._actuator_sweep_done.set()
             self._initial_discovery_done.set()
         runtime = getattr(self.config_entry, "runtime_data", None)
         expose_mgr = getattr(runtime, "expose_manager", None)
@@ -2761,7 +3683,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         )
 
     async def _await_resync_write(self, written: Any, message: OWNCommand) -> None:
-        """Wait for a lock-resync frame to finish on the wire, withdrawing it if cancelled."""
+        """Wait for a resync frame to finish on the wire, withdrawing it if cancelled."""
         try:
             await self._wait_for_write(written, message)
         except asyncio.CancelledError:
@@ -2884,6 +3806,21 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         except TimeoutError:
             LOGGER.debug("%s Timed out waiting for initial discovery", self.log_id)
 
+    async def wait_for_actuator_sweep(self, timeout: float | None = None) -> None:
+        """Wait until critical initial discovery AND any deferred startup actuator sweep finish."""
+        if timeout is None:
+            # Both deferred reads can incur a full write and recovery drain.
+            timeout = (len(DISCOVERY_REQUESTS) + 2) * (PACED_WRITE_TIMEOUT + BUS_QUIET_CAP)
+            timeout += 2 * WHO4_RECOVERY_QUIET_WINDOWS * BUS_QUIET_CAP
+        try:
+            async with asyncio.timeout(timeout):
+                await self.wait_for_initial_discovery()
+                # A restart may clear the event again before a woken waiter runs.
+                while not self._actuator_sweep_done.is_set():
+                    await self._actuator_sweep_done.wait()
+        except TimeoutError:
+            LOGGER.debug("%s Timed out waiting for startup actuator sweep", self.log_id)
+
     async def close_listener(self) -> bool:
         """Close event listener and cancel pending actions."""
         LOGGER.info("%s Closing event listener", self.log_id)
@@ -2900,7 +3837,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self._zone_request_task = None
         if self._central_status_task is not None:
             self._central_status_task.cancel()
+            self._who4_target()._finish_central_discovery(self._central_status_task)
             self._central_status_task = None
+        pending_actuators = self._deferred_actuator_sweep_task
+        self._cancel_deferred_actuator_sweep()
         lock_resync_task = getattr(self, "_lock_resync_task", None)
         if lock_resync_task is not None:
             lock_resync_task.cancel()
@@ -2914,7 +3854,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._startup_sweep_in_progress = False
         self._startup_sweep_disconnected = False
         self._failover_locks_resynced = False
+        self._reset_who4_session()
         self._zone_requests.clear()
+        self._zone_requests_again.clear()
+        for guard in self._zone_guards.values():
+            guard.finish(False)
+        self._zone_guards.clear()
+        self._zone_bootstrap_idle.set()
+        self._zone_batch_done.set()
         self._unavailable_timer = None
         self.is_connected = False
         self._startup_catchup_abort.set()
@@ -2926,6 +3873,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._active_sweeps = 0
         self._sweep_epoch += 1
         self._sweep_idle.set()
+        self._central_discovery_done.set()
+        self._actuator_sweep_done.set()
         self._initial_discovery_done.set()
         if self.is_standby:
             primary = self._get_primary_gateway()
@@ -2944,6 +3893,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self.zigbee_inventory.cancel()
         self._event_runner.close()
         self._command_pool.close()
+        if pending_actuators is not None:
+            await asyncio.wait({pending_actuators})
         if (recorder := trace_recorder_of(self)) is not None:
             await recorder.async_suspend()
         if self.serial_runtime is not None:
@@ -3009,6 +3960,19 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     async def send_status_request(self, message: OWNCommand) -> asyncio.Future[float]:
         """Queue a status request; the returned future resolves to the monotonic write time."""
+        if getattr(message, "who", None) == 4:
+            target = self._who4_target()
+            current = asyncio.current_task()
+            if (
+                target._who4_wire_owner is not current
+                and target.sending_workers
+                and current not in target.sending_workers
+            ):
+                # Direct actuator sensor and switch updates have no outer paced caller.
+                async with who4_read_turn(self):
+                    written = await self._send_status_request(message)
+                    await self.pace_startup_status_write(written, message)
+                    return written
         written = await self._send_status_request(message)
         if getattr(message, "who", None) == 2:
             for listener in tuple(self.automation_status_listeners):

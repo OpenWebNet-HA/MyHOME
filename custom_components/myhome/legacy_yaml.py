@@ -18,8 +18,10 @@ from .const import (
     BUS_ROUTING,
     CONF_BUS_INTERFACE,
     CONF_CENTRAL,
+    CONF_DEVICE_MODEL,
     CONF_EXPOSE,
     CONF_FILE_PATH,
+    CONF_MANUFACTURER,
     CONF_MEMBERS,
     CONF_PLATFORMS,
     CONF_WHERE,
@@ -35,8 +37,10 @@ from .where_grammar import (
     canonical_central_zone,
     canonical_point_address,
     canonical_thermo_zone,
+    controlled_zone_parts,
     is_four_zone_central_where,
     split_zone_routing,
+    zone_number,
 )
 
 
@@ -107,7 +111,7 @@ def _apply_yaml_platforms(
                     if CONF_ZONE in runtime_cfg or "zone" in runtime_cfg:
                         z_val = str(runtime_cfg.get(CONF_ZONE) or runtime_cfg.get("zone"))
                         base_z, eff_routing = split_zone_routing(z_val, routing)
-                        clean_z = base_z.split("#")[-1]
+                        clean_z = base_z.removeprefix("#0#") if base_z.startswith("#0#") else zone_number(base_z)
                         aliases = [f"{clean_z}{eff_routing}"] if eff_routing else [clean_z, f"zone_{clean_z}"]
                         if base_z.startswith("#0#"):
                             central_keys = {*aliases, f"4-{clean_z}{eff_routing}"}
@@ -191,6 +195,13 @@ def _canonical_scs_point_address(address: str) -> str:
     return canonical_point_address(address)
 
 
+def _central_snapshot_target(zone: str, cfg: dict[str, Any]) -> tuple[str, str]:
+    """Identity on the local bus or behind one F422, however the interface was stored."""
+    interface = cfg.get(CONF_BUS_INTERFACE)
+    routing = f"{BUS_ROUTING}{str(interface).zfill(2)}" if interface is not None else ""
+    return split_zone_routing(zone, routing)
+
+
 def canonicalise_imported_platforms(
     snapshot: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
@@ -212,32 +223,51 @@ def canonicalise_imported_platforms(
         central_moved: list[str] = []
         moved_central_targets: set[tuple[str, Any]] = set()
         central_zone_rewrites: list[tuple[tuple[str, Any], str]] = []
-        # The central units the copy already holds under their address, per interface: such an
-        # entry stays, and one 2.0.0 stored under another spelling of it goes, under every key.
-        held_centrals = {
-            (cfg.get(CONF_ZONE), cfg.get(CONF_BUS_INTERFACE))
-            for cfg in devices.values()
-            if plat == "climate"
-            and isinstance(cfg, dict)
-            and (cfg.get(CONF_CENTRAL) or is_four_zone_central_where(str(cfg.get(CONF_ZONE) or "")))
-            and isinstance(cfg.get(CONF_ZONE), str)
-            and canonical_central_zone(cfg[CONF_ZONE]) == cfg[CONF_ZONE]
-        }
+        # Treat inline and separate interfaces alike. A canonical entry wins
+        # regardless of order, but keep settings found only on its bare-zero twin.
+        held_centrals: set[tuple[str, str]] = set()
+        zero_defaults: dict[tuple[str, str], dict[str, Any]] = {}
+        if plat == "climate":
+            for cfg in devices.values():
+                if not isinstance(cfg, dict) or not isinstance(zone := cfg.get(CONF_ZONE), str):
+                    continue
+                target = _central_snapshot_target(zone, cfg)
+                if target[0] == "0":
+                    zero_defaults.setdefault(("#0", target[1]), {}).update({
+                        k: v for k, v in cfg.items()
+                        if k not in (CONF_ZONE, CONF_BUS_INTERFACE, CONF_CENTRAL) and v not in (None, "None")
+                    })
+                elif zone.startswith("#0") and canonical_central_zone(zone) == zone:
+                    held_centrals.add(target)
         for d_id, cfg in devices.items():
+            # Old YAML validators used Coerce(str) even for an explicit null model.
+            if isinstance(cfg, dict):
+                for field in (CONF_DEVICE_MODEL, CONF_MANUFACTURER):
+                    if cfg.get(field) == "None":
+                        cfg = {**cfg, field: None}
             who = str(cfg.get(CONF_WHO, "")) if isinstance(cfg, dict) else ""
-            is_central_cfg = (
-                plat == "climate"
-                and isinstance(cfg, dict)
-                and (cfg.get(CONF_CENTRAL) or is_four_zone_central_where(str(cfg.get(CONF_ZONE) or "")))
-            )
-            stored_zone = cfg.get(CONF_ZONE) if is_central_cfg else None
-            if isinstance(stored_zone, str) and (fixed_zone := canonical_central_zone(stored_zone)) != stored_zone:
+            stored_zone = cfg.get(CONF_ZONE) if plat == "climate" and isinstance(cfg, dict) else None
+            is_central_cfg = False
+            if isinstance(stored_zone, str):
+                target = _central_snapshot_target(stored_zone, cfg)
+                is_central_cfg = bool(
+                    cfg.get(CONF_CENTRAL) or is_four_zone_central_where(stored_zone)
+                    or target[0] in ("0", "#0")
+                )
+                if target in zero_defaults:
+                    cfg = {**cfg, **{k: v for k, v in zero_defaults[target].items() if cfg.get(k) is None}}
+            if is_central_cfg and isinstance(stored_zone, str) and (fixed_zone := canonical_central_zone(stored_zone)) != stored_zone:
                 # 2.0.0 stored ``zone: "0"`` with ``central: true`` as ``#0#0`` (and ``#0#1`` as
-                # ``#0##0#1``, ``0#4#01`` as ``#0#0#4#01``); the validator gives ``#0``
+                # ``#0##0#1``, ``0#4#01`` as ``#0#0#4#01``), and ``zone: "0"`` without
+                # ``central: true`` as ``0`` / ``4-0``; the validator gives ``#0``
                 # (``#0#1``, ``#0#4#01``) today. The entry is stored under several keys: the
-                # one that spells the zone moves, the others keep their key.
-                new_id = f"{fixed_zone}{d_id[len(stored_zone):]}" if d_id.startswith(stored_zone) else d_id
-                if (fixed_zone, cfg.get(CONF_BUS_INTERFACE)) in held_centrals or (
+                # ones that spell the zone move, the others keep their key.
+                prefix = "4-" if d_id.startswith("4-") else ""
+                key = d_id.removeprefix(prefix)
+                new_id = d_id
+                if key == stored_zone or key.startswith(f"{stored_zone}{BUS_ROUTING}"):
+                    new_id = f"{prefix}{fixed_zone}{key[len(stored_zone):]}"
+                if _central_snapshot_target(fixed_zone, cfg) in held_centrals or (
                     new_id != d_id and (new_id in devices or new_id in new_devices)
                 ):
                     LOGGER.warning(
@@ -254,6 +284,16 @@ def canonicalise_imported_platforms(
                 elif (target_key, rewrite_note) not in central_zone_rewrites:
                     central_zone_rewrites.append((target_key, rewrite_note))
                 continue
+            if plat == "climate" and isinstance(cfg, dict) and isinstance(cfg.get(CONF_ZONE), str):
+                base, route = split_zone_routing(cfg[CONF_ZONE], "")
+                if (parts := controlled_zone_parts(base)) is not None:
+                    # Older snapshots also filed #Z#C under C. Never replay that alias
+                    # over the actual zone C, even if it is the first key in the copy.
+                    if cfg.get(CONF_BUS_INTERFACE) is not None:
+                        route = f"{BUS_ROUTING}{str(cfg[CONF_BUS_INTERFACE]).zfill(2)}"
+                    if d_id == f"{parts[1]}{route}" or (not route and d_id == f"zone_{parts[1]}"):
+                        rewritten.append(f"{plat}: dropped obsolete alias {d_id} for {base}")
+                        continue
             if is_central_cfg and not cfg.get(CONF_CENTRAL):
                 new_devices[d_id] = {**cfg, CONF_CENTRAL: True}
                 central_moved.append(f"{plat}: {d_id} central -> True")
