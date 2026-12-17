@@ -198,7 +198,10 @@ async def test_commit_timeout_still_queues_stop(hass, gateway_handler, monkeypat
     assert not cover._is_tilting and not cover._ran_since_start
 
 
-@pytest.mark.parametrize(("raw", "pos", "direction"), [(100, 100, 2), (99, 99, 2), (102, 100, 2), (252, 0, 1)])
+@pytest.mark.parametrize(
+    ("raw", "pos", "direction"),
+    [(100, 100, 2), (0, 0, 1), (99, 99, 2), (102, 100, 2), (252, 0, 1)],
+)
 @pytest.mark.parametrize("order", ["snapshot", "delayed", "plain_first", "moving_first"])
 async def test_f454_slat_pre_move_stop(hass, monkeypatch, raw, pos, direction, order):
     """The translated preamble owns one snapshot even after the direction echo."""
@@ -230,7 +233,9 @@ async def test_f454_slat_pre_move_stop(hass, monkeypatch, raw, pos, direction, o
             clock.now += 0.04
         cover.handle_event(_parse_event(_dim("52", raw)))
         assert cover._stop_task is timer and cover._is_tilting
+        assert cover.current_cover_position == pos
         if order in ("snapshot", "delayed"):
+            assert cover.is_closed is (pos == 0)
             assert not cover._move_confirmed and not cover._motor_started.is_set()
             for frame in (f"*2*1000#{direction}*52##", "*2*0*52##"):
                 clock.now += 0.02
@@ -261,15 +266,26 @@ async def test_f454_slat_pre_move_stop(hass, monkeypatch, raw, pos, direction, o
 
 
 @pytest.mark.parametrize(
-    ("terminal", "raw"),
-    [("no_start", 102), ("early_reply", 102), ("early_reply", 252), ("second", 102),
-     ("confirmed_second", 102), ("takeover", 25), ("rejection", 102)],
+    ("terminal", "raw", "initial_pos"),
+    [
+        ("no_start", 102, 50),
+        ("no_start", 252, 50),
+        ("no_start", 252, None),
+        ("early_reply", 102, 50),
+        ("early_reply", 252, 50),
+        ("second", 102, 50),
+        ("confirmed_second", 102, 50),
+        ("takeover", 25, 50),
+        ("rejection", 102, 50),
+    ],
 )
-async def test_f454_terminal_stop(hass, monkeypatch, terminal, raw):
+async def test_f454_terminal_stop(hass, monkeypatch, terminal, raw, initial_pos):
     clock = _Clock()
     monkeypatch.setattr("custom_components.myhome.cover.time", clock)
     gateway = _FakeGateway("F454")
-    cover = _build_timed_cover(hass, gateway, where="52", advanced=True, position=50, slat_tilt=True)
+    cover = _build_timed_cover(
+        hass, gateway, where="52", advanced=True, position=initial_pos, slat_tilt=True
+    )
     try:
         await cover.async_close_cover_tilt()
         timer = cover._stop_task
@@ -289,6 +305,9 @@ async def test_f454_terminal_stop(hass, monkeypatch, terminal, raw):
                 poll._from_status_request = True
                 cover.handle_event(poll)
                 cover.handle_event(_parse_event(_dim("52", raw)))
+                expected_snapshot = 0 if raw == 252 else 100
+                assert cover.current_cover_position == expected_snapshot
+                assert cover.is_closed is (expected_snapshot == 0)
                 cover.handle_event(_parse_event("*2*0*52##"))
             assert cover._stop_task is timer
             if terminal == "confirmed_second":
