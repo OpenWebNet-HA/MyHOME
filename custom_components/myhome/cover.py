@@ -6623,6 +6623,17 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         moving = bool(is_opening or is_closing)
         if moving:
             self._clear_stop_pair()
+        # A drifted end stop on the F454 can disagree with the last known
+        # height. Before motor start it is a snapshot, not a takeover that
+        # should cancel the slat pulse's automatic stop (#1134).
+        pre_move_tilt_stop = (
+            self._is_tilting
+            and not moving
+            and (not self._advanced or getattr(message, "position_clamped", False) is True)
+            and self._pending_cmd in ("open", "close")
+            and not self._move_confirmed
+            and self._gateway_emits_pre_move_stop() is True
+        )
         if own_point and not is_translation:
             dim10_info = automation_dim10_info(message)
             if (
@@ -6632,13 +6643,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 and position != self._attr_current_cover_position
                 and (position > self._attr_current_cover_position)
                 == (self._tilt_direction == "open")
-                and not (
-                    not moving
-                    and not self._advanced
-                    and self._pending_cmd in ("open", "close")
-                    and not self._move_confirmed
-                    and self._gateway_emits_pre_move_stop() is True
-                )
+                and dim10_info != 14
+                and not pre_move_tilt_stop
             ):
                 self._move_confirmed = True
             if dim10_info in (12, 13):
@@ -6762,17 +6768,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         )
         if (
             position is None
-            or (
-                not self._advanced
-                and (
-                    not self._is_tilting
-                    or (
-                        self._pending_cmd in ("open", "close")
-                        and not self._move_confirmed
-                        and self._gateway_emits_pre_move_stop() is True
-                    )
-                )
-            )
+            or (not self._advanced and not self._is_tilting)
+            or pre_move_tilt_stop
         ) and self._handle_echo(message, now):
             self._publish_state()
             return
