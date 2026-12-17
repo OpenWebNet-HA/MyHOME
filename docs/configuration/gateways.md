@@ -33,6 +33,9 @@ The MyHOME integration communicates with SCS bus gateways over TCP/IP and OpenZi
 > **BTicino F460 is NOT supported over LAN**: Although TCP port `20000`, HMAC-SHA256 authentication, and `WHO=13` / `WHO=1013` model identification (`OBJECT_MODEL = 132`) succeed, BTicino restricts the **F460** exclusively to the **Home + Control** app and blocks remote LAN OpenWebNet subsystems (`BlockWho=0,1,2,9,4,14,15,18,22,29`, confirmed live on firmware `2.0.18`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). When MyHOME recognizes an F460 on a LAN IP, the Config Flow displays an explicit warning step before creating the entry, and runtime startup/identification raises an `unsupported_gateway_remote_blocked` Repair issue. Use a **BTicino F461** (incompatible alongside F460 on the same installation per BTicino `ST-00002702`) or another supported OpenWebNet gateway instead.
 
 > [!NOTE]
+> **Home + Control Weekly Climate Schedules (`MyHomeServer1` / `F460`)**: When **Home + Control** is used (`MyHomeServer1`, or `F460` alongside another OpenWebNet gateway — note `F460` blocks LAN OpenWebNet per [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)), weekly thermostat schedules and the per-zone *"Manual until changed"* mode are managed by the **Legrand / Netatmo Home + Control cloud** outside OpenWebNet `WHO = 4`. Local OpenWebNet setpoint writes (`climate.set_temperature`) act as overrides until the next scheduled transition; see [Home + Control Weekly Schedules](climate.md#home-control-weekly-schedules).
+
+> [!NOTE]
 > **MH201 Configuration & Firmware Updates**: Because the **MH201** belongs to Legrand / BTicino's hotel product line (*MH201 hotel room scenario manager*), updating its firmware (for example to `3.6.44`) requires **MyHotelSuite** — plain **MyHOME_Suite** fails with a null-reference error when attempting to update an MH201.
 
 > [!TIP]
