@@ -467,8 +467,8 @@ def test_hl4684_empty_where_who22_frequency_frame_routes_to_sole_or_active_tuner
     assert tuner_b.extra_state_attributes == {"frequency": 96.5}
 
 
-async def test_remote_f460_uses_who22_commands_and_delegates_who22(hass):
-    """Review 6113063830: remote LAN F460 (including brand-prefixed) still uses WHO 22 commands even under BlockWho."""
+async def test_who22_command_format_and_delegation(hass):
+    """Review 6113063830: select the command format independently of LAN availability."""
     from types import SimpleNamespace
 
     from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -488,14 +488,14 @@ async def test_remote_f460_uses_who22_commands_and_delegates_who22(hass):
     from custom_components.myhome.number import MyHOMETunerFrequencyNumber
     from custom_components.myhome.sound_source import supports_who22, uses_who22_commands
 
-    for model in ("F460", "BTicino F460"):
+    for model in ("F461", "BTicino F461"):
         entry = MockConfigEntry(
             domain=DOMAIN,
             title=f"{model} Gateway",
             data={
                 "host": "192.168.1.50",
                 "port": 20000,
-                "mac": f"00:03:50:f4:60:{'01' if model == 'F460' else '02'}",
+                "mac": f"00:03:50:f4:61:{'01' if model == 'F461' else '02'}",
                 "name": model,
             },
             options={
@@ -509,9 +509,8 @@ async def test_remote_f460_uses_who22_commands_and_delegates_who22(hass):
         gw.send = AsyncMock()
         gw.send_status_request = AsyncMock()
 
-        # Remote BlockWho blocks local WHO 22 RX/TX on F460, yet F460 is intrinsically WHO 22-only.
         assert gw.profile_supports_who(16) is False
-        assert gw.profile_supports_who(22) is False
+        assert gw.profile_supports_who(22) is True
         assert uses_who22_commands(gw) is True
 
         # Companion entities & MyHOMESoundSource emit WHO 22 frames (not WHO 16) and check WHO 22 availability.
@@ -543,11 +542,18 @@ async def test_remote_f460_uses_who22_commands_and_delegates_who22(hass):
     no_profile_stub = SimpleNamespace(profile_supports_who=lambda _who: False)
     assert uses_who22_commands(no_profile_stub) is False
 
-    # End-to-end delegation check: remote F460 primary delegates WHO 22 to a connected F461 secondary
+    # A blocked profile can still describe the format a delegated secondary needs.
+    blocked = SimpleNamespace(
+        profile_supports_who=lambda _who: False,
+        gateway=SimpleNamespace(profile=SimpleNamespace(supported_who=(22,))),
+    )
+    assert uses_who22_commands(blocked) is True
+
+    # End-to-end delegation from a 3488 to a connected F461 secondary.
     pri_entry = MockConfigEntry(
         domain=DOMAIN,
-        title="F460 Primary",
-        data={"host": "192.168.1.50", "port": 20000, "mac": "00:03:50:f4:60:10", "name": "BTicino F460"},
+        title="3488 Primary",
+        data={"host": "192.168.1.50", "port": 20000, "mac": "00:03:50:f4:60:10", "name": "3488"},
         options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
     )
     sec_entry = MockConfigEntry(

@@ -239,7 +239,8 @@ def test_firmware_oracle_and_gateway_pre_move_stop_matrix(hass: HomeAssistant) -
     for frame in ("*2*1*31##", "*2*2*31##"):
         for entry in verdicts[frame]:
             prod = entry["product"]
-            if entry["verdict"] != "out":
+            # An emulated bus write cannot establish support on a LAN-blocked model.
+            if prod == "F460" or entry["verdict"] != "out":
                 assert gateway_emits_cover_pre_move_stop(prod) is None
                 continue
             bus = [bytes.fromhex(b).decode("ascii").strip() for b in entry["bus_frames"]]

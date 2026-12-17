@@ -1268,7 +1268,7 @@ def _decode_thermo_output_code(
       ``17B40230F9`` control frame); supported on Dimension 19, Dimension 20, and
       ``#20`` on ``MyHomeServer1`` (``028206``) and ``F461`` (``020011``). Short 4-byte
       inbound ``$17B7<DST>3<ACT><VAL>\r`` (2-digit UART PIC) /
-      ``$017B7<DST>3<ACT><VAL>\r`` (3-digit RPMsg PIC on ``F460``/``F461``) translates
+      ``$017B7<DST>3<ACT><VAL>\r`` (3-digit RPMsg PIC on ``F461``) translates
       to Dimension 20 (``*#4*Z#N*20*...##``) only (``$04B7...`` is an outbound prefix);
       Dimension 19 ``100..200`` on ``MyHomeServer1`` ``028206`` / ``F461`` ``020011``
       comes only from extended 8-byte zone valve replies

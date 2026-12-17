@@ -1019,7 +1019,7 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
 
         The gateways do not route WHO 4 across an interface (``interface_zone_request_refused``,
         own-firmware-oracle ``findings/thermo-zone-requests.md``): the read form of this address
-        is cut at ``#`` and sent to the local bus (on an F450, F454, F459, F460, F461,
+        is cut at ``#`` and sent to the local bus (on an F450, F454, F459, F461,
         MyHomeServer1 and 3488 image ``*#4*2#1#4#01*20##`` puts the bytes of the zone read
         ``*#4*2*20##`` on the local bus, on the MH202 those of zone 4 actuator 1:
         ``thermo-zone-requests.tsv`` row 22 against rows 37 and 23), so the write may

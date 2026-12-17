@@ -270,7 +270,7 @@ def test_firmware_oracle_pre_move_stop_gateway_split() -> None:
             "*2*1000#1*31##" if dir_scs == "1208" else "*2*1000#2*31##"
         ]
 
-        # All 11 other WHO=2-capable Linux gateways in firmware_oracle.json emit
+        # These 10 WHO=2-capable Linux gateways in firmware_oracle.json emit
         # a preceding 120A STOP telegram before 1208/1209.
         pre_stop_gateways = (
             "3488",
@@ -278,7 +278,6 @@ def test_firmware_oracle_pre_move_stop_gateway_split() -> None:
             "F453AV",
             "F454",
             "F459",
-            "F460",
             "F461",
             "H4684",
             "MH200",

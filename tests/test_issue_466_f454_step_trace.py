@@ -288,7 +288,6 @@ def test_f454_step_and_full_run_firmware_oracle_conformance() -> None:
         "F453AV",
         "F454",
         "F459",
-        "F460",
         "F461",
         "H4684",
         "MH200",
@@ -296,9 +295,9 @@ def test_f454_step_and_full_run_firmware_oracle_conformance() -> None:
         "MH202",
         "MyHomeServer1",
     }
-    advanced_who2_gateways = {"F454", "F459", "F460", "F461", "MH202", "MyHomeServer1"}
+    advanced_who2_gateways = {"F454", "F459", "F461", "MH202", "MyHomeServer1"}
 
-    # 1. Step commands *2*11#1#001*31## and *2*12#1#001*31## are forwarded by the 6 advanced
+    # 1. Step commands *2*11#1#001*31## and *2*12#1#001*31## are forwarded by the 5 advanced
     # WHO 2 gateways and normalized with #1 selector (*2*1000#11#1#001#1*31##).
     for step_frame, expected_echo in (
         ("*2*11#1#001*31##", "*2*1000#11#1#001#1*31##"),
@@ -314,7 +313,7 @@ def test_f454_step_and_full_run_firmware_oracle_conformance() -> None:
             assert by_prod[legacy_prod]["verdict"] == "silent"
 
     # 2. Full-run endpoint commands (*2*1*31## at 100%, *2*2*31## at 0%) are forwarded
-    # across all 10 automation gateways, and on 9 of 10 gateways (all except MH202)
+    # across all 9 automation gateways, and on 8 of 9 gateways (all except MH202)
     # bt_autom synthesizes a pre-direction STOP telegram ($033100120A) before UP/DOWN.
     for full_run_frame in ("*2*1*31##", "*2*2*31##"):
         by_prod = {e["product"]: e for e in verdicts[full_run_frame]}

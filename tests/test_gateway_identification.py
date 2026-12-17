@@ -1621,8 +1621,6 @@ def test_resolve_model_key_spaced_skus_hyphen_guard_and_tx_rx_symmetry():
     # services._handler_supports_who prefers TX capability (remote F460 blocks WHO 1 over LAN)
     h_f460 = _handler({"host": "192.168.1.50", "name": "F460"}, title="Remote F460")
     assert _handler_supports_who(h_f460, 1) is False
-    h_f460_local = _handler({"host": "127.0.0.1", "name": "F460"}, title="Local F460")
-    assert _handler_supports_who(h_f460_local, 1) is True
 
     # F455 has no WHO 16 and refuses *#16*0*5##
     assert "F455" in SOUND_STATUS_REQUEST_REFUSED

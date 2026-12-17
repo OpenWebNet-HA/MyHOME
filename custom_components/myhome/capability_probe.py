@@ -42,7 +42,7 @@ from .where_grammar import validate_standalone_zones
 _PROBE_TIMEOUT = 15.0
 _PROBE_DELAY = 0.05
 _EMPTY_BUS_CAVEAT = (
-    "On empty_bus_txack gateways (F461, F460, MyHomeServer1, 3488), a NACK may mean "
+    "On empty_bus_txack gateways (F461, MyHomeServer1, 3488), a NACK may mean "
     "no device answered on the bus. The same goes for WHO 4 reads that any Linux bt_termo "
     "gateway forwards, and for point WHO 4 and WHO 18 reads on the F455: that NACK comes "
     "after a bus timeout of about 1.3 to 9 s, while firmware refuses a request in about "

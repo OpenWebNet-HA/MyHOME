@@ -1,6 +1,6 @@
 """Tests for DEBUG logging of WHO=4 OWNHeatingCommand frames on the event session.
 
-Gen D gateways (F461, F460, MyHomeServer1, 3488) echo bus-side WHO=4 dimension
+Gen D gateways (F461, MyHomeServer1, 3488) echo bus-side WHO=4 dimension
 writes onto the monitor stream alongside or ahead of status replies:
 - Actuator ``#20`` writes (SCS ``96`` command, e.g. ``*#4*3#2*#20*1##``)
 - Schedule ``#7`` and local-control ``#5`` writes (MyHomeServer1)

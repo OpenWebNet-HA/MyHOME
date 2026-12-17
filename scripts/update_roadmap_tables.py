@@ -187,7 +187,7 @@ GATEWAY_ROADMAP_ROWS: tuple[GatewayRoadmapRowSpec, ...] = (
         mermaid_id="GW_F460",
         mermaid_title="F460",
         models=("F460",),
-        covered_note="*None needed — DIN Ethernet Web Server plant active in CI.*",
+        covered_note="*Not applicable — unsupported over LAN.*",
         missing_target=(
             "*Not applicable — use BTicino **F461** (mutually exclusive with F460 per "
             "`ST-00002702`) or another supported OpenWebNet gateway.*"

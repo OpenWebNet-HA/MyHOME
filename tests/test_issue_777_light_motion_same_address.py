@@ -15,7 +15,7 @@ gone for good.
 
 Firmware evidence (OpenWebNet-HA/own-firmware-oracle#56, merged; suite ``who1-motion-detector``,
 findings/who1-motion-detector.md,
-12 emulated gateways; F454 2.0.51, F459, F460, F461, MH200N, MH202 and MyHomeServer1
+12 emulated gateways; F454 2.0.51, F459, F461, MH200N, MH202 and MyHomeServer1
 agree on every row below):
 
 - the SCS presence status frame ``B8 52 1D 00`` / ``B8 52 1D 01`` comes out as

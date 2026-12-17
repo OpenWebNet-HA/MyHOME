@@ -96,10 +96,10 @@ GATEWAY_METADATA: list[dict[str, object]] = [
         "model": "**F460** *(Unsupported over LAN)*",
         "const_models": ["F460"],
         "ssdp_models": [],
-        "profile_name": "F460",
-        "protocol": "OpenWebNet / HMAC",
-        "max_workers": "4 workers",
-        "delay": "50 ms",
+        # Identification only. Do not calibrate command settings from the firmware profile.
+        "protocol": "HMAC / identification only",
+        "max_workers": "—",
+        "delay": "—",
         "upnp": "❌ Manual",
         "notes": "❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Use **F461** instead (F460 & F461 are mutually exclusive).",
     },
@@ -226,10 +226,9 @@ GATEWAY_METADATA: list[dict[str, object]] = [
     },
 ]
 
-# Startup discovery rows. With an importable OWNd the WHOs a row advertises are derived from
-# the installed profile (``profile.supports_who``) over STARTUP_DISCOVERY_WHOS, exactly as the
-# runtime gate in gateway.py decides what to send, so the table follows an OWNd profile change
-# at the pin bump. ``pinned_whos`` is the row the pinned OWNd (the ``OWNd==`` pin in
+# Startup discovery rows follow the LAN gate in gateway.py. Only advertised discovery
+# WHOs outside remote_blocked_who count toward the profile and sweep columns.
+# ``pinned_whos`` is the row the pinned OWNd (the ``OWNd==`` pin in
 # manifest.json) yields: it is used only when OWNd is not importable (the quality-scale,
 # test-coverage and docs CI jobs run the docs check without it), so the generated table is the
 # same with and without OWNd. At a pin bump that changes a profile, update ``pinned_whos``
@@ -310,11 +309,9 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
     {
         "model": "**F460** *(Unsupported over LAN)*",
         "profile_name": "F460",
-        "pinned_whos": [1, 2, 4, 18],
-        "sweep_omits": [GENERAL_ZONE_STATUS],
-        "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS, ALL_HUMIDITY_STATUS],
-        "notes": "❌ **Not supported over LAN**: BTicino restricts F460 exclusively to Home + Control — stock `cfg/openserver` sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN (the WHO list above applies to localhost/`127.0.0.1` emulation only). Replace with **F461** (mutually exclusive with F460 per `ST-00002702`) or another supported OpenWebNet gateway.",
-        "notes_without_who16": "❌ **Not supported over LAN**: BTicino restricts F460 exclusively to Home + Control — stock `cfg/openserver` sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN (the WHO list above applies to localhost/`127.0.0.1` emulation only). Replace with **F461** (mutually exclusive with F460 per `ST-00002702`) or another supported OpenWebNet gateway.",
+        "pinned_whos": [],
+        "sweep_omits": [],
+        "notes": "❌ **Not supported over LAN**: BTicino restricts F460 exclusively to Home + Control — stock `cfg/openserver` sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN. Replace with **F461** (mutually exclusive with F460 per `ST-00002702`) or another supported OpenWebNet gateway.",
     },
     {
         "model": "**F461**",
@@ -597,7 +594,7 @@ GATEWAY_OPTIONS_SPECS: list[dict[str, object]] = [
         "key_cell": "`command_worker_count`",
         "selector": "Integer",
         "default": "`1` (`2` on F455 and MyHomeServer1, via `command_session_default`)",
-        "limits": "Range 1–4 capped by model (`1` on single-session models, `2` on 3488/MH202, `4` on F454/F455/F459/F460/F461/MyHomeServer1; `1–10` on Generic)",
+        "limits": "Range 1–4 capped by model (`1` on single-session models, `2` on 3488/MH202, `4` on F454/F455/F459/F461/MyHomeServer1; `1–10` on Generic)",
         "description": "Number of concurrent asynchronous command sessions (`*99*0##`) dispatched to the gateway.",
     },
     {
@@ -1075,14 +1072,15 @@ def discovery_whos_for(profile: object) -> list[int]:
     """The startup discovery WHOs the runtime sends to a gateway with ``profile``.
 
     The same rule as ``MyHOMEGatewayHandler._profile_supports_who`` for a real OWNd
-    profile: a WHO is queried only when the profile advertises it. The two differ at the
+    profile over LAN: a WHO must be advertised and not remotely blocked. They differ at the
     edges: an object without ``supports_who`` yields no rows here (the table lists what a
     profile advertises), while the runtime gate assumes everything and queries every WHO.
     """
     supports = getattr(profile, "supports_who", None)
     if not callable(supports):
         return []
-    return [w for w in STARTUP_DISCOVERY_WHOS if bool(supports(w))]
+    blocked = getattr(profile, "remote_blocked_who", ())
+    return [w for w in STARTUP_DISCOVERY_WHOS if w not in blocked and supports(w)]
 
 
 def calibrate_discovery_with_ownd(

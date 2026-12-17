@@ -301,7 +301,7 @@ def test_validate_thermo_trigger_command_rejects_invalid_parsed_frames(
         validate_thermo_trigger_command("*4*#*#0##")
 
 
-# ── P1-10 & P0-2: 3488, F460, and Gen B capability tables ──
+# ── P1-10 & P0-2: 3488 and Gen B capability tables ──
 
 
 def test_p1_10_and_p0_2_gateway_capability_tables(hass: HomeAssistant) -> None:
@@ -310,7 +310,6 @@ def test_p1_10_and_p0_2_gateway_capability_tables(hass: HomeAssistant) -> None:
     assert "3488" in SOUND_STATUS_REQUEST_REFUSED
     assert "3488" in STARTUP_ALL_ACTUATORS_REQUEST
     assert ALL_ZONE_REQUESTS["3488"] == {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"}
-    assert ALL_ZONE_REQUESTS["F460"] == {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"}
 
     h3488 = _handler(hass, "3488")
     assert h3488.general_zone_request_refused is True

@@ -49,12 +49,12 @@ def _wire(gw):
 
 def test_model_groups_are_independent():
     assert gateway.STARTUP_CENTRAL_STATUS_REQUEST == {
-        "3488", "F450", "F454", "F459", "F460", "F461", "L4686SDK", "MH201", "MYHOMESERVER1",
+        "3488", "F450", "F454", "F459", "F461", "L4686SDK", "MH201", "MYHOMESERVER1",
     }
     assert gateway.DEFERRED_STARTUP_CENTRAL_STATUS_REQUEST == {
         "F453", "F453AV", "F455", "H4684", "MH200", "MH200N",
     }
-    assert gateway.UNANSWERED_ZONE_READ_CHEAP == {"3488", "F460", "F461", "MYHOMESERVER1"}
+    assert gateway.UNANSWERED_ZONE_READ_CHEAP == {"3488", "F461", "MYHOMESERVER1"}
 
 
 @pytest.mark.parametrize(("model", "firmware", "inline", "deferred"), [

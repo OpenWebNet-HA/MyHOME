@@ -320,7 +320,7 @@ DISCOVERY_REQUESTS: tuple[tuple[int, str], ...] = (
     (18, "*#18*51*51##"),
     (18, "*#18*51*113##"),
 )
-# General speaker status query for WHO=22-only gateways (MyHomeServer1, 3488, F461; loopback F460).
+# General speaker status query for WHO=22-only gateways (MyHomeServer1, 3488, F461).
 # QEMU-verified across 6 firmwares: emits $04B500808F\r (byte-identical to *#16*0*5##).
 # Kept outside DISCOVERY_REQUESTS so WHO=16/dual-stack gateways and profile tables stay unchanged.
 WHO22_GENERAL_STATUS_REQUEST = "*#22*5#3#0#0*12##"
@@ -355,10 +355,10 @@ SOUND_STATUS_REQUEST_REFUSED = frozenset(
 # queries ($0499ZZ3000 / 12 / 0E / 0D in trace-corpus.tsv), Gen B models whose *#4*0## polls
 # non-existent zone 0 (F453, F453AV, MH200N), and the MH201, whose standalone thermostats
 # stayed unknown after every restart (#185; its *#4*0## refusal is the issue_466 sweep trace,
-# the MH201 is not in the oracle). F454, MH202, 3488, F460, F461 and MyHomeServer1 refuse
+# the MH201 is not in the oracle). F454, MH202, 3488, F461 and MyHomeServer1 refuse
 # *#4*0## too but answer *#4*Z## themselves (F454 supports up to 4 command sessions and answers
 # all five frames in ~1.3 s on both central-unit #629 and standalone #866 plants; MH202 answers
-# all five frames in ~160-250 ms, #866; 3488, F460, F461 and MyHomeServer1 expand it into
+# all five frames in ~160-250 ms, #866; 3488, F461 and MyHomeServer1 expand it into
 # $0499013000 in trace-corpus.tsv and answer all five frames on the SCS bus in ~1.3-1.9 s,
 # #649 / #714 / #886), so their zones keep the zone status poll and are not listed here.
 ZONE_TEMPERATURE_POLL = frozenset(
@@ -418,7 +418,7 @@ KNOB_READ_IN_SILENT_ZONE_POLL = frozenset({"F455"})
 # Zones behind an F422 bus interface (WHERE Z#4#II): zero of the thirteen emulated gateways in
 # own-firmware-oracle (findings/thermo-zone-requests.md) emit $06EC / $06E4 interface-routed SCS
 # frames for WHO 4. Gateways either NACK/drop Z#4#II queries, truncate Z#4#II at # and cross-poll
-# local main-bus zone Z (3488, F450, F454, F459, F460, F461, H4684, MH200, MyHomeServer1), or on MH202
+# local main-bus zone Z (3488, F450, F454, F459, F461, H4684, MH200, MyHomeServer1), or on MH202
 # 010024 misparse trailing #4#01 as local zone 4 actuator 1 and crash coso with SIGSEGV on
 # *#4*Z#4#01## (including while the profile is still Generic). ``interface_zone_request_refused``
 # therefore defaults to True across all models unless ``profile.supports_interface_zone_requests``
@@ -426,7 +426,7 @@ KNOB_READ_IN_SILENT_ZONE_POLL = frozenset({"F455"})
 
 # Gateways whose firmware drops the per-zone actuator request (``*#4*Z*20##``) instead of
 # forwarding it to the bus: own-firmware-oracle ``results/<P>/<V>/oracle/full/thermo-actuator.tsv``
-# (``*#4*1*20##`` "silent" on these six, "out" on 3488, F450, F454, F459, F460, F461, MyHomeServer1).
+# (``*#4*1*20##`` "silent" on these six, "out" on 3488, F450, F454, F459, F461, MyHomeServer1).
 # Read from the OWNd profile first (``supports_heating_actuator_status``, OWNd#168 in 2.0.0b14);
 # this table is the fallback for ``GenericGatewayProfile`` / brand-prefixed model strings and
 # ``None`` (unverified) profile flags.
@@ -469,8 +469,8 @@ ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "L4686SDK", "MH201"})
 #   five actuators of its plant (ACK after 1.34-1.47 s), where the zone form
 #   (``ZONE_ACTUATOR_REQUEST_REFUSED``) and ``*#4*Z#0*20##`` name no actuator; bare-metal MH201
 #   3.6.44 translates ``*#4*0#0*20##`` to the same ``B9 00 30 10`` broadcast (0x08044eb2).
-# For humidity (dimension 60), all five humidity-forwarding gateways in own-firmware-oracle
-# (thermo-zone-requests: 3488, F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
+# For humidity (dimension 60), four gateways in own-firmware-oracle
+# (thermo-zone-requests: 3488, F459, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
 # broadcast SCS query ``$06D200030308000000`` ("out"); the live MyHomeServer1 3.87.13 ACKed it
 # in 0.50 s with all 17 humidity-probe zones answering (myhomeserver1_live_2026-10-24, #886),
 # and the live F461 2.0.11 answered it in 2.13 s (f461_live_2026-10-23).
@@ -480,7 +480,6 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
     "3488": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
     "F455": {20: ALL_ACTUATORS_REQUEST},
     "F459": {60: ALL_HUMIDITY_REQUEST},
-    "F460": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
     "F461": {20: ALL_ACTUATORS_REQUEST, 60: ALL_HUMIDITY_REQUEST},
     "L4686SDK": {20: ALL_ACTUATORS_REQUEST},
     "MH201": {20: ALL_ACTUATORS_REQUEST},
@@ -493,10 +492,10 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 # minutes later; twelve seconds after ``*#4*#0##`` and the zones were read from another client
 # it had its central unit and three zones (2026-11-18).
 # - The all-actuator request, where the firmware forwards it: live on 3488, F455, F461 and
-#   MyHomeServer1 (above); F450, F453, F453AV, F454, F459, F460 and MH200N by the oracle
+#   MyHomeServer1 (above); F450, F453, F453AV, F454, F459 and MH200N by the oracle
 #   row above (`thermo-zone-requests.tsv:17` -> `$04B9003010\r` on F450/F453/F453AV/F454/F459/MH200N,
-#   `$004B9003010\r` on F460, `$104B9003010\r` on 3488; findings/bt-termo.md §7; F450/F453/F453AV/
-#   F454/F459/F460/MH200N not tried on a plant) and bare-metal MH201 (3.6.44, 0x08044eb2). Not
+#   `$104B9003010\r` on 3488; findings/bt-termo.md §7; F450/F453/F453AV/
+#   F454/F459/MH200N not tried on a plant) and bare-metal MH201 (3.6.44, 0x08044eb2). Not
 #   sent where the oracle shows it dropped (H4684, MH200, MH202). Every actuator answers as
 #   ``Z#N``: a fan coil creates its zone at once, a plain valve is kept until the zone is known
 #   to be a thermostat (#785), see ``climate._ask_actuator_only_zones``.
@@ -514,7 +513,7 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 # late replies), but Gen B must NOT be added to `ALL_ZONE_REQUESTS[20]`.
 STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
     {
-        "3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
+        "3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F461",
         "L4686SDK", "MH200N", "MH201", "MYHOMESERVER1",
     }
 )
@@ -524,11 +523,11 @@ STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
 # still awaits its completion (``wait_for_actuator_sweep``).
 DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST = frozenset({"F453", "F453AV", "MH200N"})
 # Startup coverage says nothing about the cost of an unanswered per-zone read.
-UNANSWERED_ZONE_READ_CHEAP = frozenset({"3488", "F460", "F461", "MYHOMESERVER1"})
-# F460 supports the sweep on loopback only. F454 before 2.0 defers central
-# status. H4684 from 6.0 has no verified automatic central probe.
+UNANSWERED_ZONE_READ_CHEAP = frozenset({"3488", "F461", "MYHOMESERVER1"})
+# F454 before 2.0 defers central status. H4684 from 6.0 has no verified
+# automatic central probe.
 STARTUP_CENTRAL_STATUS_REQUEST = frozenset(
-    {"3488", "F450", "F454", "F459", "F460", "F461", "L4686SDK", "MH201", "MYHOMESERVER1"}
+    {"3488", "F450", "F454", "F459", "F461", "L4686SDK", "MH201", "MYHOMESERVER1"}
 )
 DEFERRED_STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"F453", "F453AV", "F455", "H4684", "MH200", "MH200N"})
 # A zone created from the answers to the sweep's all-actuator request asks for its actuators as
@@ -539,7 +538,7 @@ ALL_ACTUATORS_SWEEP_FRESH = 30.0
 CENTRAL_STATUS_REQUEST = "*#4*#0##"
 # Gateways whose emulated or bare-metal firmware does not forward the zone humidity request
 # (``*#4*Z*60##``): own-firmware-oracle thermo-zone-requests plus bare-metal F455/MH201/L4686SDK.
-# The five humidity-forwarding gateways are 3488, F459, F460, F461, and MyHomeServer1 (confirmed live on 3488/F461/MyHomeServer1).
+# The four humidity-forwarding gateways are 3488, F459, F461, and MyHomeServer1 (confirmed live on 3488/F461/MyHomeServer1).
 # Read from the OWNd profile first (``supports_heating_humidity_request``: ``True`` / ``False``
 # wins, ``None`` = unverified); this table is the fallback for generic or unverified profiles.
 HUMIDITY_REQUEST_REFUSED = frozenset(
@@ -557,8 +556,8 @@ KNOWN_GATEWAY_MODELS = frozenset(
         "H4684", "H4890", "L4686SDK", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )
-# WHO 2 SCS pre-move STOP behavior (#959): 12 of 13 emulated Linux automation gateways
-# (5 bt_luci + 7 coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
+# WHO 2 SCS pre-move STOP behavior (#959): the supported Linux gateways listed below
+# (bt_luci or coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
 # Bus 1 capture 2026-11-25) synthesize a 2-telegram SCS sequence
 # ($03<W>00120A STOP + $03<W>001208/1209 UP/DOWN) for *2*1*W## / *2*2*W## (firmware_oracle.json
 # and mcp_index.json). MH202 (010024, older coso without pre-STOP), bare-metal MH201 (3.3.6
@@ -566,14 +565,14 @@ KNOWN_GATEWAY_MODELS = frozenset(
 # only the single direction telegram, so energized timed relay actuators (L4671/2, F411/2,
 # F411/4, F411U2) stop instead of reversing unless HA stops first.
 COVER_PRE_MOVE_STOP_EMITTED = frozenset(
-    {"3488", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "H4684", "MH200", "MH200N", "MYHOMESERVER1"}
+    {"3488", "F453", "F453AV", "F454", "F455", "F459", "F461", "H4684", "MH200", "MH200N", "MYHOMESERVER1"}
 )
 COVER_PRE_MOVE_STOP_OMITTED = frozenset({"L4686SDK", "MH201", "MH202"})
 # Gateways confirmed to reject outbound WHO=14 actuator lock/unlock commands (*14*0/1*W##)
 # before the bus:
 # - F450 (020010): nack silent on *14*0*32##, *14*1*32##, *14*0*31#4#01##, *14*0*31#4#02##
 #   (own-firmware-oracle results/F450/020010/oracle/full/trace-corpus.tsv:67-68 and
-#   interface-routing.tsv:18-19; the other 12 emulated gateways forward WHO 14 onto the bus).
+#   interface-routing.tsv:18-19; other models may still block WHO 14 over LAN).
 # - F455 (1.0.76): NACK (*#*0## in 4 ms) on live *14*0*05## and *14*1*05## (2026-11-27),
 #   while still receiving *14*0/1*W## passively on the event session.
 # - L4686SDK (012001): PIC18 bare-metal disassembly (4686SDK_012001.HEX) proves WHO 14 is
@@ -584,8 +583,8 @@ WHO14_COMMANDS_REFUSED = frozenset({"F450", "F455", "L4686SDK"})
 # - F450, H4684, MH200: WHO 18 absent (NACK/silent on all WHO 18 actuator frames).
 # - F453 (Gen 1A): NACKs *#18*7N#0*71##, ignores #0, and corrupts WHAT 73 forcing bytes
 #   (73 -> 01 00, 73#15 -> 01 3C overflow).
-# All 12 other emulated gateways (F453AV, MH200N, MH202, F454, F459, MyHomeServer1, 3488,
-# F461, F460 localhost, F455, MH201, L4686SDK) support DIM 71 + WHAT 71/73/74 on 7N#0 (N=1..63).
+# The following emulated gateways (F453AV, MH200N, MH202, F454, F459, MyHomeServer1, 3488,
+# F461, F455, MH201, L4686SDK) support DIM 71 + WHAT 71/73/74 on 7N#0 (N=1..63).
 WHO18_ACTUATOR_COMMANDS_REFUSED = frozenset({"F450", "F453", "H4684", "MH200"})
 # Gateways that hold a WHO 18 dimension read that nothing answers (``*#18*52*51##``,
 # ``*#18*52*113##``, ``*#18*71#0*71##``) for 10 s before the NACK: F455, per-WHO bus timeout
@@ -597,19 +596,19 @@ WHO18_ACTUATOR_COMMANDS_REFUSED = frozenset({"F450", "F453", "H4684", "MH200"})
 # slow is found out by the sweep at its first unanswered read (``services.py``).
 SLOW_ENERGY_SCAN_GATEWAYS = frozenset({"F455"})
 # Gateways confirmed to forward WHO=2 Dimension 10 (*#2*WHERE*10##) shutter status reads:
-# - 7 Linux coso automation gateways in own-firmware-oracle (3488, F454, F459, F460, F461,
+# - 6 Linux coso automation gateways in own-firmware-oracle (3488, F454, F459, F461,
 #   MH202, MyHomeServer1: verdict=out on *#2*31*10## and *#2*11#4#02*10##).
 # - Bare-metal MH201 (OPEN_SERVICE) and L4686SDK (012001 PIC18 disassembly: WHO 2 DIM 10/#11).
 # Excludes F455 (stalls command workers ~10 s per cover before NACK), F450 (no WHO 2), and
 # legacy bt_luci-only gateways (H4684, MH200, F453, F453AV, MH200N).
 WHO2_DIM10_REQUEST_SUPPORTED = frozenset(
-    {"3488", "F454", "F459", "F460", "F461", "L4686SDK", "MH201", "MH202", "MYHOMESERVER1"}
+    {"3488", "F454", "F459", "F461", "L4686SDK", "MH201", "MH202", "MYHOMESERVER1"}
 )
 # Gateways confirmed across all 16 emulated targets in own-firmware-oracle
 # (who1-motion-detector and who1-standalone-illuminance, own-firmware-oracle#118 /
 # MyHOME#1096) to drop WHO=1 DIMENSION 6 illuminance reads (*#1*<WHERE>*6##) with
 # reply=nack and verdict=silent on both local and F422-routed (#4#IF) addresses.
-# All 13 other emulated gateways (3488, F453, F453AV, F454, F455, F459, F460, F461,
+# The following emulated gateways (3488, F453, F453AV, F454, F455, F459, F461,
 # L4686SDK, MH200N, MH201, MH202, MyHomeServer1) forward D1 <ADDR> <SUBBUS> 43 10.
 ILLUMINANCE_REQUEST_REFUSED = frozenset({"F450", "H4684", "MH200"})
 # The models the tables know, longest first so ``MH200N`` is not read as ``MH200``.
@@ -679,7 +678,7 @@ _NETWORK_ADDR_RE = re.compile(
 # thermostat overrides. Unmeasured capabilities must remain unknown.
 _DIRECT_ZONE_REFUSED = frozenset({"F453", "F453AV", "MH200N", "L4686SDK"})
 _DIRECT_ZONE_SUPPORTED = frozenset(
-    {"3488", "F450", "F455", "F459", "F460", "F461", "MH201", "MH202", "MYHOMESERVER1"}
+    {"3488", "F450", "F455", "F459", "F461", "MH201", "MH202", "MYHOMESERVER1"}
 )
 
 

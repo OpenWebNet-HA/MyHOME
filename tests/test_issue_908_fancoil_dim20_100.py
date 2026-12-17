@@ -139,7 +139,7 @@ def test_issue_908_oracle_gateway_divergence_on_who4_dim20() -> None:
     dim20 = {row["product"]: row for row in oracle["*#4*1*20##"]}
     dim19 = {row["product"]: row for row in oracle["*#4*1*19##"]}
 
-    for model in ("F459", "F454", "F461", "F450", "F460", "MyHomeServer1"):
+    for model in ("F459", "F454", "F461", "F450", "MyHomeServer1"):
         assert dim20[model]["verdict"] == "out"
         assert dim19[model]["verdict"] == "out"
 

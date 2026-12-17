@@ -80,7 +80,7 @@ SCS_ONLY = {
 }
 # model: whether the poll may ask for actuator 1 (the gateway does not drop the actuator form of the
 # request; the MH202 drops the zone form and acknowledges *#4*1#1*20##, thermo-actuator.tsv "ack / out")
-ZONE_STATUS = {"F454": True, "F460": True, "F461": True, "MH202": True, "MyHomeServer1": True, "Generic": True}
+ZONE_STATUS = {"F454": True, "F461": True, "MH202": True, "MyHomeServer1": True, "Generic": True}
 
 
 # ------------------------------------------------------------------ the gate

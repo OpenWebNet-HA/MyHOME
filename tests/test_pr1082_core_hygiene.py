@@ -52,15 +52,6 @@ def test_l8_illuminance_request_refused_respects_who1_tx_and_zigbee(hass: HomeAs
     f460_remote = MyHOMEGatewayHandler(hass, f460_remote_entry)
     assert f460_remote.illuminance_request_refused is True
 
-    f460_local_entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={CONF_HOST: "127.0.0.1", CONF_PORT: 20000, CONF_MAC: "00:03:50:aa:bb:cd", CONF_NAME: "F460"},
-        unique_id="00:03:50:aa:bb:cd",
-    )
-    f460_local_entry.add_to_hass(hass)
-    f460_local = MyHOMEGatewayHandler(hass, f460_local_entry)
-    assert f460_local.illuminance_request_refused is False
-
     zb_entry = MockConfigEntry(
         domain=DOMAIN,
         data={

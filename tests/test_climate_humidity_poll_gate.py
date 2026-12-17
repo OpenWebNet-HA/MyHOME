@@ -3,7 +3,7 @@
 own-firmware-oracle thermo-zone-requests suite (``findings/thermo-zone-requests.md`` on main,
 a ``firmware_observed`` verdict on emulated firmware): ``*#4*2*60##`` and ``*#4*0*60##`` were NACKed with nothing
 on the bus by the emulated F450, F453, F453AV, F454, H4684, MH200, MH200N and MH202, and
-forwarded by F459, F460, F461 and MyHomeServer1. The OWNd profile flag wins when it is a bool.
+forwarded by F459, F461 and MyHomeServer1. The OWNd profile flag wins when it is a bool.
 A live F461 2.0.11 answered ``*#4*2*60##`` with ``*#4*2*60*39##``. On the refusing gateways the
 request only costs a command-session round trip; whether they put the probe's humidity on the
 event session is not traced, and any ``*#4*<WHERE>*60*<HH>##`` delivered there still updates
@@ -93,7 +93,7 @@ def _sent(gateway) -> list[str]:
     [
         ("F450", True), ("F453", True), ("F453AV", True), ("F454", True), ("H4684", True),
         ("MH200", True), ("MH200N", True), ("MH202", True),
-        ("F459", False), ("F460", False), ("F461", False), ("MyHomeServer1", False),
+        ("F459", False), ("F461", False), ("MyHomeServer1", False),
         ("F455", True),  # not in the oracle: a live F455 1.0.76 NACKed *#4*2*60## in 19 ms (issue_466)
         ("MH201", True),  # bare-metal 3.6.44 0x08045828 omits DIM 60 completely -> always NACKs
         ("L4686SDK", True),  # bare-metal 1.20.1 omits DIM 60 completely -> always NACKs
@@ -183,7 +183,8 @@ def test_every_known_model_is_keyed_as_itself_behind_a_brand_prefix(hass, model)
     handler = _handler(hass, f"BTicino {model}")
     handler.gateway.profile = GenericGatewayProfile(model_name=f"BTicino {model}")
     assert handler._model_key == model
-    assert handler.humidity_request_refused is (model in HUMIDITY_REQUEST_REFUSED)
+    if model != "F460":  # Recognized for the LAN warning only.
+        assert handler.humidity_request_refused is (model in HUMIDITY_REQUEST_REFUSED)
 
 
 def test_the_oracle_s_twelve_images_are_known_models():

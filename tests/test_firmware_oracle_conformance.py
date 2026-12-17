@@ -136,18 +136,18 @@ def test_emitted_own_frames_parseable_by_ownd():
     assert mh200_fw.firmware_version == "2.1.2"
 
 
-# On F460/F461 (3-digit RPMsg PIC answer $00800) and MyHomeServer1 2.82.06 ("v8"
+# On F461 (3-digit RPMsg PIC answer $00800) and MyHomeServer1 2.82.06 ("v8"
 # PIC mode, answer $08), scsserver reports a bus write as delivered only when a
 # device acknowledges it; otherwise it retries three times and the command session
 # replies NACK. Similarly, on 3488/030205 scsserver emits Channel 1 UART $103/$104/
 # $106 frames that the empty-bus pic responder does not ACK, so openserver also
 # replies NACK. Because the oracle's full suites run on an empty bus, reply is NACK
 # for almost every frame these gateways forward (3488/030205: 346 nack/out rows;
-# F460/F461/MyHomeServer1: 345 each). The verdict (out vs silent) is the evidence
+# F461/MyHomeServer1: 345 each). The verdict (out vs silent) is the evidence
 # there: live F461 2.0.11 traces ACK every frame the oracle saw go out (see
 # test_f461_live_trace_agrees_with_oracle). Documented in own-firmware-oracle
 # README.md, findings/pic-inbound-protocol.md, and findings/bt-termo.md.
-EMPTY_BUS_NACK_GATEWAYS = frozenset({"3488", "F460", "F461", "MyHomeServer1"})
+EMPTY_BUS_NACK_GATEWAYS = frozenset({"3488", "F461", "MyHomeServer1"})
 
 
 def _refused(entry: dict[str, Any]) -> bool:
@@ -189,7 +189,6 @@ KNOWN_GATEWAY_DISCREPANCIES: dict[tuple[str, str], set[str]] = {
             "F453AV",
             "F454",
             "F459",
-            "F460",
             "F461",
             "H4684",
             "MH200",
@@ -202,17 +201,14 @@ KNOWN_GATEWAY_DISCREPANCIES: dict[tuple[str, str], set[str]] = {
     ("light.cmd.on.gen.0", "F450"): {"nack"},
     ("load.cmd.force.priority1", "3488"): {"nack"},
     ("load.cmd.force.priority1", "F450"): {"nack"},
-    ("load.cmd.force.priority1", "F460"): {"nack"},
     ("load.cmd.force.priority1", "F461"): {"nack"},
     ("load.cmd.force.priority1", "MyHomeServer1"): {"nack"},
     ("sound.cmd.source.on.1", "3488"): {"nack"},
     ("sound.cmd.source.on.1", "F450"): {"nack"},
-    ("sound.cmd.source.on.1", "F460"): {"nack"},
     ("sound.cmd.source.on.1", "F461"): {"nack"},
     ("sound.cmd.source.on.1", "MyHomeServer1"): {"nack"},
     ("sound.cmd.source.on.2", "3488"): {"nack"},
     ("sound.cmd.source.on.2", "F450"): {"nack"},
-    ("sound.cmd.source.on.2", "F460"): {"nack"},
     ("sound.cmd.source.on.2", "F461"): {"nack"},
     ("sound.cmd.source.on.2", "MyHomeServer1"): {"nack"},
     ("sounddiff.cmd.turn_on_with_source.area1.point1.output_area1", "F450"): {"nack"},
@@ -267,6 +263,10 @@ def test_golden_corpus_against_firmware_oracle():
         if frame in ALL_VERDICTS:
             entries = ALL_VERDICTS[frame]
             for entry in entries:
+                # Unsupported over LAN. Keep raw OWNd profile and parser conformance
+                # checks separate from the gateway command acceptance matrix.
+                if entry["product"] == "F460":
+                    continue
                 checked_count += 1
                 reply = entry.get("reply")
                 product = str(entry.get("product"))

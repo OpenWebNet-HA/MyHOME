@@ -628,10 +628,10 @@ async def test_sensor_schema_accepts_f422_interface_and_inline_routing_for_illum
 
 ORACLE_JSON_PATH = Path(__file__).resolve().parent / "golden" / "firmware_oracle.json"
 
-# Complete 16-gateway empirical matrix from own-firmware-oracle
+# LAN gateway matrix from own-firmware-oracle
 # (suites: who1-motion-detector + who1-standalone-illuminance, own-firmware-oracle#118):
 # (model, cmd_reply, verdict, f422_anonymous_own, local_anonymous_own)
-ALL_16_ORACLE_GATEWAYS: tuple[tuple[str, str, str, str | None, str | None], ...] = (
+LAN_ORACLE_GATEWAYS: tuple[tuple[str, str, str, str | None, str | None], ...] = (
     ("3488", "nack", "out", "*#1*00#4#02*6*{lux}##", "*#1*0*6*{lux}##"),
     ("F450", "nack", "silent", None, None),
     ("F453", "nack", "out", "*#1*00#4#02*6*{lux}##", "*#1*00*6*{lux}##"),
@@ -639,7 +639,6 @@ ALL_16_ORACLE_GATEWAYS: tuple[tuple[str, str, str, str | None, str | None], ...]
     ("F454", "nack", "out", "*#1*00#4#02*6*{lux}##", "*#1*00*6*{lux}##"),
     ("F455", "nack", "out", "*#1*00#4#02*6*{lux}##", "*#1*00*6*{lux}##"),
     ("F459", "nack", "out", "*#1*00#4#02*6*{lux}##", "*#1*0*6*{lux}##"),
-    ("F460", "nack", "out", "*#1*00#4#02*6*{lux}##", "*#1*0*6*{lux}##"),
     ("F461", "nack", "out", "*#1*00#4#02*6*{lux}##", "*#1*0*6*{lux}##"),
     ("H4684", "nack", "silent", None, None),
     ("L4686SDK", "ack", "out", "*#1*00#4#02*6*{lux}##", "*#1*00*6*{lux}##"),
@@ -660,7 +659,7 @@ def _gateway_refusal_for_model(model: str) -> bool:
 
 
 def test_illuminance_request_refused_matches_firmware_oracle_across_all_gateways() -> None:
-    """Every gateway in firmware_oracle.json and all 16 emulated targets match ILLUMINANCE_REQUEST_REFUSED."""
+    """LAN gateway verdicts match ILLUMINANCE_REQUEST_REFUSED."""
     oracle = json.loads(ORACLE_JSON_PATH.read_text(encoding="utf-8"))
     verdicts = oracle["verdicts"]
     assert "*#1*52*6##" in verdicts
@@ -669,12 +668,14 @@ def test_illuminance_request_refused_matches_firmware_oracle_across_all_gateways
     assert len(by_product) >= 13
 
     for product, entry in sorted(by_product.items()):
+        if product == "F460":  # LAN BlockWho takes precedence over firmware translation.
+            continue
         expected_refused = entry["verdict"] == "silent"
         assert _gateway_refusal_for_model(product) is expected_refused, (
             f"{product}: illuminance_request_refused disagrees with oracle verdict={entry['verdict']}"
         )
 
-    for model, cmd_reply, verdict, _f422, _local in ALL_16_ORACLE_GATEWAYS:
+    for model, cmd_reply, verdict, _f422, _local in LAN_ORACLE_GATEWAYS:
         expected_refused = verdict == "silent"
         assert _gateway_refusal_for_model(model) is expected_refused, model
         if product_entry := by_product.get(model):
@@ -698,10 +699,10 @@ def test_illuminance_request_refused_matches_firmware_oracle_across_all_gateways
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "cmd_reply", "verdict", "f422_anon_tpl", "local_anon_tpl"),
-    ALL_16_ORACLE_GATEWAYS,
-    ids=[row[0] for row in ALL_16_ORACLE_GATEWAYS],
+    LAN_ORACLE_GATEWAYS,
+    ids=[row[0] for row in LAN_ORACLE_GATEWAYS],
 )
-async def test_standalone_illuminance_discovery_and_polling_parity_across_all_16_oracle_gateways(
+async def test_standalone_illuminance_discovery_and_polling_parity_across_lan_oracle_gateways(
     hass,
     model: str,
     cmd_reply: str,
@@ -709,7 +710,7 @@ async def test_standalone_illuminance_discovery_and_polling_parity_across_all_16
     f422_anon_tpl: str | None,
     local_anon_tpl: str | None,
 ) -> None:
-    """Test standalone WHO=1 DIMENSION 6 discovery and polling equally across all 16 oracle gateways."""
+    """Test standalone WHO=1 DIMENSION 6 discovery and polling equally across LAN oracle gateways."""
     gw, pool = _make_pool_gateway(hass)
     gw.log_id = f"[{model}]"
     gw.illuminance_request_refused = _gateway_refusal_for_model(model)
@@ -772,7 +773,7 @@ async def test_standalone_illuminance_discovery_and_polling_parity_across_all_16
             fake_session.last_error = None
             return True
 
-        # Delayed-NACK gateways (3488, F453, F453AV, F454, F455, F459, F460, F461, MH200N, MyHomeServer1)
+        # Delayed-NACK gateways (3488, F453, F453AV, F454, F455, F459, F461, MH200N, MyHomeServer1)
         # and silent gateways (F450, H4684, MH200): event-session reply arrives before ~2 s NACK.
         if reply_frame is not None:
             await asyncio.sleep(0)
