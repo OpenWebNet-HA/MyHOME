@@ -462,6 +462,7 @@ async def test_sweep_bus_discovers_f520_active_power_sensor(hass: HomeAssistant,
 
         handler.send = capture_send
         handler.send_status_request = capture_status
+        handler.sending_workers = []  # capture_status replaces the completed setup mocks.
 
         # Trigger sweep_bus for this gateway
         await hass.services.async_call(
@@ -605,6 +606,7 @@ async def test_sweep_bus_on_an_f455_reads_the_meters_and_actuators_it_discovered
     """Real entities, built from captured frames (#466, #453): meter 52, actuator 75, F523 actuator 72."""
     entry = await _setup_entry(hass, model="F455")
     f455 = _recorded(entry.runtime_data.gateway)
+    f455.sending_workers = []  # _recorded replaces the completed setup mocks.
     assert f455.slow_energy_scan is True
     for frame in ("*#18*52*113*1##", "*#18*75#0*113*0##", "*#18*72#0*71*0*0*0*0*0*0##"):
         await _dispatch_raw(hass, frame)
@@ -925,7 +927,8 @@ async def _command_worker(gateway, far_end: _FarEnd):
     ):
         worker = asyncio.create_task(gateway.sending_loop(0))
         try:
-            yield
+            with patch.object(pool, "sending_workers", [worker]):
+                yield
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
@@ -983,6 +986,31 @@ async def test_sweep_bus_has_one_who18_read_in_the_send_queue_at_a_time(
         assert reads == probe + (_reads("51", 51, 113) if model == "F455" else PRUNED_SCAN)
     assert far_end.waiting == [1] * len(reads)
     assert _stop_logs(caplog) == []  # 1.1 s and 2.01 s are no slow gateway
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("F455", _reads("52", 51, 113)),
+        ("F453", [read for read in PRUNED_SCAN if read.endswith("*113##")]),
+    ],
+)
+async def test_sweep_bus_uses_the_model_identified_during_the_sweep(
+    hass: HomeAssistant, model: str, expected: list[str]
+) -> None:
+    """Use the identified firmware and any device discovered during the automatic probe."""
+    _, gateway = _create_mock_gateway(hass, GATEWAY_MAC, name="Generic")
+    far_end = _FarEnd(LINUX)
+
+    async def identify(frame: str) -> None:
+        if frame == "*#13**15##":
+            gateway.gateway.model_name = model
+            gateway.gateway.profile = services.gw_module._profile_for_model(model)
+        if model == "F455" and frame == PROBE_READS[0]:
+            _know(hass, "52")
+
+    far_end.on_frame.side_effect = identify
+    assert await _sweep_through_worker(hass, gateway, far_end) == PROBE_READS + expected
 
 
 async def test_sweep_bus_lets_commands_and_polls_in_between_two_who18_reads(hass: HomeAssistant) -> None:
@@ -1470,6 +1498,29 @@ async def test_sweep_bus_does_not_start_twice_on_a_gateway(hass: HomeAssistant, 
     assert await _sweep_through_worker(hass, gateway, _FarEnd(LINUX)) == PRUNED_SCAN
 
 
+@pytest.mark.parametrize("stop_at", ["*#13**16##", "*#1*0##", "*#18*51*113##"])
+async def test_sweep_bus_stops_when_the_send_queue_shuts_down(hass: HomeAssistant, stop_at: str) -> None:
+    """The queue can close before the entry runs its unload callbacks, in any sweep phase."""
+    entry, gateway = _create_mock_gateway(hass, GATEWAY_MAC, name="F461")
+    send = gateway.send_status_request
+    sent = []
+
+    async def unload(message):
+        sent.append(str(message))
+        if str(message) == stop_at:
+            gateway.send_buffer.shutdown(immediate=True)
+            await send(message)
+
+    gateway.send_status_request = unload
+    gateway._wait_for_bus_quiet = AsyncMock()
+    await async_setup_services(hass)
+    with patch("asyncio.sleep", AsyncMock()):
+        await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
+    assert sent[-1] == stop_at
+    assert gateway._sweep_bus_in_flight is False
+    assert entry._on_unload == []
+
+
 async def test_a_sweep_that_fails_lets_the_next_one_start(hass: HomeAssistant) -> None:
     entry, gateway = _create_mock_gateway(hass, GATEWAY_MAC, name="F461")
     _recorded(gateway).send_paced.side_effect = RuntimeError("bus fault")
@@ -1565,7 +1616,7 @@ async def test_sweep_bus_sends_nothing_to_a_gateway_that_is_stopping(hass: HomeA
         await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
     gateway.send_status_request.assert_not_awaited()
     gateway.send_paced.assert_not_awaited()
-    assert f"{services.sweep_log_id(gateway)} No bus sweep: the gateway is unloading or refused the password" in caplog.messages
+    assert f"{services.sweep_log_id(gateway)} No bus sweep: the gateway is unloading or has no active sender" in caplog.messages
 
 
 def test_is_sweep_handler_stopping_ignores_what_is_no_flag() -> None:
@@ -1573,9 +1624,33 @@ def test_is_sweep_handler_stopping_ignores_what_is_no_flag() -> None:
     assert _is_sweep_handler_stopping(MagicMock()) is False
 
 
+async def test_sweep_bus_skips_an_open_queue_after_all_workers_exit(hass: HomeAssistant) -> None:
+    """A connection refusal can leave the queue open with no worker to resolve writes."""
+    _, gateway = _create_mock_gateway(hass, GATEWAY_MAC, name="F461")
+    gateway.sending_workers = [asyncio.create_task(asyncio.sleep(0)) for _ in range(2)]
+    await asyncio.gather(*gateway.sending_workers)
+    _recorded(gateway)
+    await async_setup_services(hass)
+    with patch("asyncio.sleep", AsyncMock()):
+        await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
+    gateway.send_status_request.assert_not_awaited()
+    gateway.send_paced.assert_not_awaited()
+
+    _, standby = _create_mock_gateway(hass, PRIMARY_MAC, name="F454")
+    standby.is_connected = True
+    with patch.object(gateway, "_get_standby_gateway", return_value=standby):
+        assert not _is_sweep_handler_stopping(gateway)
+        gateway.is_connected = True
+        assert _is_sweep_handler_stopping(gateway)
+        gateway.is_connected = False
+        standby.sending_workers = gateway.sending_workers
+        assert _is_sweep_handler_stopping(gateway)
+
+
+@pytest.mark.parametrize("probe", [False, True])
 @pytest.mark.parametrize("past_grace", [False, True])
 async def test_sweep_bus_goes_through_the_warm_standby_of_a_gateway_that_refused_the_password(
-    hass: HomeAssistant, past_grace: bool,
+    hass: HomeAssistant, past_grace: bool, probe: bool,
 ) -> None:
     """The sessions of the primary are closed for good, yet its traffic is written: by the standby."""
     entry, primary = _create_mock_gateway(hass, PRIMARY_MAC, name="F461", topology=TOPOLOGY_SHARED)
@@ -1593,7 +1668,9 @@ async def test_sweep_bus_goes_through_the_warm_standby_of_a_gateway_that_refused
     primary.send_paced = AsyncMock()
     await async_setup_services(hass)
     with patch("asyncio.sleep", AsyncMock()):
-        await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: PRIMARY_MAC}, blocking=True)
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: PRIMARY_MAC, "probe_capabilities": probe}, blocking=True
+        )
     sent = [str(call.args[0]) for call in standby.send_status_request.await_args_list]
     assert sent == UNCONFIRMED_READS
     standby.is_connected = False
