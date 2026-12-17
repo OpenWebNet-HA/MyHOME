@@ -561,7 +561,7 @@
         },
         "probe_capabilities": {
           "name": "Verifica le funzionalità del gateway",
-          "description": "Esegue controlli aggiuntivi in sola lettura e salva i risultati nella diagnostica. I controlli sono automatici per i gateway non identificati. I gateway ZigBee usano la propria scansione."
+          "description": "Esegue controlli aggiuntivi in sola lettura e salva i risultati nella diagnostica. I controlli sono automatici per i gateway SCS non emulati. I gateway ZigBee usano la propria scansione."
         }
       }
     },

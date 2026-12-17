@@ -21,18 +21,19 @@ import asyncio
 import re
 import time
 from collections.abc import Mapping
+from contextlib import nullcontext
 from typing import Any, TypedDict, cast
 
 from homeassistant.const import CONF_CODE, CONF_PASSWORD
 from homeassistant.util import dt as dt_util
 from OWNd.message import OWNCommand, OWNMessage
-from OWNd.profiles import GenericGatewayProfile
 
+from . import gateway
 from .const import CONF_CENTRAL, CONF_PIN_CODE, CONF_STANDALONE_ZONES, CONF_WHO, LOGGER
 from .data import get_runtime_data
 from .discovery import Address
-from .frame_safety import _handler_model_key, resolve_effective_target
-from .gateway import _ZONE_REQUEST_MODELS, MyHOMEGatewayHandler
+from .frame_safety import ALL_EMULATED_GATEWAYS, _handler_model_key, resolve_effective_target
+from .gateway import MyHOMEGatewayHandler, _resolve_model_key
 from .trace_recorder import _ASCII_BUS_FRAME_RE, scrub_bus_frame
 from .where_grammar import validate_standalone_zones
 
@@ -68,20 +69,17 @@ class _Reading(TypedDict):
 
 
 def _is_unknown_gateway_profile(handler: MyHOMEGatewayHandler) -> bool:
-    """Only unidentified SCS gateways qualify for automatic probing."""
-    # The model resolver also returns normalized user-supplied names for unknown models.
-    if (
-        getattr(handler, "is_zigbee_address_family", False) is True
-        or _handler_model_key(handler) in _ZONE_REQUEST_MODELS
-    ):
+    """Probe SCS models without firmware-oracle coverage, even if OWNd names them."""
+    if getattr(handler, "is_zigbee_address_family", False) is True:
         return False
-    profile = getattr(
-        handler, "profile", getattr(getattr(handler, "gateway", None), "profile", None)
-    )
-    if profile is None or isinstance(profile, GenericGatewayProfile):
-        return True
-    name = getattr(profile, "model_name", getattr(profile, "model", None))
-    return isinstance(name, str) and name.strip().casefold() in ("", "generic", "unknown")
+    model = _handler_model_key(handler)
+    if not model:
+        profile = getattr(handler, "profile", None)
+        name = getattr(profile, "model_name", getattr(profile, "model", None))
+        if name is not None and not isinstance(name, str):
+            return False
+        model = _resolve_model_key(name)
+    return model != "3578" and model not in ALL_EMULATED_GATEWAYS
 
 
 def sweep_log_id(handler: MyHOMEGatewayHandler) -> str:
@@ -155,6 +153,8 @@ def _multi_reply_requests(zone: str) -> frozenset[str]:
     return frozenset(
         {
             "*#4*0##",
+            "*#4*#0##",
+            "*#4*#0#1##",
             "*#4*0#0*20##",
             "*#4*0#1*20##",
             "*#4*0*60##",
@@ -323,13 +323,23 @@ def _infer_hints(frames: Mapping[str, _Reading], zone: str) -> dict[str, bool | 
         "who4_pump_actuator_read_supported": accepted("*#4*0#1*20##"),
         "who4_fan_read_supported": accepted(f"*#4*{zone}*11##"),
         "who4_central_probe_slow": (
-            frames[central]["latency_ms"] >= 3000.0 if accepted(central) is not None else None
+            frames[central]["latency_ms"] >= 3000.0
+            if frames[central]["outcome"] == "timeout" or accepted(central) is not None
+            else None
         ),
         "who18_energy_supported": accepted("*#18*51*51##"),
         "who18_actuator_supported": accepted("*#18*71#0*71##"),
         "who16_sound_supported": accepted("*#16*0*5##"),
         "who22_sound_supported": accepted("*#22*5#3#0#0*12##"),
     }
+
+
+def _needs_who4_turn(handler: MyHOMEGatewayHandler, frame: str) -> bool:
+    """Take a WHO 4 wire turn only when this gateway itself will transmit the frame."""
+    if not frame.startswith("*#4*"):
+        return False
+    msg = OWNMessage.parse(frame, gateway=getattr(handler, "profile", None))
+    return msg is not None and resolve_effective_target(handler, msg)[0] is handler
 
 
 async def async_probe_capabilities(handler: MyHOMEGatewayHandler) -> None:
@@ -351,6 +361,7 @@ async def async_probe_capabilities(handler: MyHOMEGatewayHandler) -> None:
         data = getattr(getattr(handler, "config_entry", None), "data", None)
         secrets = frame_secrets(data) if isinstance(data, Mapping) else ()
         multi_reply = _multi_reply_requests(zone)
+        read_turn = getattr(gateway, "who4_read_turn", None)
         frames: dict[str, _Reading] = {}
         for group, requests in _matrix(zone).items():
             for frame in requests:
@@ -358,10 +369,20 @@ async def async_probe_capabilities(handler: MyHOMEGatewayHandler) -> None:
                     await asyncio.sleep(_PROBE_DELAY)
                 if _is_handler_stopping(handler):
                     return
-                frames[frame], written = await _probe_frame(handler, group, frame, secrets)
-                await _let_bus_settle(
-                    handler, frames[frame], written, multi_reply=frame in multi_reply
+                # Own the wire through recovery so send_status_request skips inline pacing.
+                # Neither waiting for the turn nor settling the bus uses the probe timeout.
+                turn = (
+                    read_turn(handler)
+                    if callable(read_turn) and _needs_who4_turn(handler, frame)
+                    else nullcontext()
                 )
+                async with turn:
+                    if _is_handler_stopping(handler):
+                        return
+                    frames[frame], written = await _probe_frame(handler, group, frame, secrets)
+                    await _let_bus_settle(
+                        handler, frames[frame], written, multi_reply=frame in multi_reply
+                    )
         if _is_handler_stopping(handler):
             return
         handler.last_capability_probe = {

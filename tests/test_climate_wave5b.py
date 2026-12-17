@@ -16,6 +16,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import EntityPlatform
@@ -38,6 +39,7 @@ from custom_components.myhome.discovery import (
     prune_entity,
 )
 from custom_components.myhome.legacy_yaml import CONF_MIGRATED_YAML_PLATFORMS, _apply_yaml_platforms
+from custom_components.myhome.repairs import async_create_legacy_yaml_imported_issue
 from custom_components.myhome.typing_compat import device_info_to_dict
 from custom_components.myhome.validate import climate_schema, sensor_schema
 from tests.test_issue_981_climate_companion_sensors import _make_entry, _make_gateway
@@ -80,6 +82,10 @@ async def test_clear_only_after_valid_submit_and_reload_only_that_entry(hass: Ho
     """Normalise unrelated defaults first so clearing alone must trigger the reload."""
     entry = _options_entry(hass, MAC, {CONF_MIGRATED_YAML_PLATFORMS: SNAPSHOT})
     other = _options_entry(hass, OTHER, {CONF_MIGRATED_YAML_PLATFORMS: SNAPSHOT})
+    registry = ir.async_get(hass)
+    for gateway in (entry, other):
+        async_create_legacy_yaml_imported_issue(hass, gateway.entry_id, gateway.title)
+    issue = f"legacy_yaml_imported_{entry.entry_id}"
     manager = hass.config_entries.options
     fields = {CONF_ADDRESS: HOST, CONF_WORKER_COUNT: 1, CONF_GENERATE_EVENTS: False}
     form = await _gateway_form(hass, entry)
@@ -88,6 +94,7 @@ async def test_clear_only_after_valid_submit_and_reload_only_that_entry(hass: Ho
         await manager.async_configure(form["flow_id"], user_input=fields)
         await hass.async_block_till_done()
         assert entry.options[CONF_MIGRATED_YAML_PLATFORMS] == SNAPSHOT
+        assert registry.async_get_issue(DOMAIN, issue) is not None
         assert CONF_CLEAR_MIGRATED_YAML not in entry.options
         before = dict(entry.options)
         reload.reset_mock()
@@ -100,8 +107,11 @@ async def test_clear_only_after_valid_submit_and_reload_only_that_entry(hass: Ho
         marker = next(k for k in invalid["data_schema"].schema if k == CONF_CLEAR_MIGRATED_YAML)
         assert marker.description["suggested_value"] is True
         assert entry.options == before
+        assert registry.async_get_issue(DOMAIN, issue) is not None
         reload.assert_not_called()
         saved = await manager.async_configure(invalid["flow_id"], user_input=checked)
+        assert registry.async_get_issue(DOMAIN, issue) is None
+        assert registry.async_get_issue(DOMAIN, f"legacy_yaml_imported_{other.entry_id}") is not None
         await hass.async_block_till_done()
         assert saved["type"] is FlowResultType.CREATE_ENTRY
         reload.assert_awaited_once_with(entry.entry_id)

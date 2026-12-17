@@ -11,7 +11,13 @@ from homeassistant.helpers import device_registry as dr
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome import _get_card_info
-from custom_components.myhome.const import CONF_PLATFORMS, DOMAIN
+from custom_components.myhome.const import (
+    CONF_ENTITIES,
+    CONF_ENTITY,
+    CONF_EXPOSE,
+    CONF_PLATFORMS,
+    DOMAIN,
+)
 from tests.conftest import attach_runtime
 
 
@@ -113,10 +119,76 @@ async def test_setup_entry_generic_test_failure_retries(hass: HomeAssistant):
             unique_id="00:03:50:00:12:36",
         )
         config_entry.add_to_hass(hass)
+        # A previous setup may have published an alias containing imported YAML/entities.
+        mac = config_entry.data["mac"]
+        hass.data.setdefault(DOMAIN, {})[mac] = {
+            CONF_PLATFORMS: {"climate": {"1": {"zone": "1"}}},
+            CONF_ENTITIES: {"climate": {"1": object()}},
+        }
         assert not await hass.config_entries.async_setup(config_entry.entry_id)
         await hass.async_block_till_done()
         assert config_entry.state is ConfigEntryState.SETUP_RETRY
+        assert mac not in hass.data[DOMAIN]
         assert not hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+
+
+async def test_setup_entry_forward_failure_cleans_entities_and_empty_container(
+    hass: HomeAssistant,
+):
+    """A mid-forward failure removes stale CONF_ENTITIES and empty hass.data[DOMAIN][mac]."""
+    mac = "00:03:50:00:12:38"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"host": "192.168.0.35", "port": 20000, "mac": mac, "name": "F454"},
+        unique_id=mac,
+    )
+    entry.add_to_hass(hass)
+
+    async def fail_forward(_entry, _platforms):
+        entry.runtime_data.entities["light"]["11"] = object()
+        raise RuntimeError("platform setup aborted")
+
+    with (
+        patch(
+            "custom_components.myhome.gateway.OWNSession.test_connection",
+            return_value={"Success": True, "Message": None},
+        ),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.sending_loop"),
+        patch.object(hass.config_entries, "async_forward_entry_setups", side_effect=fail_forward),
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert getattr(entry, "runtime_data", None) is None
+    assert mac not in hass.data[DOMAIN]
+
+    # When unrelated keys (e.g. pre-seeded CONF_EXPOSE) remain, only setup keys are popped.
+    extra_mac = "00:03:50:00:12:39"
+    extra_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"host": "192.168.0.35", "port": 20000, "mac": extra_mac, "name": "F454"},
+        unique_id=extra_mac,
+    )
+    extra_entry.add_to_hass(hass)
+    hass.data.setdefault(DOMAIN, {})[extra_mac] = {
+        CONF_PLATFORMS: {"climate": {"1": {"zone": "1"}}},
+        CONF_ENTITIES: {"climate": {"1": object()}},
+        CONF_EXPOSE: [{"who": 1, "where": "11"}],
+    }
+    with patch(
+        "custom_components.myhome.gateway.OWNSession.test_connection",
+        return_value={"Success": False, "Message": "negotiation_refused"},
+    ):
+        assert not await hass.config_entries.async_setup(extra_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert extra_entry.state is ConfigEntryState.SETUP_RETRY
+    assert hass.data[DOMAIN][extra_mac] == {CONF_EXPOSE: [{"who": 1, "where": "11"}]}
+    assert CONF_ENTITY not in hass.data[DOMAIN][extra_mac]
+    assert CONF_PLATFORMS not in hass.data[DOMAIN][extra_mac]
+    assert CONF_ENTITIES not in hass.data[DOMAIN][extra_mac]
 
 
 async def test_unload_entry_keeps_state_when_platform_unload_fails(hass: HomeAssistant):

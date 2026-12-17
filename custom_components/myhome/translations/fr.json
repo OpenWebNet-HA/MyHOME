@@ -561,7 +561,7 @@
         },
         "probe_capabilities": {
           "name": "Tester les capacités de la passerelle",
-          "description": "Effectuer des vérifications supplémentaires en lecture seule et enregistrer les résultats dans les diagnostics. Ces vérifications sont automatiques pour les passerelles non identifiées. Les passerelles ZigBee utilisent leur propre balayage."
+          "description": "Effectuer des vérifications supplémentaires en lecture seule et enregistrer les résultats dans les diagnostics. Ces vérifications sont automatiques pour les passerelles SCS non émulées. Les passerelles ZigBee utilisent leur propre balayage."
         }
       }
     },
