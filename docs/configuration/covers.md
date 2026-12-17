@@ -22,11 +22,26 @@ The integration distinguishes between two types of MyHOME covers:
 
 | Cover Type | Supported Hardware | Position Control (`set_cover_position`) | How Position is Handled |
 | :--- | :--- | :---: | :--- |
-| **Advanced Covers** | Legrand Céliane `67557`, Axolute `H4661M2`, Livinglight `LN4661M2`, BTicino `F401` (advanced mode) | ✅ Native | Actuator hardware reports exact physical position back to the bus (`Dimension = 10`). |
+| **Advanced Covers** | Legrand Céliane `67557`, Axolute `H4661M2`, Livinglight `LN4661M2`, BTicino `F401` (advanced mode) | ✅ Native | The actuator reports its learned position on the bus (`Dimension = 10`). |
 | **Standard (Timed) Covers** | Standard relay actuators (`F411/2`, `F411U2`, standard `F401`, older flush-mount units) | ✅ Estimated | Actuator has no position feedback. The v2 runtime estimates position from the elapsed share of the **travel time** (`travel_time_down` and `travel_time_up`). |
 
 > [!NOTE]
-> Unconfigured point-to-point covers start as **timed** covers until the actuator reports a calibrated `Dimension = 10` position (`0..100`) on its own point-to-point `WHERE`, at which point they **automatically promote** to `native` (`advanced: true`) and remember that promotion across restarts. Uncalibrated actuators reporting `255`, scope `Dimension = 10` frames, and covers with explicit YAML kinematics or saved travel-time calibration remain `timed`. Every native point-to-point cover also exposes a **Minimum position step** (`1–5 %`) configuration number entity on its device page so `min_position_delta` can be adjusted in the UI without YAML. You can also set `advanced: true` (or its alias `advanced_shutter: true`) explicitly in `/config/myhome.yaml` — for example when pairing `native` with `slat_tilt: true` (see [Troubleshooting → Cover position is wrong](troubleshooting.md#cover-position-is-wrong)). Native / advanced covers refuse `myhome.calibrate_cover` and travel times in `myhome.set_cover_travel_time`, as they do not need a travel time (a Venetian blind with `slat_tilt` still accepts `slat_time` and `min_motor_pulse` there, and `myhome.reset_cover_travel_time` resets both back to their YAML or default values).
+> Unconfigured point-to-point covers start as **timed** covers until the actuator reports a usable `Dimension = 10` position (including a [clamped end stop](#end-stop-drift)) on its own point-to-point `WHERE`, at which point they **automatically promote** to `native` (`advanced: true`) and remember that promotion across restarts. Uncalibrated actuators reporting `255`, scope `Dimension = 10` frames, and covers with explicit YAML kinematics or saved travel-time calibration remain `timed`. Every native point-to-point cover also exposes a **Minimum position step** (`1–5 %`) configuration number entity on its device page so `min_position_delta` can be adjusted in the UI without YAML. You can also set `advanced: true` (or its alias `advanced_shutter: true`) explicitly in `/config/myhome.yaml` — for example when pairing `native` with `slat_tilt: true` (see [Troubleshooting → Cover position is wrong](troubleshooting.md#cover-position-is-wrong)). Native / advanced covers refuse `myhome.calibrate_cover` and travel times in `myhome.set_cover_travel_time`, as they do not need a travel time (a Venetian blind with `slat_tilt` still accepts `slat_time` and `min_motor_pulse` there, and `myhome.reset_cover_travel_time` resets both back to their YAML or default values).
+
+### End-stop drift
+
+An Axolute `H4661M2` can report a level just beyond its learned travel after reaching a limit. For example, a closed shutter can send `252` (−4 encoded as an unsigned byte), while an open one can send `102`. With the [#1134](https://github.com/OpenWebNet-HA/MyHOME/issues/1134) fix in OWNd, Home Assistant interprets **WHO 2 Dimension 10** levels as follows.
+
+| Raw level | Position when stopped |
+| :--- | :--- |
+| `0..100` | Reported percentage |
+| `101..125` | Open at 100% |
+| `231..254` | Closed at 0% |
+| `126..230` or `255` | Unknown. The protocol reserves `255` for unknown position. |
+
+While the motor runs, the level is the **starting** position. The movement status still determines whether the cover is opening or closing. Debug logs retain the raw level whenever OWNd clamps it, for example `raw level 252 clamped to 0%`. OWNd 2.1.0 treats every level above 100 as unknown.
+
+The tested `MH201`, `F454`, `MH202` and `L4686SDK` firmware forwards these levels. On `F459`, `MyHomeServer1`, `F461` and `3488`, the gateway can [drop the report](known_limitations.md#covers-who-2) before Home Assistant receives it. Run the shutter fully from one end stop to the other or recalibrate the actuator to restore reporting.
 
 ### Choosing the cover model (`strategy`)
 
