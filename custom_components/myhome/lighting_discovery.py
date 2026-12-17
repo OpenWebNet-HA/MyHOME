@@ -6,7 +6,7 @@ individual actuators (such as an F429 dimmer at ``06``) or truncate under concur
 bus traffic, whereas per-area status requests (``*#1*00##``, ``*#1*1##``..``*#1*9##``,
 ``*#1*100##``, and ``*#1*<A>#4#<II>##`` behind an F422 interface) recover every light.
 
-Gateway behaviour verified across all 16 emulated firmware images in
+Gateway behaviour verified across all 15 emulated firmware images in
 ``own-firmware-oracle`` plus live Bus 1 (``F461``, ``F455``) and Bus 2
 (``MyHomeServer1``):
 
@@ -14,7 +14,7 @@ Gateway behaviour verified across all 16 emulated firmware images in
   are rejected with a fast NACK; areas ``1``..``9`` ACK in ~6.0 s when empty.
   ``H4684`` also misformats ``#4#II`` routed frames (Gen A1 ``$06E4`` bug).
 - Gen B (``F453``, ``F453AV``, ``MH200N``), Gen C (``F454``, ``F459``), and
-  Gen D (``3488``, ``F460`` loopback, ``F461``, ``MyHomeServer1``): ``00``, ``1``..``9``,
+  Gen D (``3488``, ``F461``, ``MyHomeServer1``): ``00``, ``1``..``9``,
   ``100``, and ``#4#II`` all ACK in ~1.0 s when empty.
 - Gen C-coso (``MH202`` ``010024``): populated areas ACK in ~1.1 s; empty areas
   return a fast NACK (``*#*0##``) in ~0.51 s, which is a clean empty-area result

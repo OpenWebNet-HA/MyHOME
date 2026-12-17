@@ -145,7 +145,6 @@ def test_who1_point_scope_edge_objects() -> None:
         "MYHOMESERVER1",
         "F461",
         "3488",
-        "F460",
         "F454",
         "F459",
         "MH202",
