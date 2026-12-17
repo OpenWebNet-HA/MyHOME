@@ -193,7 +193,7 @@ class GatewayEventDispatcher:
         )
         self._zone_status_tasks[where] = task
         cleanups = [
-            hooks for gateway in (self.handler, target)
+            hooks for gateway in dict.fromkeys((self.handler, target))
             if isinstance(hooks := getattr(gateway, "_who4_session_cleanup", None), set)
         ]
         for hooks in cleanups:
@@ -204,6 +204,8 @@ class GatewayEventDispatcher:
                 hooks.discard(done.cancel)
             if self._zone_status_tasks.get(where) is done:
                 del self._zone_status_tasks[where]
+            if not done.cancelled() and (exc := done.exception()) is not None:
+                self._logger.debug("%s Zone %s status request failed", self.handler.log_id, where, exc_info=exc)
 
         task.add_done_callback(finish)
 

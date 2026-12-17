@@ -8,8 +8,9 @@ from types import SimpleNamespace
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState, OptionsFlowWithReload
-from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PASSWORD
+from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import selector
 from voluptuous import All, Coerce, In, Range, Required
 
@@ -34,6 +35,7 @@ from .const import (
     DEFAULT_TRANSITION_MODE,
     DOMAIN,
     IDENTIFICATION_MANUAL,
+    IDENTIFICATION_SERIAL,
     SUPPORTED_GATEWAY_MODELS,
 )
 from .gateway import (
@@ -141,10 +143,18 @@ class MyhomeOptionsFlowHandler(
 
         is_serial = CONF_SERIAL_PORT in self.data
         gateway = getattr(getattr(self.config_entry, "runtime_data", None), "gateway", None)
-        supports_zones = not is_serial or (
-            getattr(gateway, "is_zigbee_address_family", False) is not True
-            and _resolve_model_key(self.data.get(CONF_NAME)) != "3578"
-        )
+        supports_zones = True
+        if is_serial:
+            model = _resolve_model_key(self.data.get(CONF_NAME))
+            supports_zones = getattr(gateway, "is_zigbee_address_family", False) is not True and model != "3578"
+            if gateway is None and model not in {"3578", "L4686SDK"}:
+                # The USB flow probes only OpenZigBee sticks. A renamed entry
+                # can also retain its original connection in the registry.
+                mac = self.data.get(CONF_MAC)
+                supports_zones = self.data.get("model_source") != IDENTIFICATION_SERIAL and not any(
+                    (dr.CONNECTION_ZIGBEE, mac) in device.connections
+                    for device in dr.async_entries_for_config_entry(dr.async_get(self.hass), self.config_entry.entry_id)
+                )
         snapshot = self.options.get(CONF_MIGRATED_YAML_PLATFORMS)
         has_snapshot = isinstance(snapshot, dict) and any(snapshot.values())
 

@@ -1,6 +1,7 @@
 """Regression coverage for WHO 4 on shared, reconnecting and busy plants."""
 
 import asyncio
+import gc
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,6 +9,7 @@ import pytest
 from homeassistant.components.climate import ClimateEntityFeature, HVACMode
 from homeassistant.const import CONF_MAC, CONF_NAME
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from OWNd.message import OWNHeatingEvent, OWNMessage
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -158,6 +160,48 @@ async def test_reconnect_write_reproves_temperature_without_waiting_for_pass_b(h
         assert _wire(handler)[0] == "*#4*2*0##"
 
 
+async def test_failed_echo_status_read_retrieves_error(hass):
+    handler = _ready(hass)
+    dispatcher = GatewayEventDispatcher(handler)
+    handler.send_status_request.side_effect = OSError("status transport failed")
+    with patch.object(hass.loop, "call_exception_handler") as errors:
+        dispatcher._request_zone_status("2")
+        await hass.async_block_till_done()
+        assert not dispatcher._zone_status_tasks and not handler._who4_session_cleanup
+        gc.collect()
+        errors.assert_not_called()
+
+
+async def test_write_probe_timeout_after_last_waiter(hass, monkeypatch):
+    handler, zone = _plant(hass, "F455")
+    handler.is_connected = True
+    monkeypatch.setattr(climate, "OFFSET_ADMISSION_TIMEOUT", 0.01)
+    with patch.object(hass.loop, "call_exception_handler") as errors:
+        async with handler._who4_paced_read_lock:
+            await _uncertain(zone)
+            # HA's general drain skips cancelling tasks. Wait for the inner
+            # timeout and cleanup without consuming the task's exception.
+            if handler._write_probes:
+                await asyncio.wait(tuple(handler._write_probes.values()))
+        assert not handler._write_probes and not handler._who4_session_cleanup
+        gc.collect()
+        errors.assert_not_called()
+
+
+async def test_reset_cancels_pending_write_probe(hass):
+    handler = _ready(hass)
+    handler.is_connected = True
+    async with handler._who4_paced_read_lock:
+        waiter = asyncio.create_task(handler.probe_for_zone_write("2", timeout=1))
+        await asyncio.sleep(0)
+        probe, = handler._write_probes.values()
+        handler._reset_who4_session()
+        cancelled = probe.cancelling()
+    await asyncio.gather(waiter, return_exceptions=True)
+    assert cancelled and probe.cancelled()
+    assert not _wire(handler) and not handler._write_probes and not handler._who4_session_cleanup
+
+
 async def test_concurrent_probe_waiters_share_one_request(hass):
     handler = _ready(hass, "F455")
     handler.is_connected = True
@@ -203,6 +247,32 @@ async def test_delegated_evidence_and_startup_follow_both_live_gateways(hass):
         assert who4_session(target) == who4_session(owner)
 
 
+async def test_delegated_schedule_keeps_primary_season_and_secondary_number(hass):
+    entity = _central()
+    primary = entity._gateway_handler
+    target = _ready(hass, "F461")
+    primary._who4_target = lambda: target
+    target.event_connections = 9
+    _report(entity, "102", source=primary)
+    _report(entity, "3102", source=target, polled=True)
+    assert entity._schedule_confirmation.season == "heating"
+    _report(entity, "3101", source=primary)
+    await _flush(entity)
+    assert entity._program == 2
+
+
+async def test_delegated_timed_manual_uses_one_confirmation(hass):
+    entity = _central()
+    primary = entity._gateway_handler
+    target = _ready(hass)
+    primary._who4_target = lambda: target
+    target.event_connections = 9
+    for receiver in (primary, target):
+        _report(entity, "312#0230#03", source=receiver)
+        await _flush(entity)
+    assert primary.send_status_request.await_count == 1
+
+
 async def test_delegated_poll_listener_recognizes_primary_event(hass):
     entity = _central()
     primary = entity._gateway_handler
@@ -225,9 +295,12 @@ async def test_delegated_poll_listener_recognizes_primary_event(hass):
 @pytest.mark.parametrize(("mode", "direct"), [
     (HVACMode.OFF, "*4*303*2##"), (HVACMode.HEAT, "*4*1*2##"), (HVACMode.COOL, "*4*0*2##"),
 ])
-@pytest.mark.parametrize("result", ["central", "direct", "silent", "nack", "weak", "superseded", "lost"])
-async def test_mode_fallback_requires_matching_zone_evidence(hass, mode, direct, result):
-    handler, zone = _plant(hass)
+@pytest.mark.parametrize(("model", "result"), [
+    *(("F461", result) for result in ("central", "direct", "silent", "nack", "weak", "superseded", "lost")),
+    *((model, "direct") for model in ("F454", "MyHomeServer1", "MH202", "MH201")),
+])
+async def test_mode_fallback_requires_matching_zone_evidence(hass, mode, direct, model, result):
+    handler, zone = _plant(hass, model)
     handler.has_central_unit = True
     zone._standalone_config = None
     _feed(zone, NOMINAL)
@@ -263,6 +336,51 @@ async def test_mode_fallback_requires_matching_zone_evidence(hass, mode, direct,
     assert zone._mode_check is None
 
 
+@pytest.mark.parametrize(("mode", "direct"), [
+    (HVACMode.OFF, "*4*303*2##"), (HVACMode.HEAT, "*4*1*2##"), (HVACMode.COOL, "*4*0*2##"),
+])
+@pytest.mark.parametrize("result", ["empty", "central", "standalone", "readback", "mismatch", "stale"])
+async def test_f455_mode_requires_thermostat_report_after_echo(hass, mode, direct, result):
+    handler, zone = _plant(hass, "F455")
+    handler.has_central_unit = True
+    zone._standalone_config = None
+    _feed(zone, NOMINAL)
+
+    def send(command):
+        if str(command) == direct:
+            _feed(zone, direct, direct)
+            if result == "standalone":
+                _feed(zone, "*#4*2*12*0220*3##", direct)
+            if result == "central":
+                hass.loop.call_soon(_feed, zone, "*4*110*#2##")
+            if result == "mismatch":
+                other = "*4*1*2##" if mode == HVACMode.COOL else "*4*0*2##"
+                _feed(zone, "*#4*2*12*0220*3##", other, direct)
+            if result == "stale":
+                stale = OWNHeatingEvent("*#4*2*12*0220*3##")
+                stale._who4_read_session = (handler, -1)
+                zone.handle_event(stale)
+                _feed(zone, direct, "*#4*2*12##", direct)
+        else:
+            _feed(zone, "*4*303*#2##" if mode == HVACMode.OFF else "*4*310*#2##")
+            assert not zone._central_zone_seen
+        return _ack()
+
+    def read(command):
+        if result == "readback" and command.dimension == 12:
+            _feed(zone, "*#4*2*12*0220*3##", direct)
+        return _ack()
+
+    handler.send.side_effect = send
+    handler.send_status_request.side_effect = read
+    await zone.async_set_hvac_mode(mode)
+    await handler.wait_for_zone_requests()
+    assert _writes(handler)[-1] == direct
+    assert zone._standalone_detected is (result in ("standalone", "readback"))
+    if result in ("empty", "readback"):
+        assert "*#4*2*12##" in _wire(handler)
+
+
 @pytest.mark.parametrize("block", ["configured", "seen", "MH200", "F453"])
 async def test_no_direct_mode_for_known_controlled_or_refused(hass, block):
     handler, zone = _plant(hass, block if block in ("MH200", "F453") else "F461")
@@ -293,11 +411,13 @@ async def test_central_season_flip_refreshes_fan_visit_only_once(hass, sides):
 
 
 @pytest.mark.parametrize("model", ["MH202", "H4684", "MH200"])
-async def test_passive_hydration_probes_fan_sides_without_actuator_sweep(hass, model):
-    handler, zone = _plant(hass, model)
+@pytest.mark.parametrize("standalone", [None, True])
+async def test_passive_hydration_probes_fan_sides_without_actuator_sweep(hass, model, standalone):
+    handler = _ready(hass, model)
+    zone = _zone(hass, gateway=handler, fan=None)
     handler.has_central_unit = True
-    zone._standalone_config = None
-    _feed(zone, TEMP, NOMINAL, "*4*210*#2##", "*#4*2*13*00##")
+    zone._standalone_config = standalone
+    _feed(zone, TEMP, NOMINAL, "*4*0*2##" if standalone else "*4*210*#2##", "*#4*2*13*00##")
 
     def read(command):
         if command.dimension == 19:
@@ -310,6 +430,17 @@ async def test_passive_hydration_probes_fan_sides_without_actuator_sweep(hass, m
     assert _wire(handler).count("*#4*2*19##") == 1
     assert zone.supported_features & ClimateEntityFeature.FAN_MODE
     assert ("*#4*2*11##" in _wire(handler)) == (model == "MH202")
+
+
+@pytest.mark.parametrize(("standalone", "fan"), [(False, None), (True, False), (None, False)])
+async def test_passive_fan_probe_respects_explicit_opt_out(hass, standalone, fan):
+    handler = _ready(hass, "MH202")
+    zone = _zone(hass, gateway=handler, fan=fan)
+    zone._standalone_config = standalone
+    _feed(zone, TEMP, NOMINAL, "*4*0*2##", "*#4*2*13*00##")
+    await zone._poll_if_silent(0)
+    await handler.wait_for_zone_requests()
+    assert "*#4*2*19##" not in _wire(handler)
 
 
 async def test_writer_pair_survives_slow_quiet_gap_and_discovery(hass, monkeypatch):
@@ -379,6 +510,25 @@ async def test_explicit_pump_update_and_first_off(hass, model):
         await entity.async_update()
     expected = "*#4*0#1*20##" if model == "F461" else ALL_ACTUATORS_REQUEST
     assert _wire(handler) == [expected] * 2
+
+
+@pytest.mark.parametrize("source", ["serial", "registry"])
+async def test_unloaded_zigbee_serial_has_no_thermostat_options(hass, source):
+    mac = "00:12:4b:00:11:22:33:44"
+    data = {CONF_NAME: "Kitchen USB", CONF_SERIAL_PORT: "/dev/test", CONF_MAC: mac}
+    if source == "serial":
+        data["model_source"] = source
+    entry = MockConfigEntry(domain=DOMAIN, data=data)
+    entry.add_to_hass(hass)
+    if source == "registry":
+        dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={(DOMAIN, mac)},
+            connections={(dr.CONNECTION_ZIGBEE, mac)}, model="Legrand 3578",
+        )
+    flow = hass.config_entries.options
+    menu = await flow.async_init(entry.entry_id)
+    form = await flow.async_configure(menu["flow_id"], {"next_step_id": "user"})
+    assert CONF_STANDALONE_ZONES not in form["data_schema"].schema
 
 
 @pytest.mark.parametrize("model", ["L4686SDK", "3578"])

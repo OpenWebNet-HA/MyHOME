@@ -2003,12 +2003,21 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 async with asyncio.timeout(timeout):
                     return await self.read_zone_temperature(where, eligible=lambda: session == who4_session(self))
 
+            def finish(done: asyncio.Task[bool | None]) -> None:
+                target._who4_session_cleanup.discard(done.cancel)
+                if probes.get(key) is done:
+                    probes.pop(key, None)
+                # The last shielded waiter may already have timed out.
+                if not done.cancelled() and (exc := done.exception()) is not None:
+                    LOGGER.debug("%s Zone %s temperature probe failed", self.log_id, where, exc_info=exc)
+
             task = self.hass.async_create_task(
                 probe(),
                 name=f"myhome_write_probe_{where}", eager_start=False,
             )
             probes[key] = task
-            task.add_done_callback(lambda _: probes.pop(key))
+            target._who4_session_cleanup.add(task.cancel)
+            task.add_done_callback(finish)
         await asyncio.shield(probes[key])
 
     async def async_read_zone_local_offset(
