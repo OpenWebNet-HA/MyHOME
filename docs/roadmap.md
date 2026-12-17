@@ -9,9 +9,9 @@ Our overarching mission is to provide the most reliable, complete, and high-perf
 
 ---
 
-## 🗺️ Current Delivery Status (v2.0.x Stable & v2.1.0 Integration Line)
+## 🗺️ Current Delivery Status (v2.1.0 Stable on `master`)
 
-The major architectural milestones originally planned across Phases 1 through 4 shipped across **`v2.0.0` – `v2.0.4`** on `master`, and the **`v2.1.0` integration line** (`chore/release-2.1.0`, pinned to `OWNd==2.1.0b4`) delivers the dedicated **MyHOME Administration Sidepanel**, **Native Intercom (`MEDIA_ANNOUNCE` / `myhome.announce`) & `WHO = 22`-only Room Audio Zones**, **USB/Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**, and **`WHO = 18` `F522`/`F523` Load Control** — all validated with **100% statement test coverage**.
+The major architectural milestones originally planned across Phases 1 through 4 shipped across **`v2.0.0` – `v2.0.4`**, and **`v2.1.0`** on `master` (pinned to `OWNd==2.1.0`) delivers the dedicated **MyHOME Administration Sidepanel**, **Native Intercom (`MEDIA_ANNOUNCE` / `myhome.announce`) & `WHO = 22`-only Room Audio Zones**, **USB/Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**, **`WHO = 18` `F522`/`F523` Load Control**, **`WHO = 4` Central-Unit & Dial Hardening**, **Firmware-Aware `WHO = 1` Area Discovery**, and **Read-Only Gateway Capability Probing** — all validated with **100% statement test coverage**.
 
 ```mermaid
 gantt
@@ -76,14 +76,14 @@ gantt
     WHO 18 F522/F523 Load Control, F460 LAN Guard & Standalone Lux (#1083, #1099, #1100) :done, 2026-12-09, 2026-12-14
     section Release Milestones
     Stable v2.0.0 – v2.0.4 on master :done, 2026-11-17, 2026-12-08
-    v2.1.0 Integration Line & GA Stabilization (chore/release-2.1.0) :active, 2026-12-09, 2026-12-20
+    Stable v2.1.0 on master (PR #1082) :done, 2026-12-09, 2026-12-17
 ```
 
 ---
 
 ## 📦 What is Shipped & Operational (v2.0.x & v2.1.0)
 
-The following table summarizes the completed architectural features and protocol subsystems verified across the `v2.0.x` stable releases and the `v2.1.0` integration line:
+The following table summarizes the completed architectural features and protocol subsystems verified across the `v2.0.x` and `v2.1.0` stable releases:
 
 | Priority / Feature | Subsystem | Implementation Status | Highlights |
 |---|---|---|---|
@@ -91,7 +91,7 @@ The following table summarizes the completed architectural features and protocol
 | **Native Intercom & `WHO = 22` Room Audio Zones** | WHO=16 / 22 | ✅ **Shipped (v2.1.0)** (#1078, #1079, #1081) | Full `WHO = 22`-only room amplifier zone support (`MyHomeServer1`, `F461`, `3488`), native `MediaPlayerEntityFeature.MEDIA_ANNOUNCE` (`tts.speak`, Assist, Music Assistant), `myhome.announce` with FFmpeg chime + TTS merging and atomic matrix restore, and ready-to-use doorbell blueprints ([guide](configuration/intercom.md)). |
 | **USB / Serial OpenZigBee Gateways (`3578` / `088328`)** | Serial / WHO=1, 2, 13 | ✅ **Shipped (v2.1.0)** (#233, #956) | Native `19200 8N1` USB/serial and remote `socket://` / `rfc2217://` coordinator transport ([guide](configuration/openzigbee.md)), zero-RF `.storage` boot, yield-aware mesh discovery (`*13*65*##`, `*#13**66*<p>##`), `#9` lights/dimmers/shutters/motion sensors, and `myhome_zigbee_light_event` wireless toggle events. |
 | **Lossless Background Bus Trace Recorder** | Core / Diagnostics | ✅ **Shipped (v2.0.2)** (#1046) | Admin-only `myhome.start_bus_recording`, `myhome.stop_bus_recording`, and `myhome.bus_recording_status` writing daily-rotated, privacy-scrubbed `.jsonl.gz` traces with zero extra gateway sockets. |
-| **Standalone Protocol Engine (P1)** | Core | ✅ **Shipped** (`OWNd==2.1.0b4`) | Fully decoupled, strongly typed async engine on PyPI; supports legacy clear-text, numeric, and modern HMAC-SHA1 / HMAC-SHA256 session handshakes plus firmware-aware gateway profiles (including `3488` and `3578`). |
+| **Standalone Protocol Engine (P1)** | Core | ✅ **Shipped** (`OWNd==2.1.0`) | Fully decoupled, strongly typed async engine on PyPI; supports legacy clear-text, numeric, and modern HMAC-SHA1 / HMAC-SHA256 session handshakes plus firmware-aware gateway profiles (including `3488` and `3578`). |
 | **Expose HA Entities to the Bus** | Core / WHO=1, 2, 4, 13, 18 | ✅ **Shipped** (#750, #883, #904, #993) | Declarative `expose` engine with 2-step `A`/`PL` wizard: virtual WHO 1 / WHO 2 actuators, firmware-gated WHO 4 / WHO 18 virtual probes, and event-loop-safe WHO 13 bus clock. |
 | **Multi-Gateway Isolation Architecture** | Core / Routing | ✅ **Shipped** (#453, #1032) | Namespaced dispatchers, independent session queues, shared-bus secondary delegation (including `WHO = 6 / 8 / 14 / 16`), warm-standby failover, and cross-gateway bus protection. |
 | **CEN / CEN+ UI Device Triggers (P2)** | WHO=15 / 25 | ✅ **Shipped** | Native Home Assistant UI device triggers with preserved 4-digit addressing (`"0001"`), parent gateway isolation, and all 9 CEN/CEN+ press, hold-repeat, release, and rotary trigger types (plus 3 gateway-level centralized shutter triggers) with repeat debouncing. |
@@ -181,7 +181,7 @@ graph LR
     - `diagnostics`: Comprehensive diagnostics export with automatic redaction of passwords and tokens.
 
 4. **Platinum Tier**:
-    - `async-dependency`: Zero blocking network calls; standalone asynchronous client engine (`OWNd==2.1.0b4`) on PyPI.
+    - `async-dependency`: Zero blocking network calls; standalone asynchronous client engine (`OWNd==2.1.0`) on PyPI.
     - `clean-separation`: OWNd engine imports zero Home Assistant symbols and runs independently on Linux/Windows/macOS.
 
 ---

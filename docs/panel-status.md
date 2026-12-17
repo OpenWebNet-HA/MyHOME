@@ -8,16 +8,16 @@ and its upstream follow-up PRs
 [#1101](https://github.com/OpenWebNet-HA/MyHOME/pull/1101),
 [#1109](https://github.com/OpenWebNet-HA/MyHOME/pull/1109),
 [#1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114),
-[#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116), and
-[#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118)) are **merged on
-`chore/release-2.1.0`** (the `v2.1.0` integration line).
+[#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116),
+[#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118), and
+[#1137](https://github.com/OpenWebNet-HA/MyHOME/pull/1137)) are **shipped in `v2.1.0`** on `master`.
 Panel asset version: **0.43.0** (`PANEL_VERSION` in `custom_components/myhome/panel.py`).
 
-This page is the current implementation and validation status reference for the
-`v2.1.0` integration line. Versioned notes and mockup tables in older guides
+This page is the current implementation and validation status reference for
+`v2.1.0`. Versioned notes and mockup tables in older guides
 describe their stated historical baselines.
 
-## Implemented on `chore/release-2.1.0`
+## Implemented in `v2.1.0`
 
 | Area | Current behaviour |
 | --- | --- |
@@ -39,7 +39,7 @@ shared profile, not to a cover-only calibration destination.
 
 ## Merged work
 
-### Upstream integration (`OpenWebNet-HA/MyHOME`, `chore/release-2.1.0`)
+### Upstream integration (`OpenWebNet-HA/MyHOME`, `v2.1.0`)
 
 | PR | Delivered |
 | --- | --- |
@@ -52,6 +52,7 @@ shared profile, not to a cover-only calibration destination.
 | [#1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114) | Dedicated panel calibration session WHO 14 start/refusal and mid-session lock interruption guards, shared-bus `WHO = 2` calibration delegation, unload save-in-flight awaiting, `M >= 2` multi-minute cutoff window sync, and `myhome.stop_cover_calibration` hardening. |
 | [#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116) | Cover runtime hardening for nonlinear restore (`tilt` / relay-hold), `slat_tilt` `is_closed` preservation, and stop-before-nonlinear-move handling. |
 | [#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118) | Panel frontend lifecycle hygiene: deterministic `followKeyboard` listener teardown, `WeakRef`-backed calibration view registry cleanup, and scoped `<myhome-bus-card>` compatibility registration and versioning. |
+| [#1137](https://github.com/OpenWebNet-HA/MyHOME/pull/1137) | Hardened cutoff Repairs root-relative `/myhome?...` deep-links, fixed cached `<myhome-panel>` warm re-attach `_start()` ordering and `popstate` reconnect layer management, and verified `panel-tests` CI gates. |
 
 ### Fork development history (`xtimmy86x/MyHOME`, consolidated into `#374`)
 

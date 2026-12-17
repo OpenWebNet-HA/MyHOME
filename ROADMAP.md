@@ -6,9 +6,9 @@ Our overarching mission is to provide the most reliable, complete, and high-perf
 
 ---
 
-## 🗺️ Current Delivery Status (v2.0.x Stable & v2.1.0 Integration Line)
+## 🗺️ Current Delivery Status (v2.1.0 Stable on `master`)
 
-Through intense community collaboration and engineering, the major architectural milestones originally planned across Phases 1 through 4 shipped across **`v2.0.0` – `v2.0.4`** on `master`, and the **`v2.1.0` integration line** (`chore/release-2.1.0`, pinned to `OWNd==2.1.0b4`) delivers the dedicated **MyHOME Administration Sidepanel**, **Native Intercom (`MEDIA_ANNOUNCE` / `myhome.announce`) & `WHO = 22`-only Room Audio Zones**, **USB/Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**, and **`WHO = 18` `F522`/`F523` Load Control** — all validated with **100% statement test coverage**. Furthermore, **Phase 5 (Home Assistant Integration Quality Scale)** remains satisfied at the **🏆 Platinum Quality Scale** with strict `mypy` typing enforced with zero errors across all modules.
+Through intense community collaboration and engineering, the major architectural milestones originally planned across Phases 1 through 4 shipped across **`v2.0.0` – `v2.0.4`**, and **`v2.1.0`** on `master` (pinned to `OWNd==2.1.0`) delivers the dedicated **MyHOME Administration Sidepanel**, **Native Intercom (`MEDIA_ANNOUNCE` / `myhome.announce`) & `WHO = 22`-only Room Audio Zones**, **USB/Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**, **`WHO = 18` `F522`/`F523` Load Control**, **`WHO = 4` Central-Unit & Dial Hardening**, **Firmware-Aware `WHO = 1` Area Discovery**, and **Read-Only Gateway Capability Probing** — all validated with **100% statement test coverage**. Furthermore, **Phase 5 (Home Assistant Integration Quality Scale)** remains satisfied at the **🏆 Platinum Quality Scale** with strict `mypy` typing enforced with zero errors across all modules.
 
 ```mermaid
 gantt
@@ -61,14 +61,14 @@ gantt
     WHO 18 F522/F523 Load Control, F460 LAN Guard & Standalone Lux (#1083, #1099, #1100) :done, 2026-12-09, 2026-12-14
     section Release Milestones
     Stable v2.0.0 – v2.0.4 on master (PR #232)                      :done, 2026-11-17, 2026-12-08
-    v2.1.0 Integration Line & GA Stabilization (chore/release-2.1.0) :active, 2026-12-09, 2026-12-20
+    Stable v2.1.0 on master (PR #1082)                              :done, 2026-12-09, 2026-12-17
 ```
 
 ---
 
 ## 📦 What is Shipped & Operational (v2.0.x & v2.1.0)
 
-The following table summarizes the completed architectural features and protocol subsystems verified across the `v2.0.x` stable releases and the `v2.1.0` integration line:
+The following table summarizes the completed architectural features and protocol subsystems verified across the `v2.0.x` and `v2.1.0` stable releases:
 
 | Priority / Feature | Subsystem | Implementation Status | Highlights |
 |---|---|---|---|
@@ -79,7 +79,7 @@ The following table summarizes the completed architectural features and protocol
 | **Cover Live Animation, Tilt Geometry & Calibration** | WHO=2 | ✅ **Shipped** (#778, #834, #847, #870, #900, #1072) | ~1 s interpolated live position during timed runs, drift-bounded full-run settle, `min_position_delta` (`1–5 %` `number`), HA 2026.12 opt-in slat tilt geometry (`-90°..+90°`, two-step homing), and Venetian slat-tilt tracking across intermediate `Dimension 10` stops. |
 | **Expose HA Entities to the Bus** | Core / WHO=1, 2, 4, 13, 18 | ✅ **Shipped** (#750, #883, #904, #993) | Declarative `expose` engine with 2-step `A`/`PL` wizard: virtual WHO 1 / WHO 2 actuators (with `H4652/2` hold-up step-up, retry dedup, and UI action selectors), firmware-gated WHO 4 / WHO 18 virtual probes, and event-loop-safe WHO 13 bus clock. |
 | **Venetian Blinds, Impulse Gates & Cover Start-Up Floor** | WHO=2 / WHO=1 | ✅ **Shipped** (#508, #667, #702, #707, #708) | Slat tilt as timed slat pulses (`slat_tilt`, `slat_time`); impulse garage / gate covers on WHO 1 relays with optional safety approval; per-cover `min_motor_pulse`, full runs at 0 % / 100 %, and timed runs ended at the actuator's stop status. |
-| **Standalone Protocol Engine (P1)** | Core | ✅ **Shipped** (`OWNd==2.1.0b4`) | Extracted into an independent, strongly typed Python library on PyPI; PEP 561 `py.typed` compliance, firmware-oracle-aligned gateway profiles (including `3488` and `3578`), `WHO = 18` load-control builders, and `WHO = 22` sound-diffusion support. |
+| **Standalone Protocol Engine (P1)** | Core | ✅ **Shipped** (`OWNd==2.1.0`) | Extracted into an independent, strongly typed Python library on PyPI; PEP 561 `py.typed` compliance, firmware-oracle-aligned gateway profiles (including `3488` and `3578`), `WHO = 18` load-control builders, and `WHO = 22` sound-diffusion support. |
 | **Lighting Groups & General Debounced Resync (P7)** | WHO=1 | ✅ **Shipped** (#367, #376, #377, #391, #964, #1013) | Declared groups under `light:` in `myhome.yaml` (`where: '#G'`, optional `members:`) with aggregate status or `assumed_state`; 500 ms debounced sweep with echo-loop protection, point-to-point read-back confirmation, and centralized `FrameRouter` integration. |
 | **Strict Typing & Platinum Quality Seal** | Core / IQS | ✅ **Shipped** (`quality_scale.yaml`) | 100% compliance across all Bronze, Silver, Gold, and Platinum rules; strict `mypy` typing with 0 errors across all integration modules. |
 | **CEN / CEN+ UI Device Triggers (P2)** | WHO=15 / 25 | ✅ **Shipped** | First-class Home Assistant UI device triggers with string-preserved addressing (`"0001"`), gateway MAC isolation, and all 8 press/held/release actions. |
@@ -135,8 +135,8 @@ Legrand advanced shutter actuators (such as the `067557`, `LN4672M2`, and `F401`
 * **Interactive Live Bus Calibration Engine (#302, #319, #1035, #1077, #1109)**: Built-in `myhome.calibrate_cover` and `myhome.stop_cover_calibration` service actions with automatic stopwatch timing directly from on-wire frames, 1-click device (`homeassistant://`) and cutoff Repair (`/myhome?...`) deep-links straight into the MyHOME panel's **Calibration** view (replacing the legacy calibration `button` entities retired in `#1109`), reusable cover travel profiles across identical shutters, and a 60-second hardware cutoff safety guard with built-in Repairs fallback.
 * **Delivery Failure Motion Abort (#380)**: Immediately stops virtual movement and prevents phantom position advance when a cover frame is rejected or unconfirmed by the gateway.
 
-#### Delivered Administration Panel (#374, #1077, #1085, #1091, #1101, #1109):
-The dedicated **MyHOME Administration Sidepanel** is merged and shipped on the **`v2.1.0` integration line** (`chore/release-2.1.0`). See the [MyHOME Administration Sidepanel guide](docs/sidepanel.md) and [panel implementation status](docs/panel-status.md).
+#### Delivered Administration Panel (#374, #1077, #1085, #1091, #1101, #1109, #1137):
+The dedicated **MyHOME Administration Sidepanel** is shipped in **`v2.1.0`** on `master`. See the [MyHOME Administration Sidepanel guide](docs/sidepanel.md) and [panel implementation status](docs/panel-status.md).
 
 * **Asymmetric & Nonlinear Travel Profiles**: Configurable independent opening and closing durations plus optional tape-measure nonlinear curve refinement per cover or shared profile.
 * **Guided Calibration & Profiles**: Guided **Basic calibration**, tape refinement using saved times, reusable shared profiles with impact previews before saving, and unified wizard exit handling with 10-minute suspended-session retention (`#1101`).
@@ -238,14 +238,14 @@ graph LR
 
 #### 4. 🏆 Platinum Engineering Tier — ✅ 100% Complete (3/3)
 
-* **`async-dependency`**: The underlying `OWNd` protocol engine (`OWNd==2.1.0b4`, pinned in `manifest.json`) is a 100% non-blocking asyncio library with zero synchronous blocking socket calls.
+* **`async-dependency`**: The underlying `OWNd` protocol engine (`OWNd==2.1.0`, pinned in `manifest.json`) is a 100% non-blocking asyncio library with zero synchronous blocking socket calls.
 * **`inject-websession`**: Formally exempt (all communication operates over raw OpenWebNet binary/text TCP streams; no HTTP websession required).
 * **`strict-typing`**: Enforces `mypy --strict` with **0 errors across all integration modules**. Cascading type errors were eliminated alongside `OWNd`'s PEP 561 `py.typed` marker (PR #393), guarded in CI by `scripts/typing_ratchet.py`.
 
-#### 5. 🌐 Release Status: Stable v2.0.x & v2.1.0 Integration Line
+#### 5. 🌐 Release Status: Stable v2.1.0 on `master`
 
 * **Branding Assets (`brands`)**: Already in place. Light and dark local brand assets (`icon.png`, `icon@2x.png`, `logo.png`, `logo@2x.png`, and `dark_*.png`) are bundled in `custom_components/myhome/brand/` for Home Assistant 2026.8+ and the Home Assistant Marketplace (2026.11+), and the MyHOME icon and logo were also merged into `home-assistant/brands` in [`#2052`](https://github.com/home-assistant/brands/pull/2052); nothing is pending.
-* **Stable `v2.0.x` (`master`) & `v2.1.0` (`chore/release-2.1.0`)**: `PR #232` merged v2 into `master` for `v2.0.0` (`2026-11-17`), followed by `v2.0.1`–`v2.0.4` stability, protocol, and security releases. The active `chore/release-2.1.0` pre-release integration line (`OWNd==2.1.0b4`; requires Home Assistant 2026.8 or newer / Python 3.14) brings the MyHOME Administration Sidepanel, Native Intercom & `WHO = 22` room zones, USB/Serial OpenZigBee (`3578` / `088328`), and `WHO = 18` `F522`/`F523` load control toward `v2.1.0` GA.
+* **Stable `v2.0.x` & `v2.1.0` (`master`)**: `PR #232` merged v2 into `master` for `v2.0.0` (`2026-11-17`), followed by `v2.0.1`–`v2.0.4` stability, protocol, and security releases. **`v2.1.0`** (`PR #1082`, `OWNd==2.1.0`; requires Home Assistant 2026.8 or newer / Python 3.14) ships on `master` with the MyHOME Administration Sidepanel, Native Intercom & `WHO = 22` room zones, USB/Serial OpenZigBee (`3578` / `088328`), `WHO = 18` `F522`/`F523` load control, `WHO = 4` central-unit/dial hardening, firmware-aware `WHO = 1` area discovery, and read-only gateway capability probing.
 
 ---
 

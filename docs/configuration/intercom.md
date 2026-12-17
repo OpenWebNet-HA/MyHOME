@@ -276,7 +276,7 @@ Two official automation blueprints are bundled with the integration so you can w
 <a id="blueprint-1-intercom-doorbell-press-notification"></a>
 ### Blueprint 1: Intercom & Doorbell Press Notification
 
-[![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FOpenWebNet-HA%2FMyHOME%2Fblob%2Fchore%2Frelease-2.1.0%2Fblueprints%2Fautomation%2Fmyhome%2Fdoorbell_intercom_notification.yaml)
+[![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FOpenWebNet-HA%2FMyHOME%2Fblob%2Fmaster%2Fblueprints%2Fautomation%2Fmyhome%2Fdoorbell_intercom_notification.yaml)
 
 - **Source File**: `blueprints/automation/myhome/doorbell_intercom_notification.yaml`
 - **Trigger**: `myhome_doorbell_event` (`WHO = 6` or `WHO = 8`, `mode: restart`)
@@ -305,7 +305,7 @@ use_blueprint:
 <a id="blueprint-2-doorbell-audio-announcement"></a>
 ### Blueprint 2: Doorbell Audio Announcement
 
-[![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FOpenWebNet-HA%2FMyHOME%2Fblob%2Fchore%2Frelease-2.1.0%2Fblueprints%2Fautomation%2Fmyhome%2Fdoorbell_audio_announcement.yaml)
+[![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FOpenWebNet-HA%2FMyHOME%2Fblob%2Fmaster%2Fblueprints%2Fautomation%2Fmyhome%2Fdoorbell_audio_announcement.yaml)
 
 - **Source File**: `blueprints/automation/myhome/doorbell_audio_announcement.yaml`
 - **Trigger**: `myhome_doorbell_event` (`WHO = 6` or `WHO = 8`, `mode: single` — ignores rapid repeat bell presses while an announcement is already playing)

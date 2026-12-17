@@ -710,7 +710,7 @@ version (**0.43.0**) are independent version numbers.
 
 The last row abbreviates the six full `myhome/bus_monitor/*` command names.
 This document specifies inventory, cover profiles, and cover calibration; bus schemas remain in
-[`websocket.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/websocket.py). Sending a bus frame
+[`websocket.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/master/custom_components/myhome/websocket.py). Sending a bus frame
 is a physical operation and is not governed by the profile-write guarantees below.
 
 ## Inventory
@@ -1076,13 +1076,13 @@ registry subscriptions and the bus stream have their own cleanup functions.
 ## Evidence and verification
 
 The source of truth for this reference is
-[`cover_profiles.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/cover_profiles.py),
-[`panel.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/panel.py) and the
-[profile editor](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/frontend/panel/panel-cover-profiles.js).
+[`cover_profiles.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/master/custom_components/myhome/cover_profiles.py),
+[`panel.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/master/custom_components/myhome/panel.py) and the
+[profile editor](https://github.com/OpenWebNet-HA/MyHOME/blob/master/custom_components/myhome/frontend/panel/panel-cover-profiles.js).
 Existing executable examples and regressions are in
-[`test_cover_profiles.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/tests/test_cover_profiles.py),
-[`test_panel.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/tests/test_panel.py) and
-[`panel.test.mjs`](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/tests/frontend/panel.test.mjs).
+[`test_cover_profiles.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/master/tests/test_cover_profiles.py),
+[`test_panel.py`](https://github.com/OpenWebNet-HA/MyHOME/blob/master/tests/test_panel.py) and
+[`panel.test.mjs`](https://github.com/OpenWebNet-HA/MyHOME/blob/master/tests/frontend/panel.test.mjs).
 
 They cover authenticated WebSocket validation, actual storage migration/failure,
 gateway ownership, revision races, profile deletion, rename/restart persistence,
