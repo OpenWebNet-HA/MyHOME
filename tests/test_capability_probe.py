@@ -16,6 +16,7 @@ import pytest
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
+from homeassistant.helpers import issue_registry as ir
 from OWNd.connection import COMMAND_TIMEOUT
 from OWNd.message import OWNCommand
 from OWNd.profiles import GenericGatewayProfile, get_gateway_profile
@@ -23,9 +24,18 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome import capability_probe as probe
 from custom_components.myhome import gateway
-from custom_components.myhome.const import CONF_STANDALONE_ZONES, DOMAIN
+from custom_components.myhome.const import (
+    CONF_STANDALONE_ZONES,
+    DOMAIN,
+    ISSUE_GATEWAY_FAILOVER,
+    ROLE_PRIMARY,
+    ROLE_SECONDARY,
+    ROLE_STANDBY,
+    TOPOLOGY_SHARED,
+)
 from custom_components.myhome.diagnostics import async_get_config_entry_diagnostics
 from custom_components.myhome.gateway import (
+    AVAILABILITY_GRACE,
     STATUS_TIMEOUT_BACKOFF,
     WHO4_RECOVERY_QUIET_WINDOWS,
     MyHOMEGatewayHandler,
@@ -37,6 +47,7 @@ from custom_components.myhome.services import (
     async_setup_services,
 )
 from tests.conftest import attach_runtime
+from tests.test_multi_gateway import _create_mock_gateway
 
 MAC = "00:03:50:00:00:01"
 IDENTITY = ["*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##"]
@@ -718,6 +729,109 @@ async def test_who4_turn_excludes_lock_and_pacing_from_probe_timeout(hass, monke
     handler._wait_for_bus_quiet.assert_awaited_once()
     assert handler._wait_for_who4_recovery.await_args_list == [call(ack), call(timeout)]
     assert handler._who4_wire_owner is None
+
+
+@pytest.mark.parametrize("mode", ["delegated", "failover"])
+async def test_who4_turn_skips_delegated_and_failover_without_side_effects(
+    hass, monkeypatch, caplog, mode
+):
+    """Delegated and warm-standby WHO 4 probes never enter who4_read_turn or trigger failover."""
+    pri_mac = "00:03:50:aa:bb:01"
+    peer_mac = "00:03:50:aa:bb:02"
+    _, primary = _create_mock_gateway(
+        hass, pri_mac, topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY
+    )
+    if mode == "delegated":
+        _, peer = _create_mock_gateway(
+            hass,
+            peer_mac,
+            topology=TOPOLOGY_SHARED,
+            role=ROLE_SECONDARY,
+            primary_gateway=pri_mac,
+            delegated_whos=[4],
+        )
+        primary.is_connected = True
+    else:
+        _, peer = _create_mock_gateway(
+            hass,
+            peer_mac,
+            topology=TOPOLOGY_SHARED,
+            role=ROLE_STANDBY,
+            primary_gateway=pri_mac,
+        )
+        primary.is_connected = False
+        primary._setup_at -= 2 * AVAILABILITY_GRACE
+    peer.is_connected = peer._available = True
+    primary.send_status_request = AsyncMock(side_effect=lambda _msg: _written())
+    primary._wait_for_bus_quiet = AsyncMock()
+    monkeypatch.setattr(probe, "_PROBE_DELAY", 0)
+
+    turn_calls: list[MyHOMEGatewayHandler] = []
+    probe_cmd = OWNCommand.parse("*#4*0#0*20##")
+
+    @contextlib.asynccontextmanager
+    async def read_turn(target):
+        turn_calls.append(target)
+        # Mirror #1125's who4_read_turn -> who4_session -> _who4_target side effects.
+        _ = target._delegated_target(probe_cmd) or target._failover_target(probe_cmd) or target
+        yield target
+
+    monkeypatch.setattr(gateway, "who4_read_turn", read_turn, raising=False)
+    with (
+        patch.object(primary, "_evaluate_failover", wraps=primary._evaluate_failover) as evaluate,
+        caplog.at_level(logging.DEBUG),
+    ):
+        await probe.async_probe_capabilities(primary)
+
+    assert turn_calls == []
+    evaluate.assert_not_called()
+    failover_issue = f"{ISSUE_GATEWAY_FAILOVER}_{pri_mac.replace(':', '')}"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, failover_issue) is None
+    assert not any(
+        "sending `" in rec.message and "gateway" in rec.message for rec in caplog.records
+    )
+    frames = primary.last_capability_probe["frames"]
+    who4_frames = [f for f in frames if f.startswith("*#4*")]
+    assert len(who4_frames) == 16
+    assert all(frames[f]["outcome"] == "not_sent" for f in who4_frames)
+    assert not any(frame.startswith("*#4*") for frame in _sent(primary))
+
+
+async def test_who4_turn_handles_topology_change_and_stop_during_wait(hass, monkeypatch):
+    """Re-check target and stopping state after awaiting who4_read_turn."""
+    monkeypatch.setattr(probe, "_PROBE_DELAY", 0)
+
+    # 1. Topology delegates WHO 4 while waiting for the turn: inner guard skips send.
+    handler = _gateway(hass)
+    handler.send_status_request.side_effect = lambda _msg: _written()
+    delegated = False
+
+    @contextlib.asynccontextmanager
+    async def delegate_during_wait(target):
+        nonlocal delegated
+        delegated = True
+        target._peek_delegated_target = lambda msg: SimpleNamespace() if msg.who == 4 else None
+        yield target
+
+    monkeypatch.setattr(gateway, "who4_read_turn", delegate_during_wait, raising=False)
+    await probe.async_probe_capabilities(handler)
+    assert delegated is True
+    assert not any(frame.startswith("*#4*") for frame in _sent(handler))
+    assert handler.last_capability_probe["frames"]["*#4*0##"]["outcome"] == "not_sent"
+
+    # 2. Handler stops while waiting for the turn: abort before probing the frame.
+    stopping_handler = _gateway(hass, mac="00:03:50:00:00:09")
+    stopping_handler.send_status_request.side_effect = lambda _msg: _written()
+
+    @contextlib.asynccontextmanager
+    async def stop_during_wait(target):
+        target._terminate_listener = True
+        yield target
+
+    monkeypatch.setattr(gateway, "who4_read_turn", stop_during_wait, raising=False)
+    await probe.async_probe_capabilities(stopping_handler)
+    assert _sent(stopping_handler) == IDENTITY
+    assert stopping_handler.last_capability_probe is None
 
 
 async def test_probe_is_paced_like_a_sweep(hass, monkeypatch):

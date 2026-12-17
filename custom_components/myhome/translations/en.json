@@ -561,7 +561,7 @@
         },
         "probe_capabilities": {
           "name": "Probe gateway capabilities",
-          "description": "Run additional read-only checks and save the results in Diagnostics. Unidentified gateways run these checks automatically. ZigBee gateways use their own scan."
+          "description": "Run additional read-only checks and save the results in Diagnostics. Unemulated SCS gateways run these checks automatically. ZigBee gateways use their own scan."
         }
       }
     },

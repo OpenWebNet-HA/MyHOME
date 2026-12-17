@@ -334,6 +334,14 @@ def _infer_hints(frames: Mapping[str, _Reading], zone: str) -> dict[str, bool | 
     }
 
 
+def _needs_who4_turn(handler: MyHOMEGatewayHandler, frame: str) -> bool:
+    """Take a WHO 4 wire turn only when this gateway itself will transmit the frame."""
+    if not frame.startswith("*#4*"):
+        return False
+    msg = OWNMessage.parse(frame, gateway=getattr(handler, "profile", None))
+    return msg is not None and resolve_effective_target(handler, msg)[0] is handler
+
+
 async def async_probe_capabilities(handler: MyHOMEGatewayHandler) -> None:
     """Publish a complete snapshot atomically, retaining the previous one when stopped early."""
     if (
@@ -359,11 +367,13 @@ async def async_probe_capabilities(handler: MyHOMEGatewayHandler) -> None:
             for frame in requests:
                 if frames:
                     await asyncio.sleep(_PROBE_DELAY)
+                if _is_handler_stopping(handler):
+                    return
                 # Own the wire through recovery so send_status_request skips inline pacing.
                 # Neither waiting for the turn nor settling the bus uses the probe timeout.
                 turn = (
                     read_turn(handler)
-                    if frame.startswith("*#4*") and callable(read_turn)
+                    if callable(read_turn) and _needs_who4_turn(handler, frame)
                     else nullcontext()
                 )
                 async with turn:

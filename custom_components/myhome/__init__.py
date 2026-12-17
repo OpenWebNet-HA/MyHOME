@@ -544,11 +544,15 @@ async def _async_cleanup_failed_setup(
             with contextlib.suppress(BaseException):
                 await close_res
     setattr(entry, "runtime_data", None)
-    stale = hass.data.get(DOMAIN, {}).get(entry.data.get(CONF_MAC))
-    if isinstance(stale, dict):
+    domain_data = hass.data.get(DOMAIN)
+    mac = entry.data.get(CONF_MAC)
+    if isinstance(domain_data, dict) and isinstance((stale := domain_data.get(mac)), dict):
         stale.pop(CONF_ENTITY, None)
         stale.pop(CONF_PLATFORMS, None)
+        stale.pop(CONF_ENTITIES, None)
         stale.pop("bus_monitor", None)
+        if not stale:
+            domain_data.pop(mac, None)
 
 
 async def async_remove_config_entry_device(
