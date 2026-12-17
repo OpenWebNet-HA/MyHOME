@@ -37,6 +37,7 @@ from . import gateway as gw_module
 from .capability_probe import (
     IDENTITY_REQUESTS,
     _all_sending_workers_done,
+    _is_handler_stopping,
     _is_unknown_gateway_profile,
     async_probe_capabilities,
     sweep_log_id,
@@ -74,6 +75,7 @@ from .frame_safety import (
     evaluate_frame_safety,
     format_gateway_model,
     parse_sendable_frame,
+    resolve_effective_target,
 )
 from .frame_safety import (
     gateway_crash_frame_reason as gateway_crash_frame_reason,
@@ -494,8 +496,8 @@ class _PointQueryOutcome(NamedTuple):
 
     @property
     def transport_failed(self) -> bool:
-        """Whether delivery failed, timed out or ended without a result."""
-        return self.not_written or self.timed_out or not (self.responded or self.unanswered or self.busy)
+        """Whether delivery failed or ended without a result. A command timeout is an unanswered read."""
+        return self.not_written or not (self.responded or self.unanswered or self.busy)
 
     @property
     def waited_in_vain(self) -> bool:
@@ -633,13 +635,34 @@ def _is_sweep_handler_stopping(handler: MyHOMEGatewayHandler) -> bool:
     )
 
 
+def _standby_general_queries(
+    handler: MyHOMEGatewayHandler, queries: Iterable[str]
+) -> Iterator[str]:
+    """Recheck the route between paced requests. A standby may cover only some WHOs."""
+    for query in queries:
+        if _is_sweep_handler_stopping(handler):
+            return
+        target, _ = resolve_effective_target(handler, _ownd_message.OWNCommand.parse(query))
+        if not _is_handler_stopping(target):
+            yield query
+
+
+def _who18_sweep_target(handler: MyHOMEGatewayHandler) -> MyHOMEGatewayHandler | None:
+    """Return the live sender, if any. An unsupported WHO falls back to the primary queue."""
+    if _is_sweep_handler_stopping(handler):
+        return None
+    resolve = defined_callable(handler, "_who18_target")
+    target: MyHOMEGatewayHandler = resolve() if resolve else handler
+    return None if _is_handler_stopping(target) else target
+
+
 def _transport_failure_streak(
     handler: MyHOMEGatewayHandler, failures: int, outcome: _PointQueryOutcome | None
 ) -> int | None:
     """Count consecutive transport failures, returning None to end this gateway's sweep."""
     # A command timeout identifies a slow gateway in the scan. The known and forced
     # reads still run because the gateway accepted the frame for transmission.
-    if outcome is None or outcome.timed_out or not outcome.transport_failed:
+    if outcome is None or not outcome.transport_failed:
         return 0
     failures += 1
     if failures >= _WHO18_TRANSPORT_FAILURE_LIMIT:
@@ -655,7 +678,7 @@ async def _send_point_queries(handler: MyHOMEGatewayHandler, queries: Iterable[s
     """Return the failure streak to carry into the scan, or None to skip it."""
     failures = 0
     for query in queries:
-        if _is_sweep_handler_stopping(handler):
+        if _who18_sweep_target(handler) is None:
             return None
         outcome = await _send_point_query(handler, query)
         streak = _transport_failure_streak(handler, failures, outcome)
@@ -714,7 +737,7 @@ async def _scan_unconfirmed_energy_slots(
         for dimension in dimensions:
             if dimension == dimensions[-1] and empty and where not in heard:
                 break
-            if _is_sweep_handler_stopping(handler):
+            if _who18_sweep_target(handler) is None:
                 return
             query = f"*#18*{where}*{dimension}##"
             outcome = await _send_point_query(handler, query)
@@ -1162,20 +1185,17 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     (22, "*#22*5#3#0#0*1##"),
                 )
 
-            def _profile_supports(who: int) -> bool:
-                if force:
-                    return True
-                return _handler_supports_who(handler, who)
-
             def _general_sent(who: int, query: str) -> bool:
                 # Same gates as the startup sweep (_discovery_frames): the profile's WHOs, and not a
                 # request the firmware drops (*#4*0##, *#16*0*5## on most models), which would only
                 # cost a NACK and a BUS_QUIET_PERIOD wait in send_paced. force sends everything.
                 if force:
                     return True
-                return _profile_supports(who) and not _handler_refuses_frame(handler, query)
+                return _handler_supports_who(handler, who) and not _handler_refuses_frame(handler, query)
 
-            def _who18_queries(*, actuator_status: bool) -> tuple[list[str], list[str]]:
+            def _who18_queries(
+                target: MyHOMEGatewayHandler, *, actuator_status: bool
+            ) -> tuple[list[str], list[str]]:
                 # The reads that are sent in any case, and the addresses to scan after them.
                 # Called only where WHO 18 is swept, so the limit is logged only when it applies.
                 unconfirmed: list[str] = []
@@ -1193,7 +1213,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         "myhome.sweep_bus with force: true to scan all 18 slots)",
                         sweep_log_id(handler),
                         ", ".join(addresses),
-                        handler._who18_target()._model_key or "this gateway",
+                        _handler_model_key(target) or "this gateway",
                     )
                 else:
                     addresses = _known_energy_sweep_addresses_found(hass, handler)
@@ -1226,10 +1246,17 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 last_written: object = None
                 last_msg: object = None
                 for query in gateway_queries:
+                    # WHO 13 and 1013 never fail over. Do not fill an abandoned queue.
+                    if _is_handler_stopping(handler):
+                        break
                     last_written, last_msg = await _send_query(handler, query)
                 # A general request is answered by every device on the bus over seconds;
                 # the next request has to wait for the last reply or it truncates it (#578).
-                await handler.send_paced(general)
+                await handler.send_paced(
+                    _standby_general_queries(handler, general)
+                    if general and _is_handler_stopping(handler)
+                    else general
+                )
                 # Probe before a potentially long energy scan. Its WHO 18 replies also
                 # count as evidence that a device is present when pruning that scan.
                 if probe:
@@ -1238,7 +1265,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         not general
                         and isinstance(last_written, asyncio.Future)
                         and callable(wait_for_write)
-                        and not _is_sweep_handler_stopping(handler)
+                        and not _is_handler_stopping(handler)
                     ):
                         # send_paced() had nothing to wait for: the gateway queries are still queued.
                         await wait_for_write(last_written, last_msg)
@@ -1251,14 +1278,17 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         )
                         return
                 # Identity and probe replies can reveal the model and new energy devices.
-                if not sweep_energy or not _profile_supports(18):
+                if not sweep_energy:
+                    return
+                target = _who18_sweep_target(handler)
+                if target is None or (not force and not _handler_supports_who(target, 18)):
                     return
                 # Gen 1A F453 rejects DIM 71. Only a forced scan attempts it there.
                 include_actuator_dim71 = force or (
                     getattr(handler, "live_supports_who18_actuator_commands", True) is not False
                 )
                 point_queries, unconfirmed_slots = _who18_queries(
-                    actuator_status=include_actuator_dim71
+                    target, actuator_status=include_actuator_dim71
                 )
                 failures = await _send_point_queries(handler, point_queries)
                 if failures is not None:

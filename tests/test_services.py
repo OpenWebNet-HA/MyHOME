@@ -13,6 +13,7 @@ from homeassistant.exceptions import ServiceValidationError, Unauthorized, Unkno
 from homeassistant.helpers import entity_registry as er
 from OWNd.exceptions import OWNConnectionError, OWNError, OWNNackError, OWNTimeoutError
 from OWNd.message import OWNCommand, OWNMessage
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome import services
 from custom_components.myhome.const import (
@@ -417,7 +418,6 @@ async def test_sweep_bus_discovers_f520_active_power_sensor(hass: HomeAssistant,
     from homeassistant.helpers import entity_registry as er
     from homeassistant.helpers.dispatcher import async_dispatcher_send
     from OWNd.message import OWNMessage
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
 
     from custom_components.myhome.const import CONF_ENTITY
 
@@ -600,11 +600,17 @@ async def test_sweep_bus_on_an_f455_without_known_meters_reads_the_factory_addre
         assert _limit_logs(caplog) == []
 
 
+async def _setup_sweep_entry(hass: HomeAssistant, *, model: str) -> MockConfigEntry:
+    """Keep background startup discovery out of the service's command queue."""
+    with patch.object(services.gw_module.MyHOMEGatewayHandler, "initial_discovery"):
+        return await _setup_entry(hass, model=model)
+
+
 async def test_sweep_bus_on_an_f455_reads_the_meters_and_actuators_it_discovered(
     hass: HomeAssistant,
 ) -> None:
     """Real entities, built from captured frames (#466, #453): meter 52, actuator 75, F523 actuator 72."""
-    entry = await _setup_entry(hass, model="F455")
+    entry = await _setup_sweep_entry(hass, model="F455")
     f455 = _recorded(entry.runtime_data.gateway)
     f455.sending_workers = []  # _recorded replaces the completed setup mocks.
     assert f455.slow_energy_scan is True
@@ -1087,7 +1093,7 @@ async def test_sweep_bus_hears_a_device_that_does_not_answer_the_first_read(hass
 
 async def test_sweep_bus_discovers_power_only_meter_by_default(hass: HomeAssistant) -> None:
     """Issue #863: meter 51 reports power but ignores the total read for 1.671 seconds."""
-    entry = await _setup_entry(hass, model="MyHomeServer1")
+    entry = await _setup_sweep_entry(hass, model="MyHomeServer1")
     gateway = entry.runtime_data.gateway
     far_end = _FarEnd({**LINUX, "113": (ACK, 0.75), "51": (ACK, 1.671)}, answered=("*#18*51*113##",))
 
@@ -1296,14 +1302,14 @@ async def test_sweep_bus_does_not_take_a_wait_in_the_send_queue_for_a_slow_gatew
 
 async def test_sweep_bus_discovers_an_actuator_that_answers_one_read_only(hass: HomeAssistant) -> None:
     """Issue #466: an F523 answers its status (71). Its entities exist after the sweep, like those of a meter."""
-    entry = await _setup_entry(hass, model="F461")
+    entry = await _setup_sweep_entry(hass, model="F461")
     gateway = entry.runtime_data.gateway
     far_end = _FarEnd(LINUX, answered=("*#18*52*51##", "*#18*52*113##", "*#18*73#0*71##", "*#18*74#0*113##"))
 
     reads = await _sweep_through_worker(hass, gateway, far_end)
     await hass.async_block_till_done()
 
-    assert {"*#18*73#0*51##", "*#18*74#0*51##"} <= set(reads)
+    assert reads == SCAN_WITH_THREE_DEVICES
     registry = er.async_get(hass)
     for domain, unique_id in (
         ("sensor", "52-total-energy"), ("sensor", "52-power"),
@@ -1325,7 +1331,7 @@ async def test_point_query_without_collected_responses(mark: str | None) -> None
     outcome = _point_query_outcome(written, expired=mark == "expired", elapsed_s=0.1)
     assert outcome.responded is False
     assert outcome.unanswered is (mark in (None, "_command_timeout"))
-    assert outcome.transport_failed is (mark is not None)
+    assert outcome.transport_failed is (mark not in (None, "_command_timeout"))
 
 
 @pytest.mark.parametrize(
@@ -1355,7 +1361,7 @@ async def test_point_query_outcome(marks: dict, expired: bool, expected: set[str
     outcome = _point_query_outcome(written, expired=expired, elapsed_s=2.5)
     assert {name for name in outcome._fields if getattr(outcome, name) is True} == expected
     assert outcome.elapsed_s == 2.5
-    assert outcome.transport_failed is (not expected or "not_written" in expected or "timed_out" in expected)
+    assert outcome.transport_failed is (not expected or "not_written" in expected)
     # A command timeout shows a slow gateway by itself, anything else by its time.
     assert outcome.gateway_is_slow is ({"unanswered", "timed_out"} <= expected)
 
@@ -1647,6 +1653,115 @@ async def test_sweep_bus_skips_an_open_queue_after_all_workers_exit(hass: HomeAs
         assert _is_sweep_handler_stopping(gateway)
 
 
+async def _standby_for_stopped_primary(hass: HomeAssistant, model: str, replacement: str):
+    """Leave the disconnected primary's queue open after its last worker exits."""
+    _, primary = _create_mock_gateway(hass, PRIMARY_MAC, name=model, topology=TOPOLOGY_SHARED)
+    _, standby = _create_mock_gateway(
+        hass, GATEWAY_MAC, name=replacement, topology=TOPOLOGY_SHARED,
+        role=ROLE_STANDBY, primary_gateway=PRIMARY_MAC,
+    )
+    primary.sending_workers = [asyncio.create_task(asyncio.sleep(0))]
+    await asyncio.gather(*primary.sending_workers)
+    standby.is_connected = True
+    standby.send_status_request = AsyncMock()
+    primary._wait_for_bus_quiet = AsyncMock()
+    await async_setup_services(hass)
+    return primary, standby
+
+
+async def _sweep_primary(hass: HomeAssistant, **data) -> None:
+    with patch("asyncio.sleep", AsyncMock()), patch.object(services.gw_module, "PACED_WRITE_TIMEOUT", 0.02):
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: PRIMARY_MAC, **data}, blocking=True
+        )
+
+
+async def test_probe_skips_the_last_local_write_but_sweeps_the_standby(hass: HomeAssistant) -> None:
+    """The last worker exits after the WHO 1013 read is queued. Only the bus reads fail over."""
+    primary, standby = await _standby_for_stopped_primary(hass, "F454", "F454")
+    workers = primary.sending_workers
+    primary.sending_workers = []
+
+    def stop_after_identity(frames):
+        assert not frames
+        primary.sending_workers = workers
+
+    primary.send_paced = AsyncMock(side_effect=stop_after_identity)
+    primary._wait_for_write = AsyncMock(wraps=primary._wait_for_write)
+    with patch.object(primary, "_refused_by_gateway", return_value=True):
+        await _sweep_primary(hass, probe_capabilities=True)
+    assert str(primary.send_buffer._queue[-1]["message"]) == "*#1013**1##"
+    primary._wait_for_write.assert_not_awaited()
+    assert primary.last_capability_probe is None
+    assert [str(call.args[0]) for call in standby.send_status_request.await_args_list] == UNCONFIRMED_READS
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("auth_refused", [False, True])
+async def test_sweep_only_queues_reads_the_standby_can_send(
+    hass: HomeAssistant, force: bool, auth_refused: bool,
+) -> None:
+    """An F450 can stand in for WHO 4 only, even when the F454 supports WHO 18."""
+    primary, standby = await _standby_for_stopped_primary(hass, "F454", "F450")
+    if auth_refused:
+        with patch.object(type(primary.config_entry), "async_start_reauth"):
+            primary._on_auth_refused("password_error", "command")
+    pool = primary._command_pool
+    with patch.object(pool, "send_status_request", wraps=pool.send_status_request) as local:
+        await _sweep_primary(hass, force=force)
+    local.assert_not_awaited()
+    sent = [str(call.args[0]) for call in standby.send_status_request.await_args_list]
+    assert sent == (["*#4*0##"] if force else [])
+
+
+async def test_sweep_uses_the_standby_who18_profile(hass: HomeAssistant) -> None:
+    primary, standby = await _standby_for_stopped_primary(hass, "F450", "F454")
+    await _sweep_primary(hass)
+    sent = [str(call.args[0]) for call in standby.send_status_request.await_args_list]
+    assert [frame for frame in sent if frame.startswith("*#18*")] == UNCONFIRMED_READS
+    assert primary.send_buffer.empty()
+
+
+async def test_sweep_stops_when_the_standby_disconnects_between_general_reads(hass: HomeAssistant) -> None:
+    primary, standby = await _standby_for_stopped_primary(hass, "F454", "F454")
+
+    def disconnect(message):
+        assert message.who == 1
+        standby.is_connected = False
+
+    standby.send_status_request.side_effect = disconnect
+    await _sweep_primary(hass)
+    standby.send_status_request.assert_awaited_once()
+    assert primary.send_buffer.empty()
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("change", ["disconnect", "unload", "profile"])
+async def test_sweep_rechecks_the_standby_between_energy_reads(
+    hass: HomeAssistant, force: bool, change: str,
+) -> None:
+    """Lose the WHO 18 route during either the unconfirmed scan or the forced point reads."""
+    primary, standby = await _standby_for_stopped_primary(hass, "F454", "F454")
+    primary.send_paced = AsyncMock()
+
+    def lose_route(message):
+        assert message.who == 18
+        if change == "disconnect":
+            standby.is_connected = False
+        elif change == "unload":
+            standby.config_entry.mock_state(hass, ConfigEntryState.UNLOAD_IN_PROGRESS)
+        else:
+            standby.gateway.profile = services.gw_module._profile_for_model("F450")
+        written = asyncio.get_running_loop().create_future()
+        written.set_result(0.0)
+        return written
+
+    standby.send_status_request.side_effect = lose_route
+    await _sweep_primary(hass, force=force)
+    standby.send_status_request.assert_awaited_once()
+    assert primary.send_buffer.empty()
+
+
 @pytest.mark.parametrize("probe", [False, True])
 @pytest.mark.parametrize("past_grace", [False, True])
 async def test_sweep_bus_goes_through_the_warm_standby_of_a_gateway_that_refused_the_password(
@@ -1769,7 +1884,7 @@ async def test_unloading_a_gateway_ends_the_general_requests_of_its_sweep(hass: 
 
 async def test_unloading_the_config_entry_of_a_gateway_ends_its_sweep(hass: HomeAssistant) -> None:
     """The same, with everything Home Assistant and the integration do on an unload."""
-    entry = await _setup_entry(hass, model="F461")
+    entry = await _setup_sweep_entry(hass, model="F461")
     gateway = entry.runtime_data.gateway
 
     async with _held_sweep(hass, gateway, "*#18*51*113##") as (far_end, sweep, _release):
