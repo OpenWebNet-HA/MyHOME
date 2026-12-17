@@ -1293,6 +1293,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._zone_request_task: asyncio.Task[None] | None = None
         self._central_status_task: asyncio.Task[None] | None = None
         self._setup_while_running: bool | None = None
+        self._who1_area_sweep_task: asyncio.Task[Any] | None = None
         self._who1_area_followup_epoch: int | None = None
         self._who1_area_followup_task: asyncio.Task[None] | None = None
         self._who4_startup_poll_lock: asyncio.Lock = asyncio.Lock()
@@ -3404,7 +3405,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             )
             observed_who1_scopes: set[str] = set()
             unsub_who1 = (
-                observe_who1_scopes(self.hass, self.mac, observed_who1_scopes)
+                observe_who1_scopes(self, observed_who1_scopes)
                 if "*#1*0##" in frames and restart_subbus is None
                 else None
             )

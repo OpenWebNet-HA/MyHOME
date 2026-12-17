@@ -765,29 +765,48 @@ async def _scan_unconfirmed_energy_slots(
 
 
 @contextlib.contextmanager
-def _sweep_in_flight(handler: MyHOMEGatewayHandler) -> Iterator[None]:
+def _watch_sweep_unload(handler: MyHOMEGatewayHandler, cancel: CALLBACK_TYPE) -> Iterator[None]:
+    """Cancel the sweep only while it depends on this gateway."""
+    entry = getattr(handler, "config_entry", None)
+    running = True
+
+    def _on_unload() -> None:
+        if running:
+            cancel()
+
+    on_unload = getattr(entry, "async_on_unload", None)
+    if callable(on_unload):
+        on_unload(_on_unload)
+    try:
+        yield
+    finally:
+        running = False
+        unload_list = getattr(entry, "_on_unload", None)
+        if isinstance(unload_list, list):
+            with contextlib.suppress(ValueError):
+                unload_list.remove(_on_unload)
+
+
+@contextlib.contextmanager
+def _sweep_in_flight(handler: MyHOMEGatewayHandler) -> Iterator[CALLBACK_TYPE]:
     """Mark ``handler`` as being swept, and end the sweep when its config entry is unloaded.
 
     The unload cancels the running task, and that cancellation stays in here: the action was
     called from a script or a dashboard, which would otherwise be cancelled along with it.
     """
     task = asyncio.current_task()
-    entry = getattr(handler, "config_entry", None)
-    running = True
     unloaded = absorbed = False
 
     def _cancel_sweep_on_unload() -> None:
         nonlocal unloaded
-        if running and not unloaded and task is not None:
+        if not unloaded and task is not None:
             unloaded = True
             task.cancel()
 
-    on_unload = getattr(entry, "async_on_unload", None)
-    if callable(on_unload):
-        on_unload(_cancel_sweep_on_unload)
     handler._sweep_bus_in_flight = True
     try:
-        yield
+        with _watch_sweep_unload(handler, _cancel_sweep_on_unload):
+            yield _cancel_sweep_on_unload
     except asyncio.QueueShutDown:
         # close_listener shuts the queue before the entry runs its unload callbacks.
         _LOGGER.info("%s bus sweep stopped because the send queue closed", sweep_log_id(handler))
@@ -799,15 +818,10 @@ def _sweep_in_flight(handler: MyHOMEGatewayHandler) -> Iterator[None]:
             raise
         _LOGGER.info("%s bus sweep stopped because the gateway was unloaded", sweep_log_id(handler))
     finally:
-        running = False
         if unloaded and not absorbed and task is not None:
             # Another exception may have replaced CancelledError during cleanup.
             task.uncancel()
         handler._sweep_bus_in_flight = False
-        unload_list = getattr(entry, "_on_unload", None)
-        if isinstance(unload_list, list):
-            with contextlib.suppress(ValueError):
-                unload_list.remove(_cancel_sweep_on_unload)
 
 
 def _handler_refuses_frame(handler: MyHOMEGatewayHandler, frame: str) -> bool:
@@ -1243,7 +1257,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 ]
                 sweep_energy = 18 not in delegated_away
 
-            with _sweep_in_flight(handler), _energy_addresses_heard(hass, handler) as heard:
+            with (
+                _sweep_in_flight(handler) as cancel_sweep,
+                _energy_addresses_heard(hass, handler) as heard,
+            ):
                 cancel_followup = defined_callable(handler, "_cancel_who1_area_followup")
                 if cancel_followup is not None:
                     cancel_followup()
@@ -1257,9 +1274,18 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 # A general request is answered by every device on the bus over seconds;
                 # the next request has to wait for the last reply or it truncates it (#578).
                 who1_sweep = defined_callable(handler, "async_sweep_who1_areas")
+                # A forced, targeted scan may follow a lighting delegation, but only
+                # when a live secondary will actually transmit the general request.
+                if (
+                    gateway is not None and force and "*#1*0##" not in general
+                    and handler.is_primary is True
+                ):
+                    lighting_target = who1_area_target(handler, force=True)
+                    if lighting_target is not None and lighting_target.is_secondary:
+                        general.insert(0, "*#1*0##")
                 who1_observed: set[str] = set()
                 unsub_who1: CALLBACK_TYPE | None = (
-                    observe_who1_scopes(hass, handler.mac, who1_observed)
+                    observe_who1_scopes(handler, who1_observed)
                     if "*#1*0##" in general and who1_sweep is not None
                     else None
                 )
@@ -1298,9 +1324,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     and who1_sweep is not None
                     and isinstance(delivered_general, list)
                     and ("*#1*0##" in delivered_general or bool(who1_observed))
-                    and who1_area_target(handler, force=force) is not None
+                    and (area_target := who1_area_target(handler, force=force)) is not None
                 ):
-                    await who1_sweep(observed_scopes=who1_observed, force=force)
+                    with (
+                        _watch_sweep_unload(area_target, cancel_sweep)
+                        if area_target is not handler
+                        else contextlib.nullcontext()
+                    ):
+                        await who1_sweep(observed_scopes=who1_observed, force=force)
                 # Identity and probe replies can reveal the model and new energy devices.
                 if not sweep_energy:
                     return

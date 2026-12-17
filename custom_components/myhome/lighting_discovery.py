@@ -136,20 +136,46 @@ def who1_point_scope(message: Any) -> str | None:
     return LightingResyncManager._area_scope(area, iface)
 
 
-def observe_who1_scopes(
-    hass: HomeAssistant,
-    mac: str,
-    observed: set[str],
-) -> CALLBACK_TYPE:
-    """Subscribe to ``myhome_message_<mac>`` and record WHO=1 point-to-point area scopes."""
+class _Who1ScopeObserver:
+    """Collect point replies once per scope, including bridged and event-only replies."""
+
+    def __init__(self, hass: HomeAssistant, observed: set[str]) -> None:
+        self._hass = hass
+        self._observed = observed
+        self._listeners: dict[str, CALLBACK_TYPE] = {}
 
     @callback
-    def _on_message(message: Any) -> None:
+    def _on_message(self, message: Any) -> None:
         scope = who1_point_scope(message)
         if scope is not None:
-            observed.add(scope)
+            self._observed.add(scope)
 
-    return async_dispatcher_connect(hass, f"myhome_message_{mac}", _on_message)
+    def listen(self, mac: str) -> None:
+        """Follow each distinct route until the sweep finishes."""
+        if mac and mac not in self._listeners:
+            self._listeners[mac] = async_dispatcher_connect(
+                self._hass, f"myhome_message_{mac}", self._on_message,
+            )
+
+    def close(self) -> None:
+        """Release all dispatcher subscriptions."""
+        for unsubscribe in self._listeners.values():
+            unsubscribe()
+
+
+def _who1_transmitter(handler: MyHOMEGatewayHandler) -> MyHOMEGatewayHandler:
+    """Resolve the route without requiring a currently connected gateway."""
+    resolved, _ = resolve_effective_target(handler, OWNLightingCommand.status("0"))
+    target: MyHOMEGatewayHandler = resolved or handler
+    return target
+
+
+def observe_who1_scopes(handler: MyHOMEGatewayHandler, observed: set[str]) -> CALLBACK_TYPE:
+    """Observe the general request on the owning and transmitting gateways."""
+    observer = _Who1ScopeObserver(handler.hass, observed)
+    observer.listen(handler.mac)
+    observer.listen(_who1_transmitter(handler).mac)
+    return observer.close
 
 
 def _normalize_area_scope(scope: str) -> tuple[str, str | None] | None:
@@ -218,18 +244,22 @@ def _can_probe(handler: MyHOMEGatewayHandler, target: MyHOMEGatewayHandler) -> b
     """Only the transmitting gateway needs a live connection during failover."""
     if getattr(target, "is_connected", True) is False or _is_handler_stopping(target):
         return False
-    if target is handler:
-        return True
-    state = getattr(getattr(handler, "config_entry", None), "state", None)
-    return state not in (ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.NOT_LOADED)
+    for gateway in (handler, target):
+        entry = getattr(gateway, "config_entry", None)
+        state = getattr(entry, "state", None)
+        if state is ConfigEntryState.UNLOAD_IN_PROGRESS or (
+            state is ConfigEntryState.NOT_LOADED
+            and getattr(getattr(entry, "runtime_data", None), "gateway", None) is not gateway
+        ):
+            return False
+    return True
 
 
 def who1_area_target(
     handler: MyHOMEGatewayHandler, *, force: bool = False
 ) -> MyHOMEGatewayHandler | None:
     """Return the connected SCS transmitter, allowing an offline primary to use standby."""
-    resolved, _ = resolve_effective_target(handler, OWNLightingCommand.status("0"))
-    target: MyHOMEGatewayHandler = resolved or handler
+    target = _who1_transmitter(handler)
     if (
         not _can_probe(handler, target)
         or getattr(target, "is_zigbee_address_family", False) is True
@@ -262,7 +292,7 @@ def _reserve_area_sweep(
 def _classify_written(written: object, scope: str) -> tuple[bool, bool, bool, bool, float | None]:
     """Extract delivery flags and on-wire RTT from a command future.
 
-    Returns ``(resolved_clean, transport_failed, command_timeout, collected_match, wire_elapsed)``.
+    Returns ``(answered, transport_failed, command_timeout, collected_match, wire_elapsed)``.
     """
     if not isinstance(written, asyncio.Future):
         return False, False, False, False, None
@@ -276,6 +306,10 @@ def _classify_written(written: object, scope: str) -> tuple[bool, bool, bool, bo
 
     not_written = getattr(written, "_not_written", False) is True
     gateway_nack = getattr(written, "_gateway_nack", False) is True
+    if gateway_nack and wire_elapsed is None:
+        latency_ms = getattr(written, "_cmd_latency_ms", None)
+        if isinstance(latency_ms, (int, float)) and not isinstance(latency_ms, bool):
+            wire_elapsed = max(0.0, float(latency_ms) / 1000.0)
     command_timeout = getattr(written, "_command_timeout", False) is True
     gateway_desync = getattr(written, "_gateway_desync", False) is True
     collected = getattr(written, "_collected_responses", None)
@@ -289,17 +323,18 @@ def _classify_written(written: object, scope: str) -> tuple[bool, bool, bool, bo
         or has_exception
         or (written.cancelled() and not gateway_nack and not command_timeout)
     )
-    return resolved_clean, transport_failed, command_timeout, collected_match, wire_elapsed
+    answered = resolved_clean or gateway_nack
+    return answered, transport_failed, command_timeout, collected_match, wire_elapsed
 
 
 async def _probe_who1_area(
     handler: MyHOMEGatewayHandler,
     scope: str,
-    replies_by_scope: dict[str, int],
+    replies: set[str],
     target: MyHOMEGatewayHandler,
 ) -> _AreaProbeResult:
     """Send one ``*#1*<scope>##`` query, wait for bus quiet, and classify the outcome."""
-    before_count = replies_by_scope.get(scope, 0)
+    replies.discard(scope)
     cmd = OWNLightingCommand.status(scope)
     bindings = _reserve_area_sweep(handler, target, scope)
     written: object = None
@@ -315,7 +350,7 @@ async def _probe_who1_area(
             written.cancel()
         raise
 
-    resolved_clean, transport_failed, command_timeout, collected_match, wire_elapsed = (
+    answered, transport_failed, command_timeout, collected_match, wire_elapsed = (
         _classify_written(written, scope)
     )
     gateway_busy = isinstance(written, asyncio.Future) and (
@@ -325,14 +360,14 @@ async def _probe_who1_area(
     if not transport_failed and _can_probe(handler, target):
         await target._wait_for_bus_quiet(time.monotonic())
 
-    responded = collected_match or replies_by_scope.get(scope, 0) > before_count
+    responded = collected_match or scope in replies
     slow_empty = (
         not responded
         and not gateway_busy
         and (
             command_timeout
             or (
-                resolved_clean
+                answered
                 and wire_elapsed is not None
                 and wire_elapsed >= WHO1_EMPTY_AREA_SLOW_THRESHOLD_S
             )
@@ -369,28 +404,33 @@ async def async_sweep_who1_areas(
     )
     if restart_subbus is not None:
         plan = Who1AreaPlan((), plan.populated_subbus, ())
-    replies_by_scope: dict[str, int] = {}
-
-    @callback
-    def _on_message(message: Any) -> None:
-        scope = who1_point_scope(message)
-        if scope is not None:
-            replies_by_scope[scope] = replies_by_scope.get(scope, 0) + 1
-
-    unsub = async_dispatcher_connect(
-        handler.hass,
-        f"myhome_message_{handler.mac}",
-        _on_message,
-    )
+    replies: set[str] = set()
+    observer = _Who1ScopeObserver(handler.hass, replies)
     queried: list[str] = []
     consecutive_failures = 0
     saw_slow_empty = False
     # Startup already reserved an epoch before it released discovery waiters.
     begin = defined_callable(handler, "_begin_sweep")
     end = defined_callable(handler, "_end_sweep")
-    reserved = getattr(handler, "_who1_area_followup_task", None) is asyncio.current_task()
+    task = asyncio.current_task()
+    claimed: list[MyHOMEGatewayHandler] = []
+
+    def claim(gateway: MyHOMEGatewayHandler) -> bool:
+        # A cancelled startup sweep may still be unwinding when a manual sweep starts.
+        active = gateway._who1_area_sweep_task
+        if active is not None and not active.cancelling():
+            return False
+        gateway._who1_area_sweep_task = task
+        claimed.append(gateway)
+        return True
+
+    if not claim(handler):
+        return []
+    reserved = getattr(handler, "_who1_area_followup_task", None) is task
     epoch = begin() if not reserved and begin and end else None
     try:
+        observer.listen(handler.mac)
+        observer.listen(target.mac)
         for is_unseen, scopes in (
             (False, (*plan.populated_main, *plan.populated_subbus)),
             (True, plan.unseen_main),
@@ -404,7 +444,7 @@ async def async_sweep_who1_areas(
                 break
             for scope in scopes:
                 target = who1_area_target(handler, force=force)
-                if target is None:
+                if target is None or (target not in claimed and not claim(target)):
                     return queried
                 # A switch to a Gen A transmitter can invalidate the original plan.
                 model = getattr(target, "_model_key", "")
@@ -413,8 +453,9 @@ async def async_sweep_who1_areas(
                     routed and not force and model in WHO1_BROKEN_SUBBUS_MODELS
                 ):
                     continue
+                observer.listen(target.mac)
                 queried.append(scope)
-                result = await _probe_who1_area(handler, scope, replies_by_scope, target)
+                result = await _probe_who1_area(handler, scope, replies, target)
                 if result.transport_failed:
                     consecutive_failures += 1
                     if consecutive_failures >= WHO1_MAX_CONSECUTIVE_TRANSPORT_FAILURES:
@@ -438,7 +479,10 @@ async def async_sweep_who1_areas(
     except asyncio.QueueShutDown:
         return queried
     finally:
-        unsub()
+        for gateway in claimed:
+            if gateway._who1_area_sweep_task is task:
+                gateway._who1_area_sweep_task = None
+        observer.close()
         if epoch is not None and end:
             end(epoch)
     return queried

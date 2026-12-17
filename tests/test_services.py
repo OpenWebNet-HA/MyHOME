@@ -1714,6 +1714,40 @@ async def test_sweep_only_queues_reads_the_standby_can_send(
     assert sent == (["*#4*0##"] if force else [])
 
 
+async def test_standby_lighting_delivery_runs_areas_between_probe_and_energy(hass: HomeAssistant) -> None:
+    """The lazy standby query filter still yields a delivery list, even without point replies."""
+    primary, standby = await _standby_for_stopped_primary(hass, "F454", "F454")
+    send_paced = primary.send_paced
+    phases = []
+
+    async def pace(frames):
+        assert not isinstance(frames, list)
+        delivered = await send_paced(frames)
+        assert isinstance(delivered, list) and "*#1*0##" in delivered
+        phases.append("general")
+        return delivered
+
+    async def areas(*, observed_scopes, force):
+        assert not observed_scopes and not force
+        assert primary._sweep_bus_in_flight
+        assert not any(call.args[0].who == 18 for call in standby.send_status_request.await_args_list)
+        phases.append("areas")
+
+    with (
+        patch.object(primary, "send_paced", side_effect=pace),
+        patch.object(services, "async_probe_capabilities", side_effect=lambda _: phases.append("probe")),
+        patch.object(primary, "async_sweep_who1_areas", side_effect=areas),
+    ):
+        await _sweep_primary(hass, probe_capabilities=True)
+
+    assert phases == ["general", "probe", "areas"]
+    sent = [str(call.args[0]) for call in standby.send_status_request.await_args_list]
+    assert sent[0] == "*#1*0##"
+    assert [frame for frame in sent if frame.startswith("*#18*")] == UNCONFIRMED_READS
+    assert primary.send_buffer.empty()
+    assert not primary.config_entry._on_unload and not standby.config_entry._on_unload
+
+
 async def test_sweep_uses_the_standby_who18_profile(hass: HomeAssistant) -> None:
     primary, standby = await _standby_for_stopped_primary(hass, "F450", "F454")
     await _sweep_primary(hass)

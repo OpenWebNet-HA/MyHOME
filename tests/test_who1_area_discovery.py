@@ -11,12 +11,13 @@ import pytest
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
 from homeassistant.core import CoreState, HomeAssistant
-from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.dispatcher import DATA_DISPATCHER, async_dispatcher_send
 from OWNd.message import OWNMessage
 
 from custom_components.myhome.const import (
     ATTR_GATEWAY,
     CONF_BUS_TOPOLOGY,
+    CONF_DELEGATED_WHOS,
     CONF_GATEWAY_ROLE,
     CONF_PRIMARY_GATEWAY,
     DOMAIN,
@@ -1256,3 +1257,285 @@ async def test_session_change_cancels_active_followup(hass: HomeAssistant, reaso
         finally:
             gw._cancel_who1_area_followup()
             await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("role", ["direct", "primary", "standby"])
+@pytest.mark.parametrize("state", [ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.NOT_LOADED])
+async def test_area_entry_changes_during_sweep(
+    hass: HomeAssistant, role: str, state: ConfigEntryState,
+) -> None:
+    """Stop after the first write if either end of the route unloads or detaches."""
+    primary = _make_handler(hass)
+    target = primary if role == "direct" else _make_handler(hass, mac="00:03:50:11:12:07")
+    leaving = target if role == "standby" else primary
+
+    async def unload(_cmd: Any) -> asyncio.Future[float]:
+        leaving.config_entry.state = state
+        return _resolved_future()
+
+    with (
+        patch.object(primary, "_peek_failover_target", return_value=target),
+        patch.object(primary, "send_status_request", side_effect=unload),
+        patch.object(target, "_wait_for_bus_quiet") as quiet,
+    ):
+        assert await async_sweep_who1_areas(primary) == ["00"]
+        quiet.assert_not_awaited()
+        if state is ConfigEntryState.NOT_LOADED:
+            leaving.config_entry.runtime_data = SimpleNamespace(gateway=leaving)
+            assert who1_area_target(primary) is target
+
+
+@pytest.mark.parametrize("latency_ms", [6500.0, 5000, 510, 15, True, None])
+async def test_area_nack_latency(hass: HomeAssistant, latency_ms: object) -> None:
+    """Only slow, empty NACKs close the unseen-area circuit breaker."""
+    gw = _make_handler(hass, "MH202")
+    written = _cancelled_future(_gateway_nack=True, _cmd_latency_ms=latency_ms)
+    with (
+        patch.object(gw, "send_status_request", return_value=written),
+        patch.object(gw, "_wait_for_bus_quiet"),
+    ):
+        queried = await async_sweep_who1_areas(gw)
+    assert queried == (["00"] if latency_ms in (6500, 5000) else list(WHO1_ALL_AREAS))
+
+
+@pytest.mark.parametrize("reason", ["unload", "standby", "secondary", "caller", "queue"])
+async def test_area_service_cancellation(hass: HomeAssistant, attach_gateway, reason: str) -> None:
+    """Unloading one gateway interrupts its quiet wait without cancelling the caller."""
+    await async_setup_services(hass)
+    gw = _make_handler(hass)
+    gw.config_entry = entry = attach_gateway(gw.mac, gw)
+    target = gw
+    if reason in ("standby", "secondary"):
+        target = _make_handler(hass, mac="00:03:50:11:12:07")
+        target.config_entry = attach_gateway(target.mac, target)
+        hass.config_entries.async_update_entry(target.config_entry, options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY if reason == "standby" else ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: gw.mac,
+            CONF_DELEGATED_WHOS: [1] if reason == "secondary" else [],
+        })
+        gw.is_connected = reason == "secondary"
+        assert who1_area_target(gw) is target
+    sibling = _make_handler(hass, mac="00:03:50:11:12:08")
+    attach_gateway(sibling.mac, sibling)
+    waiting = asyncio.Event()
+    pending = asyncio.get_running_loop().create_future()
+
+    async def quiet(_since: float) -> None:
+        waiting.set()
+        await pending
+
+    with (
+        patch("custom_components.myhome.services.asyncio.sleep", new=AsyncMock()),
+        patch.object(gw, "send_paced", return_value=["*#1*0##"]),
+        patch.object(gw, "send_status_request", return_value=_resolved_future()) as send,
+        patch.object(target, "_wait_for_bus_quiet", side_effect=quiet),
+        patch.object(sibling, "send_status_request"),
+        patch.object(sibling, "send_paced", return_value=[]) as other,
+    ):
+        data = {ATTR_GATEWAY: gw.mac, "force": True} if reason == "secondary" else {}
+        service = asyncio.create_task(
+            hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, data, blocking=True)
+        )
+        try:
+            await asyncio.wait_for(waiting.wait(), 2)
+            if reason == "caller":
+                service.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await service
+            else:
+                if reason in ("unload", "standby", "secondary"):
+                    await target.config_entry._async_process_on_unload(hass)
+                else:
+                    pending.set_exception(asyncio.QueueShutDown())
+                    gw.send_buffer.shutdown()
+                await asyncio.wait_for(asyncio.shield(service), 1)
+            # Independent gateways start concurrently, even if the caller later cancels.
+            assert other.await_count == int(reason != "secondary")
+            assert not any(str(c.args[0]).startswith("*#18*") for c in send.await_args_list)
+            assert not entry._on_unload and not target.config_entry._on_unload
+            assert gw._sweep_idle.is_set() and target._who1_area_sweep_task is None
+            assert pending.cancelled() or reason == "queue"
+        finally:
+            service.cancel()
+            await asyncio.gather(service, return_exceptions=True)
+
+
+async def test_area_service_single_flight(hass: HomeAssistant, attach_gateway) -> None:
+    """Reject duplicate service and direct area calls while the first sweep waits for replies."""
+    await async_setup_services(hass)
+    gw = _make_handler(hass)
+    gw.config_entry = attach_gateway(gw.mac, gw)
+    waiting, release = asyncio.Event(), asyncio.Event()
+    active = peak = 0
+
+    async def quiet(_since: float) -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        waiting.set()
+        await release.wait()
+        active -= 1
+
+    async def sweep() -> None:
+        await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
+
+    with (
+        patch("custom_components.myhome.services.asyncio.sleep", new=AsyncMock()),
+        patch.object(gw, "profile_supports_who_tx", side_effect=lambda who: who == 1),
+        patch.object(gw, "send_paced", return_value=["*#1*0##"]),
+        patch.object(gw, "send_status_request", return_value=_resolved_future()),
+        patch.object(gw, "_wait_for_write"),
+        patch.object(gw, "_wait_for_bus_quiet", side_effect=quiet),
+    ):
+        first = asyncio.create_task(sweep())
+        try:
+            async with asyncio.timeout(2):
+                await waiting.wait()
+                owner = gw._who1_area_sweep_task
+                assert owner is not None
+                await sweep()
+                # A direct call bypasses the service guard but must respect the area claim.
+                assert await gw.async_sweep_who1_areas() == []
+                assert gw._who1_area_sweep_task is owner
+                assert not first.done()
+        finally:
+            release.set()
+            await first
+    assert peak == 1
+    assert gw._sweep_idle.is_set() and not gw.config_entry._on_unload
+
+
+@pytest.mark.parametrize("model", ["MH201", "L4686SDK"])
+@pytest.mark.parametrize("mode", ["areas", "switch", "service", "reroute", "startup"])
+async def test_area_secondary_replies(
+    hass: HomeAssistant, attach_gateway, model: str, mode: str,
+) -> None:
+    """Only the delegated secondary dispatches the WHO=1 point reply."""
+    await async_setup_services(hass)
+    primary = _make_handler(hass)
+    secondary = _make_handler(hass, model, mac="00:03:50:11:12:09")
+    attach_gateway(primary.mac, primary)
+    entry = attach_gateway(secondary.mac, secondary)
+    secondary.config_entry = entry
+    options = {
+        CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+        CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+        CONF_PRIMARY_GATEWAY: primary.mac,
+        CONF_DELEGATED_WHOS: [1],
+    }
+
+    def delegate() -> None:
+        hass.config_entries.async_update_entry(entry, options=options)
+        assert who1_area_target(primary) is secondary
+
+    if mode not in ("switch", "reroute"):
+        delegate()
+
+    def check_cleanup() -> None:
+        for gw in (primary, secondary):
+            assert f"myhome_message_{gw.mac}" not in hass.data[DATA_DISPATCHER]
+
+    def reply() -> None:
+        msg = OWNMessage.parse("*1*1*21##")
+        secondary._bridge_to_primary(msg)
+        async_dispatcher_send(hass, f"myhome_message_{secondary.mac}", msg)
+
+    async def quiet(_since: float) -> None:
+        reply()
+
+    async def send(cmd: Any) -> asyncio.Future[float]:
+        return _resolved_future(wire_elapsed_s=0.1 if str(cmd) == "*#1*1##" else 6)
+
+    if mode in ("areas", "switch"):
+        with (
+            patch.object(primary._command_pool, "send_status_request", return_value=_resolved_future()),
+            patch.object(primary, "_wait_for_bus_quiet", side_effect=lambda _: delegate()),
+            patch.object(secondary, "send_status_request", side_effect=send),
+            patch.object(secondary, "_wait_for_bus_quiet", side_effect=quiet),
+        ):
+            # A missed reply for area 2 would stop the sweep before unseen area 00.
+            assert await async_sweep_who1_areas(primary, observed_scopes={"1", "2"}) == [
+                "1", "2", "00",
+            ]
+        check_cleanup()
+        return
+
+    async def identity(_cmd: Any) -> None:
+        if not secondary.is_secondary:
+            delegate()
+
+    async def general(frames: list[str]) -> list[str]:
+        assert "*#1*0##" in frames
+        reply()
+        return []
+
+    if mode == "startup":
+        with (
+            patch.object(primary, "_discovery_frames", return_value=["*#1*0##"]),
+            patch.object(primary, "send_paced", side_effect=general),
+            patch.object(primary, "_schedule_who1_area_followup") as schedule,
+        ):
+            await primary.initial_discovery()
+            schedule.assert_called_once_with({"2"}, restart_subbus=None)
+        check_cleanup()
+        return
+
+    with (
+        patch("custom_components.myhome.services.asyncio.sleep", new=AsyncMock()),
+        patch.object(primary, "send_status_request", side_effect=identity),
+        patch.object(primary, "send_paced", side_effect=general),
+        patch.object(primary, "async_sweep_who1_areas") as areas,
+    ):
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: primary.mac, "force": True}, blocking=True,
+        )
+        areas.assert_awaited_once_with(observed_scopes={"2"}, force=True)
+    check_cleanup()
+
+
+async def test_area_service_queue_closes_before_unload(hass: HomeAssistant, attach_gateway) -> None:
+    """A closed queue escaping the area call skips further reads on that gateway."""
+    await async_setup_services(hass)
+    gw = _make_handler(hass)
+    gw.config_entry = attach_gateway(gw.mac, gw)
+    with (
+        patch("custom_components.myhome.services.asyncio.sleep", new=AsyncMock()),
+        patch.object(gw, "send_paced", return_value=["*#1*0##"]),
+        patch.object(gw, "send_status_request") as send,
+        patch.object(gw, "async_sweep_who1_areas", side_effect=asyncio.QueueShutDown) as sweep,
+    ):
+        await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
+    sweep.assert_awaited_once()
+    assert not any(str(c.args[0]).startswith("*#18*") for c in send.await_args_list)
+    assert not gw.config_entry._on_unload
+
+
+async def test_area_manual_replaces_active_startup(hass: HomeAssistant) -> None:
+    """The cancelled owner cannot clear its replacement's claim on a shared transmitter."""
+    gw = _make_handler(hass)
+    peer = _make_handler(hass, mac="00:03:50:11:12:10")
+    waiting = asyncio.Event()
+
+    async def quiet(_since: float) -> None:
+        if asyncio.current_task() is gw._who1_area_followup_task:
+            waiting.set()
+            await asyncio.Event().wait()
+        await asyncio.sleep(0)
+        assert await async_sweep_who1_areas(peer) == []
+        gw.is_connected = False
+
+    with (
+        patch.object(peer, "_peek_failover_target", return_value=gw),
+        patch.object(gw, "send_status_request", return_value=_resolved_future()),
+        patch.object(gw, "_wait_for_write"),
+        patch.object(gw, "_wait_for_bus_quiet", side_effect=quiet),
+    ):
+        gw._schedule_who1_area_followup({"2"})
+        startup = gw._who1_area_followup_task
+        assert startup is not None
+        await asyncio.wait_for(waiting.wait(), 1)
+        assert await gw.async_sweep_who1_areas() == ["00"]
+        assert startup.cancelled()
+    assert gw._who1_area_sweep_task is None and peer._who1_area_sweep_task is None
+    assert gw._sweep_idle.is_set() and peer._sweep_idle.is_set()
