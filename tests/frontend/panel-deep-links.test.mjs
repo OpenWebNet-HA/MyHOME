@@ -1153,14 +1153,20 @@ test("Mid-run live wizard (stop-drop) with animations enabled and removed-gatewa
  * `make-dialog-manager` / `url-sync-mixin` / `navigate()` flow when clicking a Markdown link inside a Repairs
  * fix-flow dialog (`step-flow-menu` -> `ha-markdown` -> `<a href="/myhome?...">`).
  */
+const HA_HTML_ENTITIES = {
+  quot: '"',
+  amp: "&",
+  lt: "<",
+  gt: ">",
+};
+
 function haFriendlyAttrValue(value) {
   return String(value)
-    .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&#x([a-fA-F0-9]+);?/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/&#([0-9]+);?/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&(quot|amp|lt|gt);|&#x([a-fA-F0-9]+);?|&#([0-9]+);?/g, (_, named, hex, dec) => {
+      if (named) return HA_HTML_ENTITIES[named];
+      if (hex) return String.fromCharCode(parseInt(hex, 16));
+      return String.fromCharCode(parseInt(dec, 10));
+    })
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/[\x00-\x20\x7f]/g, "")
     .trim();
@@ -1339,6 +1345,11 @@ test("Cutoff Repairs dialog Markdown deep-link click-through (runtime & legacy, 
     haMarkedAnchorHtml("open", "homeassistant://myhome?entry_id=one&tab=calibration&cover=cover.cucina"),
     '<a href="">open</a>',
   );
+  // Single-pass HTML entity decoding must not double-unescape `&amp;lt;` / `&#38;lt;` while still blocking numeric-entity JS schemes
+  assert.equal(haFriendlyAttrValue("/myhome?a=1&amp;lt;2&amp;#38;b=3&quot;"), '/myhome?a=1&lt;2&#38;b=3"');
+  assert.equal(haFriendlyAttrValue("&#38;lt;&#x26;gt;"), "&lt;&gt;");
+  assert.equal(haMarkdownSafeHref("&#x6a;avascript:alert(1)"), "");
+  assert.equal(haMarkdownSafeHref("&#106;avascript:alert(1)"), "");
 
   const localePaths = [
     "custom_components/myhome/strings.json",
