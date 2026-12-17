@@ -24,7 +24,7 @@
     "OWNd"
   ],
   "requirements": [
-    "OWNd==2.1.0b4"
+    "OWNd==2.1.0"
   ],
   "ssdp": [
     {
