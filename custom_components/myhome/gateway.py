@@ -4053,30 +4053,27 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         )
         return written
 
-    async def send(self, message: OWNCommand, *, is_cancel: bool = False) -> asyncio.Future[float]:
-        """Queue a command; the returned future resolves to the monotonic write time."""
-        delegated = self._delegated_target(message)
-        if delegated is not None:
-            # Read by ``command_in_flight``: the gateway that writes it, whatever the options say later.
-            setattr(message, "_myhome_handed_to", delegated)
-            if is_cancel:
-                return await delegated.send(message, is_cancel=True)
-            return await delegated.send(message)
-        standby = self._failover_target(message)
-        if standby is not None:
-            # Read by ``command_in_flight``: the gateway that writes it, whatever the options say later.
-            setattr(message, "_myhome_handed_to", standby)
-            if is_cancel:
-                return await standby.send(message, is_cancel=True)
-            return await standby.send(message)
+    async def send(
+        self, message: OWNCommand, *, is_cancel: bool = False, guard: Callable[[], bool] | None = None
+    ) -> asyncio.Future[float]:
+        """Queue a command with an optional last-moment check on the writing gateway."""
+        options: dict[str, Any] = {}
+        if guard is not None:
+            options = {"is_cancel": is_cancel, "guard": guard}
+        elif is_cancel:
+            options = {"is_cancel": True}
+        target = self._delegated_target(message)
+        if target is None:
+            target = self._failover_target(message)
+        if target is not None:
+            # Read by command_in_flight even if the routing options subsequently change.
+            setattr(message, "_myhome_handed_to", target)
+            return await target.send(message, **options)
         tracker = light_hold_tracker_of(self)
         tx_guard = tracker.arm_outbound_command(message) if tracker is not None else []
         queued = False
         try:
-            if is_cancel:
-                written = await self._command_pool.send(message, is_cancel=True)
-            else:
-                written = await self._command_pool.send(message)
+            written = await self._command_pool.send(message, **options)
             queued = True
         finally:
             if not queued and tracker is not None and tx_guard:

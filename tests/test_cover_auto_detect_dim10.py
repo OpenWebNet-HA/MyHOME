@@ -835,20 +835,25 @@ mh201:
                 for eid in ("cover.cover_52", "cover.cover_53", "cover.cover_52i01", "cover.cover_53i01")
             }
 
-            # 1. Area 5 (*#2*5*10*10*50*001*0##), General (*#2*0*10*10*30*001*0##),
-            # and Group #5 (*#2*#5*10*10*40*001*0##) update position as before, but keep
-            # 52 and 53 timed with Calibration configuration_url intact and advanced_covers untouched.
-            for scope_frame, expected_pos in (
-                ("*#2*5*10*10*50*001*0##", 50),
-                ("*#2*0*10*10*30*001*0##", 30),
-                ("*#2*#5*10*10*40*001*0##", 40),
+            # Collective DIM 10 replies cannot supply a member's height.
+            before = {eid: hass.states.get(eid) for eid in dev_for}
+            for scope_frame in (
+                "*#2*5*10*10*50*001*0##",
+                "*#2*0*10*10*30*001*0##",
+                "*#2*#5*10*10*40*001*0##",
+                "*#2*0*10*10*252*001*0##",
+                "*#2*5*10*10*102*001*0##",
+                "*#2*#5*10*10*252*001*0##",
+                "*#2*0*10*10*-1*001*0##",
+                "*#2*5#4#01*10*10*102*001*0##",
+                "*#2*0#4#01*10*10*252*001*0##",
             ):
                 await _feed(hass, scope_frame)
-                for eid in ("cover.cover_52", "cover.cover_53"):
+                for eid in dev_for:
                     st = hass.states.get(eid)
                     assert st is not None
-                    assert st.state == "open"
-                    assert st.attributes.get("current_position") == expected_pos
+                    assert st.state == before[eid].state
+                    assert st.attributes.get("current_position") == before[eid].attributes.get("current_position")
                     assert st.attributes.get("travel_time") == 25
                     assert "min_position_delta" not in st.attributes
                     assert dev_reg.async_get(dev_for[eid]).configuration_url == (
@@ -856,25 +861,7 @@ mh201:
                     )
                 assert CONF_ADVANCED_COVERS not in entry.options
 
-            # 2. F422-routed scope Dimension 10 frames (*#2*5#4#01*10*...##, *#2*0#4#01*10*...##)
-            # also leave 52#4#01 and 53#4#01 timed.
-            for routed_scope, expected_pos in (
-                ("*#2*5#4#01*10*10*50*001*0##", 50),
-                ("*#2*0#4#01*10*10*30*001*0##", 30),
-            ):
-                await _feed(hass, routed_scope)
-                for eid in ("cover.cover_52i01", "cover.cover_53i01"):
-                    st = hass.states.get(eid)
-                    assert st is not None
-                    assert st.attributes.get("current_position") == expected_pos
-                    assert st.attributes.get("travel_time") == 25
-                    assert "min_position_delta" not in st.attributes
-                    assert dev_reg.async_get(dev_for[eid]).configuration_url == (
-                        f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover={eid}"
-                    )
-                assert CONF_ADVANCED_COVERS not in entry.options
-
-            # 3. Point-to-point Dimension 10 on 52#4#01 and 52 promotes ONLY that cover,
+            # Point-to-point Dimension 10 on 52#4#01 and 52 promotes ONLY that cover,
             # leaving sibling 53#4#01 and 53 timed.
             await _feed(hass, "*#2*52#4#01*10*10*75*001*0##")
             assert entry.options.get(CONF_ADVANCED_COVERS) == {"52#4#01": True}
