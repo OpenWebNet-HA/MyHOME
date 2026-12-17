@@ -194,10 +194,10 @@ async def test_auto_delivery_outcomes(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    elif result == "nack":
+    elif result in ("nack", "queue"):
         with pytest.raises(HomeAssistantError) as raised:
             await task
-        assert raised.value.translation_key == "zone_command_refused"
+        assert raised.value.translation_key == ("zone_delivery_timeout" if result == "queue" else "zone_command_refused")
     else:
         await task
     assert _sent(gw) == ["*4*311*#5##" if central else "*#4*5*#14*0200*3##"]
@@ -210,8 +210,6 @@ async def test_auto_delivery_outcomes(
         assert zone._pending_dim12_echo is None
     if result == "no_answer":
         assert "sent without a reply" in caplog.text
-    if result == "queue":
-        assert "withdrawn" in caplog.text
     if result == "error":
         assert "lost socket" in caplog.text
     if result == "cancel":

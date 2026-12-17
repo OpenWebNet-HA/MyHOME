@@ -37,6 +37,7 @@ from .const import (
     SUPPORTED_GATEWAY_MODELS,
 )
 from .gateway import (
+    _resolve_model_key,
     async_delete_unsupported_gateway_issue,
     command_session_default,
     command_session_limit,
@@ -139,6 +140,11 @@ class MyhomeOptionsFlowHandler(
         has_stored_password = bool(self.data.get(CONF_PASSWORD))
 
         is_serial = CONF_SERIAL_PORT in self.data
+        gateway = getattr(getattr(self.config_entry, "runtime_data", None), "gateway", None)
+        supports_zones = not is_serial or (
+            getattr(gateway, "is_zigbee_address_family", False) is not True
+            and _resolve_model_key(self.data.get(CONF_NAME)) != "3578"
+        )
         snapshot = self.options.get(CONF_MIGRATED_YAML_PLATFORMS)
         has_snapshot = isinstance(snapshot, dict) and any(snapshot.values())
 
@@ -166,7 +172,7 @@ class MyhomeOptionsFlowHandler(
             normalized_host: str | None = None
             submitted_password: typing.Any = None
             clear_password = False
-            if not is_serial:
+            if supports_zones:
                 # As for the ignored addresses: a cleared field is left out of user_input.
                 standalone_zones, zones_valid = validate_standalone_zones(
                     user_input.get(CONF_STANDALONE_ZONES, "")
@@ -174,6 +180,7 @@ class MyhomeOptionsFlowHandler(
                 if not zones_valid:
                     errors[CONF_STANDALONE_ZONES] = "invalid_standalone_zone"
 
+            if not is_serial:
                 try:
                     normalized_host = str(
                         ipaddress.IPv4Address(user_input.get(CONF_ADDRESS))
@@ -193,7 +200,7 @@ class MyhomeOptionsFlowHandler(
                 old_topo_sig = topology_signature(self.config_entry)
                 old_primary_mac = entry_primary_mac(self.config_entry)
                 self.options[CONF_IGNORED_ADDRESSES] = parsed_ignored
-                if not is_serial:
+                if supports_zones:
                     self.options[CONF_STANDALONE_ZONES] = standalone_zones
                 self.options.update(
                     {
@@ -481,13 +488,14 @@ class MyhomeOptionsFlowHandler(
             selector.TextSelector(selector.TextSelectorConfig(multiline=True))
         )
 
-        if not is_serial:
+        if supports_zones:
             schema_dict[
                 vol.Optional(
                     CONF_STANDALONE_ZONES,
                     description={"suggested_value": suggested_standalone},
                 )
             ] = vol.Maybe(selector.TextSelector())
+        if not is_serial:
             schema_dict[
                 vol.Optional(
                     CONF_TUNER_PICTURES,

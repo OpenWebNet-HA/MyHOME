@@ -448,10 +448,11 @@ async def test_worker_refusal_evidence_and_session_cache(hass, monkeypatch, outc
             assert _sent(session) == [DIAL, WRITE, WRITE]
             handler.event_connections += 1
             await _uncertain(zone)
-            assert _sent(session) == [DIAL, WRITE, WRITE, DIAL]
+            assert _sent(session) == [DIAL, WRITE, WRITE, DIAL, "*#4*2*0##"]
         else:
             await _uncertain(zone)
-            assert _sent(session) == [DIAL] and not zone._write_op_seq
+            assert _sent(session) == ([DIAL, "*#4*2*0##"] if outcome == "unverified" else [DIAL])
+            assert not zone._write_op_seq
         assert zone._offset_read.state == "transient_failed"
     finally:
         handler.send_buffer.put_nowait(None)
@@ -636,7 +637,7 @@ async def test_guard_direct_retry_through_delivery(hass, phase):
     await zone.async_set_temperature(temperature=23)
     assert _writes(handler) == {
         "pre_retry": ["*#4*#2*#14*0210*3##"],
-        "send": ["*#4*#2*#14*0210*3##", WRITE, "*4*303*#2##"],
+        "send": ["*#4*#2*#14*0210*3##", WRITE, "*4*303*#2##", "*4*303*2##"],
         "delivery": ["*#4*#2*#14*0210*3##", WRITE],
     }[phase]
     assert not zone._standalone_detected

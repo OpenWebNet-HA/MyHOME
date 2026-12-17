@@ -760,7 +760,7 @@ async def test_an_added_zone_schedules_the_poll(hass, monkeypatch) -> None:
         ("MH202", "7", []),
         ("MH200N", "7", []),
         ("H4684", "7", []),
-        ("F455", "7", []),
+        ("F455", "7", ["*#4*0#0*20##"]),
         ("F454", "7", ["*#4*7*20##"]),
     ],
 )

@@ -2271,6 +2271,10 @@ class CommandWorkerPool:
                             )
                         written_at = time.monotonic()
                         event_session = getattr(self.handler, "event_connections", 0)
+                        read_session = (
+                            gw_module.who4_session(self.handler)
+                            if task["is_status_request"] and getattr(task["message"], "who", None) == 4 else None
+                        )
                         zb_inv = (
                             getattr(self.handler, "zigbee_inventory", None)
                             if is_zigbee and not task["is_status_request"]
@@ -2528,6 +2532,16 @@ class CommandWorkerPool:
                                 # OWNd returns True for an ACK that closed the request with no frame
                                 # on the command session. The silent-zone poll reads this mark.
                                 setattr(written, "_empty_reply", True)
+                                if read_session is not None and getattr(sent_msg, "dimension", None) == 13:
+                                    # A successful send may have reopened its streams.
+                                    # Keep the ACK for polling, but never infer dial absence.
+                                    setattr(written, "_dial_interrupted", not (
+                                        had_open_streams and session_is_open(_command_session)
+                                        and getattr(_command_session, "is_connected", None) is not False
+                                        and getattr(_command_session, "_stream_writer", None) is prev_writer
+                                        and self.handler.is_connected is True
+                                        and read_session == gw_module.who4_session(self.handler)
+                                    ))
                             if isinstance(written, asyncio.Future) and not written.done():
                                 setattr(written, "_collected_responses", collected)
                             _resolve_written(task, written_at)
@@ -2590,6 +2604,8 @@ class CommandWorkerPool:
                                         setattr(resp, "_from_status_request", True)
                                         setattr(resp, "_status_request_frame", str(task["message"]))
                                         setattr(resp, "_status_request_session", event_session)
+                                        if read_session is not None:
+                                            setattr(resp, "_who4_read_session", read_session)
                                         setattr(resp, "_status_request_at", time.monotonic())
                                 if is_serial:
                                     if isinstance(resp, OWNMessage):

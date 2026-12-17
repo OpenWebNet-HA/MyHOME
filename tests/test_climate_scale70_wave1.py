@@ -32,17 +32,17 @@ from tests.test_startup_requests_per_firmware import MAC, _handler, _zone
 @pytest.mark.parametrize(
     ("model", "firmware", "fan_refused", "direct_refused", "four_zone"),
     [
-        ("H4684", None, None, None, None),
-        ("H4684", "invalid", None, None, None),
+        ("H4684", None, True, True, False),
+        ("H4684", "invalid", True, True, False),
         ("H/L4684", "020054", True, True, False),
         ("H4684", "5.99.99", True, True, False),
         ("H4684", "060000", False, None, None),
         ("H4684", "6.0.11", False, None, None),
-        ("F454", None, None, None, None),
-        ("F454", "1.0", None, None, None),
-        ("F454", "1.0.34", None, True, None),
-        ("F454", "2.0.0", None, False, None),
-        ("F454", "020051", None, False, None),
+        ("F454", None, False, None, None),
+        ("F454", "1.0", False, None, None),
+        ("F454", "1.0.34", False, True, None),
+        ("F454", "2.0.0", False, False, None),
+        ("F454", "020051", False, False, None),
         ("MH200", None, True, True, False),
         ("Generic", "2.0.1", None, None, None),
         *[(m, None, False, True, None) for m in ("F453", "F453AV", "MH200N", "L4686SDK")],
@@ -162,7 +162,7 @@ async def test_fan_read_and_write_profile_flags_are_independent(hass, fast_bus_p
 
 async def test_late_firmware_skips_polled_and_queued_fan_reads(hass, fast_bus_pacing, monkeypatch):
     handler = _handler(hass, "H4684")
-    handler.gateway.firmware = None
+    handler.gateway.firmware = "6.0.11"
     zone = _zone(hass, handler, fan=True)
     zone._fan_coil_sides = {"heating": True, "cooling": True}
     assert zone._can_request_fan_speed()

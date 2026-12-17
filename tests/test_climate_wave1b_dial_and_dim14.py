@@ -712,7 +712,9 @@ async def test_f02_mode_timeout_and_replacement_by_program(
     monkeypatch.setattr(climate_module, "SETPOINT_DELIVERY_TIMEOUT", 0)
     pending = asyncio.get_running_loop().create_future()
     gw.send.side_effect = [pending, None, _delivery()]
-    await zone.async_set_hvac_mode(HVACMode.HEAT)
+    with pytest.raises(HomeAssistantError) as err:
+        await zone.async_set_hvac_mode(HVACMode.HEAT)
+    assert err.value.translation_key == "zone_delivery_timeout"
     assert pending.cancelled()
     assert zone._setpoint_check is zone._pending_dim12_echo is None
     await zone.async_set_hvac_mode(HVACMode.HEAT)

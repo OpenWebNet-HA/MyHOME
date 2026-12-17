@@ -1129,6 +1129,9 @@
     "zone_no_setpoint_known": {
       "message": "{name} non ha ancora segnalato alcun setpoint: imposta prima una temperatura"
     },
+    "zone_delivery_timeout": {
+      "message": "{name}: il tempo di attesa è scaduto e il comando è stato rimosso dalla coda prima dell’invio"
+    },
     "zone_command_refused": {
       "message": "{name}: il gateway ha rifiutato {frame}"
     },

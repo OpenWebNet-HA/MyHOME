@@ -5,11 +5,13 @@ and registers CEN/CEN+ scenario pushbuttons in the device registry.
 """
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any, cast
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util.async_ import create_eager_task
 from OWNd.message import (
     OWNActuatorLockEvent,
     OWNAlarmEvent,
@@ -50,7 +52,7 @@ from .const import (
 from .cover_translation import movement_translation
 from .gateway_confirm import echo_watchdog_of
 from .myhome_device import gateway_address_family
-from .topology import peer_handles_who
+from .topology import defined_callable, peer_handles_who
 from .where_grammar import (
     central_report_zone,
     central_unit_season,
@@ -157,6 +159,7 @@ class GatewayEventDispatcher:
     ) -> None:
         """Initialize the event dispatcher."""
         self.handler = handler
+        self._zone_status_tasks: dict[str, asyncio.Task[Any]] = {}
         self._cen_devices: set[tuple[int, Any]] = (
             cen_devices if cen_devices is not None else set()
         )
@@ -176,6 +179,33 @@ class GatewayEventDispatcher:
     def cen_devices(self) -> set[tuple[int, Any]]:
         """Return the registered CEN device set."""
         return self._cen_devices
+
+    def _request_zone_status(self, where: str) -> None:
+        """Never hold the event reader while the paced read waits for events."""
+        pending = self._zone_status_tasks.get(where)
+        if pending is not None and not pending.done() and not pending.cancelling():
+            return
+        route = defined_callable(self.handler, "_who4_target")
+        target = route() if route else self.handler
+        task = create_eager_task(
+            self.handler.send_status_request(OWNHeatingCommand.status(where)),
+            name=f"myhome_zone_status_{where}",
+        )
+        self._zone_status_tasks[where] = task
+        cleanups = [
+            hooks for gateway in (self.handler, target)
+            if isinstance(hooks := getattr(gateway, "_who4_session_cleanup", None), set)
+        ]
+        for hooks in cleanups:
+            hooks.add(task.cancel)
+
+        def finish(done: asyncio.Task[Any]) -> None:
+            for hooks in cleanups:
+                hooks.discard(done.cancel)
+            if self._zone_status_tasks.get(where) is done:
+                del self._zone_status_tasks[where]
+
+        task.add_done_callback(finish)
 
     def ensure_cen_device(
         self,
@@ -739,9 +769,7 @@ class GatewayEventDispatcher:
                         self.handler.log_id,
                         where,
                     )
-                    from OWNd.message import OWNHeatingCommand as OWNHCmd
-
-                    await self.handler.send_status_request(OWNHCmd.status(where))
+                    self._request_zone_status(where)
                 elif callable(getattr(self.handler, "request_zone_dimension", None)):
                     # Gateways where *#4*Z## is unsupported or stalls ~9 s (e.g. F455, #674)
                     # still answer single-dimension *#4*Z*14## and *#4*Z*12## in ~0.1 s:

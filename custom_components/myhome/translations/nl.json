@@ -1129,6 +1129,9 @@
     "zone_no_setpoint_known": {
       "message": "{name} heeft nog geen setpoint gemeld: stel eerst een temperatuur in"
     },
+    "zone_delivery_timeout": {
+      "message": "{name}: de wachttijd is verstreken en de opdracht is vóór verzending uit de wachtrij verwijderd"
+    },
     "zone_command_refused": {
       "message": "{name}: de gateway heeft {frame} geweigerd"
     },

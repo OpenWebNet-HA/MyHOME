@@ -1129,6 +1129,9 @@
     "zone_no_setpoint_known": {
       "message": "{name} n'a pas encore signalé de consigne : définissez d'abord une température"
     },
+    "zone_delivery_timeout": {
+      "message": "{name} : le délai d’attente a expiré et la commande a été retirée de la file avant son envoi"
+    },
     "zone_command_refused": {
       "message": "{name} : la passerelle a refusé {frame}"
     },

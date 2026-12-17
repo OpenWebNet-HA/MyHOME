@@ -1126,6 +1126,9 @@
     "zone_no_setpoint_known": {
       "message": "{name} has not reported a setpoint yet: set a temperature first"
     },
+    "zone_delivery_timeout": {
+      "message": "{name}: the queued command timed out and was withdrawn before transmission"
+    },
     "zone_command_refused": {
       "message": "{name}: the gateway refused {frame}"
     },

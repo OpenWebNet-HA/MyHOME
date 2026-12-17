@@ -393,7 +393,7 @@ async def test_dimension_7_and_mode_with_season_keep_fan_mode_and_poll_in_sync(
     mock_gateway.send.assert_not_awaited()
 
     # 2. Central-unit mode-with-season frame (*4*210*#2##) arriving BEFORE *4*0*2##:
-    # unhide FAN_MODE, leaving automatic reads to the thermostat's own season.
+    # unhide FAN_MODE and read the speed for the newly confirmed side.
     cu_zone = _zone(hass, mock_gateway, "2", fan=False, standalone=False)
     cu_zone.handle_event(OWNEvent.parse("*#4*2*19*5*0##"))
     cu_zone.handle_event(OWNEvent.parse("*4*1*2##"))
@@ -403,9 +403,9 @@ async def test_dimension_7_and_mode_with_season_keep_fan_mode_and_poll_in_sync(
     cu_zone.handle_event(OWNEvent.parse("*4*210*#2##"))
     assert cu_zone.supported_features & ClimateEntityFeature.FAN_MODE
     assert cu_zone.fan_mode == "auto"
-    mock_gateway.request_zone_dimension.assert_not_called()
+    mock_gateway.request_zone_dimension.assert_called_once_with("2", 11)
 
-    # The first own season authorizes one read.
+    # The matching zone season must not duplicate the read.
     cu_zone.handle_event(OWNEvent.parse("*4*0*2##"))
     assert [c.args for c in mock_gateway.request_zone_dimension.call_args_list] == [("2", 11)]
 

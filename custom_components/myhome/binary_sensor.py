@@ -74,7 +74,7 @@ from .discovery import (
     is_motion_end,
     prune_companions_for_removed_entity,
 )
-from .gateway import MyHOMEGatewayHandler
+from .gateway import MyHOMEGatewayHandler, actuator_status_frame
 from .load_control import (
     SIGNAL_NEW_LOAD_CONTROL_ACTUATOR,
     LoadControlStatus,
@@ -1763,19 +1763,16 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
 
     async def async_update(self) -> None:
         """Request Dimension 20 status of this pump (``*#4*0#N*20##``) when forwarded."""
-        read_refused = getattr(self._gateway_handler, "actuator_read_refused", None)
-        refused = read_refused(self._full_where) if callable(read_refused) else None
-        if not isinstance(refused, bool):
-            refused = getattr(self._gateway_handler, "actuator_request_refused", False) is True
-        if refused:
-            return
         if (
             self._interface is not None
             and getattr(self._gateway_handler, "interface_zone_request_refused", False)
             is True
         ):
             return
-        cmd = cast(OWNCommand, OWNCommand.parse(f"*#4*{self._full_where}*20##"))
+        frame = actuator_status_frame(self._gateway_handler, self._full_where)
+        if frame is None:
+            return
+        cmd = cast(OWNCommand, OWNCommand.parse(frame))
         await self._gateway_handler.send_status_request(cmd)
 
     @callback
@@ -1793,7 +1790,6 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
             if dim20_active is None:
                 return
             dim20_level = thermo_dim20_level(message)
-            prev_on = self._attr_is_on
             self._attr_is_on = dim20_active
             if dim20_level is not None:
                 self._output_level = dim20_level
@@ -1802,7 +1798,7 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
                     self._output_level = None
                 else:
                     self._output_level = 0
-            if prev_on is True and not dim20_active:
+            if not dim20_active:
                 self._requesting_zones.clear()
             self._bus_state_complete = True
             LOGGER.debug(
