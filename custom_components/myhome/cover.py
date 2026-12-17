@@ -6362,6 +6362,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             and (not self._advanced or position == self._attr_current_cover_position)
         ):
             pulse.snapshot = message
+            if self._advanced:
+                if not self._move_confirmed:
+                    self._apply_unconfirmed_level(message)
+                elif position is not None and not self._strategy.assumed_state:
+                    self._attr_current_cover_position = position
             return True
         return False
 
