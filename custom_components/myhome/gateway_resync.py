@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -695,6 +695,17 @@ class LightingResyncManager:
         """Mark ``where`` as an active status read so its scope echo is not re-swept."""
         if not isinstance(written, asyncio.Future):
             return
+        bind = self.reserve_own_sweep(where, expected_on=expected_on, started=started)
+        bind(written)
+
+    def reserve_own_sweep(
+        self,
+        where: str,
+        *,
+        expected_on: bool | None = None,
+        started: float | None = None,
+    ) -> Callable[[object], None]:
+        """Guard echoes before enqueue and return a callback to bind the write or roll back."""
         queued_at = float(self._time.monotonic()) if started is None else started
         # From here until the request is closed, a frame for this scope that states
         # the command being read back is its answer (`_is_own_sweep_reply`).
@@ -710,7 +721,13 @@ class LightingResyncManager:
             )
             self._sweep_answered(w, s, arm_guard=arm_guard)
 
-        written.add_done_callback(_answered)
+        def _bind(written: object) -> None:
+            if isinstance(written, asyncio.Future):
+                written.add_done_callback(_answered)
+            else:
+                self._sweep_answered(where, queued_at, arm_guard=False)
+
+        return _bind
 
     async def execute_resync(self, where: str) -> None:
         """Execute the status query for the given area or group."""

@@ -44,13 +44,13 @@ On a fresh installation with no `myhome.yaml` file (Day 0 blank start), the inte
 
 ### Lighting area discovery
 
-On SCS gateways, the general lighting request (`*#1*0##`) can miss individual lights on a busy bus. MyHOME checks for registered lights **before** sending the discovery requests. On a normal Home Assistant restart with known lights, it skips the per-area follow-up.
+On SCS gateways, the general lighting request (`*#1*0##`) can miss individual lights on a busy bus. MyHOME checks for registered lights **before** sending the discovery requests. On a normal Home Assistant restart with known lights, it skips all main-bus area probes. The general request cannot reach lights behind an F422 interface, so after delivery MyHOME queries only the known sub-bus areas (`*#1*<area>#4#<Int>##`) that the gateway supports.
 
 MyHOME can run the follow-up on a **blank start** (no known lights) or when you **reload the integration or add a gateway** while Home Assistant is running. The general request must return at least one point-to-point lighting status, or it must be delivered and the gateway must have known F422 sub-bus lights (`#4#<Int>`). A partial reply counts even if the request times out. Zone requests and deferred entity polls wait for the follow-up to finish.
 
 To check all areas explicitly, run [`myhome.sweep_bus`](services.md#6-myhomesweep_bus). It runs the follow-up whenever the general request was delivered or answered, even with no replies or registered lights. The transmitting gateway must remain connected and able to send.
 
-MyHOME queries populated areas first (`00`, `1`–`9`, `100`, then known or observed F422 areas), followed by unseen main-bus areas. By default, it skips `00` and `100` on `H4684` and `MH200`, skips F422 areas on `H4684`, and stops probing unseen areas after a slow empty response (at least 5 seconds or a timeout).
+During a full follow-up, MyHOME queries populated areas first (`00`, `1`–`9`, `100`, then known or observed F422 areas), followed by unseen main-bus areas. By default, it skips `00` and `100` on `H4684` and `MH200`, skips F422 areas on `H4684`, and stops probing unseen areas after a slow empty response (at least 5 seconds or a timeout).
 
 ---
 

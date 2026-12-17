@@ -31,10 +31,11 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from OWNd.message import OWNLightingCommand
@@ -215,11 +216,12 @@ def build_who1_area_plan(
 
 def _can_probe(handler: MyHOMEGatewayHandler, target: MyHOMEGatewayHandler) -> bool:
     """Only the transmitting gateway needs a live connection during failover."""
-    return (
-        getattr(target, "is_connected", True) is not False
-        and not _is_handler_stopping(handler)
-        and (target is handler or not _is_handler_stopping(target))
-    )
+    if getattr(target, "is_connected", True) is False or _is_handler_stopping(target):
+        return False
+    if target is handler:
+        return True
+    state = getattr(getattr(handler, "config_entry", None), "state", None)
+    return state not in (ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.NOT_LOADED)
 
 
 def who1_area_target(
@@ -237,9 +239,9 @@ def who1_area_target(
     return target
 
 
-def _register_area_sweep(
-    handler: MyHOMEGatewayHandler, target: MyHOMEGatewayHandler, scope: str, written: object
-) -> None:
+def _reserve_area_sweep(
+    handler: MyHOMEGatewayHandler, target: MyHOMEGatewayHandler, scope: str
+) -> list[Callable[[object], None]]:
     """Suppress status echoes on every listener sharing the transmitting bus."""
     peers = [handler, target]
     groups = {getattr(peer, "bus_group", None) for peer in peers}
@@ -250,9 +252,11 @@ def _register_area_sweep(
             if gateway is not None and getattr(gateway, "bus_group", None) in groups:
                 peers.append(gateway)
     managers = {getattr(peer, "_resync_manager", None) for peer in peers}
-    for manager in managers:
-        if isinstance(manager, LightingResyncManager):
-            manager.register_own_sweep(scope, written)
+    return [
+        manager.reserve_own_sweep(scope)
+        for manager in managers
+        if isinstance(manager, LightingResyncManager)
+    ]
 
 
 def _classify_written(written: object, scope: str) -> tuple[bool, bool, bool, bool, float | None]:
@@ -297,9 +301,19 @@ async def _probe_who1_area(
     """Send one ``*#1*<scope>##`` query, wait for bus quiet, and classify the outcome."""
     before_count = replies_by_scope.get(scope, 0)
     cmd = OWNLightingCommand.status(scope)
-    written: object = await handler.send_status_request(cmd)
-    _register_area_sweep(handler, target, scope, written)
-    await handler._wait_for_write(written, cmd)
+    bindings = _reserve_area_sweep(handler, target, scope)
+    written: object = None
+    try:
+        written = await handler.send_status_request(cmd)
+    finally:
+        for bind in bindings:
+            bind(written)
+    try:
+        await handler._wait_for_write(written, cmd)
+    except asyncio.CancelledError:
+        if isinstance(written, asyncio.Future):
+            written.cancel()
+        raise
 
     resolved_clean, transport_failed, command_timeout, collected_match, wire_elapsed = (
         _classify_written(written, scope)
@@ -336,10 +350,12 @@ async def async_sweep_who1_areas(
     *,
     observed_scopes: Iterable[str] = (),
     force: bool = False,
+    restart_subbus: tuple[str, ...] | None = None,
 ) -> list[str]:
     """Query WHO=1 lighting areas to catch actuators dropped by ``*#1*0##``.
 
-    Returns the list of area scopes queried during this pass.
+    On an established plant, ``restart_subbus`` limits discovery to the supplied
+    F422 scopes from before the general sweep. Return the scopes queried.
     """
     target = who1_area_target(handler, force=force)
     if target is None:
@@ -347,10 +363,12 @@ async def async_sweep_who1_areas(
 
     plan = build_who1_area_plan(
         getattr(target, "_model_key", ""),
-        observed_scopes=observed_scopes,
-        known_scopes=handler._known_light_areas(),
+        observed_scopes=observed_scopes if restart_subbus is None else (),
+        known_scopes=handler._known_light_areas() if restart_subbus is None else restart_subbus,
         force=force,
     )
+    if restart_subbus is not None:
+        plan = Who1AreaPlan((), plan.populated_subbus, ())
     replies_by_scope: dict[str, int] = {}
 
     @callback

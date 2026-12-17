@@ -8,7 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -32,6 +32,7 @@ from custom_components.myhome.lighting_discovery import (
     Who1AreaPlan,
     async_sweep_who1_areas,
     build_who1_area_plan,
+    who1_area_target,
     who1_point_scope,
 )
 from custom_components.myhome.services import SERVICE_SWEEP_BUS, async_setup_services
@@ -47,6 +48,7 @@ def _make_handler(
     mac: str = MAC,
 ) -> MyHOMEGatewayHandler:
     entry = MagicMock(spec=ConfigEntry)
+    entry.state = ConfigEntryState.LOADED
     entry.entry_id = f"entry-{model}-{mac}"
     entry.data = {
         CONF_MAC: mac,
@@ -420,6 +422,8 @@ async def test_non_future_written_and_queue_shutdown(hass: HomeAssistant) -> Non
         queried = await async_sweep_who1_areas(handler)
 
     assert queried == ["00", "1"]
+    assert not handler._resync_manager._own_sweeps
+    assert not handler._resync_manager._reply_guard
 
 
 async def test_early_guards_zigbee_f450_stopping_and_mid_disconnect(
@@ -525,8 +529,10 @@ async def test_initial_discovery_schedules_background_followup_and_skips_empty_p
         *,
         observed_scopes: Any = (),
         force: bool = False,
+        restart_subbus: tuple[str, ...] | None = None,
     ) -> list[str]:
         assert busy_gw.initial_discovery_pending is False
+        assert restart_subbus is None
         assert force is False
         observed_arg.append(frozenset(observed_scopes))
         started.set()
@@ -653,7 +659,7 @@ def test_zero_interface_is_not_a_lighting_subbus() -> None:
     ("setup_running", "state", "known", "reply", "expected"),
     [
         (False, CoreState.running, ["2"], True, False),
-        (False, CoreState.starting, ["2#4#01"], True, False),
+        (False, CoreState.starting, ["2#4#01"], True, True),
         (None, CoreState.starting, ["2"], True, False),
         (False, CoreState.starting, [], True, True),
         (True, CoreState.running, ["2"], True, True),
@@ -696,6 +702,7 @@ async def test_interrupted_general_sweep_skips_startup_followup(
 ) -> None:
     """Neither an offline transmitter nor a new session inherits a partial startup sweep."""
     gw = _make_handler(hass)
+    gw.event_connections = 1
 
     async def interrupted(frames: list[str]) -> list[str]:
         async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNMessage.parse("*1*1*21##"))
@@ -888,3 +895,364 @@ async def test_manual_sweep_delivery_and_poll_serialization(
         assert wait.await_count == expected
     assert gw._sweep_idle.is_set()
     await asyncio.gather(*polls)
+
+
+@pytest.mark.parametrize("refused", [True, False])
+async def test_stopped_primary_sweeps_via_standby(
+    hass: HomeAssistant, attach_gateway, refused: bool,
+) -> None:
+    """Only the transmitting worker must survive, even after capability checks."""
+    await async_setup_services(hass)
+    primary = _make_handler(hass)
+    standby = _make_handler(hass, "F461", mac="00:03:50:11:12:04")
+    standby.config_entry.options = {
+        CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+        CONF_GATEWAY_ROLE: ROLE_STANDBY,
+        CONF_PRIMARY_GATEWAY: primary.mac,
+    }
+    for gw in (primary, standby):
+        attach_gateway(gw.mac, gw)
+    primary.is_connected = False
+    if refused:
+        primary._on_auth_refused("password_error", "command")
+    else:
+        worker = asyncio.create_task(asyncio.sleep(0))
+        await worker
+        primary.sending_workers = [worker]
+    with (
+        patch.object(primary, "_evaluate_failover"),
+        patch.object(primary, "profile_supports_who_tx", side_effect=lambda who: who == 1),
+        patch("asyncio.sleep", new=AsyncMock()),
+        patch.object(primary, "_wait_for_bus_quiet"),
+        patch.object(primary._command_pool, "send_status_request") as local,
+        patch.object(standby, "send_status_request", return_value=_resolved_future()) as send,
+        patch.object(standby, "_wait_for_bus_quiet"),
+        patch("custom_components.myhome.services.async_probe_capabilities") as probe,
+    ):
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SWEEP_BUS,
+            {ATTR_GATEWAY: primary.mac, "probe_capabilities": refused}, blocking=True,
+        )
+        assert probe.await_count == int(refused)
+        local.assert_not_awaited()
+        sent = [str(call.args[0]) for call in send.await_args_list]
+        lighting = ["*#1*0##", *(f"*#1*{area}##" for area in WHO1_ALL_AREAS)]
+        assert sent[:len(lighting)] == lighting
+        # The live standby can also serve the subsequent power-first energy scan.
+        assert sent[len(lighting)] == "*#18*51*113##"
+        assert all(frame.startswith("*#18*") for frame in sent[len(lighting):])
+    for state in (ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.NOT_LOADED):
+        primary.config_entry.state = state
+        assert who1_area_target(primary, force=True) is None
+
+
+@pytest.mark.parametrize(("model", "defer_actuators"), [("F455", False), ("F453", True)])
+async def test_area_followup_waits_for_deferred_who4_reads(
+    hass: HomeAssistant, model: str, defer_actuators: bool,
+) -> None:
+    """Drain central-only and central-plus-actuator discovery before probing lighting areas."""
+    gw = _make_handler(hass, model)
+    central, actuators = "*#4*#0##", "*#4*0#0*20##"
+    pending = {frame: asyncio.Event() for frame in (central, actuators)}
+    release = {frame: asyncio.Event() for frame in pending}
+    areas: list[str] = []
+
+    async def send(cmd: Any) -> asyncio.Future[float]:
+        frame = str(cmd)
+        if frame == "*#1*0##":
+            async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNMessage.parse("*1*1*21##"))
+        elif frame.startswith("*#1*"):
+            areas.append(frame)
+        elif asyncio.current_task() is gw._deferred_actuator_sweep_task:
+            pending[frame].set()
+            await release[frame].wait()
+        return _resolved_future()
+
+    # Climate can reserve WHO 4 before waiting on the same initial discovery barrier.
+    release_climate = gw.reserve_who4_discovery()
+    with patch.object(gw, "send_status_request", side_effect=send), patch.object(gw, "_wait_for_bus_quiet"):
+        await gw.initial_discovery()
+        deferred = gw._deferred_actuator_sweep_task
+        followup = gw._who1_area_followup_task
+        assert deferred is not None and followup is not None
+        poll = asyncio.create_task(gw.wait_for_initial_discovery())
+        try:
+            async with asyncio.timeout(2):
+                await pending[central].wait()
+                await asyncio.sleep(0)
+                assert gw._initial_discovery_done.is_set() and gw.sweep_active
+                assert gw._actuator_sweep_done.is_set() is not defer_actuators
+                assert gw.central_discovery_pending and not areas and not poll.done()
+                release[central].set()
+                if defer_actuators:
+                    await pending[actuators].wait()
+                    assert not gw.central_discovery_pending and not areas and not poll.done()
+                release[actuators].set()
+                await asyncio.gather(deferred, followup, poll)
+                assert areas[0] == "*#1*2##"
+                assert pending[actuators].is_set() is defer_actuators
+                assert gw.central_status_just_asked and gw._actuator_sweep_done.is_set()
+                assert gw._sweep_idle.is_set()
+        finally:
+            release_climate()
+            for event in release.values():
+                event.set()
+            await asyncio.gather(deferred, followup, poll, return_exceptions=True)
+
+
+@pytest.mark.parametrize("stage", ["locks", "general"])
+async def test_startup_error_releases_discovery_waiters(hass: HomeAssistant, stage: str) -> None:
+    """Clean up after a failure before or after registering the lighting observer."""
+    gw = _make_handler(hass)
+    lock_error = OSError("locks failed") if stage == "locks" else None
+    with (
+        patch.object(gw, "_run_startup_lock_reapply", side_effect=lock_error),
+        patch.object(gw, "_discovery_frames", return_value=["*#1*0##"]) as frames,
+        patch.object(gw, "send_paced", side_effect=OSError("general failed")),
+        patch("custom_components.myhome.gateway.observe_who1_scopes") as observe,
+        pytest.raises(OSError, match=f"{stage} failed"),
+    ):
+        await gw.initial_discovery()
+    assert frames.call_count == observe.call_count == observe.return_value.call_count == int(stage == "general")
+    assert not gw.initial_discovery_pending and gw._actuator_sweep_done.is_set()
+    assert gw._central_discovery_done.is_set() and gw._who1_area_followup_task is None
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_followup_waits_for_deferred_actuators(hass: HomeAssistant, cancel: bool) -> None:
+    """The deferred WHO 4 task can finish while WHO 1 holds the poll reservation."""
+    gw = _make_handler(hass, "F455")
+    release = asyncio.Event()
+    gw._actuator_sweep_done = asyncio.Event()
+
+    async def actuators() -> None:
+        await release.wait()
+        gw._actuator_sweep_done.set()
+
+    deferred = gw._deferred_actuator_sweep_task = asyncio.create_task(actuators())
+    with patch("custom_components.myhome.gateway.async_sweep_who1_areas") as sweep:
+        gw._schedule_who1_area_followup({"2"})
+        task = gw._who1_area_followup_task
+        assert task is not None
+        try:
+            await asyncio.sleep(0)
+            sweep.assert_not_awaited()
+            assert gw.sweep_active
+            if cancel:
+                gw._cancel_who1_area_followup()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert not deferred.done()
+        finally:
+            release.set()
+            await deferred
+        if not cancel:
+            await asyncio.wait_for(task, 1)
+        assert sweep.await_count == int(not cancel)
+        assert gw._sweep_idle.is_set()
+
+
+@pytest.mark.parametrize("reason", ["accepted", "duplicate", "stopping"])
+async def test_manual_sweep_cancels_before_identity_queries(
+    hass: HomeAssistant, attach_gateway, reason: str,
+) -> None:
+    """Only an accepted sweep may disarm the startup follow-up before its first identity read."""
+    await async_setup_services(hass)
+    gw = _make_handler(hass)
+    attach_gateway(gw.mac, gw)
+    entered = asyncio.Event()
+    active: list[bool] = []
+
+    async def wait(*args: Any, **kwargs: Any) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def query(_cmd: Any) -> asyncio.Future[float]:
+        active.append(gw._who1_area_followup_task is not None)
+        return _resolved_future()
+
+    with (
+        patch("custom_components.myhome.gateway.async_sweep_who1_areas", side_effect=wait),
+        patch.object(gw, "profile_supports_who_tx", return_value=False),
+        patch.object(gw, "send_status_request", side_effect=query),
+        patch.object(gw, "send_paced", return_value=[]),
+    ):
+        gw._schedule_who1_area_followup({"2"})
+        task = gw._who1_area_followup_task
+        assert task is not None
+        await asyncio.wait_for(entered.wait(), 1)
+        gw._sweep_bus_in_flight = reason == "duplicate"
+        gw._terminate_listener = reason == "stopping"
+        try:
+            await hass.services.async_call(
+                DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: gw.mac}, blocking=True,
+            )
+            if reason == "accepted":
+                assert active and not any(active)
+                assert task.cancelled()
+            else:
+                assert not active
+                assert gw._who1_area_followup_task is task
+                assert not task.done() and not task.cancelling()
+                assert gw.sweep_active
+        finally:
+            gw._cancel_who1_area_followup()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_cancel_withdraws_queued_area_request(hass: HomeAssistant) -> None:
+    """Cancelling during the real write wait withdraws the frame before a worker takes it."""
+    gw = _make_handler(hass)
+    gw._schedule_who1_area_followup({"2"})
+    task = gw._who1_area_followup_task
+    assert task is not None
+    await asyncio.sleep(0)
+    gw._cancel_who1_area_followup()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    item = gw.send_buffer.get_nowait()
+    gw.send_buffer.task_done()
+    assert str(item["message"]) == "*#1*2##"
+    assert item["written"].cancelled()
+    assert not gw._resync_manager._own_sweeps
+    assert not gw._resync_manager._reply_guard
+    assert gw._sweep_idle.is_set()
+
+
+async def test_immediate_area_echo_during_enqueue(hass: HomeAssistant) -> None:
+    """A fast sender can report an echo before handing back an already completed write."""
+    gw = _make_handler(hass, "MH201")
+
+    async def send(cmd: Any) -> asyncio.Future[float]:
+        assert str(cmd) == "*#1*2##"
+        gw._resync_manager.schedule_resync(OWNMessage.parse("*1*0*2##"))
+        gw.is_connected = False
+        return _resolved_future()
+
+    with patch.object(gw, "send_status_request", side_effect=send):
+        assert await async_sweep_who1_areas(gw, observed_scopes={"2"}) == ["2"]
+    await asyncio.sleep(0)
+    try:
+        assert not gw._resync_timers
+        assert "2" in gw._resync_manager._reply_guard
+    finally:
+        gw._resync_manager.cancel_all()
+
+
+async def test_cancel_during_enqueue_releases_echo_guard(hass: HomeAssistant) -> None:
+    """A cancelled enqueue must not hide a later physical area command."""
+    gw = _make_handler(hass)
+    entered = asyncio.Event()
+
+    async def blocked(_cmd: Any) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    with patch.object(gw, "send_status_request", side_effect=blocked):
+        gw._schedule_who1_area_followup({"2"})
+        task = gw._who1_area_followup_task
+        assert task is not None
+        await asyncio.wait_for(entered.wait(), 1)
+        assert "2" in gw._resync_manager._own_sweeps
+        gw._cancel_who1_area_followup()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not gw._resync_manager._own_sweeps
+        assert not gw._resync_manager._reply_guard
+
+
+@pytest.mark.parametrize(
+    ("known", "expected"),
+    [
+        (["2", "00"], []),
+        (["2", "00#4#02", "1#4#01"], ["*#1*1#4#01##", "*#1*00#4#02##"]),
+        (["2#4#01"], ["*#1*2#4#01##"]),
+    ],
+)
+async def test_restart_probes_only_known_subbus_areas(
+    hass: HomeAssistant, known: list[str], expected: list[str],
+) -> None:
+    """A general status request reaches the main bus alone on an established plant."""
+    hass.set_state(CoreState.starting)
+    gw = _make_handler(hass)
+
+    async def general(frames: list[str]) -> list[str]:
+        known.extend(["3", "4#4#05"])
+        return frames
+
+    with (
+        patch.object(gw, "_known_light_areas", return_value=known),
+        patch.object(gw, "send_paced", side_effect=general),
+        patch.object(gw, "send_status_request", return_value=_resolved_future()) as send,
+        patch.object(gw, "_wait_for_bus_quiet"),
+    ):
+        await gw.initial_discovery()
+        if gw._who1_area_followup_task:
+            await gw._who1_area_followup_task
+        assert [str(call.args[0]) for call in send.await_args_list] == expected
+    assert gw._sweep_idle.is_set()
+
+
+@pytest.mark.parametrize("drop", [False, True])
+async def test_startup_first_connection_then_reconnect(hass: HomeAssistant, drop: bool) -> None:
+    """Lock resync can consume the disconnect flag before discovery checks the session."""
+    gw = _make_handler(hass)
+    gw.is_connected = False
+
+    async def general(frames: list[str]) -> list[str]:
+        gw._on_event_connection_state_change(True)
+        async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNMessage.parse("*1*1*21##"))
+        if drop:
+            gw._on_event_connection_state_change(False)
+            gw._on_event_connection_state_change(True)
+        assert not gw._startup_sweep_disconnected
+        return frames
+
+    with (
+        patch.object(gw, "_schedule_actuator_lock_resync"),
+        patch.object(gw, "send_paced", side_effect=general),
+        patch("custom_components.myhome.gateway.async_sweep_who1_areas") as sweep,
+    ):
+        await gw.initial_discovery()
+        if gw._who1_area_followup_task:
+            await gw._who1_area_followup_task
+        assert gw.event_connections == 1 + int(drop)
+        assert sweep.await_count == int(not drop)
+    assert gw._sweep_idle.is_set()
+
+
+@pytest.mark.parametrize("reason", ["inband", "reconnect", "refused"])
+async def test_session_change_cancels_active_followup(hass: HomeAssistant, reason: str) -> None:
+    """A new event session or auth refusal invalidates an ongoing area sweep."""
+    gw = _make_handler(hass)
+    started = asyncio.Event()
+
+    async def quiet(_since: float) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    with (
+        patch.object(gw, "send_status_request", return_value=_resolved_future()),
+        patch.object(gw, "_wait_for_bus_quiet", side_effect=quiet),
+    ):
+        gw._schedule_who1_area_followup({"2"})
+        task = gw._who1_area_followup_task
+        assert task is not None
+        await asyncio.wait_for(started.wait(), 1)
+        try:
+            if reason == "refused":
+                gw._on_auth_refused("password_error", "command")
+            elif reason == "reconnect":
+                gw._initial_discovery_done.set()
+                gw.is_connected = False
+                with patch.object(gw, "_schedule_actuator_lock_resync"):
+                    gw._on_event_connection_state_change(True)
+            else:
+                gw._on_event_inband_reconnect()
+            assert gw._who1_area_followup_task is None
+            assert gw._sweep_idle.is_set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            gw._cancel_who1_area_followup()
+            await asyncio.gather(task, return_exceptions=True)

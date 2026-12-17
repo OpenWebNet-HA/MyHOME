@@ -1244,6 +1244,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 sweep_energy = 18 not in delegated_away
 
             with _sweep_in_flight(handler), _energy_addresses_heard(hass, handler) as heard:
+                cancel_followup = defined_callable(handler, "_cancel_who1_area_followup")
+                if cancel_followup is not None:
+                    cancel_followup()
                 last_written: object = None
                 last_msg: object = None
                 for query in gateway_queries:
@@ -1289,12 +1292,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                             sweep_log_id(handler),
                         )
                         return
+                # WHO 1 may still route to a healthy standby after the primary stopped.
                 if (
                     "*#1*0##" in general
                     and who1_sweep is not None
                     and isinstance(delivered_general, list)
                     and ("*#1*0##" in delivered_general or bool(who1_observed))
-                    and not _is_handler_stopping(handler)
                     and who1_area_target(handler, force=force) is not None
                 ):
                     await who1_sweep(observed_scopes=who1_observed, force=force)

@@ -2460,6 +2460,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._notify_connection_state()
             _sync_event_session_trace(self, True)
             if not was_connected and self._initial_discovery_done.is_set():
+                self._cancel_who1_area_followup()
                 if self.zigbee_inventory is not None and self.is_zigbee_address_family:
                     self.zigbee_inventory.schedule_background_refresh()
                 self._resync_event_consumers()
@@ -2538,6 +2539,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self.connected_since = dt_util.utcnow()
         self._notify_connection_state()
         self._cancel_deferred_actuator_sweep()
+        self._cancel_who1_area_followup()
         self.central_season = None
         if self._initial_discovery_done.is_set():
             self._resync_event_consumers()
@@ -2568,6 +2570,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             return
         self._auth_refused = True
         self._reset_who4_session()
+        self._cancel_who1_area_followup()
         self._auth_refused_session = session
         LOGGER.error(
             "%s The gateway refused the OpenWebNet password (%s) on the %s session. "
@@ -3304,9 +3307,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self._release_who1_area_followup(task)
             self._who1_area_followup_task = None
 
-    def _schedule_who1_area_followup(self, observed_scopes: set[str]) -> None:
+    def _schedule_who1_area_followup(
+        self, observed_scopes: set[str], *, restart_subbus: tuple[str, ...] | None = None,
+    ) -> None:
         """Schedule single-flight background WHO=1 area probes when lights answered or F422 scopes exist."""
-        if not observed_scopes and not any(
+        if not observed_scopes and not restart_subbus and not any(
             BUS_ROUTING in scope for scope in self._known_light_areas()
         ):
             return
@@ -3315,7 +3320,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
         async def _run_followup() -> None:
             try:
-                await async_sweep_who1_areas(self, observed_scopes=snapshot, force=False)
+                # A deferred central-only read can outlive _actuator_sweep_done.
+                # Wait only for this task, since other WHO 4 readers wait for our
+                # sweep to finish. Cancelling the follow-up must leave WHO 4 running.
+                if (deferred := self._deferred_actuator_sweep_task) is not None:
+                    await asyncio.wait({deferred})
+                await async_sweep_who1_areas(
+                    self, observed_scopes=snapshot, restart_subbus=restart_subbus,
+                )
             finally:
                 self._release_who1_area_followup(asyncio.current_task())
 
@@ -3381,11 +3393,19 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             await self._run_startup_lock_reapply()
             frames = self._discovery_frames()
             # The general sweep itself can register lights on a blank installation.
-            had_known_lights = "*#1*0##" in frames and bool(self._known_light_areas())
+            known_lights = (
+                self._known_light_areas() if "*#1*0##" in frames and not setup_while_running else []
+            )
+            # A general request cannot reach the lights behind an F422 interface.
+            restart_subbus = (
+                tuple(scope for scope in known_lights if BUS_ROUTING in scope)
+                if known_lights
+                else None
+            )
             observed_who1_scopes: set[str] = set()
             unsub_who1 = (
                 observe_who1_scopes(self.hass, self.mac, observed_who1_scopes)
-                if "*#1*0##" in frames and (setup_while_running or not had_known_lights)
+                if "*#1*0##" in frames and restart_subbus is None
                 else None
             )
             deferred: list[str] = []
@@ -3403,7 +3423,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 deferred.append(ALL_ACTUATORS_REQUEST)
             self._startup_sweep_in_progress = True
             session = who4_session(self)
-            connections = self.event_connections if self.is_connected else None
+            start_connections = self.event_connections
             delivered = await self.send_paced([frame for frame in frames if frame not in deferred])
             # A serial sweep can be queued before its first listener opens.
             active = who4_session(self)
@@ -3415,17 +3435,22 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if deferred:
                     self._start_deferred_sweep(deferred)
             # A reconnect consumes the disconnect flag for lock resync, so also
-            # check that an established event session survived the sweep.
+            # allow the first connection but reject every subsequent reconnect.
             startup_disconnected = self._startup_sweep_disconnected
             if (
-                unsub_who1 is not None
+                (unsub_who1 is not None or restart_subbus)
                 and not startup_disconnected
-                and (connections is None or self.event_connections == connections)
+                and (
+                    self.event_connections == start_connections
+                    or (start_connections == 0 and self.event_connections == 1)
+                )
                 and isinstance(delivered, list)
                 and ("*#1*0##" in delivered or bool(observed_who1_scopes))
                 and who1_area_target(self) is not None
             ):
-                self._schedule_who1_area_followup(observed_who1_scopes)
+                self._schedule_who1_area_followup(
+                    observed_who1_scopes, restart_subbus=restart_subbus,
+                )
         finally:
             if unsub_who1 is not None:
                 unsub_who1()
