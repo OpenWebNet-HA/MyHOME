@@ -1387,6 +1387,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#energy-devices-who-18" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Energy devices (WHO 18)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#example-yaml-call_5" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3499,6 +3510,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#energy-devices-who-18" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Energy devices (WHO 18)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#example-yaml-call_5" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4475,7 +4497,7 @@ Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carr
 <p>Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band <strong>Bus Monitor</strong> with fresh data for troubleshooting. Interactive calls require a Home Assistant <strong>administrator</strong> account (non-administrator users receive <code>Unauthorized</code>; automations and system calls without a user context remain allowed).</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>During the standard sweep with <code>force: false</code>, the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes <code>*#4*0##</code> (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends <strong>no WHO 4 frame at all</strong>: the general request is left out and the service triggers no per-zone <code>*#4*&lt;WHERE&gt;##</code> or <code>*#4*&lt;WHERE&gt;*0##</code> poll (those belong to the climate entities' own polling, see <a href="../climate/">climate</a>). <code>*#16*0*5##</code> is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1; on <code>WHO = 22</code>-only gateways (<code>MyHomeServer1</code>, <code>F461</code>, <code>3488</code>, plus loopback <code>127.0.0.1</code> <code>F460</code> — remote LAN <code>F460</code> skips <code>WHO = 22</code> because stock <code>BlockWho</code> rejects it), <code>myhome.sweep_bus</code> instead sends the <code>WHO = 22</code> general sound status and volume polls (<code>*#22*5#3#0#0*12##</code> and <code>*#22*5#3#0#0*1##</code>, unless <code>WHO = 16</code> or <code>WHO = 22</code> is delegated away on a shared bus). On WHO 18 energy gateways it queries <code>Dimension 51</code> and <code>Dimension 113</code> on <code>51</code>..<code>59</code> and <code>71#0</code>..<code>79#0</code>, plus <code>Dimension 71</code> load-control actuator status on <code>71#0</code>..<code>79#0</code> when the gateway supports WHO 18 actuator commands (omitted on F450, F453, H4684 and MH200 unless <code>force: true</code>; actuators at <code>710#0</code>..<code>763#0</code> discover passively from bus events or poll directly when declared in <code>myhome.yaml</code>). With <code>force: true</code> the requests (including <code>WHO = 22</code> general sound polls) are sent, and any unsupported general frames are still dropped by the gateway firmware before they reach the bus (a NACK on the command session, nothing on the event session).</p>
+<p>During the standard sweep with <code>force: false</code>, the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes <code>*#4*0##</code> (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends <strong>no WHO 4 frame at all</strong>: the general request is left out and the service triggers no per-zone <code>*#4*&lt;WHERE&gt;##</code> or <code>*#4*&lt;WHERE&gt;*0##</code> poll (those belong to the climate entities' own polling, see <a href="../climate/">climate</a>). <code>*#16*0*5##</code> is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1; on <code>WHO = 22</code>-only gateways (<code>MyHomeServer1</code>, <code>F461</code>, <code>3488</code>, plus loopback <code>127.0.0.1</code> <code>F460</code> — remote LAN <code>F460</code> skips <code>WHO = 22</code> because stock <code>BlockWho</code> rejects it), <code>myhome.sweep_bus</code> instead sends the <code>WHO = 22</code> general sound status and volume polls (<code>*#22*5#3#0#0*12##</code> and <code>*#22*5#3#0#0*1##</code>, unless <code>WHO = 16</code> or <code>WHO = 22</code> is delegated away on a shared bus). See <a href="#energy-devices-who-18">Energy devices (WHO 18)</a> for the addresses and dimensions queried on each gateway. With <code>force: true</code> the requests (including <code>WHO = 22</code> general sound polls) are sent, and any unsupported general frames are still dropped by the gateway firmware before they reach the bus (a NACK on the command session, nothing on the event session).</p>
 </div>
 <h3 id="gateway-capabilities">Gateway capabilities<a class="headerlink" href="#gateway-capabilities" title="Permanent link">&para;</a></h3>
 <p>The sweep automatically runs 28 additional read-only checks on SCS gateways whose firmware has not been emulated. These include F452, F452V, F458, H4890, Generic and unidentified models. The sweep skips the clock read on all of them and on the L4686SDK (including its 3559 and 088230 aliases), even with <code>force: true</code>.</p>
@@ -4518,6 +4540,17 @@ Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carr
 </tr>
 </tbody>
 </table>
+<h3 id="energy-devices-who-18">Energy devices (WHO 18)<a class="headerlink" href="#energy-devices-who-18" title="Permanent link">&para;</a></h3>
+<p>Independent gateways run their sweeps in parallel. Each gateway sends one WHO 18 query at a time so commands and other polls can run between queries. The action waits for the last sweep to finish. With <code>force: false</code>, the sweep selects queries in three steps.</p>
+<ol>
+<li><strong>Known devices first.</strong> Every meter and load-control actuator with an enabled entity in Home Assistant is queried, also outside the default addresses (<code>Dimension 71</code> only for the actuators).</li>
+<li><strong>Then the remaining default addresses.</strong> The sweep asks for power (<code>Dimension 113</code>) first so it can find meters that report power alone. For actuators it also asks for status (<code>Dimension 71</code>) when supported. It skips total energy (<code>Dimension 51</code>) only if each of those reads went unanswered for at least 0.75 seconds and the device sent no event. A Linux gateway without energy devices takes about 40 seconds for this.</li>
+<li><strong>Stop scanning on a slow gateway.</strong> If an unanswered read at one of these addresses takes 5 seconds or more, or OWNd reports a command timeout, the sweep logs the delay and skips the remaining addresses. This also applies to unidentified and <code>Generic</code> gateways.</li>
+</ol>
+<p>The <code>F455</code> is known to take 10 seconds for each query that nothing answers. It skips step 2 and queries only known devices, or the factory meter address <code>51</code> when there are none.</p>
+<p><code>force: true</code> queries all 18 default addresses and any known meters or actuators outside that range, such as <code>510</code>, <code>911</code> or <code>710#0</code>. Run it once to find new devices on an <code>F455</code> or another slow gateway. An <code>F455</code> needs about nine minutes for the default addresses. Commands still go out in between.</p>
+<p>With either setting, two consecutive transport failures stop the WHO 18 sweep on that gateway alone. These include requests that cannot be sent, lose their connection or still have no result after 25 seconds in the command worker. A busy reply resets the count.</p>
+<p>While a gateway is being swept, another <code>myhome.sweep_bus</code> call does not start a second sweep of it.</p>
 <h3 id="example-yaml-call_5">Example YAML Call<a class="headerlink" href="#example-yaml-call_5" title="Permanent link">&para;</a></h3>
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome.sweep_bus</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="nt">data</span><span class="p">:</span>

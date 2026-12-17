@@ -2685,7 +2685,7 @@
 <tr>
 <td style="text-align: left;"><strong>Secondary energy meters (<code>52</code>–<code>59</code>) require bus activity or manual configuration for initial setup.</strong></td>
 <td style="text-align: left;">Startup discovery queries factory default meter <code>51</code> (<code>*#18*51*51##</code>, <code>*#18*51*113##</code>) to avoid long startup sweep delays.</td>
-<td style="text-align: left;">Secondary meters appear automatically when they transmit power/energy readings on the bus, or immediately when running <code>myhome.sweep_bus</code>. They can also be declared in <code>myhome.yaml</code>.</td>
+<td style="text-align: left;">Secondary meters appear automatically when they transmit power/energy readings on the bus, or when running <code>myhome.sweep_bus</code> (with <code>force: true</code> on an F455 or another <a href="../services/#energy-devices-who-18">slow gateway</a>). They can also be declared in <code>myhome.yaml</code>.</td>
 </tr>
 </tbody>
 </table>
