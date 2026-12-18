@@ -1187,6 +1187,25 @@ async def test_load_control_below_threshold_gated_on_advanced_and_restore_compat
     await _dispatch_raw(hass, "*#18*76#0*71*0*0*0*0*0*2##")
     assert hass.states.get(bs76_eid).attributes["below_threshold"] is None  # type: ignore[union-attr]
 
+    # Basic frame carrying raw threshold=1 (advanced=0 or 2): parser stays lossless,
+    # while the entity's advanced gate suppresses below_threshold to None.
+    for basic_raw1_frame in (
+        "*#18*76#0*71*0*0*1*0*0*0##",
+        "*#18*76#0*71*0*0*1*0*0*2##",
+    ):
+        parsed_basic_raw1 = parse_actuator_status(OWNMessage.parse(basic_raw1_frame))
+        assert parsed_basic_raw1 is not None
+        assert parsed_basic_raw1.below_threshold is True
+        assert parsed_basic_raw1.advanced is False
+        assert parsed_basic_raw1.advanced_mode == "basic"
+
+        await _dispatch_raw(hass, basic_raw1_frame)
+        bs76_basic_state = hass.states.get(bs76_eid)
+        assert bs76_basic_state is not None
+        assert bs76_basic_state.attributes["advanced"] is False
+        assert bs76_basic_state.attributes["advanced_mode"] == "basic"
+        assert bs76_basic_state.attributes["below_threshold"] is None
+
     # Backward-compatible restore: 2.1.0b1 basic snapshot (below_threshold=False) normalizes to None
     sensor_b1 = MyHOMELoadControlBinarySensor(
         hass=hass,
