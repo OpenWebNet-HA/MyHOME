@@ -1158,10 +1158,24 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
 
 
 @dataclasses.dataclass(slots=True)
+class _UnconfirmedTiltEnd:
+    """Inputs for interpolation if the STOP level proves the motor actually ran."""
+
+    height: int
+    initial_tilt: int | None
+    elapsed: float
+
+
+@dataclasses.dataclass(slots=True)
 class _TiltPulse:
     """One direction command and its gateway's optional pre-move STOP sequence."""
 
     pre_check: Callable[[], bool]
+    emits_pre_move_stop: bool
+    prior_direction: str | None = None
+    handover_until: float = 0.0
+    prior_moving_seen: bool = False
+    stop_level_seen: bool = False
     committed: bool = False
     preamble: bool = False
     snapshot: OWNMessage | None = None
@@ -1290,6 +1304,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # Delivery futures of the running pulse's direction frame and of its
         # stop while that still waits in the send queue.
         self._tilt_pulse: _TiltPulse | None = None
+        self._protective_tilt: _TiltPulse | None = None
         self._pulse_written: Any = None
         self._pulse_stop_written: asyncio.Future[Any] | None = None
         self._pulse_stop_inflight_gen: int | None = None
@@ -1301,6 +1316,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # an advanced actuator reports right after it is that pulse's own (#870).
         self._pulse_ended_at: float | None = None
         self._pulse_ended_direction: str | None = None
+        self._unconfirmed_tilt_end: _UnconfirmedTiltEnd | None = None
         # True when _pulse_ended_at settled an unstopped running pulse ahead of a new
         # direction frame: cleared with _pulse_ended_at if that frame never reaches the bus.
         self._pulse_ended_unstopped: bool = False
@@ -1774,6 +1790,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if not already_same:
             apply_actuator_lock_state(self, lock_state)
         if lock_state:
+            if self._unconfirmed_tilt_end is not None:
+                self._clear_pulse_end()
             self._clear_relay_hold()
             if self._calibration is not None:
                 # The panel's measurement ends with its Stop (as every interruption); the unlock restarts nothing.
@@ -1797,7 +1815,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 ):
                     self._apply_tilt_stop(now_lock)
                 else:
-                    self._abort_tilt()
+                    self._withdraw_tilt()
                 self._publish_state()
                 return
             if self._attr_is_opening or self._attr_is_closing:
@@ -2500,6 +2518,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._cancel_echo_stop_timer()
         self._cancel_unconfirmed_move_unsub()
         self._clear_stop_pair()
+        if self._unconfirmed_tilt_end is not None:
+            self._clear_pulse_end()
         self._run_generation += 1
         self._pending_cmd = cmd
         self._echo_until = time.monotonic() + WRITE_TIMEOUT + self._echo_window
@@ -4774,16 +4794,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         else:
             command = OWNAutomationCommand.lower_shutter(self._full_where)
         send = self._gateway_handler.send
-        if is_tilting:
-            pulse = self._tilt_pulse = _TiltPulse(
-                lambda: self._run_generation == move_gen and self._is_tilting and self._stop_task is not None
-            )
-            if "guard" in inspect.signature(send).parameters:
-                written = await send(command, guard=pulse)
-            else:
-                # Legacy senders expose delivery only, without a commit callback.
-                written = await send(command)
+        if is_tilting and self._tilt_pulse is not None and "guard" in inspect.signature(send).parameters:
+            written = await send(command, guard=self._tilt_pulse)
         else:
+            # Legacy senders expose delivery only, without a commit callback.
             written = await send(command)
         if self._calibrating or self.calibration_hub.is_calibrating:
             _record_calibration_frame(self._gateway_handler, "tx", str(command), direction_action=direction, entity_id=self.entity_id)
@@ -5335,7 +5349,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             # Rebase before queueing STOP. Its level can beat the write
             # callback, and repeating this snapshot does not prove movement.
             if (snapshot := self._unconfirmed_tilt_snapshot()) is not None:
-                self._apply_unconfirmed_level(snapshot)
+                self._apply_unconfirmed_level(snapshot, pre_move=True)
             return
         if self._advanced:
             self._run_generation += 1
@@ -5433,7 +5447,28 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             stopped_at = max(stopped_at if stopped_at is not None else time.monotonic(), not_before)
             delivered = fut is None or (not fut.cancelled() and fut.exception() is None)
             # A stop that never reached the bus is no end of the pulse: no level is its own.
+            pulse = self._tilt_pulse
+            pending_level = None
+            direction = self._tilt_direction
+            if (
+                delivered and self._advanced and pulse is not None and pulse.committed
+                and pulse.rejection is None and not pulse.stop_level_seen
+                and self._unconfirmed_tilt_snapshot() is not None
+                and not self._pulse_direction_failed() and self.actuator_locked is not True
+                and self._tilt_start_time is not None and self._attr_current_cover_position is not None
+            ):
+                # A fallback clock alone cannot prove the slats rotated. Save
+                # its inputs for one late DIM 10, only after STOP was delivered.
+                pending_level = _UnconfirmedTiltEnd(
+                    self._attr_current_cover_position,
+                    self._tilt_initial_position,
+                    max(0.0, stopped_at - self._tilt_start_time),
+                )
             self._apply_tilt_stop(stopped_at, record_end=delivered)
+            if pending_level is not None:
+                self._pulse_ended_at = stopped_at
+                self._pulse_ended_direction = direction
+                self._unconfirmed_tilt_end = pending_level
             self._publish_state()
 
         if isinstance(written, asyncio.Future) and not written.done():
@@ -5465,12 +5500,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return self.current_cover_tilt_position
         direction = "open" if self._tilt_step() > 0 else "close"
         elapsed = max(0.0, at - self._tilt_start_time)
-        if self._tilt_initial_position is None and elapsed + TILT_ELAPSED_EPSILON < self._slat_time:
+        return self._tilt_after(self._tilt_initial_position, elapsed, direction)
+
+    def _tilt_after(self, initial: int | None, elapsed: float, direction: str) -> int | None:
+        """Interpolate a live pulse or one confirmed by a late stopped level."""
+        if initial is None and elapsed + TILT_ELAPSED_EPSILON < self._slat_time:
             # A pulse from an unknown angle: nothing to count it from until the
             # slats reach their stop (a full rotation); then the strategy
             # computes it from the far end, which is where a full rotation ends.
             return None
-        return self._strategy.turn_slats_after(self._tilt_initial_position, elapsed, direction)
+        return self._strategy.turn_slats_after(initial, elapsed, direction)
 
     def _tilt_step(self) -> int:
         """+1 while the running pulse opens the slats, -1 while it closes them."""
@@ -5509,6 +5548,42 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Clear any pending claim on a post-pulse stopped level report."""
         self._pulse_ended_at = None
         self._pulse_ended_unstopped = False
+        self._unconfirmed_tilt_end = None
+
+    def _withdraw_tilt(self) -> None:
+        """Withdraw an unstarted direction without abandoning a running predecessor."""
+        pulse = self._tilt_pulse
+        self._abort_tilt()
+        if pulse is not None and not pulse.committed and pulse.prior_direction is not None:
+            self.hass.async_create_task(self._protect_tilt_stop(pulse))
+
+    async def _protect_tilt_stop(self, pulse: _TiltPulse) -> None:
+        """Stop the previous pulse unless another command has taken the motor."""
+        generation = self._run_generation
+        self._protective_tilt = pulse
+
+        def still_ours() -> bool:
+            return self._protective_tilt is pulse and generation == self._run_generation
+
+        def finished(fut: asyncio.Future[Any] | None = None) -> None:
+            if fut is not None:
+                _consume_write_exception(fut)
+            if self._protective_tilt is pulse:
+                self._protective_tilt = None
+
+        try:
+            send = self._gateway_handler.send
+            command = OWNAutomationCommand.stop_shutter(self._full_where)
+            if "guard" in inspect.signature(send).parameters:
+                written = await send(command, guard=still_ours)
+            else:
+                written = await send(command)
+            if isinstance(written, asyncio.Future):
+                written.add_done_callback(finished)
+                return
+        except Exception:  # noqa: BLE001
+            LOGGER.exception("Failed to queue protective STOP for %s", self._full_where)
+        finished()
 
     def _abort_tilt(self) -> None:
         """Forget a tilt pulse that never reached the bus; the tilt angle stays as it was."""
@@ -5559,11 +5634,6 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         or a motor that another command took over. ``unstopped=True`` marks a running
         pulse interrupted locally ahead of a new direction frame (wiped on abort).
         """
-        if (snapshot := self._unconfirmed_tilt_snapshot()) is not None:
-            # A fallback clock alone cannot prove the slats rotated.
-            self._abort_tilt()
-            self._apply_unconfirmed_level(snapshot)
-            return
         failed = self._pulse_direction_failed() if direction_failed is None else direction_failed
         stopped_at = at if at is not None else time.monotonic()
         arm_pair = (
@@ -5574,6 +5644,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             and not self._advanced
             and self.scope is None
         )
+        if (snapshot := self._unconfirmed_tilt_snapshot()) is not None:
+            self._clear_pulse_end()
+            self._abort_tilt()
+            self._apply_unconfirmed_level(snapshot, pre_move=True)
+            if arm_pair:
+                self._arm_stop_pair(stopped_at)
+            return
         if record_end and not failed and self._tilt_direction is not None:
             self._pulse_ended_at = stopped_at
             self._pulse_ended_direction = self._tilt_direction
@@ -5628,6 +5705,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         ended, direction = self._pulse_ended_at, self._pulse_ended_direction
         if ended is None or direction is None or now - ended > self._echo_window:
             return False
+        if (claim := self._unconfirmed_tilt_end) is not None:
+            if previous != claim.height or abs(position - previous) != 1:
+                return False
         return (position > previous) == (direction == "open")
 
     def _pulse_started(self) -> None:
@@ -5898,7 +5978,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self.async_write_ha_state()
             return
 
+        prior_direction = None
         if was_tilting:
+            # Until the replacement reaches the wire, we still owe the last
+            # committed direction a STOP, even across several queued retaps.
+            previous = self._tilt_pulse
+            if previous is not None:
+                prior_direction = self._tilt_direction if previous.committed else previous.prior_direction
             # A new pulse while one runs (reversed, or this blind's own under a scope's):
             # the running one ends here, at the angle it reached. Its stopped level comes
             # when the gateway stops the actuator ahead of the new direction frame, while
@@ -5912,22 +5998,23 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._tilt_start_time = None
 
         gen_box: list[int] = []
+        # The WHO 2 route can change between the preamble and its level.
+        # Capture the transmitting gateway's capability at dispatch.
+        pulse = self._tilt_pulse = _TiltPulse(
+            pre_check=lambda: (
+                self._run_generation == gen_box[0] and self._is_tilting and self._stop_task is not None
+            ),
+            emits_pre_move_stop=self._gateway_emits_pre_move_stop() is True,
+            prior_direction=prior_direction,
+            handover_until=time.monotonic() + self._echo_window,
+        )
         try:
             written = await self._async_move(direction, is_tilting=True, _gen_out=gen_box)
         except Exception:
             if not gen_box or self._run_generation == gen_box[0]:
                 self._abort_tilt()
                 if was_tilting:
-                    # Pulse 1's _stop_task was already cancelled in _begin_run(); halt the motor
-                    # so a failed reversal send cannot leave the blind running to its limit stop.
-                    try:
-                        stop_written = await self._gateway_handler.send(
-                            OWNAutomationCommand.stop_shutter(self._full_where)
-                        )
-                        if isinstance(stop_written, asyncio.Future):
-                            stop_written.add_done_callback(_consume_write_exception)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    await self._protect_tilt_stop(pulse)
             raise
 
         if not gen_box or self._run_generation != gen_box[0]:
@@ -6024,7 +6111,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         if generation == self._run_generation:
                             pulse = self._tilt_pulse
                             self._abort_tilt()
-                            if pulse is not None and pulse.committed and not done:
+                            if pulse is not None and pulse.prior_direction is not None:
+                                await self._protect_tilt_stop(pulse)
+                            elif pulse is not None and pulse.committed and not done:
                                 # The transport may still complete after the timeout.
                                 await self.async_stop_cover()
                         LOGGER.error(
@@ -6304,8 +6393,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return None
         return pulse.snapshot or pulse.rejection
 
-    def _apply_unconfirmed_level(self, message: OWNMessage) -> None:
+    def _apply_unconfirmed_level(self, message: OWNMessage, *, pre_move: bool = False) -> None:
         """Reconcile a stopped height without inferring any slat motion."""
+        if pre_move and not self._advanced and automation_dim10_info(message) != 14:
+            # Timed covers deliberately use a different height scale (#1043).
+            return
         position = getattr(message, "current_position", None)
         if position is not None and 0 <= position <= 100:
             self._restored_tilt_level = None
@@ -6331,6 +6423,23 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             and (self._tilt_start_time is None or now < self._tilt_start_time + self._tilt_duration)
         )
 
+    def _rebase_restored_tilt(self, position: int | None, restored_level: int | None) -> None:
+        """Reconcile offline travel before the first live pulse starts."""
+        if (
+            self._advanced and self._slat_tilt
+            and self._attr_current_cover_position is None
+            and restored_level is not None and position is not None and position != restored_level
+            and not self._move_confirmed and self._tilt_start_time is None
+        ):
+            rebased = 100 if position > restored_level else 0
+            self._tilt_initial_position = self._attr_current_cover_tilt_position = rebased
+            self._tilt_assumed_from_end = False
+            self._ran_since_start = True
+            # The direction is already queued. Even zero distance needs STOP.
+            self._tilt_duration = self._strategy.tilt_pulse_duration_for(
+                rebased, self._tilt_target_position, enforce_min_pulse=False
+            )
+
     def _consume_tilt_snapshot(
         self, message: OWNMessage, now: float, position: int | None, from_poll: bool
     ) -> bool:
@@ -6353,7 +6462,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             if self._move_confirmed:
                 self._apply_tilt_stop(now)
             else:
-                self._abort_tilt()
+                self._withdraw_tilt()
             self._apply_unconfirmed_level(message)
             return True
         if self._tilt_preamble_active(now) or (
@@ -6364,6 +6473,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             pulse.snapshot = message
             if self._advanced:
                 if not self._move_confirmed:
+                    self._rebase_restored_tilt(position, self._restored_tilt_level)
                     self._apply_unconfirmed_level(message)
                 elif position is not None and not self._strategy.assumed_state:
                     self._attr_current_cover_position = position
@@ -6431,7 +6541,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if (
                     is_translation
                     and self._tilt_pulse is not None
-                    and self._gateway_emits_pre_move_stop() is True
+                    and self._tilt_pulse.emits_pre_move_stop
                     and self._is_own_point_message(message)
                     and (self._tilt_pulse.committed or not getattr(self._pulse_written, "_queued_in_pool", False))
                 ):
@@ -6641,6 +6751,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     return
             self._clear_stop_pair()
             if effective_what not in (0, 10):
+                if self._unconfirmed_tilt_end is not None:
+                    self._clear_pulse_end()
                 if self._pending_cmd == "stop" and effective_what in (1, 2, 11, 12, 13, 14):
                     self._end_echo_window()
                 return
@@ -6648,6 +6760,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 return
 
         if dimension == 11:
+            if own_point:
+                self._protective_tilt = None
             # Dimension 11 is absolute shutter position (Go to level).
             # Handles both command writes (*#2*WHERE*#11#001*LEVEL##) and
             # event-session reflections (*#2*WHERE*#11#001#1*LEVEL##).
@@ -6767,8 +6881,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         moving = bool(is_opening or is_closing)
         if moving:
             self._clear_stop_pair()
+            if self._unconfirmed_tilt_end is not None:
+                self._clear_pulse_end()
         if own_point and not is_translation:
             dim10_info = automation_dim10_info(message)
+            if dim10_info == 14 and self._unconfirmed_tilt_end is not None:
+                self._clear_pulse_end()
             unstarted_tilt = self._is_tilting and not self._move_confirmed
             if dim10_info in (12, 13):
                 if (mgr := actuator_locks_of(self._gateway_handler)) is not None:
@@ -6794,11 +6912,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     if pulse is not None and pulse.committed:
                         # INFO 14 has no command ID. After commitment it may
                         # reject an earlier move: keep this pulse's STOP armed.
+                        pulse.snapshot = None  # the refusal is now the latest stopped evidence
                         pulse.rejection = message
+                        self._finish_handle_event(promoted)
                         return
                     self._cancel_stop_task()
                     self._run_generation += 1
-                    self._abort_tilt()
+                    self._withdraw_tilt()
                 else:
                     self._run_generation += 1
                     self._abort_motion()
@@ -6820,18 +6940,42 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._apply_unconfirmed_level(message)
                 self._finish_handle_event(promoted)
                 return
+            pulse = self._tilt_pulse or self._protective_tilt
+            if (
+                moving
+                and pulse is not None
+                and not self._move_confirmed
+                and pulse.prior_direction == ("open" if is_opening else "close")
+                and pulse.prior_direction != self._tilt_direction
+                and now < pulse.handover_until
+                and dim10_info not in (12, 13, 14)
+                and (
+                    (dimension == 10 and not pulse.prior_moving_seen)
+                    or (pulse.prior_moving_seen and getattr(message, "what", None) in (1, 2))
+                )
+            ):
+                # F454 can relay the old moving DIM 10, then its plain status,
+                # across the next translated STOP. Claim only this ordered pair.
+                if pulse.prior_moving_seen:
+                    pulse.handover_until = 0.0
+                pulse.prior_moving_seen = True
+                return
             from_cover_poll = self._is_from_cover_poll(message)
             if (
                 self._is_tilting
                 and dimension == 10
                 and getattr(message, "state", None) == 10
-                and self._gateway_emits_pre_move_stop() is True
+                and (
+                    self._tilt_pulse.emits_pre_move_stop if self._tilt_pulse is not None
+                    else self._gateway_emits_pre_move_stop() is True
+                )
                 and self._consume_tilt_snapshot(message, now, position, from_cover_poll)
             ):
                 self._finish_handle_event(promoted)
                 return
             if (
                 self._is_tilting
+                and self._advanced
                 and position is not None
                 and self._attr_current_cover_position is not None
                 and position != self._attr_current_cover_position
@@ -6873,6 +7017,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     )
                     if was_locked:
                         self._clear_actuator_lock()
+        if moving:
+            self._protective_tilt = None
         if moving and position is not None:
             # While the motor runs the actuator repeats the level it started from
             # (*#2*0112*10*12*25*…## until *#2*0112*10*10*0*…##): the status
@@ -6938,6 +7084,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         and stop_inflight_gen == getattr(stop_leader, "_run_generation", None)
                     )
                 )
+                if stop_in_flight and own_point and self._tilt_pulse is not None:
+                    self._tilt_pulse.stop_level_seen = True
                 if not self._advanced and stop_in_flight and own_point:
                     self._apply_tilt_stop(now)
                     self._arm_stop_pair(now, ("dim10",))
@@ -6971,19 +7119,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     # An unchanged level, or the previous pulse's own stopped level, late.
                     # Routine status/poll reply during a slat pulse: update position
                     # but preserve active pulse state and auto-stop task.
-                    if (
-                        self._slat_tilt
-                        and previous_position is None
-                        and restored_level is not None
-                        and position != restored_level
-                        and not self._move_confirmed
-                        and self._tilt_start_time is None
-                    ):
-                        rebased_tilt = 100 if position > restored_level else 0
-                        self._tilt_initial_position = rebased_tilt
-                        self._attr_current_cover_tilt_position = rebased_tilt
-                        self._tilt_assumed_from_end = False
-                        self._ran_since_start = True
+                    self._rebase_restored_tilt(position, restored_level)
                     if level_changed:
                         self._clear_pulse_end()  # that pulse's level has come: the next one is not its own
                     if not self._strategy.assumed_state:
@@ -7065,7 +7201,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     # Downward movement closes slats, upward movement opens slats. The level
                     # our own slat pulse left behind is not one: the angle stays as timed.
                     if self._level_change_is_own_pulse(now, previous_position, position):
-                        pass
+                        if (claim := self._unconfirmed_tilt_end) is not None:
+                            self._attr_current_cover_tilt_position = self._tilt_after(
+                                claim.initial_tilt, claim.elapsed, "open" if position > previous_position else "close"
+                            )
+                            self._ran_since_start = True
+                            self._tilt_assumed_from_end = False
                     elif position < previous_position:
                         self._cancel_tilt_followup(invalidate=True)
                         self._turn_slats_for_run(now, None, False, True)

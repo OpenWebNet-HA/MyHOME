@@ -7,15 +7,19 @@ import logging
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.core import HomeAssistant
+from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
+from homeassistant.core import HomeAssistant, State
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.restore_state import RestoredExtraData
 from OWNd.message import OWNAutomationCommand, OWNMessage
 from OWNd.profiles import Legrand3578Profile
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.myhome.const import CONF_FILE_PATH
-from custom_components.myhome.cover import _message_has_calibrated_dim10
+from custom_components.myhome.const import CONF_FILE_PATH, DOMAIN
+from custom_components.myhome.cover import MOTOR_START_DELAY, _message_has_calibrated_dim10
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.gateway_sessions import CommandWorkerPool, FrameScheduler
 from custom_components.myhome.where_grammar import automation_dim10_info
@@ -333,6 +337,380 @@ async def test_f454_terminal_stop(hass, monkeypatch, terminal, raw, initial_pos)
                 assert not cover._ran_since_start and cover.current_cover_tilt_position is None
         assert not cover._is_tilting and cover._stop_task is None
         await asyncio.gather(timer, return_exceptions=True)
+    finally:
+        _cleanup_cover(cover)
+
+
+PREAMBLE = "*2*1000#0*52##"
+STOP = "*2*0*52##"
+UP = "*2*1*52##"
+DOWN = "*2*2*52##"
+
+
+def _handler(hass, model, number=1):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: None,
+            CONF_MAC: f"00:03:50:00:01:{number:02}",
+            CONF_NAME: model,
+        },
+    )
+    handler = MyHOMEGatewayHandler(hass, entry)
+    handler.is_connected = True
+    handler._event_session_ready.set()
+    return handler
+
+
+def _receive(cover, *frames):
+    for frame in frames:
+        cover.handle_event(_parse_event(frame))
+
+
+@pytest.fixture
+def pulse_clock(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr("custom_components.myhome.cover.time", clock)
+    return clock
+
+
+@pytest.mark.parametrize("raw", [102, 252])
+@pytest.mark.parametrize("poll", [True, False], ids=["queued-behind-poll", "f454-burst"])
+async def test_reversal_keeps_guard_and_final_stop(hass, pulse_clock, raw, poll):
+    """Replay both F454 ACK batches and drain, or hold the worker on another point."""
+    handler = _handler(hass, "F454")
+    cover = _build_timed_cover(
+        hass, handler, where="52", advanced=True, position=100 if raw == 102 else 0,
+        slat_tilt=True, slat_time=1.2,
+    )
+    cover._attr_current_cover_tilt_position = 50
+    first, second = (2, 1) if raw == 102 else (1, 2)
+    start, reverse = (DOWN, UP) if raw == 102 else (UP, DOWN)
+    snapshot = _dim("52", raw)
+    first_echo, second_echo = f"*2*1000#{first}*52##", f"*2*1000#{second}*52##"
+    old_moving, new_moving = _dim("52", raw, 10 + first), _dim("52", raw, 10 + second)
+    frames = []
+
+    async def retap():
+        pulse_clock.now += 0.12 if poll else 0.06
+        await cover.async_set_cover_tilt_position(tilt_position=100 if second == 1 else 0)
+
+    async def transmit(message, **kwargs):
+        frame = str(message)
+        frames.append(frame)
+        if frame == start:
+            _receive(cover, PREAMBLE, snapshot)
+            if poll:
+                _receive(cover, first_echo, STOP)
+            else:
+                await retap()
+        elif frame == "*#2*54*10##":
+            await retap()
+            _receive(cover, old_moving, start)
+            pulse_clock.now += 0.8
+        elif frame == reverse:
+            if poll:
+                _receive(cover, PREAMBLE, snapshot, second_echo, STOP, new_moving, reverse)
+            else:
+                # The 252 capture places the direction translation before the
+                # second ACK, the 102 capture places it in the drain.
+                _receive(cover, first_echo, STOP, PREAMBLE, old_moving)
+                if raw == 252:
+                    _receive(cover, second_echo)
+                pulse_clock.now += 0.06
+                if raw == 102:
+                    _receive(cover, second_echo)
+                _receive(cover, start, snapshot, STOP, new_moving, reverse)
+            pulse_clock.now += cover._tilt_duration
+        elif frame == STOP:
+            handler.send_buffer.put_nowait(None)
+        return []
+
+    try:
+        with patch("custom_components.myhome.gateway.OWNCommandSession") as factory:
+            session = factory.return_value
+            session.connect = AsyncMock(return_value={"Success": True})
+            session.close = AsyncMock()
+            session.send = AsyncMock(side_effect=transmit)
+            await cover.async_set_cover_tilt_position(tilt_position=100 if first == 1 else 0)
+            if poll:
+                await handler.send_status_request(OWNAutomationCommand.get_shutter_status("54"))
+            await asyncio.wait_for(handler.sending_loop(0), 2)
+            await asyncio.sleep(0)
+        assert frames == [start, *(["*#2*54*10##"] if poll else []), reverse, STOP]
+        assert not cover._is_tilting and cover._stop_task is None
+    finally:
+        _cleanup_cover(cover)
+
+
+@pytest.mark.parametrize("reason", ["rejection", "lock", "failure", "dim11", "plain", "expired", "confirmed"])
+async def test_reversal_withdrawal_or_external_takeover(hass, pulse_clock, reason):
+    gateway = _FakeGateway("F454")
+    cover = _build_timed_cover(hass, gateway, where="52", advanced=True, slat_tilt=True)
+    cover._attr_current_cover_tilt_position = 50
+    try:
+        await cover.async_close_cover_tilt()
+        assert cover._tilt_pulse()
+        gateway.deliveries[0][1].set_result(pulse_clock.now)
+        await cover.async_open_cover_tilt()
+        guard, timer = cover._tilt_pulse, cover._stop_task
+        assert guard.pre_check()
+        if reason == "failure":
+            gateway.deliveries[1][1].cancel()
+        elif reason == "dim11":
+            _receive(cover, "*#2*52*#11#001*40##")
+        elif reason == "plain":
+            _receive(cover, DOWN)
+        elif reason in ("expired", "confirmed"):
+            if reason == "expired":
+                pulse_clock.now += cover._echo_window + 0.1
+            else:
+                assert guard()
+                _receive(cover, UP)
+            _receive(cover, _dim("52", 102, 12), DOWN)
+        else:
+            _receive(cover, _dim("52", 102, info=14 if reason == "rejection" else 12))
+        await asyncio.wait_for(asyncio.gather(timer, return_exceptions=True), 1)
+        await asyncio.sleep(0)
+        assert not guard() and not cover._is_tilting
+        expected = [DOWN, UP]
+        if reason in ("failure", "lock", "rejection"):
+            expected.append(STOP)
+        assert [frame for frame, _ in gateway.deliveries] == expected
+    finally:
+        _cleanup_cover(cover)
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+async def test_withdrawn_reversal_stops_prior_motor_unless_taken_over(hass, pulse_clock, takeover):
+    """The worker drops UP after INFO 14, but DOWN still needs its own STOP."""
+    handler = _handler(hass, "F454")
+    cover = _build_timed_cover(hass, handler, where="52", advanced=True, slat_tilt=True)
+    cover._attr_current_cover_tilt_position = 50
+    frames = []
+
+    async def transmit(message, **kwargs):
+        frames.append(str(message))
+        if str(message) == DOWN:
+            _receive(cover, PREAMBLE, _dim("52", 102))
+        elif str(message) == "*#2*54*10##":
+            await cover.async_open_cover_tilt()
+            _receive(cover, _dim("52", 102, info=14))
+            await asyncio.sleep(0)
+            if takeover:
+                _receive(cover, "*#2*52*#11#001*40##")
+            else:
+                _receive(cover, _dim("52", 102, 12), DOWN)
+            handler.send_buffer.put_nowait(None)
+        return []
+
+    try:
+        with patch("custom_components.myhome.gateway.OWNCommandSession") as factory:
+            session = factory.return_value
+            session.connect = AsyncMock(return_value={"Success": True})
+            session.close = AsyncMock()
+            session.send = AsyncMock(side_effect=transmit)
+            await cover.async_close_cover_tilt()
+            await handler.send_status_request(OWNAutomationCommand.get_shutter_status("54"))
+            await asyncio.wait_for(handler.sending_loop(0), 2)
+        assert frames == [DOWN, "*#2*54*10##"] + ([] if takeover else [STOP])
+        assert not cover._is_tilting and cover._stop_task is None
+    finally:
+        _cleanup_cover(cover)
+
+
+async def _unconfirmed_pulse(hass, clock, raw, *, timed=False):
+    """Run to the STOP write with neither a DIM 10 nor a plain movement echo."""
+    gateway = _FakeGateway("F454")
+    cover = _build_timed_cover(
+        hass, gateway, where="52", advanced=not timed, strategy_name="timed" if timed else None,
+        position=47 if timed else (0 if raw == 252 else 100), slat_tilt=True, slat_time=1.6,
+    )
+    opening = raw == 252 and not timed
+    cover._attr_current_cover_tilt_position = 20 if opening else 80
+    if timed:
+        cover._position_drift_bound = 3.5
+    await cover.async_set_cover_tilt_position(tilt_position=50)
+    timer = cover._stop_task
+    assert cover._tilt_pulse()
+    gateway.deliveries[0][1].set_result(clock.now)
+    _receive(cover, PREAMBLE, _dim("52", raw), f"*2*1000#{1 if opening else 2}*52##", STOP)
+    clock.now += MOTOR_START_DELAY + 0.48
+    await asyncio.wait_for(timer, 1)
+    assert [frame for frame, _ in gateway.deliveries] == [UP if opening else DOWN, STOP]
+    return cover, gateway
+
+
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("raw", [102, 252, 65])
+async def test_timed_pulse_preserves_next_direction(hass, pulse_clock, raw, early):
+    cover, gateway = await _unconfirmed_pulse(hass, pulse_clock, raw, timed=True)
+    try:
+        assert cover.current_cover_position == 47
+        if not early:
+            gateway.deliveries[-1][1].set_result(pulse_clock.now)
+            await asyncio.sleep(0)
+        _receive(cover, PREAMBLE, _dim("52", raw), STOP)
+        if early:
+            gateway.deliveries[-1][1].set_result(pulse_clock.now)
+            await asyncio.sleep(0)
+        assert cover.current_cover_position == cover._start_position == 47
+        assert cover._position_drift_bound == 3.5
+        assert cover.is_closed is False and cover.current_cover_tilt_position == 80
+        await cover.async_set_cover_position(position=55)
+        assert gateway.deliveries[-1][0] == UP
+    finally:
+        _cleanup_cover(cover)
+
+
+@pytest.mark.parametrize("model", ["F454", "F461"])
+async def test_primary_reconnect_does_not_change_preamble(hass, pulse_clock, model, monkeypatch):
+    primary, standby = _handler(hass, "MH201"), _handler(hass, model, 2)
+    primary.is_connected = False
+    primary._get_standby_gateway = lambda: standby
+    primary._evaluate_failover = MagicMock()
+    standby._get_primary_gateway = lambda: primary
+    monkeypatch.setattr(MyHOMEGatewayHandler, "is_standby", property(lambda handler: handler is standby))
+    standby_tx, primary_tx = _FakeGateway(model), _FakeGateway("MH201")
+    standby._command_pool.send = standby_tx.send
+    primary._command_pool.send = primary_tx.send
+    cover = _build_timed_cover(hass, primary, where="52", advanced=True, position=50, slat_tilt=True)
+    unsubscribe = async_dispatcher_connect(hass, "myhome_message_" + primary.mac, cover.handle_event)
+    try:
+        await cover.async_close_cover_tilt()
+        timer = cover._stop_task
+        assert standby_tx.deliveries[0][0] == DOWN and cover._tilt_pulse()
+        await standby._process_message(_parse_event(PREAMBLE))
+        await asyncio.sleep(0)
+        assert cover._tilt_pulse.preamble
+        primary._on_event_connection_state_change(True)
+        assert primary.emits_cover_pre_move_stop is False
+        for frame in (_dim("52", 102), "*2*1000#2*52##", STOP, _dim("52", 102, 12), DOWN):
+            await primary._process_message(_parse_event(frame))
+            await asyncio.sleep(0)
+        assert cover._move_confirmed and cover._stop_task is timer
+        standby_tx.deliveries[0][1].set_result(pulse_clock.now)
+        pulse_clock.now += cover._tilt_duration
+        await asyncio.wait_for(timer, 1)
+        assert [frame for frame, _ in primary_tx.deliveries] == [STOP]
+        primary_tx.deliveries[0][1].set_result(pulse_clock.now)
+        await asyncio.sleep(0)
+        assert not cover._is_tilting and cover.current_cover_position == 100
+    finally:
+        unsubscribe()
+        _cleanup_cover(cover)
+
+
+@pytest.mark.parametrize(("raw", "target", "origin"), [(100, 0, 100), (102, 0, 100), (252, 100, 0), (102, 100, 100)])
+@pytest.mark.parametrize("written", [False, True])
+async def test_first_native_pulse_rebases_angle_and_budget(hass, pulse_clock, raw, target, origin, written):
+    gateway = _FakeGateway("F454")
+    cover = _build_timed_cover(
+        hass, gateway, where="52", advanced=True, position=None, slat_tilt=True, slat_time=1.2
+    )
+    cover.async_get_last_extra_data = AsyncMock(return_value=RestoredExtraData({"tilt": 50, "tilt_level": 50}))
+    await cover.async_restore_last_state(State(cover.entity_id, "open", {"current_position": 50, "current_tilt_position": 50}))
+    assert cover.current_cover_position is None and cover._restored_tilt_level == 50
+    try:
+        await cover.async_set_cover_tilt_position(tilt_position=target)
+        timer = cover._stop_task
+        if written:
+            gateway.deliveries[0][1].set_result(pulse_clock.now)
+            await asyncio.sleep(0)
+        _receive(cover, PREAMBLE, _dim("52", raw))
+        assert cover._tilt_pulse.committed is written
+        assert cover._tilt_initial_position == cover.current_cover_tilt_position == origin
+        assert cover._restored_tilt_level is None and cover._ran_since_start
+        assert cover._tilt_duration == pytest.approx(1.2 if target != origin else 0)
+        assert cover._stop_task is timer
+        if not written:
+            gateway.deliveries[0][1].set_result(pulse_clock.now)
+        _receive(cover, _dim("52", raw, 11 if target else 12), UP if target else DOWN)
+        pulse_clock.now += cover._tilt_duration
+        await asyncio.wait_for(timer, 1)
+        assert [frame for frame, _ in gateway.deliveries] == [UP if target else DOWN, STOP]
+        gateway.deliveries[-1][1].set_result(pulse_clock.now)
+        await asyncio.sleep(0)
+        assert cover.current_cover_tilt_position == target
+    finally:
+        _cleanup_cover(cover)
+
+
+@pytest.mark.parametrize("early", [True, False])
+@pytest.mark.parametrize(("raw", "end", "angle"), [(100, 99, 50), (102, 99, 50), (252, 1, 50), (102, 100, 80)])
+async def test_missing_motion_stop_level_order(hass, pulse_clock, early, raw, end, angle):
+    cover, gateway = await _unconfirmed_pulse(hass, pulse_clock, raw)
+    try:
+        if not early:
+            gateway.deliveries[-1][1].set_result(pulse_clock.now)
+            await asyncio.sleep(0)
+        _receive(cover, PREAMBLE, _dim("52", end), STOP)
+        if early:
+            gateway.deliveries[-1][1].set_result(pulse_clock.now)
+            await asyncio.sleep(0)
+        assert cover.current_cover_position == end
+        assert cover.current_cover_tilt_position == angle
+        _receive(cover, _dim("52", end + (1 if raw == 252 else -1)))
+        assert cover.current_cover_tilt_position == (100 if raw == 252 else 0)
+    finally:
+        _cleanup_cover(cover)
+
+
+@pytest.mark.parametrize("interruption", ["lock", "rejection", "motion", "translation", "level", "jump", "expiry", "new"])
+async def test_unconfirmed_end_cannot_claim_external_travel(hass, pulse_clock, interruption):
+    cover, gateway = await _unconfirmed_pulse(hass, pulse_clock, 102)
+    try:
+        gateway.deliveries[-1][1].set_result(pulse_clock.now)
+        await asyncio.sleep(0)
+        assert cover._unconfirmed_tilt_end is not None
+        if interruption == "new":
+            await cover.async_close_cover_tilt()
+        elif interruption == "expiry":
+            pulse_clock.now += cover._echo_window + 0.1
+            _receive(cover, _dim("52", 99))
+            assert cover.current_cover_tilt_position == 0
+        else:
+            _receive(cover, {
+                "lock": _dim("52", 100, info=12),
+                "rejection": _dim("52", 100, info=14),
+                "motion": DOWN,
+                "translation": "*2*1000#2*52##",
+                "level": "*#2*52*#11#001*40##",
+                "jump": _dim("52", 60),
+            }[interruption])
+        assert cover._unconfirmed_tilt_end is None
+    finally:
+        _cleanup_cover(cover)
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_committed_refusal_is_latest_stopped_evidence(hass, pulse_clock, explicit):
+    gateway = _FakeGateway("F454")
+    cover = _build_timed_cover(hass, gateway, where="52", advanced=True, position=99, slat_tilt=True)
+    cover._attr_current_cover_tilt_position = 80
+    try:
+        await cover.async_close_cover_tilt()
+        assert cover._tilt_pulse()
+        timer = cover._stop_task
+        gateway.deliveries[0][1].set_result(pulse_clock.now)
+        _receive(cover, PREAMBLE, _dim("52", 99))
+        cover.platform = MagicMock()
+        cover.async_schedule_update_ha_state.reset_mock()
+        _receive(cover, _dim("52", 102, info=14))
+        cover.async_schedule_update_ha_state.assert_called_once()
+        assert cover._stop_task is timer and not cover._move_confirmed
+        if explicit:
+            await cover.async_stop_cover()
+        else:
+            pulse_clock.now += 2
+            await asyncio.wait_for(timer, 1)
+        assert [frame for frame, _ in gateway.deliveries] == [DOWN, STOP]
+        gateway.deliveries[-1][1].set_result(pulse_clock.now)
+        await asyncio.sleep(0)
+        assert cover.current_cover_position == 100 and cover.current_cover_tilt_position == 80
+        assert not cover._is_tilting and cover._unconfirmed_tilt_end is None
     finally:
         _cleanup_cover(cover)
 
