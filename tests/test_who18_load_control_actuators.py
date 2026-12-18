@@ -492,7 +492,7 @@ async def test_issue_466_f523_load_control_trace_replay_end_to_end(hass: HomeAss
         assert bs_state.attributes["device_class"] == BinarySensorDeviceClass.PROBLEM
         assert bs_state.attributes["where"] == f"{where}#0"
         assert bs_state.attributes["forced"] is False
-        assert bs_state.attributes["below_threshold"] is False
+        assert bs_state.attributes["below_threshold"] is None
         assert bs_state.attributes["protection"] is False
         assert bs_state.attributes["local_phase"] is False
         assert bs_state.attributes["advanced"] is False
@@ -642,6 +642,9 @@ async def test_f523_restore_and_companion_pruning_preserves_f522_sensors(
     assert restored_state.state == STATE_ON
     assert restored_state.attributes["where"] == "72#0"
     assert restored_state.attributes["forced"] is False
+    assert restored_state.attributes["below_threshold"] is None
+    assert restored_state.attributes["advanced"] is False
+    assert restored_state.attributes["advanced_mode"] == "basic"
     for suffix in ("enable", "force", "end-force"):
         assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-{suffix}") is not None
 
@@ -1107,6 +1110,7 @@ async def test_binary_sensor_symbolic_config_invalid_where_entity_name_and_resto
     assert sensor._status is not None
     assert sensor._status.advanced is True
     assert sensor._status.advanced_mode == "advanced"
+    assert sensor.extra_state_attributes["below_threshold"] is False
 
     # Legacy DeviceRegistry fallback (no async_get_device_by_identifier) during bus discovery
     real_dr = dr.async_get(hass)
@@ -1158,6 +1162,87 @@ async def test_binary_sensor_symbolic_config_invalid_where_entity_name_and_resto
     assert set(lc_by_id) == {"72", "73"}
     assert lc_by_id["72"]._attr_name == "Oven Shed"
     assert lc_by_id["72"].device_class == BinarySensorDeviceClass.SAFETY
+
+
+async def test_load_control_below_threshold_gated_on_advanced_and_restore_compat(
+    hass: HomeAssistant,
+) -> None:
+    """Expose boolean below_threshold only on advanced (F522) units, None on basic (F523) units, and preserve restore compatibility."""
+    entry = await _setup_entry(hass, model="MyHomeServer1")
+    gateway = entry.runtime_data.gateway
+    reg = er.async_get(hass)
+
+    # Advanced F522 (advanced=1) exposes boolean below_threshold; basic F523 (advanced=0/2) exposes None
+    await _dispatch_raw(hass, "*#18*76#0*71*0*0*1*0*0*1##")
+    bs76_eid = reg.async_get_entity_id("binary_sensor", DOMAIN, f"{MAC}-18-76-load-control")
+    assert bs76_eid is not None
+    bs76_state = hass.states.get(bs76_eid)
+    assert bs76_state is not None
+    assert bs76_state.attributes["advanced"] is True
+    assert bs76_state.attributes["below_threshold"] is True
+
+    await _dispatch_raw(hass, "*#18*76#0*71*0*0*0*0*0*1##")
+    assert hass.states.get(bs76_eid).attributes["below_threshold"] is False  # type: ignore[union-attr]
+
+    await _dispatch_raw(hass, "*#18*76#0*71*0*0*0*0*0*2##")
+    assert hass.states.get(bs76_eid).attributes["below_threshold"] is None  # type: ignore[union-attr]
+
+    # Backward-compatible restore: 2.1.0b1 basic snapshot (below_threshold=False) normalizes to None
+    sensor_b1 = MyHOMELoadControlBinarySensor(
+        hass=hass,
+        name="Dryer Load",
+        entity_name=None,
+        device_id="74",
+        where="74",
+        manufacturer="BTicino",
+        model="F523",
+        gateway=gateway,
+    )
+    await sensor_b1.async_restore_last_state(
+        State(
+            "binary_sensor.dryer_load",
+            STATE_OFF,
+            {
+                "forced": False,
+                "below_threshold": False,
+                "protection": False,
+                "local_phase": False,
+                "advanced": False,
+                "advanced_mode": "",
+            },
+        )
+    )
+    assert sensor_b1._status is not None
+    assert sensor_b1._status.advanced is False
+    assert sensor_b1._status.advanced_mode == "basic"
+    assert sensor_b1.extra_state_attributes["below_threshold"] is None
+
+    # Incomplete advanced snapshot (advanced=True with below_threshold=None) restores is_on only
+    sensor_adv_incomplete = MyHOMELoadControlBinarySensor(
+        hass=hass,
+        name="Heater Load",
+        entity_name=None,
+        device_id="75",
+        where="75",
+        manufacturer="BTicino",
+        model="F522",
+        gateway=gateway,
+    )
+    await sensor_adv_incomplete.async_restore_last_state(
+        State(
+            "binary_sensor.heater_load",
+            STATE_ON,
+            {
+                "forced": False,
+                "below_threshold": None,
+                "protection": False,
+                "local_phase": False,
+                "advanced": True,
+            },
+        )
+    )
+    assert sensor_adv_incomplete._attr_is_on is True
+    assert sensor_adv_incomplete._status is None
 
 
 async def test_button_load_control_guards_nameless_fallback_and_ignored_pruning(
