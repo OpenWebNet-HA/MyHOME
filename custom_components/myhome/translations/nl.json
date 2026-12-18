@@ -850,7 +850,7 @@
     },
     "legacy_yaml_parse_error": {
       "title": "Kan myhome.yaml voor {gateway} niet laden",
-      "description": "MyHOME kon het bestand `{path}` voor {gateway} niet lezen of valideren.\n\n{error}\n\nHome Assistant negeert dit bestand en gebruikt de laatst geïmporteerde kopie als die beschikbaar is. Los de fout in het aangegeven bestand op en laad de MyHOME-gateway opnieuw via **Instellingen → Apparaten en diensten**."
+      "description": "MyHOME kon het bestand `{path}` voor {gateway} niet lezen of valideren.\n\n```\n{error}\n```\n\nHome Assistant negeert dit bestand en gebruikt de laatst geïmporteerde kopie als die beschikbaar is. Los de fout in het aangegeven bestand op en laad de MyHOME-gateway opnieuw via **Instellingen → Apparaten en diensten**."
     },
     "incompatible_decoder_platform": {
       "title": "Decoder {decoder} gebruikt een niet-ondersteunde integratie ({platform})",

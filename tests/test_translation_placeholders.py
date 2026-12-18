@@ -94,13 +94,15 @@ def test_no_single_quoted_placeholders(relative_path: str) -> None:
 
 @pytest.mark.parametrize("language", ["en", *LANGUAGES])
 def test_legacy_yaml_parse_error_translation(language: str) -> None:
-    """Every locale names the gateway and shows the file and error in the repair."""
+    """Every locale names the gateway and renders the error in a Markdown code block."""
     source = _strings(COMPONENT / "strings.json")
     translated = _strings(COMPONENT / "translations" / f"{language}.json")
     for field, placeholders in (("title", {"gateway"}), ("description", {"gateway", "path", "error"})):
         key = f"issues.legacy_yaml_parse_error.{field}"
         assert set(PLACEHOLDER.findall(translated[key])) == placeholders
         assert (translated[key] == source[key]) == (language == "en")
+    assert "\n\n```\n{error}\n```\n\n" in source["issues.legacy_yaml_parse_error.description"]
+    assert "\n\n```\n{error}\n```\n\n" in translated["issues.legacy_yaml_parse_error.description"]
 
 
 def test_unconfigured_timezone_real_newlines_and_localized_strings() -> None:

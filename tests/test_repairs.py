@@ -48,6 +48,49 @@ async def test_legacy_yaml_error_details(hass: HomeAssistant) -> None:
         assert "[redacted]" in issue.translation_placeholders["error"]
 
 
+async def test_legacy_yaml_error_markdown_code_fence_safety(hass: HomeAssistant) -> None:
+    """Preserve PyYAML angle-bracket tokens verbatim and prevent backtick fence breakouts."""
+    registry = ir.async_get(hass)
+    issue_id = "legacy_yaml_parse_error_entry"
+    path = "/config/myhome.yaml"
+
+    # PyYAML tokens like <block end> / '<stream end>' must be kept intact for code-block rendering.
+    pyyaml_err = "while parsing a block mapping: expected <block end>, but found '<stream end>'"
+    async_create_legacy_yaml_parse_error_issue(hass, "entry", "F454", path, pyyaml_err)
+    issue = registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert issue.translation_placeholders["error"] == pyyaml_err
+
+    # Runs of 3+ backticks must be neutralized so they cannot close the Markdown fence,
+    # while single and double backticks remain intact.
+    async_create_legacy_yaml_parse_error_issue(
+        hass, "entry", "F454", path, "bad `key` and ``val`` near ``` and ```` markers"
+    )
+    issue = registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert issue.translation_placeholders["error"] == "bad `key` and ``val`` near ''' and ''' markers"
+    assert "```" not in issue.translation_placeholders["error"]
+
+    # Backtick runs straddling the 400-char cap and mixed with secrets must remain safe.
+    async_create_legacy_yaml_parse_error_issue(
+        hass, "entry", "F454", path, "a" * 397 + "```" + "b" * 20
+    )
+    issue = registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert len(issue.translation_placeholders["error"]) == 400
+    assert "```" not in issue.translation_placeholders["error"]
+    assert issue.translation_placeholders["error"].endswith("''…")
+
+    async_create_legacy_yaml_parse_error_issue(
+        hass, "entry", "F454", path, "near ``` token: supersecret"
+    )
+    issue = registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert "```" not in issue.translation_placeholders["error"]
+    assert "supersecret" not in issue.translation_placeholders["error"]
+    assert "[redacted]" in issue.translation_placeholders["error"]
+
+
 async def test_auth_repair_issue_lifecycle(hass: HomeAssistant) -> None:
     """Test creating and deleting an authentication repair issue."""
     issue_registry = ir.async_get(hass)
