@@ -1417,7 +1417,7 @@ def automation_dim10_info(message: Any) -> int | None:
     if raw_info is None or isinstance(raw_info, bool):
         return None
     info_str = str(raw_info).strip()
-    if not _is_ascii_uint(info_str):
+    if len(info_str) > 10 or not _is_ascii_uint(info_str):
         return None
     return int(info_str)
 

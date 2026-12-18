@@ -936,6 +936,7 @@ class MyHOMEScopeCover(MyHOMECover):
                 member._cancel_stop_task()
             if (
                 was_tilting
+                or member._protective_tilt is not None
                 or member._pulse_ended_at is not None
                 or member._tilt_followup_task is not None
             ):
@@ -971,6 +972,7 @@ class MyHOMEScopeCover(MyHOMECover):
         record_end: bool = True,
         unstopped: bool = False,
         direction_failed: bool | None = None,
+        stop_delivered: bool = False,
     ) -> None:
         start = self._tilt_start_time
         # The members' levels come on their own addresses: what ends this pulse without a
@@ -979,7 +981,7 @@ class MyHOMEScopeCover(MyHOMECover):
         failed = self._pulse_direction_failed() if direction_failed is None else direction_failed
         record_end = record_end and not failed
         super()._apply_tilt_stop(
-            at, record_end=record_end, unstopped=unstopped, direction_failed=failed
+            at, record_end=record_end, unstopped=unstopped, direction_failed=failed, stop_delivered=stop_delivered
         )
         followers, self._pulse_followers = self._pulse_followers, []
         for member in followers:
@@ -987,7 +989,7 @@ class MyHOMEScopeCover(MyHOMECover):
                 if member._tilt_start_time is None:
                     member._tilt_start_time = start
                 member._apply_tilt_stop(
-                    at, record_end=record_end, unstopped=unstopped, direction_failed=failed
+                    at, record_end=record_end, unstopped=unstopped, direction_failed=failed, stop_delivered=stop_delivered
                 )
                 member._publish_state()
 
