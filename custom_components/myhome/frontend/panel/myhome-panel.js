@@ -340,16 +340,20 @@ class MyHomePanel extends HTMLElement {
     return { entryId: targetEntryId, cover: coverEntityId, rawCover: deepLink.cover || null };
   }
 
-  _applyCalibrationDeepLink(deepLink) {
+  _applyCalibrationDeepLink(deepLink, { fromPopstate = false } = {}) {
     if (!deepLink) return;
     if (deepLink.cover) {
       this._calibrationTab.leaveWizardForNavigation({ keepLayer: true });
       const rawCover = deepLink.rawCover;
-      const accepted = this._calibrationTab.requestCover(deepLink.entryId, deepLink.cover, {
-        replace: true,
-        returnTo: () => this._clearDeepLinkCoverOnClose(rawCover),
-      });
-      if (!accepted) this._calibrationTab.dismissOverlay();
+      const openCover = () => {
+        const accepted = this._calibrationTab.requestCover(deepLink.entryId, deepLink.cover, {
+          replace: true,
+          returnTo: () => this._clearDeepLinkCoverOnClose(rawCover),
+        });
+        if (!accepted) this._calibrationTab.dismissOverlay();
+      };
+      if (fromPopstate) this._calibrationTab.withDeferredLayerPush(openCover);
+      else openCover();
       return;
     }
     this._calibrationTab.dismissOverlay();
@@ -403,11 +407,11 @@ class MyHomePanel extends HTMLElement {
     const skip = this._popSkip;
     this._popSkip = null;
     if (skip === "stay") return;
-    if (skip === "sync") { this._syncGatewayFromUrl(); return; }
+    if (skip === "sync") { this._syncGatewayFromUrl({ fromPopstate: true }); return; }
     if (this._popAsking || this._locationAsking) { this._popSkip = "stay"; history.forward(); return; }
     const next = this._readUrlQuery(url);
     const pending = next.key !== this._urlQuery && this._beforeLeave ? this._beforeLeave() : null;
-    if (!pending) { this._syncGatewayFromUrl(); return; }
+    if (!pending) { this._syncGatewayFromUrl({ fromPopstate: true }); return; }
     const back = new URL(url.href);
     this._writeUrlQuery(back, this._lastUrlParts);
     history.pushState(null, "", back.href);
@@ -422,11 +426,32 @@ class MyHomePanel extends HTMLElement {
     this._popAsking = asking;
   }
 
-  _syncGatewayFromUrl({ explicit = false } = {}) {
+  _syncGatewayFromUrl({ explicit = false, fromPopstate = false } = {}) {
     if (!this.isConnected) return false;
     const url = new URL(window.location.href);
     if (!this._isPanelUrl(url)) {
       this._leftPanel = true;
+      return false;
+    }
+    if (fromPopstate && this._calibrationTab.isPoppingLayer(url)) return false;
+    if (
+      fromPopstate &&
+      !this._data &&
+      this._pendingDeepLink?.cover &&
+      this._pendingDeepLink.layer != null &&
+      this._pendingDeepLink.layerAt === url.href &&
+      window.history.state?.myhomeCalibration !== this._pendingDeepLink.layer
+    ) {
+      this._clearDeepLinkParams({ keepTab: true });
+      if (this._lastUrlParts?.tab === "calibration") {
+        this._pendingDeepLink = {
+          entryId: this._lastUrlParts.entryId,
+          tab: "calibration",
+          cover: null,
+          layer: null,
+          layerAt: null,
+        };
+      }
       return false;
     }
     const parts = this._readUrlQuery(url);
@@ -458,7 +483,15 @@ class MyHomePanel extends HTMLElement {
       this._filters = { query: "", category: "", area: "" };
       const search = this.shadowRoot.getElementById("search");
       if (search) search.value = "";
-      this._pendingDeepLink = { entryId: parts.entryId, tab: "calibration", cover: parts.cover };
+      const historyLayer = window.history.state?.myhomeCalibration;
+      const layer = parts.cover && Number.isInteger(historyLayer) && historyLayer > 0 ? historyLayer : null;
+      this._pendingDeepLink = {
+        entryId: parts.entryId,
+        tab: "calibration",
+        cover: parts.cover,
+        layer,
+        layerAt: layer ? url.href : null,
+      };
     } else {
       this._pendingDeepLink = null;
       if (prevTab === "calibration" || explicit || returningFromOtherPage) this._coverView = "devices";
@@ -469,7 +502,7 @@ class MyHomePanel extends HTMLElement {
         ? this._t("gatewayNotFound") : "");
       this._renderInventory();
       if (deepLink) {
-        this._applyCalibrationDeepLink(deepLink);
+        this._applyCalibrationDeepLink(deepLink, { fromPopstate });
         this.shadowRoot.getElementById("cover-calibration-tab")?.scrollIntoView?.({ block: "start" });
       }
       return true;
