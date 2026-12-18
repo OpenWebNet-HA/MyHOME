@@ -420,6 +420,26 @@ This notice is informational. Once you have verified your entities in Home Assis
 
 ---
 
+## Legacy YAML Load Error
+
+**Repair Key**: `legacy_yaml_parse_error`<br>
+**Severity**: `WARNING`<br>
+**Auto-Resolving**: Yes<br>
+**Fixable via UI**: No
+
+### What it means
+MyHOME could not read or validate `myhome.yaml`. The warning shows the gateway, file path and error. Home Assistant ignores the whole file, even when only one device has an invalid option. Existing entities may still appear, and the gateway uses its [last imported copy](#legacy-yaml-configuration-imported) if it has one.
+
+### How to resolve
+1. Check the path in the warning. A custom `config_file_path` may point to a different file than `/config/myhome.yaml`. Make sure Home Assistant can read it.
+2. Correct the reported YAML syntax or option. For example, remove `open_time` and `close_time` from `cover:` and use [cover calibration](../configuration/covers.md) to set travel times. Configure the gateway host, port and password in Home Assistant. If several gateways are enabled, put each gateway's platforms under its MAC address.
+3. Under **Settings → Devices & Services → MyHOME**, open the affected gateway's menu and select **Reload**. If another error appears, correct it and reload again.
+
+### How it clears
+On the next reload or restart, the warning clears if the file validates, is empty or has been removed. A valid file with sections only for other gateways also clears the warning. Removing the file leaves the saved copy in use.
+
+---
+
 ## Cover Actuator Run-Time Cutoff
 
 **Repair Key**: `cover_calibration_cutoff`  

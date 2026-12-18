@@ -72,6 +72,7 @@ ISSUE_INVALID_DECODER = "invalid_decoder"
 ISSUE_AMBIGUOUS_COMPANION = "ambiguous_companion"
 ISSUE_MULTIPLE_AUDIO_GATEWAYS = "multiple_audio_gateways"
 ISSUE_LEGACY_YAML_IMPORTED = "legacy_yaml_imported"
+ISSUE_LEGACY_YAML_PARSE_ERROR = "legacy_yaml_parse_error"
 ISSUE_COVER_CALIBRATION_CUTOFF = "cover_calibration_cutoff"
 ISSUE_COVER_LEGACY_CUTOFF = "cover_legacy_calibration_cutoff"
 
@@ -99,6 +100,36 @@ def async_create_legacy_yaml_imported_issue(
 def async_delete_legacy_yaml_imported_issue(hass: HomeAssistant, entry_id: str) -> None:
     """Remove the import warning when the saved YAML snapshot is cleared."""
     async_delete_issue(hass, DOMAIN, f"{ISSUE_LEGACY_YAML_IMPORTED}_{entry_id}")
+
+
+def async_create_legacy_yaml_parse_error_issue(
+    hass: HomeAssistant, entry_id: str, gateway_name: str, file_path: str, error: str
+) -> None:
+    """Report the latest failure to read or validate this gateway's myhome.yaml."""
+    # A parser may quote YAML source or append a value to a validation path
+    # such as data['password']. Drop the entire value, including any newlines.
+    detail = re.sub(
+        r"""(?i)\b(password|pin_code|token|secret|api_key)\b['"]?\]?\s*(?:[:=]|\. got\b).*""",
+        r"\1: [redacted]",
+        " ".join(error.split()),
+    )
+    if len(detail) > 400:
+        detail = detail[:399].rstrip() + "…"
+    async_create_issue(
+        hass,
+        DOMAIN,
+        f"{ISSUE_LEGACY_YAML_PARSE_ERROR}_{entry_id}",
+        is_fixable=False,
+        severity=IssueSeverity.WARNING,
+        translation_key=ISSUE_LEGACY_YAML_PARSE_ERROR,
+        translation_placeholders={"gateway": gateway_name, "path": file_path, "error": detail},
+        learn_more_url="https://openwebnet-ha.github.io/MyHOME/latest/diagnostics/repair-issues/#legacy-yaml-load-error",
+    )
+
+
+def async_delete_legacy_yaml_parse_error_issue(hass: HomeAssistant, entry_id: str) -> None:
+    """Clear the warning once the file is valid or no longer present."""
+    async_delete_issue(hass, DOMAIN, f"{ISSUE_LEGACY_YAML_PARSE_ERROR}_{entry_id}")
 
 
 def async_create_unknown_model_issue(hass: HomeAssistant, entry_id: str, code: str) -> None:

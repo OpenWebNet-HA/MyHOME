@@ -92,6 +92,17 @@ def test_no_single_quoted_placeholders(relative_path: str) -> None:
     assert not offending, f"{relative_path}: single-quoted placeholders break ICU/hassfest: {offending}"
 
 
+@pytest.mark.parametrize("language", ["en", *LANGUAGES])
+def test_legacy_yaml_parse_error_translation(language: str) -> None:
+    """Every locale names the gateway and shows the file and error in the repair."""
+    source = _strings(COMPONENT / "strings.json")
+    translated = _strings(COMPONENT / "translations" / f"{language}.json")
+    for field, placeholders in (("title", {"gateway"}), ("description", {"gateway", "path", "error"})):
+        key = f"issues.legacy_yaml_parse_error.{field}"
+        assert set(PLACEHOLDER.findall(translated[key])) == placeholders
+        assert (translated[key] == source[key]) == (language == "en")
+
+
 def test_unconfigured_timezone_real_newlines_and_localized_strings() -> None:
     """Verify unconfigured_timezone newlines/localization and fixed PR #1028 keys in nl/fr/it."""
     english = _strings(COMPONENT / "strings.json")
