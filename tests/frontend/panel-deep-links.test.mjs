@@ -2116,3 +2116,310 @@ test("In-flight history.back() popstate defers _deferredLayerPush out of active 
     await tick(4);
   }
 });
+
+test("Navigating from an open cover deep-link to another HA page and pressing Back twice closes the card and leaves /myhome without a Back trap", async () => {
+  const prevGlobalMM = globalThis.matchMedia;
+  const prevWindowMM = window.matchMedia;
+  const animatedMM = (query) => ({
+    matches: query === "(min-width: 0px)",
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  globalThis.matchMedia = animatedMM;
+  window.matchMedia = animatedMM;
+  const origPushState = window.history.pushState.bind(window.history);
+  try {
+    // 1. Detached/re-attached <myhome-panel> (HA partial-panel-resolver navigating /lovelace/0 -> deep-link -> /config/repairs -> Back × 3)
+    window.history.replaceState({ root: true }, "", "/lovelace/0");
+    window.history.pushState(
+      { from: "/lovelace/0" },
+      "",
+      "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+    );
+    const { panel, root } = await mountAt(
+      "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+      { preserveHistory: true },
+    );
+    const tab = panel._calibrationTab;
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    const initialLayer = tab._layer;
+    assert.ok(Number.isInteger(initialLayer) && initialLayer > 0);
+    assert.equal(window.history.state?.myhomeCalibration, initialLayer);
+
+    // Step 2: Navigate to /config/repairs while card is open (HA pushes /config/repairs, fires location-changed, detaches panel)
+    window.history.pushState({ from: "/myhome?entry_id=one&tab=calibration&cover=cover.cucina" }, "", "/config/repairs");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    panel.remove();
+    await tick(6);
+    assert.equal(window.location.pathname, "/config/repairs");
+
+    // Step 3: Press Back to return to /myhome -> HA re-attaches cached panel on popstate; existing layer is adopted with 0 pushState calls
+    let pushesOnReturn = 0;
+    window.history.pushState = (...args) => {
+      pushesOnReturn += 1;
+      return origPushState(...args);
+    };
+    const reattachOnPop = () => {
+      if (window.location.pathname.startsWith("/myhome") && !panel.isConnected) {
+        document.body.append(panel);
+      }
+      if (!window.location.pathname.startsWith("/myhome") && panel.isConnected) {
+        panel.remove();
+      }
+    };
+    window.addEventListener("popstate", reattachOnPop);
+    try {
+      window.history.back();
+      await tick(10);
+      assert.equal(window.location.pathname, "/myhome");
+      assert.equal(window.location.search, "?entry_id=one&tab=calibration&cover=cover.cucina");
+      assert.equal(openCard(root)?.dataset.entity, "cover.cucina", "Step 3: cover card reopens on Back from Repairs");
+      assert.equal(pushesOnReturn, 0, "Step 3: adopting existing myhomeCalibration entry must not push a duplicate layer");
+      assert.equal(tab._layer, initialLayer);
+      assert.equal(window.history.state?.myhomeCalibration, initialLayer);
+
+      // Forward history to /config/repairs remains intact because Step 3 did not call pushState
+      window.history.forward();
+      await tick(6);
+      assert.equal(window.location.pathname, "/config/repairs");
+      window.history.back();
+      await tick(10);
+      assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+      assert.equal(pushesOnReturn, 0);
+
+      // Step 4: Press Back -> closes cover card (after fade) and strips &cover= on the base /myhome entry
+      window.history.back();
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      await tick(8);
+      assert.equal(openCard(root), null, "Step 4: Back closes cover card");
+      assert.equal(window.location.pathname, "/myhome");
+      assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+      assert.equal(window.history.state?.myhomeCalibration, undefined);
+      assert.equal(window.history.state?.from, "/lovelace/0");
+
+      // Step 5: Press Back -> immediately returns to /lovelace/0 (no Back trap, no myhomeCalibration counter loop)
+      window.history.back();
+      await tick(8);
+      assert.equal(window.location.pathname, "/lovelace/0", "Step 5: single Back returns to page before deep-link");
+      assert.equal(window.history.state?.myhomeCalibration, undefined);
+    } finally {
+      window.removeEventListener("popstate", reattachOnPop);
+      window.history.pushState = origPushState;
+    }
+
+    // 2. Same 5-step flow when <myhome-panel> stays connected in DOM across /config/repairs, closing via ✕ after Back
+    window.history.replaceState({ root: true }, "", "/lovelace/0");
+    window.history.pushState(
+      { from: "/lovelace/0" },
+      "",
+      "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+    );
+    document.body.append(panel);
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(10);
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+
+    window.history.pushState({ from: "/myhome?entry_id=one&tab=calibration&cover=cover.cucina" }, "", "/config/repairs");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(4);
+    assert.equal(panel._leftPanel, true);
+
+    window.history.back();
+    await tick(8);
+    assert.equal(window.location.pathname, "/myhome");
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+
+    root.querySelector(".cal-page-close").click();
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    await tick(8);
+    assert.equal(openCard(root), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/lovelace/0");
+    panel.remove();
+  } finally {
+    window.history.pushState = origPushState;
+    globalThis.matchMedia = prevGlobalMM;
+    window.matchMedia = prevWindowMM;
+  }
+});
+
+test("URL-sync popstate onto an entry retaining &cover= defers _layerPush out of popstate dispatch, handles multi-cover Back/go(-2), and cancels slow-WS pending cover on rapid double-Back", async () => {
+  const origPushState = window.history.pushState.bind(window.history);
+
+  // 1. Same-popstate URL-sync path: Back from Calibration list onto an earlier history entry that still has &cover= and state: null
+  window.history.replaceState(null, "", "/lovelace/0");
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  const { panel, root } = await mountAt(
+    "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+    { preserveHistory: true },
+  );
+  const tab = panel._calibrationTab;
+  try {
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+
+    // Switching to Bus Monitor then back to Calibration unmarks the top entry in place while leaving Entry 1 with &cover=cover.cucina (state: null)
+    root.querySelector('[data-view="bus"]').click();
+    await tick(4);
+    root.querySelector('[data-view="entities"]').click();
+    await tick(4);
+    root.querySelector('[data-action="cover-view"][data-id="calibration"]').click();
+    await tick(6);
+    assert.equal(openCard(root), null);
+    assert.equal(tab._layer, null);
+    assert.equal(window.location.search, "?entry_id=one");
+
+    // Track synchronous pushState during popstate when pressing Back onto Entry 1 (?entry_id=one&tab=calibration&cover=cover.cucina, state: null)
+    let syncPushDuringPop = 0;
+    let inPop = false;
+    const onPopStart = () => { inPop = true; };
+    const onPopEnd = () => { inPop = false; };
+    window.addEventListener("popstate", onPopStart, true);
+    window.addEventListener("popstate", onPopEnd);
+    window.history.pushState = (...args) => {
+      if (inPop) syncPushDuringPop += 1;
+      return origPushState(...args);
+    };
+    try {
+      window.history.back();
+      await tick(8);
+    } finally {
+      window.removeEventListener("popstate", onPopStart, true);
+      window.removeEventListener("popstate", onPopEnd);
+      window.history.pushState = origPushState;
+    }
+
+    assert.equal(syncPushDuringPop, 0, "URL-sync popstate must defer _layerPush out of synchronous popstate dispatch");
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina", "CalibrationTab._popped must not close the card opened by URL-sync popstate");
+    assert.ok(Number.isInteger(tab._layer) && window.history.state?.myhomeCalibration === tab._layer);
+
+    // Next Back closes cover.cucina and strips &cover= on Entry 1; final Back exits /myhome to /lovelace/0
+    window.history.back();
+    await tick(8);
+    assert.equal(openCard(root), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/lovelace/0");
+
+    // 2. Sequential cover deep-links (cover.cucina -> cover.salotto) and history.go(-2) unwind cleanly via Back
+    window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(8);
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+
+    window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.salotto");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(8);
+    assert.equal(openCard(root)?.dataset.entity, "cover.salotto");
+    assert.equal(window.history.state?.myhomeCalibration, tab._layer);
+
+    // Jump 2 steps back (past cover.salotto's synthetic layer and base entry) directly onto cover.cucina's layer entry
+    window.history.go(-2);
+    await tick(8);
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    assert.equal(window.history.state?.myhomeCalibration, tab._layer);
+
+    window.history.back();
+    await tick(8);
+    assert.equal(openCard(root), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/lovelace/0");
+
+    // 3. Simulated reload persisted myhomeCalibration (> current layerCount) adopts cleanly without colliding IDs, while URL mismatch unmarks stale layer
+    const bumpedId = tab._layer ? tab._layer + 500 : 500;
+    window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+    window.history.pushState({ myhomeCalibration: bumpedId }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(8);
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    assert.equal(tab._layer, bumpedId, "persisted reload layer id adopted in place and advances layerCount");
+
+    // Mutating URL while preserving bumpedId in history.state causes next _layerPush to unmark bumpedId rather than adopt across mismatched URLs
+    tab._page = null;
+    tab._layer = null;
+    window.history.replaceState({ myhomeCalibration: bumpedId }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.salotto");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(8);
+    assert.equal(openCard(root)?.dataset.entity, "cover.salotto");
+    assert.ok(tab._layer > bumpedId, "next layer id strictly exceeds adopted persisted reload id");
+    window.history.back();
+    await tick(8);
+    assert.equal(openCard(root), null);
+    assert.equal(window.history.state?.myhomeCalibration, undefined, "mismatched stale layer was unmarked before pushing new layer");
+  } finally {
+    window.history.pushState = origPushState;
+    panel.remove();
+    document.body.replaceChildren();
+    await tick(4);
+  }
+
+  // 4. Rapid double-Back from /config/repairs while slow WS overview is still in flight cancels pending cover and strips &cover=
+  const data = baseInventory();
+  let overviewDelayMs = 0;
+  const slowHass = {
+    language: "en",
+    states: {
+      "cover.cucina": { state: "open", attributes: { friendly_name: "Tapparella cucina" } },
+    },
+    connection: { subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} },
+    callWS: async (message) => {
+      if (message.type === "myhome/panel/inventory") return structuredClone(data);
+      if (message.type === "myhome/cover_profiles/overview") {
+        if (overviewDelayMs) await new Promise((resolve) => setTimeout(resolve, overviewDelayMs));
+        return overviewFor(message.entry_id);
+      }
+      if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+      return { session: null };
+    },
+  };
+  window.history.replaceState(null, "", "/lovelace/0");
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  const slowPanel = document.createElement("myhome-panel");
+  slowPanel.panel = { url_path: "myhome" };
+  slowPanel.hass = slowHass;
+  document.body.append(slowPanel);
+  try {
+    await tick(8);
+    assert.equal(openCard(slowPanel.shadowRoot)?.dataset.entity, "cover.cucina");
+
+    window.history.pushState(null, "", "/config/repairs");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    slowPanel.remove();
+    await tick(4);
+
+    // Enable 50 ms WS overview delay, press Back #1 (/config/repairs -> layer entry), re-attach panel, then press Back #2 before overview resolves
+    overviewDelayMs = 50;
+    window.history.back();
+    await tick(2);
+    document.body.append(slowPanel);
+    await tick(2);
+    assert.ok(slowPanel._calibrationTab._pendingCover?.layer != null, "pending cover tracks adopted history layer while WS overview loads");
+
+    window.history.back();
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    await tick(8);
+
+    assert.equal(openCard(slowPanel.shadowRoot), null, "rapid second Back cancels pending cover before slow WS overview resolves");
+    assert.equal(window.location.pathname, "/myhome");
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/lovelace/0");
+  } finally {
+    slowPanel.remove();
+    document.body.replaceChildren();
+    await tick(4);
+  }
+});

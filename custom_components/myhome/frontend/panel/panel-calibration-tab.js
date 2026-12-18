@@ -16,8 +16,14 @@ export const ICON = Object.freeze({ calibrate: "mdi:timer-outline", refine: text
 const FLOW_OUT_MS = 160;
 /** How long the tendina takes to slide down (its CSS animation uses the same). */
 const SHEET_OUT_MS = 220;
-/** The ids of the history entries of what opens over the list (one at a time). */
+/** The ids of the history entries of what opens over the list (one at a time), and the address each was pushed on. */
 let layerCount = 0;
+const layerUrls = new Map();
+const rememberLayerUrl = (id, href) => {
+  layerUrls.delete(id);
+  layerUrls.set(id, href);
+  if (layerUrls.size > 256) layerUrls.delete(layerUrls.keys().next().value);
+};
 // Every showing of a Calibration tab on this page (a panel drawn again shows a new one): `_away` reads it.
 let shownCount = 0;
 /**
@@ -2308,6 +2314,39 @@ export class CalibrationTab {
   }
 
   /**
+   * Whether the active `popstate` just popped this tab's synthetic overlay entry back onto the same URL it was pushed
+   * from (closing the open or pending overlay rather than navigating to another deep-link target).
+   */
+  isPoppingLayer(url) {
+    const view = this._context?.host?.ownerDocument?.defaultView;
+    const href = typeof url === "string" ? url : url?.href;
+    if (!href || !view?.history) return false;
+    if (this._layer && this._layerAt) {
+      return href === this._layerAt && view.history.state?.myhomeCalibration !== this._layer;
+    }
+    const pendingId = this._pendingCover?.layer;
+    if (pendingId) {
+      const knownAt = layerUrls.get(pendingId);
+      return (!knownAt || href === knownAt) && view.history.state?.myhomeCalibration !== pendingId;
+    }
+    return false;
+  }
+
+  /**
+   * Run a synchronous URL-sync action during an active `popstate` dispatch so any new history layer is pushed in a
+   * microtask after the current `popstate` listeners finish instead of colliding with `_popped` on the same event.
+   */
+  withDeferredLayerPush(callback) {
+    const previous = this._deferringLayerPush;
+    this._deferringLayerPush = true;
+    try {
+      return callback();
+    } finally {
+      this._deferringLayerPush = previous;
+    }
+  }
+
+  /**
    * Another tab (Profiles, Devices; docs/panel-calibration-open-cover.md) opens a cover's card
    * here, as soon as the list knows the cover. `returnTo`, when given, is called once when the card, and whatever was
    * opened from it (Cambia profilo, a flow), closes back to the list. Refused (false) while a wizard, a
@@ -2316,18 +2355,33 @@ export class CalibrationTab {
   requestCover(entryId, entityId, { returnTo = null, replace = false } = {}) {
     if (this._mode.kind !== "list") return false;
     const onReturn = typeof returnTo === "function" ? returnTo : null;
+    const view = this._context?.host?.ownerDocument?.defaultView;
+    const currentEntryLayer = () => {
+      const candidate = view?.history?.state?.myhomeCalibration;
+      if (!Number.isInteger(candidate) || candidate <= 0) return null;
+      if (this._pendingLayerPop?.id === candidate || this._inflightLayerPop?.id === candidate) return null;
+      const knownAt = layerUrls.get(candidate);
+      return !knownAt || knownAt === view.location.href ? candidate : null;
+    };
+    const reconcileLayer = () => {
+      if (this._layer && view?.history && view.history.state?.myhomeCalibration !== this._layer) {
+        this._layer = null;
+      }
+      this._layerPush();
+    };
     if (replace && this._dialog) this._closeDialog();
     if (this._page || this._assign) {
       if (!replace) return false;
       const inCurrentGateways = Boolean(this._context?.gateways?.some((entry) => entry.entry_id === entryId));
       if (!inCurrentGateways) {
-        this._pendingCover = { entryId, entityId, returnTo: onReturn };
+        this._pendingCover = { entryId, entityId, returnTo: onReturn, layer: currentEntryLayer() };
         return true;
       }
       const key = JSON.stringify([entryId, entityId]);
       if (this._page === key && !this._assign) {
         this._cancelPageClose();
         this._coverReturn = onReturn;
+        reconcileLayer();
         return true;
       }
       if (this._item(key)) {
@@ -2346,17 +2400,18 @@ export class CalibrationTab {
           this._renderView();
           this._pageDialog?.querySelector(".cal-flow-box")?.focus({ preventScroll: true });
         }
+        reconcileLayer();
         return true;
       }
       const row = this._rows.get(entryId);
       if (!row || (!row.data && !row.error && !row.removed)) {
         this.dismissOverlay();
-        this._pendingCover = { entryId, entityId, returnTo: onReturn };
+        this._pendingCover = { entryId, entityId, returnTo: onReturn, layer: currentEntryLayer() };
         return true;
       }
       return false;
     }
-    this._pendingCover = { entryId, entityId, returnTo: onReturn };
+    this._pendingCover = { entryId, entityId, returnTo: onReturn, layer: currentEntryLayer() };
     if (this._context) this._render();
     return true;
   }
@@ -2524,10 +2579,12 @@ export class CalibrationTab {
         if (view.location.href === pending.at) {
           this._layer = pending.id;
           this._layerAt = pending.at;
+          rememberLayerUrl(pending.id, pending.at);
           return;
         }
         const { myhomeCalibration, ...rest } = view.history.state;
         void myhomeCalibration;
+        layerUrls.delete(pending.id);
         try { view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href); } catch { /* no history */ }
       }
     }
@@ -2539,8 +2596,43 @@ export class CalibrationTab {
       };
       return;
     }
+    const existing = view.history.state?.myhomeCalibration;
+    if (Number.isInteger(existing) && existing > 0) {
+      const knownAt = layerUrls.get(existing);
+      if (!knownAt || knownAt === view.location.href) {
+        if (existing > layerCount) layerCount = existing;
+        rememberLayerUrl(existing, view.location.href);
+        this._layer = existing;
+        this._layerAt = view.location.href;
+        return;
+      }
+      const { myhomeCalibration, ...rest } = view.history.state;
+      void myhomeCalibration;
+      layerUrls.delete(existing);
+      try { view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href); } catch { /* no history */ }
+    }
+    if (this._deferringLayerPush) {
+      const deferred = () => {
+        if (!this._layer && this._context && (this._page || this._assign || this._mode.kind !== "list")) {
+          this._layerPush();
+        }
+      };
+      this._deferredLayerPush = deferred;
+      queueMicrotask(() => {
+        if (this._deferredLayerPush !== deferred) return;
+        this._deferredLayerPush = null;
+        deferred();
+      });
+      return;
+    }
     this._layer = ++layerCount;
-    try { view.history.pushState({ ...(view.history.state || {}), myhomeCalibration: this._layer }, "", view.location.href); this._layerAt = view.location.href; } catch { this._layer = null; }
+    try {
+      view.history.pushState({ ...(view.history.state || {}), myhomeCalibration: this._layer }, "", view.location.href);
+      this._layerAt = view.location.href;
+      rememberLayerUrl(this._layer, view.location.href);
+    } catch {
+      this._layer = null;
+    }
   }
 
   /**
@@ -2638,6 +2730,12 @@ export class CalibrationTab {
   }
 
   _popped(event) {
+    if (!this._layer && this._pendingCover?.layer && event?.state?.myhomeCalibration !== this._pendingCover.layer) {
+      const back = this._pendingCover.returnTo;
+      this._pendingCover = null;
+      if (back) queueMicrotask(() => { try { back(); } catch (error) { console.error(error); } });
+      return;
+    }
     const id = this._layer;
     // Nothing open, or the entry is still ours (a forward move into it): nothing to do.
     if (!id || event?.state?.myhomeCalibration === id) return;
