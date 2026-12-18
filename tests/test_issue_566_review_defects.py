@@ -198,7 +198,10 @@ async def test_removing_an_entry_removes_its_repair_issues(hass: HomeAssistant) 
 
     from custom_components.myhome import async_remove_entry
     from custom_components.myhome.const import DOMAIN
-    from custom_components.myhome.repairs import async_create_primary_missing_issue
+    from custom_components.myhome.repairs import (
+        async_create_legacy_yaml_parse_error_issue,
+        async_create_primary_missing_issue,
+    )
 
     entry = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:00:12:34"}, entry_id="gone")
     other = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:00:12:35"}, entry_id="stays")
@@ -206,6 +209,11 @@ async def test_removing_an_entry_removes_its_repair_issues(hass: HomeAssistant) 
     other.add_to_hass(hass)
     async_create_primary_missing_issue(hass, "gone", "Gateway", "aa")
     async_create_primary_missing_issue(hass, "stays", "Other", "aa")
+    for gateway in (entry, other):
+        async_create_legacy_yaml_parse_error_issue(
+            hass, gateway.entry_id, gateway.title, "/config/myhome.yaml", "Invalid YAML"
+        )
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "legacy_yaml_parse_error_gone")
     ir.async_create_issue(
         hass, DOMAIN, "incompatible_decoder_platform_gone_media_player_x", is_fixable=False,
         severity=ir.IssueSeverity.WARNING, translation_key="incompatible_decoder_platform",
@@ -216,6 +224,7 @@ async def test_removing_an_entry_removes_its_repair_issues(hass: HomeAssistant) 
 
     remaining = {issue_id for domain, issue_id in ir.async_get(hass).issues if domain == DOMAIN}
     assert not [issue_id for issue_id in remaining if "gone" in issue_id]
+    assert "legacy_yaml_parse_error_stays" in remaining
 
 
 async def test_lovelace_resource_kept_on_multi_entry_and_deleted_on_final_entry(
@@ -476,10 +485,12 @@ async def test_ssdp_rediscovery_only_updates_the_host(hass: HomeAssistant) -> No
 
 async def test_legacy_yaml_climate_without_a_zone_is_accepted(tmp_path) -> None:
     from homeassistant.const import CONF_MAC
+    from homeassistant.helpers import issue_registry as ir
 
     from custom_components.myhome.legacy_yaml import load_legacy_myhome_yaml
 
     hass = MagicMock(spec=HomeAssistant)
+    hass.data = {ir.DATA_REGISTRY: MagicMock()}
     hass.config = MagicMock()
     hass.config.path = MagicMock(side_effect=lambda p: str(tmp_path / p))
     hass.async_add_executor_job = AsyncMock(side_effect=lambda f, *args: f(*args))

@@ -82,6 +82,10 @@ Watch the card: if the actuator's own status frame (`*1*1*<where>##`) is missing
     - Reassign the `M = CEN` control (or the actuator) to a free `A`/`PL` address not used by any actuator, or remove/update the scenario trigger in **TiMH200N / MyHOME_Suite / MyHome_Up**. See [Scenario Controls & Pushbuttons](cen_cenplus.md#native-home-assistant-device-triggers).
     - As a temporary software-only workaround until the plant configuration is updated, add the colliding address (e.g. `1:61`) to **Settings → Devices & Services → MyHOME → Configure → Ignored addresses** so Home Assistant does not address it.
 
+### Changes to `myhome.yaml` have no effect
+
+Check **Settings → System → Repairs** for a [Legacy YAML Load Error](../diagnostics/repair-issues.md#legacy-yaml-load-error). One unsupported option can prevent the entire file from loading while existing devices keep their last imported settings. Check the file path in the warning, correct the error and reload the affected MyHOME gateway.
+
 ### A light or cover shows up twice, or as the wrong platform
 
 Discovery creates a `light` for every WHO 1 actuator unless the address is configured as a `switch`, `binary_sensor` or `sensor` in `myhome.yaml`, and a `cover` for every WHO 2 address. If you have a relay driving a socket, declare it under `switch:` so no light is created; the stale light entity can then be removed from its device page.

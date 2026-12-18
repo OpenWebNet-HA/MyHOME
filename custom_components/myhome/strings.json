@@ -848,6 +848,10 @@
       "title": "Legacy myhome.yaml imported for {gateway}",
       "description": "The device configuration in `myhome.yaml` for {gateway} has been copied into Home Assistant's config entry options. While `myhome.yaml` exists it stays in charge and the copy follows its changes. If the file is removed or becomes unreadable, the devices keep the configuration of the last copy."
     },
+    "legacy_yaml_parse_error": {
+      "title": "Could not load myhome.yaml for {gateway}",
+      "description": "MyHOME could not read or validate `{path}` for {gateway}.\n\n{error}\n\nHome Assistant ignores this file and uses the last imported copy if available. Fix the error in the file shown above, then reload the MyHOME gateway under **Settings → Devices & services**."
+    },
     "incompatible_decoder_platform": {
       "title": "Decoder {decoder} uses unsupported integration ({platform})",
       "fix_flow": {

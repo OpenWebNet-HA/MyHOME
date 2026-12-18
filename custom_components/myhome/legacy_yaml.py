@@ -6,7 +6,6 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_MAC, CONF_NAME, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.json import json_bytes
@@ -32,7 +31,12 @@ from .const import (
     PLATFORMS,
     normalize_gateway_mac,
 )
-from .repairs import async_create_legacy_yaml_imported_issue
+from .data import MyHOMEConfigEntry
+from .repairs import (
+    async_create_legacy_yaml_imported_issue,
+    async_create_legacy_yaml_parse_error_issue,
+    async_delete_legacy_yaml_parse_error_issue,
+)
 from .where_grammar import (
     canonical_central_zone,
     canonical_point_address,
@@ -338,9 +342,14 @@ def canonicalise_imported_platforms(
     return result, rewritten
 
 
+def _gateway_name(entry: MyHOMEConfigEntry) -> str:
+    """Identify the gateway in legacy YAML repairs."""
+    return str(entry.data.get(CONF_NAME) or entry.data.get(CONF_MAC) or entry.entry_id)
+
+
 def migrate_legacy_yaml_to_entry_options(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: MyHOMEConfigEntry,
     yaml_platforms: dict[str, dict[str, dict[str, Any]]],
 ) -> bool:
     """Keep a copy of the validated myhome.yaml platforms in the entry options.
@@ -359,8 +368,7 @@ def migrate_legacy_yaml_to_entry_options(
         entry, options={**entry.options, CONF_MIGRATED_YAML_PLATFORMS: snapshot}
     )
     if previous is None:
-        gw_name = str(entry.data.get(CONF_NAME) or entry.data.get(CONF_MAC) or entry.entry_id)
-        async_create_legacy_yaml_imported_issue(hass, entry.entry_id, gw_name)
+        async_create_legacy_yaml_imported_issue(hass, entry.entry_id, _gateway_name(entry))
     else:
         LOGGER.info(
             "myhome.yaml changed for gateway %s; updated the imported copy",
@@ -371,7 +379,7 @@ def migrate_legacy_yaml_to_entry_options(
 
 def _apply_imported_copy(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: MyHOMEConfigEntry,
     configured_platforms: dict[str, dict[str, dict[str, Any]]],
 ) -> None:
     """Fall back to the copy of myhome.yaml imported into the entry options.
@@ -414,7 +422,7 @@ def _same_mac(first: Any, second: Any) -> bool:
     )
 
 
-def _log_mac_mismatch(hass: HomeAssistant, entry: ConfigEntry, keys: list[Any]) -> None:
+def _log_mac_mismatch(hass: HomeAssistant, entry: MyHOMEConfigEntry, keys: list[Any]) -> None:
     """Warn when myhome.yaml has gateway sections but none under this gateway's MAC (#106).
 
     Sections that belong to another configured gateway are not a mismatch.
@@ -454,7 +462,7 @@ def _log_mac_mismatch(hass: HomeAssistant, entry: ConfigEntry, keys: list[Any]) 
 
 async def load_legacy_myhome_yaml(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: MyHOMEConfigEntry,
     configured_platforms: dict[str, dict[str, dict[str, Any]]],
     platforms: Sequence[Platform | str] = PLATFORMS,
     configured_expose: list[dict[str, Any]] | None = None,
@@ -473,7 +481,7 @@ async def load_legacy_myhome_yaml(
 
 async def _load_live_yaml(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: MyHOMEConfigEntry,
     configured_platforms: dict[str, dict[str, dict[str, Any]]],
     platforms: Sequence[Platform | str],
     configured_expose: list[dict[str, Any]] | None = None,
@@ -483,26 +491,19 @@ async def _load_live_yaml(
     primary_path = str(_opt_path) if _opt_path else hass.config.path("myhome.yaml")
     fallback_path = "/config/myhome.yaml" if primary_path != "/config/myhome.yaml" else None
 
+    resolved_path: str | None = primary_path
     try:
         resolved_path, raw_yaml, parse_err = await hass.async_add_executor_job(
             _read_legacy_yaml, primary_path, fallback_path
         )
-    except Exception as e:
-        LOGGER.error(
-            "Failed to parse myhome.yaml from %s: %s", primary_path, e
-        )
-        return False
+        if parse_err is not None:
+            raise parse_err
+        if resolved_path is None or raw_yaml is None or raw_yaml == {}:
+            async_delete_legacy_yaml_parse_error_issue(hass, entry.entry_id)
+            return False
+        if not isinstance(raw_yaml, dict):
+            raise ValueError("Expected a mapping of gateway MAC addresses or platforms at the top level")
 
-    if parse_err is not None:
-        LOGGER.error(
-            "Failed to parse myhome.yaml from %s: %s", resolved_path, parse_err
-        )
-        return False
-
-    if resolved_path is None or not raw_yaml or not isinstance(raw_yaml, dict):
-        return False
-
-    try:
         # Support single-gateway config without MAC address header at root level
         if any(plat in raw_yaml for plat in platforms) or CONF_EXPOSE in raw_yaml:
             configured_gateways = [
@@ -513,12 +514,11 @@ async def _load_live_yaml(
             if len(configured_gateways) <= 1:
                 raw_yaml = {entry.data[CONF_MAC]: raw_yaml}
             else:
-                LOGGER.error(
+                raise ValueError(
                     "myhome.yaml contains top-level platform configurations without a gateway MAC, "
-                    "but %d gateways are configured. Please specify the gateway MAC address header in myhome.yaml.",
-                    len(configured_gateways),
+                    f"but {len(configured_gateways)} gateways are configured. "
+                    "Please specify the gateway MAC address header in myhome.yaml."
                 )
-                return False
 
         # Ensure every gateway has mac and every device has where set if omitted
         for gw_key, gw_val in raw_yaml.items():
@@ -549,6 +549,7 @@ async def _load_live_yaml(
                     break
         if mac_key is None:
             _log_mac_mismatch(hass, entry, list(_validated))
+            async_delete_legacy_yaml_parse_error_issue(hass, entry.entry_id)
             return False
         if configured_expose is not None:
             yaml_expose = _validated[mac_key].get(CONF_EXPOSE, [])
@@ -562,9 +563,12 @@ async def _load_live_yaml(
             entry.data[CONF_MAC],
             len(yaml_platforms),
         )
-        return True
     except Exception as e:
-        LOGGER.error(
-            "Failed to parse myhome.yaml from %s: %s", resolved_path, e
+        path = resolved_path or primary_path
+        LOGGER.error("Failed to parse myhome.yaml from %s: %s", path, e)
+        async_create_legacy_yaml_parse_error_issue(
+            hass, entry.entry_id, _gateway_name(entry), path, str(e) or type(e).__name__
         )
         return False
+    async_delete_legacy_yaml_parse_error_issue(hass, entry.entry_id)
+    return True

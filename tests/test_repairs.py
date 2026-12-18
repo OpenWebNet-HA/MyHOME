@@ -11,9 +11,41 @@ from custom_components.myhome.repairs import (
     ISSUE_GATEWAY_AUTH,
     async_create_auth_issue,
     async_create_collision_issue,
+    async_create_legacy_yaml_parse_error_issue,
     async_delete_auth_issue,
     async_delete_collision_issue,
 )
+
+
+async def test_legacy_yaml_error_details(hass: HomeAssistant) -> None:
+    """Keep the useful part of a parser message without exposing credentials."""
+    registry = ir.async_get(hass)
+    issue_id = "legacy_yaml_parse_error_entry"
+    path = "/config/myhome.yaml"
+    async_create_legacy_yaml_parse_error_issue(
+        hass, "entry", "F454", path, " \n line \t 32:  \n " + "x" * 500
+    )
+    issue = registry.async_get_issue(DOMAIN, issue_id)
+    assert issue.severity == ir.IssueSeverity.WARNING
+    assert issue.is_fixable is False
+    assert issue.translation_key == "legacy_yaml_parse_error"
+    assert issue.learn_more_url == (
+        "https://openwebnet-ha.github.io/MyHOME/latest/diagnostics/repair-issues/#legacy-yaml-load-error"
+    )
+    assert issue.translation_placeholders == {
+        "gateway": "F454", "path": path, "error": "line 32: " + "x" * 390 + "…",
+    }
+
+    for detail in (
+        "password: supersecret",
+        "'PASSWORD': 'super secret'",
+        "password: |\n  super\n  secret",
+        "invalid option @ data['password']. Got 'supersecret'",
+    ):
+        async_create_legacy_yaml_parse_error_issue(hass, "entry", "F454", path, f"line 2: {detail}")
+        issue = registry.async_get_issue(DOMAIN, issue_id)
+        assert "secret" not in issue.translation_placeholders["error"]
+        assert "[redacted]" in issue.translation_placeholders["error"]
 
 
 async def test_auth_repair_issue_lifecycle(hass: HomeAssistant) -> None:

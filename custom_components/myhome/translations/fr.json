@@ -848,6 +848,10 @@
       "title": "Configuration myhome.yaml importée pour {gateway}",
       "description": "La configuration des appareils de `myhome.yaml` pour {gateway} a été copiée dans les options de l'entrée de configuration Home Assistant. Tant que `myhome.yaml` existe, il reste la référence et la copie suit ses modifications. Si le fichier est supprimé ou devient illisible, les appareils conservent la configuration de la dernière copie."
     },
+    "legacy_yaml_parse_error": {
+      "title": "Impossible de charger myhome.yaml pour {gateway}",
+      "description": "MyHOME n’a pas pu lire ou valider le fichier `{path}` pour {gateway}.\n\n{error}\n\nHome Assistant ignore ce fichier et utilise la dernière copie importée si elle existe. Corrigez l’erreur dans le fichier indiqué, puis rechargez la passerelle MyHOME dans **Paramètres → Appareils et services**."
+    },
     "incompatible_decoder_platform": {
       "title": "Le décodeur {decoder} utilise une intégration non prise en charge ({platform})",
       "fix_flow": {
