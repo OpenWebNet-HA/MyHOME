@@ -10,7 +10,14 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.myhome.const import CONF_PLATFORMS, DOMAIN
+from custom_components.myhome import _get_card_info
+from custom_components.myhome.const import (
+    CONF_ENTITIES,
+    CONF_ENTITY,
+    CONF_EXPOSE,
+    CONF_PLATFORMS,
+    DOMAIN,
+)
 from tests.conftest import attach_runtime
 
 
@@ -112,10 +119,76 @@ async def test_setup_entry_generic_test_failure_retries(hass: HomeAssistant):
             unique_id="00:03:50:00:12:36",
         )
         config_entry.add_to_hass(hass)
+        # A previous setup may have published an alias containing imported YAML/entities.
+        mac = config_entry.data["mac"]
+        hass.data.setdefault(DOMAIN, {})[mac] = {
+            CONF_PLATFORMS: {"climate": {"1": {"zone": "1"}}},
+            CONF_ENTITIES: {"climate": {"1": object()}},
+        }
         assert not await hass.config_entries.async_setup(config_entry.entry_id)
         await hass.async_block_till_done()
         assert config_entry.state is ConfigEntryState.SETUP_RETRY
+        assert mac not in hass.data[DOMAIN]
         assert not hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+
+
+async def test_setup_entry_forward_failure_cleans_entities_and_empty_container(
+    hass: HomeAssistant,
+):
+    """A mid-forward failure removes stale CONF_ENTITIES and empty hass.data[DOMAIN][mac]."""
+    mac = "00:03:50:00:12:38"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"host": "192.168.0.35", "port": 20000, "mac": mac, "name": "F454"},
+        unique_id=mac,
+    )
+    entry.add_to_hass(hass)
+
+    async def fail_forward(_entry, _platforms):
+        entry.runtime_data.entities["light"]["11"] = object()
+        raise RuntimeError("platform setup aborted")
+
+    with (
+        patch(
+            "custom_components.myhome.gateway.OWNSession.test_connection",
+            return_value={"Success": True, "Message": None},
+        ),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.sending_loop"),
+        patch.object(hass.config_entries, "async_forward_entry_setups", side_effect=fail_forward),
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert getattr(entry, "runtime_data", None) is None
+    assert mac not in hass.data[DOMAIN]
+
+    # When unrelated keys (e.g. pre-seeded CONF_EXPOSE) remain, only setup keys are popped.
+    extra_mac = "00:03:50:00:12:39"
+    extra_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"host": "192.168.0.35", "port": 20000, "mac": extra_mac, "name": "F454"},
+        unique_id=extra_mac,
+    )
+    extra_entry.add_to_hass(hass)
+    hass.data.setdefault(DOMAIN, {})[extra_mac] = {
+        CONF_PLATFORMS: {"climate": {"1": {"zone": "1"}}},
+        CONF_ENTITIES: {"climate": {"1": object()}},
+        CONF_EXPOSE: [{"who": 1, "where": "11"}],
+    }
+    with patch(
+        "custom_components.myhome.gateway.OWNSession.test_connection",
+        return_value={"Success": False, "Message": "negotiation_refused"},
+    ):
+        assert not await hass.config_entries.async_setup(extra_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert extra_entry.state is ConfigEntryState.SETUP_RETRY
+    assert hass.data[DOMAIN][extra_mac] == {CONF_EXPOSE: [{"who": 1, "where": "11"}]}
+    assert CONF_ENTITY not in hass.data[DOMAIN][extra_mac]
+    assert CONF_PLATFORMS not in hass.data[DOMAIN][extra_mac]
+    assert CONF_ENTITIES not in hass.data[DOMAIN][extra_mac]
 
 
 async def test_unload_entry_keeps_state_when_platform_unload_fails(hass: HomeAssistant):
@@ -195,6 +268,7 @@ async def test_services(hass: HomeAssistant, fast_bus_pacing):
         gateway = hass.data[DOMAIN]["00:03:50:00:12:34"]["entity"]
         gateway.send = AsyncMock()
         gateway.send_status_request = AsyncMock()
+        gateway.sending_workers = []  # The send mocks replace the finished setup workers.
 
         # Test sync_time service (sends combined datetime *#13**#22... and time *#13**#0...)
         await hass.services.async_call(
@@ -377,6 +451,7 @@ async def test_options_update_rebuilds_decoder_pool(hass: HomeAssistant):
 
         # Update options with a decoder mapping via options flow
         form = await hass.config_entries.options.async_init(config_entry.entry_id)
+        form = await hass.config_entries.options.async_configure(form["flow_id"], {"next_step_id": "user"})
         assert form["type"] == "form"
         result = await hass.config_entries.options.async_configure(
             form["flow_id"],
@@ -763,6 +838,30 @@ async def test_register_frontend_branches(hass: HomeAssistant):
     assert _get_card_url("/non/existent/path/card.js") == "/myhome_static/myhome-bus-card.js"
     with patch("builtins.open", side_effect=Exception("Read error")):
         assert _get_card_url(card_path) == "/myhome_static/myhome-bus-card.js"
+
+
+def test_get_card_info_hashes_bus_monitor_view_and_translations(tmp_path):
+    """_get_card_info busts cache when sibling view or translations files change."""
+    panel_dir = tmp_path / "panel"
+    panel_dir.mkdir()
+    card = tmp_path / "myhome-bus-card.js"
+    view = panel_dir / "panel-bus-monitor-view.js"
+    translations = panel_dir / "panel-bus-translations.js"
+    card.write_text("export const card = 1;\n", encoding="utf-8")
+    view.write_text("export const view = 1;\n", encoding="utf-8")
+    translations.write_text("export const texts = 1;\n", encoding="utf-8")
+
+    url_initial, exists = _get_card_info(str(card))
+    assert exists is True
+    assert "?v=" in url_initial
+
+    view.write_text("export const view = 2;\n", encoding="utf-8")
+    url_after_view, _ = _get_card_info(str(card))
+    assert url_after_view != url_initial
+
+    translations.write_text("export const texts = 2;\n", encoding="utf-8")
+    url_after_translations, _ = _get_card_info(str(card))
+    assert url_after_translations != url_after_view
 
 
 async def test_setup_entry_myhome_yaml_loading(hass: HomeAssistant):
@@ -1402,6 +1501,8 @@ async def test_options_update_flags_a_stream_incompatible_decoder(hass: HomeAssi
         issue_id = f"incompatible_decoder_platform_{config_entry.entry_id}_media_player_cxn"
 
         form = await hass.config_entries.options.async_init(config_entry.entry_id)
+
+        form = await hass.config_entries.options.async_configure(form["flow_id"], {"next_step_id": "user"})
         assert form["type"] == "form"
         res = await hass.config_entries.options.async_configure(
             form["flow_id"],
@@ -1423,6 +1524,8 @@ async def test_options_update_flags_a_stream_incompatible_decoder(hass: HomeAssi
         assert pool.stream_incompatible == frozenset({"media_player.cxn"})
 
         form2 = await hass.config_entries.options.async_init(config_entry.entry_id)
+
+        form2 = await hass.config_entries.options.async_configure(form2["flow_id"], {"next_step_id": "user"})
         assert form2["type"] == "form"
         res2 = await hass.config_entries.options.async_configure(
             form2["flow_id"],

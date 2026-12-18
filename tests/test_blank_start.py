@@ -413,7 +413,8 @@ async def test_restored_registry_entities_hold_polls_until_sweep_completes(hass:
             assert all_processed == [
                 "*#1*0##",
                 "*#2*0##",
-                # MH201 drops *#4*0## (asks *#4*0#0*20## instead) and has no WHO 16 sound daemon
+                # MH201 drops *#4*0## (asks central status and actuators instead) and has no WHO 16 sound daemon
+                "*#4*#0##",
                 "*#4*0#0*20##",
                 "*#18*51*51##",
                 "*#18*51*113##",
@@ -513,7 +514,8 @@ async def test_incomplete_state_bus_entity_retains_poll_and_defers(hass: HomeAss
             assert processed() == [
                 "*#1*0##",
                 "*#2*0##",
-                # MH201 drops *#4*0## (asks *#4*0#0*20## instead) and has no WHO 16 sound daemon
+                # MH201 drops *#4*0## (asks central status and actuators instead) and has no WHO 16 sound daemon
+                "*#4*#0##",
                 "*#4*0#0*20##",
                 "*#18*51*51##",
                 "*#18*51*113##",

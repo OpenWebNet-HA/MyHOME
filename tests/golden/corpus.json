@@ -1906,6 +1906,110 @@
     "_file": "who01_lighting.yaml"
   },
   {
+    "id": "light.capture.dim.req.illuminance.bus.41",
+    "frame": "*#1*41#4#02*6##",
+    "direction": "dimension_request",
+    "who": 1,
+    "what": null,
+    "where": "41",
+    "interface": "02",
+    "scope": "point",
+    "dimension": 6,
+    "source": "community-plant-capture",
+    "mcp_valid": true,
+    "mcp_notes": "Lighting: DIMENSION 6 illuminance query to Stand-alone BTicino K4659 at WHERE 41 routed through F422 interface 02 (#4#02) on F461 FW 2.0.11; answered on the event session ~162-170 ms later with anonymous *#1*00#4#02*6*253## (MyHOME#1096)",
+    "roundtrip": true,
+    "builder": {
+      "class": "OWNLightingCommand",
+      "method": "get_illuminance",
+      "args": [
+        "41#4#02"
+      ]
+    },
+    "_file": "who01_lighting.yaml"
+  },
+  {
+    "id": "light.capture.dim.reply.illuminance.anonymous.bus.00",
+    "frame": "*#1*00#4#02*6*253##",
+    "direction": "dimension_response",
+    "who": 1,
+    "what": null,
+    "where": "00",
+    "interface": "02",
+    "dimension": 6,
+    "dimension_values": [
+      "253"
+    ],
+    "source": "community-plant-capture",
+    "mcp_valid": true,
+    "mcp_notes": "Lighting: Anonymous DIMENSION 6 illuminance reply (253 lx, address byte 00 behind F422 interface 02) from Stand-alone BTicino K4659 at 41#4#02 on F461 FW 2.0.11 (MyHOME#1096)",
+    "roundtrip": true,
+    "_file": "who01_lighting.yaml"
+  },
+  {
+    "id": "light.capture.dim.reply.illuminance.bus.1003",
+    "frame": "*#1*1003#4#02*6*1704##",
+    "direction": "dimension_response",
+    "who": 1,
+    "what": null,
+    "where": "1003",
+    "interface": "02",
+    "scope": "point",
+    "dimension": 6,
+    "dimension_values": [
+      "1704"
+    ],
+    "source": "community-plant-capture",
+    "mcp_valid": true,
+    "mcp_notes": "Lighting: DIMENSION 6 illuminance reply (1704 lx) from Scenarios-mode BTicino K4659 at 4-digit address 1003 routed through F422 interface 02 (#4#02) on F461 FW 2.0.11 (MyHOME#1096)",
+    "roundtrip": true,
+    "_file": "who01_lighting.yaml"
+  },
+  {
+    "id": "light.capture.dim.req.motion_timeout.bus.1005",
+    "frame": "*#1*1005#4#02*7##",
+    "direction": "dimension_request",
+    "who": 1,
+    "what": null,
+    "where": "1005",
+    "interface": "02",
+    "scope": "point",
+    "dimension": 7,
+    "source": "community-plant-capture",
+    "mcp_valid": true,
+    "mcp_notes": "Lighting: DIMENSION 7 motion timeout query to Scenarios-mode BTicino K4659 at 1005#4#02 on F461 FW 2.0.11; answered ~166-174 ms later with *#1*1005#4#02*7*0*0*5## (MyHOME#1096)",
+    "roundtrip": true,
+    "builder": {
+      "class": "OWNLightingCommand",
+      "method": "get_motion_timeout",
+      "args": [
+        "1005#4#02"
+      ]
+    },
+    "_file": "who01_lighting.yaml"
+  },
+  {
+    "id": "light.capture.dim.reply.motion_timeout.bus.1005",
+    "frame": "*#1*1005#4#02*7*0*0*5##",
+    "direction": "dimension_response",
+    "who": 1,
+    "what": null,
+    "where": "1005",
+    "interface": "02",
+    "scope": "point",
+    "dimension": 7,
+    "dimension_values": [
+      "0",
+      "0",
+      "5"
+    ],
+    "source": "community-plant-capture",
+    "mcp_valid": true,
+    "mcp_notes": "Lighting: DIMENSION 7 motion timeout reply (0h 0m 5s) from Scenarios-mode BTicino K4659 at 1005#4#02 on F461 FW 2.0.11 (MyHOME#1096)",
+    "roundtrip": true,
+    "_file": "who01_lighting.yaml"
+  },
+  {
     "id": "cover.cmd.up.ptp.93",
     "frame": "*2*1*93##",
     "direction": "command",
@@ -4702,6 +4806,125 @@
     "source": "community-plant-capture",
     "mcp_valid": true,
     "mcp_notes": "Thermoregulation: General WHERE=0 local knob offset request (Dimension 13, WHO_4 v2.0.0 s1.5.4 pp. 16-17 gives where=[1-99], WHERE=0 is in the general WHERE table only; probe only: sent via myhome.send_message to an F453 FW 2.0.10 with 61 active N4692 probes \u2014 zero zone replies over 9.75 s \u2014 and an F461 FW 2.0.11 answers NACK after 5.4 ms with no bus frame in 12 s, never received in a stored trace; MyHOME trace discussion_770_f453_n4692/myhome_sweep_F453_all_2026-11-14T13-34-42.json, @DinoMesina Discussion #770 comment 19616515)",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.holiday_return.1100",
+    "frame": "*4*3000#1100*#0##",
+    "direction": "event",
+    "who": 4,
+    "what": "3000#1100",
+    "where": "#0",
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "F461 020011, phase0-3d.tsv row 22. C1 B7=0 names no return program.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.holiday_return.1355",
+    "frame": "*4*3000#1355*#0##",
+    "direction": "event",
+    "who": 4,
+    "what": "3000#1355",
+    "where": "#0",
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "F461 020011, phase0-3d.tsv row 23. C1 B7=0xFF yields no valid return program.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.holiday_return.11255",
+    "frame": "*4*3000#11255*#0##",
+    "direction": "event",
+    "who": 4,
+    "what": "3000#11255",
+    "where": "#0",
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "MH202 010024, phase0-2d.tsv row 23. C1 B7=0xFF yields a five-digit parameter with no valid return program.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.timed_manual.heat.02",
+    "frame": "*4*112#0220#02*#0#1##",
+    "direction": "event",
+    "who": 4,
+    "what": "112#0220#02",
+    "where": "#0",
+    "where_param": [
+      "1"
+    ],
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "F461 020011, phase0-3d.tsv row 39. C1 heating at 22 degrees Celsius for two hours.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.timed_manual.heat.2",
+    "frame": "*4*112#0220#2*#0#1##",
+    "direction": "event",
+    "who": 4,
+    "what": "112#0220#2",
+    "where": "#0",
+    "where_param": [
+      "1"
+    ],
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "MH202 010024, phase0-2d.tsv row 39. C1 heating at 22 degrees Celsius for two hours.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.timed_manual.heat.c0",
+    "frame": "*4*112#0220*#0#1##",
+    "direction": "event",
+    "who": 4,
+    "what": "112#0220",
+    "where": "#0",
+    "where_param": [
+      "1"
+    ],
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "F461 020011, phase0-3d.tsv row 29. C0 heating at 22 degrees Celsius without a duration.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.timed_manual.auto.03",
+    "frame": "*4*312#0230#03*#0#1##",
+    "direction": "event",
+    "who": 4,
+    "what": "312#0230#03",
+    "where": "#0",
+    "where_param": [
+      "1"
+    ],
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "F461 020011, phase0-3d.tsv row 34. C1 automatic mode at 23 degrees Celsius for three hours.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.timed_manual.auto.3",
+    "frame": "*4*312#0230#3*#0#1##",
+    "direction": "event",
+    "who": 4,
+    "what": "312#0230#3",
+    "where": "#0",
+    "where_param": [
+      "1"
+    ],
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "MH202 010024, phase0-2d.tsv row 34. C1 automatic mode at 23 degrees Celsius for three hours.",
     "roundtrip": true,
     "_file": "who04_thermo.yaml"
   },
@@ -8352,6 +8575,198 @@
     "_file": "who18_energy.yaml"
   },
   {
+    "id": "energy.actuator.req.status.72",
+    "frame": "*#18*72#0*71##",
+    "direction": "dimension_request",
+    "who": 18,
+    "what": null,
+    "where": "72",
+    "where_param": [
+      "0"
+    ],
+    "dimension": 71,
+    "source": "encyclopedia",
+    "mcp_valid": true,
+    "mcp_notes": "Energy Management (Actuator): Request Dimension 71 actuator status for F522/F523 actuator 72#0 (WHO_18.pdf 5.2.23; own-firmware-oracle energy-actuators)",
+    "roundtrip": true,
+    "builder": {
+      "class": "OWNEnergyCommand",
+      "method": "request_actuator_status",
+      "args": [
+        "72#0"
+      ]
+    },
+    "_file": "who18_energy.yaml"
+  },
+  {
+    "id": "energy.actuator.resp.status.72.disabled",
+    "frame": "*#18*72#0*71*1*0*0*0*0*0##",
+    "direction": "dimension_response",
+    "who": 18,
+    "what": null,
+    "where": "72",
+    "where_param": [
+      "0"
+    ],
+    "dimension": 71,
+    "dimension_values": [
+      "1",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0"
+    ],
+    "source": "community-plant-capture",
+    "mcp_valid": true,
+    "mcp_notes": "Energy Management (Actuator): F523 actuator 72#0 reports shed/disabled state on Dimension 71 (MyHomeServer1 fw 2.87.13 capture, MyHOME#466/#1097)",
+    "roundtrip": true,
+    "_file": "who18_energy.yaml"
+  },
+  {
+    "id": "energy.actuator.resp.status.72.forced",
+    "frame": "*#18*72#0*71*0*1*0*0*0*0##",
+    "direction": "dimension_response",
+    "who": 18,
+    "what": null,
+    "where": "72",
+    "where_param": [
+      "0"
+    ],
+    "dimension": 71,
+    "dimension_values": [
+      "0",
+      "1",
+      "0",
+      "0",
+      "0",
+      "0"
+    ],
+    "source": "community-plant-capture",
+    "mcp_valid": true,
+    "mcp_notes": "Energy Management (Actuator): F523 actuator 72#0 reports forced state on Dimension 71 after physical button press (MyHomeServer1 fw 2.87.13 capture, MyHOME#466/#1097)",
+    "roundtrip": true,
+    "_file": "who18_energy.yaml"
+  },
+  {
+    "id": "energy.actuator.resp.status.72.normal",
+    "frame": "*#18*72#0*71*0*0*0*0*0*0##",
+    "direction": "dimension_response",
+    "who": 18,
+    "what": null,
+    "where": "72",
+    "where_param": [
+      "0"
+    ],
+    "dimension": 71,
+    "dimension_values": [
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0"
+    ],
+    "source": "community-plant-capture",
+    "mcp_valid": true,
+    "mcp_notes": "Energy Management (Actuator): F523 actuator 72#0 reports normal enabled state on Dimension 71 176 ms after *18*71*72#0## (MyHomeServer1 fw 2.87.13 capture, MyHOME#466/#1097)",
+    "roundtrip": true,
+    "_file": "who18_energy.yaml"
+  },
+  {
+    "id": "energy.actuator.cmd.enable.72",
+    "frame": "*18*71*72#0##",
+    "direction": "command",
+    "who": 18,
+    "what": 71,
+    "where": "72",
+    "where_param": [
+      "0"
+    ],
+    "source": "community-plant-capture",
+    "mcp_valid": true,
+    "mcp_notes": "Energy Management (Actuator): Enable F523 actuator 72#0 (WHAT 71; MyHomeServer1 fw 2.87.13 capture, MyHOME#466/#1097)",
+    "roundtrip": true,
+    "builder": {
+      "class": "OWNEnergyCommand",
+      "method": "enable_actuator",
+      "args": [
+        "72#0"
+      ]
+    },
+    "_file": "who18_energy.yaml"
+  },
+  {
+    "id": "energy.actuator.cmd.force_default.72",
+    "frame": "*18*73*72#0##",
+    "direction": "command",
+    "who": 18,
+    "what": 73,
+    "where": "72",
+    "where_param": [
+      "0"
+    ],
+    "source": "encyclopedia",
+    "mcp_valid": true,
+    "mcp_notes": "Energy Management (Actuator): Force F522/F523 actuator 72#0 for default duration (WHAT 73; WHO_18.pdf 5.1.9; own-firmware-oracle energy-actuators)",
+    "roundtrip": true,
+    "builder": {
+      "class": "OWNEnergyCommand",
+      "method": "force_actuator",
+      "args": [
+        "72#0"
+      ]
+    },
+    "_file": "who18_energy.yaml"
+  },
+  {
+    "id": "energy.actuator.cmd.force_timed.72.15",
+    "frame": "*18*73#15*72#0##",
+    "direction": "command",
+    "who": 18,
+    "what": "73#15",
+    "where": "72",
+    "where_param": [
+      "0"
+    ],
+    "source": "encyclopedia",
+    "mcp_valid": true,
+    "mcp_notes": "Energy Management (Actuator): Force F522/F523 actuator 72#0 for 150 minutes (WHAT 73#15; WHO_18.pdf 5.1.8; own-firmware-oracle energy-actuators)",
+    "roundtrip": true,
+    "builder": {
+      "class": "OWNEnergyCommand",
+      "method": "force_actuator",
+      "args": [
+        "72#0",
+        15
+      ]
+    },
+    "_file": "who18_energy.yaml"
+  },
+  {
+    "id": "energy.actuator.cmd.end_force.72",
+    "frame": "*18*74*72#0##",
+    "direction": "command",
+    "who": 18,
+    "what": 74,
+    "where": "72",
+    "where_param": [
+      "0"
+    ],
+    "source": "encyclopedia",
+    "mcp_valid": true,
+    "mcp_notes": "Energy Management (Actuator): End forcing on F522/F523 actuator 72#0 (WHAT 74; WHO_18.pdf 5.1.10; own-firmware-oracle energy-actuators)",
+    "roundtrip": true,
+    "builder": {
+      "class": "OWNEnergyCommand",
+      "method": "end_force_actuator",
+      "args": [
+        "72#0"
+      ]
+    },
+    "_file": "who18_energy.yaml"
+  },
+  {
     "id": "sounddiff.event.routing.env1.source1",
     "frame": "*22*2#4#1*5#2#1##",
     "direction": "event",
@@ -8936,5 +9351,312 @@
       ]
     },
     "_file": "who25_cen_plus.yaml"
+  },
+  {
+    "id": "zigbee.signaling.busy_nack",
+    "frame": "*#*6##",
+    "direction": "signaling",
+    "who": null,
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0: BUSY NACK signaling frame preceding trailing *#*0## NACK (ownkb:claim:c000671)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.light.cmd.set_brightness.5pct",
+    "frame": "*1*2*10000101#9##",
+    "direction": "command",
+    "who": 1,
+    "what": 2,
+    "where": "10000101",
+    "where_param": [
+      "9"
+    ],
+    "scope": "point",
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 WHO 1: Coarse dimmer preset 2 maps to 5% on #9 unicast address",
+    "roundtrip": true,
+    "context": "zigbee",
+    "builder": {
+      "class": "OWNLightingCommand",
+      "method": "set_brightness",
+      "args": [
+        "10000101#9",
+        5
+      ],
+      "kwargs": {
+        "gateway": "3578"
+      }
+    },
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.light.evt.unit01_broadcast.on",
+    "frame": "*1*1*0#01#9##",
+    "direction": "event",
+    "who": 1,
+    "what": 1,
+    "where": "0",
+    "where_param": [
+      "01",
+      "9"
+    ],
+    "scope": "broadcast",
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 WHO 1: Unit-01 broadcast ON (*1*1*0#01#9##, non-general unit broadcast)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.light.cmd.group25.on",
+    "frame": "*1*1*#25#9##",
+    "direction": "command",
+    "who": 1,
+    "what": 1,
+    "where": "#25",
+    "where_param": [
+      "9"
+    ],
+    "scope": "group",
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 WHO 1: ZigBee group 25 switch ON (*1*1*#25#9##)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "builder": {
+      "class": "OWNLightingCommand",
+      "method": "switch_on",
+      "args": [
+        "#25#9"
+      ]
+    },
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.cover.cmd.general_stop",
+    "frame": "*2*0*0#9##",
+    "direction": "command",
+    "who": 2,
+    "what": 0,
+    "where": "0",
+    "where_param": [
+      "9"
+    ],
+    "scope": "general",
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 WHO 2: General broadcast shutter STOP (*2*0*0#9##)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "builder": {
+      "class": "OWNAutomationCommand",
+      "method": "stop_shutter",
+      "args": [
+        "0#9"
+      ]
+    },
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.cover.write.shutter_level.50pct",
+    "frame": "*#2*10000201#9*#11*50##",
+    "direction": "dimension_write",
+    "who": 2,
+    "what": null,
+    "where": "10000201",
+    "where_param": [
+      "9"
+    ],
+    "scope": "point",
+    "dimension": 11,
+    "dimension_values": [
+      "50"
+    ],
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 \u00a79.5.2 WHO 2 DIM 11: Shutter position write without SCS #001 priority (ownkb:claim:c002682)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "builder": {
+      "class": "OWNAutomationCommand",
+      "method": "set_shutter_level",
+      "args": [
+        "10000201#9",
+        50
+      ]
+    },
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.gateway.cmd.enable_supervisor",
+    "frame": "*13*66*##",
+    "direction": "command",
+    "who": 13,
+    "what": 66,
+    "where": "",
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 WHO 13: Enable OpenWebNet supervisor mode (*13*66*##, ownkb:claim:c001823)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "builder": {
+      "class": "OWNGatewayCommand",
+      "method": "enable_supervisor",
+      "args": []
+    },
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.gateway.evt.interface_join",
+    "frame": "*13*33*##",
+    "direction": "event",
+    "who": 13,
+    "what": 33,
+    "where": "",
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 WHO 13: Empty-WHERE interface join indication (*13*33*##, ownkb:claim:c001807)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.gateway.req.product_info.idx0",
+    "frame": "*#13**66*0##",
+    "direction": "dimension_request",
+    "who": 13,
+    "what": null,
+    "where": "",
+    "dimension": 66,
+    "dimension_values": [
+      "0"
+    ],
+    "source": "openwebnet4j",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee WHO 13 DIM 66: Product database index 0 query using '*' separator (ownkb:claim:c001958)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "builder": {
+      "class": "OWNGatewayCommand",
+      "method": "get_product_info",
+      "args": [
+        0
+      ]
+    },
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.gateway.resp.product_info.switch",
+    "frame": "*#13*10000101#9*66*0*256##",
+    "direction": "dimension_response",
+    "who": 13,
+    "what": null,
+    "where": "10000101",
+    "where_param": [
+      "9"
+    ],
+    "dimension": 66,
+    "dimension_values": [
+      "0",
+      "256"
+    ],
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 WHO 13 DIM 66: Online unit-01 On/Off Switch reply at index 0 (ownkb:claim:c001954)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.gateway.resp.product_info.offline_fw123",
+    "frame": "*#13*10000100#9*66*2##",
+    "direction": "dimension_response",
+    "who": 13,
+    "what": null,
+    "where": "10000100",
+    "where_param": [
+      "9"
+    ],
+    "dimension": 66,
+    "dimension_values": [
+      "2"
+    ],
+    "source": "encyclopedia",
+    "mcp_valid": true,
+    "mcp_notes": "Legrand 3578 fw 1.2.3 WHO 13 DIM 66: Unreachable product reply at slot index 2",
+    "roundtrip": true,
+    "context": "zigbee",
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.gateway.resp.product_info.unit00_repeater",
+    "frame": "*#13*10000300#9*66*1029##",
+    "direction": "dimension_response",
+    "who": 13,
+    "what": null,
+    "where": "10000300",
+    "where_param": [
+      "9"
+    ],
+    "dimension": 66,
+    "dimension_values": [
+      "1029"
+    ],
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 WHO 13 DIM 66: Direct unit-00 Network Repeater reply (DEV_ID=1029 >= 256, ownkb:claim:c001945)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.gateway.resp.ieee_address",
+    "frame": "*#13**12*0*3*80*0*0*1*2*3##",
+    "direction": "dimension_response",
+    "who": 13,
+    "what": null,
+    "where": "",
+    "dimension": 12,
+    "dimension_values": [
+      "0",
+      "3",
+      "80",
+      "0",
+      "0",
+      "1",
+      "2",
+      "3"
+    ],
+    "source": "legrand-spec",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 WHO 13 DIM 12: Synthetic 8-octet IEEE EUI-64 coordinator identity (ownkb:claim:c001873)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "_file": "who99_openzigbee.yaml"
+  },
+  {
+    "id": "zigbee.gateway.resp.firmware.version.1_2_3",
+    "frame": "*#13**16*1*2*3##",
+    "direction": "dimension_response",
+    "who": 13,
+    "what": null,
+    "where": "",
+    "dimension": 16,
+    "dimension_values": [
+      "1",
+      "2",
+      "3"
+    ],
+    "source": "encyclopedia",
+    "mcp_valid": true,
+    "mcp_notes": "OpenZigBee v4.0 WHO 13 DIM 16: Coordinator firmware version 1.2.3 in zigbee context (ownkb:claim:c001876)",
+    "roundtrip": true,
+    "context": "zigbee",
+    "_file": "who99_openzigbee.yaml"
   }
 ]

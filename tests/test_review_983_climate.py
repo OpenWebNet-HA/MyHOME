@@ -145,8 +145,9 @@ async def test_a_central_unit_configured_as_zone_0_is_the_central_unit_on_the_bu
 
     entities: list[MyHOMEClimate] = []
     await async_setup_entry(hass, entry, entities.extend)
-    assert [entity._where for entity in entities] == ["0"]
+    assert [entity._where for entity in entities] == ["#0"]
     central = entities[0]
+    assert central.unique_id == f"{MAC}-4-#0"
     central.hass = hass
     central.entity_id = "climate.centrale"
     central.async_write_ha_state = MagicMock()

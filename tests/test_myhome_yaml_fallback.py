@@ -7,6 +7,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome.const import (
@@ -15,6 +16,7 @@ from custom_components.myhome.const import (
     CONF_PLATFORMS,
     DOMAIN,
 )
+from custom_components.myhome.legacy_yaml import CONF_MIGRATED_YAML_PLATFORMS
 from custom_components.myhome.validate import config_schema
 
 SAMPLE_YAML_CONTENT = """
@@ -307,6 +309,63 @@ async def test_yaml_root_config_fallback_and_missing_where(hass: HomeAssistant, 
 
         assert "light" in hass.data[DOMAIN][mac][CONF_PLATFORMS]
         assert await hass.config_entries.async_unload(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def test_invalid_cover_yaml_repair_and_reload(hass: HomeAssistant, tmp_path):
+    """#1098: show rejected cover options both before and after the first import."""
+    path = tmp_path / "myhome.yaml"
+    mac = "00:03:50:81:22:33"
+    valid = f"{mac}:\n  cover:\n    kitchen:\n      where: '25'\n      name: Kitchen\n"
+    path.write_text(valid + "      open_time: 25\n      close_time: 20\n", encoding="utf-8")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"host": "192.168.1.50", "port": 20000, "password": "12345", "mac": mac, "name": "F454"},
+        options={CONF_FILE_PATH: str(path)},
+        unique_id=mac,
+    )
+    entry.add_to_hass(hass)
+    registry = ir.async_get(hass)
+    error_id = f"legacy_yaml_parse_error_{entry.entry_id}"
+    imported_id = f"legacy_yaml_imported_{entry.entry_id}"
+
+    async def reload_yaml(content):
+        path.write_text(content, encoding="utf-8")
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    with (
+        patch("custom_components.myhome.gateway.OWNSession.test_connection", return_value={"Success": True, "Message": None}),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.sending_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.send"),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        issue = registry.async_get_issue(DOMAIN, error_id)
+        assert issue.translation_placeholders["gateway"] == "F454"
+        assert issue.translation_placeholders["path"] == str(path)
+        assert "open_time" in issue.translation_placeholders["error"]
+        assert CONF_MIGRATED_YAML_PLATFORMS not in entry.options
+        assert registry.async_get_issue(DOMAIN, imported_id) is None
+
+        await reload_yaml(valid)
+        assert registry.async_get_issue(DOMAIN, error_id) is None
+        assert registry.async_get_issue(DOMAIN, imported_id) is not None
+        snapshot = entry.options[CONF_MIGRATED_YAML_PLATFORMS]
+        assert snapshot["cover"]["2-25"]["name"] == "Kitchen"
+
+        changed = valid.replace("Kitchen", "Garden")
+        await reload_yaml(changed + "      close_time: 20\n")
+        issue = registry.async_get_issue(DOMAIN, error_id)
+        assert "close_time" in issue.translation_placeholders["error"]
+        assert entry.options[CONF_MIGRATED_YAML_PLATFORMS] == snapshot
+        assert hass.data[DOMAIN][mac][CONF_PLATFORMS]["cover"]["2-25"]["name"] == "Kitchen"
+
+        await reload_yaml(changed)
+        assert registry.async_get_issue(DOMAIN, error_id) is None
+        assert entry.options[CONF_MIGRATED_YAML_PLATFORMS]["cover"]["2-25"]["name"] == "Garden"
+        assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
 
 

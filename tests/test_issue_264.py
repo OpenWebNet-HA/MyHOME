@@ -21,6 +21,7 @@ from custom_components.myhome.const import (
     DOMAIN,
 )
 from custom_components.myhome.sensor import (
+    MyHOMEGatewayDiagnosticSensor,
     MyHOMETemperatureSensor,
     async_setup_entry,
 )
@@ -63,7 +64,9 @@ async def test_probe_dimension_15_discovery_and_update(mock_gateway, mock_config
     discovered_entities = []
 
     def mock_add_entities(entities):
-        discovered_entities.extend(entities)
+        discovered_entities.extend(
+            e for e in entities if not isinstance(e, MyHOMEGatewayDiagnosticSensor)
+        )
 
     dispatch_callbacks = []
 
@@ -130,7 +133,9 @@ async def test_probe_dimension_0_discovery(mock_gateway, mock_config_entry):
     discovered_entities = []
 
     def mock_add_entities(entities):
-        discovered_entities.extend(entities)
+        discovered_entities.extend(
+            e for e in entities if not isinstance(e, MyHOMEGatewayDiagnosticSensor)
+        )
 
     dispatch_callbacks = []
 
@@ -179,7 +184,9 @@ async def test_actuators_and_valves_do_not_discover_temperature_sensor(mock_gate
     discovered_entities = []
 
     def mock_add_entities(entities):
-        discovered_entities.extend(entities)
+        discovered_entities.extend(
+            e for e in entities if not isinstance(e, MyHOMEGatewayDiagnosticSensor)
+        )
 
     dispatch_callbacks = []
 
@@ -229,7 +236,9 @@ async def test_temperature_registry_restoration(mock_gateway, mock_config_entry)
     discovered_entities = []
 
     def mock_add_entities(entities):
-        discovered_entities.extend(entities)
+        discovered_entities.extend(
+            e for e in entities if not isinstance(e, MyHOMEGatewayDiagnosticSensor)
+        )
 
     reg_entry1 = MagicMock()
     reg_entry1.domain = "sensor"

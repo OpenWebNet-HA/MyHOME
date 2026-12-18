@@ -8,6 +8,8 @@ from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome.decoder_companion import (
+    FORBIDDEN_DECODER_PLATFORMS,
+    async_decoder_platform_problem,
     async_find_streaming_companion,
     async_get_excluded_decoders,
 )
@@ -299,3 +301,49 @@ async def test_excluded_decoders_includes_myhome_and_mass(hass: HomeAssistant) -
     assert "media_player.mass_dining_room" in excluded
     assert "media_player.kitchen_pi" not in excluded
     assert "media_player.living_dlna" not in excluded
+
+
+@pytest.mark.asyncio
+async def test_forbidden_platforms_and_mass_player_type_exclusion(hass: HomeAssistant) -> None:
+    """Block official music_assistant domain and any media_player carrying mass_player_type."""
+    assert FORBIDDEN_DECODER_PLATFORMS == frozenset({"myhome", "mass", "music_assistant"})
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "media_player", "music_assistant", "ma_uid_1", suggested_object_id="ma_kitchen"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "custom_wrapper", "wrap_uid_1", suggested_object_id="wrapped_ma"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "squeezelite", "sq_uid_1", suggested_object_id="real_sq"
+    )
+
+    # Unregistered media_player carrying mass_player_type attribute
+    hass.states.async_set(
+        "media_player.unreg_ma",
+        "idle",
+        {"mass_player_type": "player"},
+    )
+    # Entity registered under a non-MA platform whose live state exposes mass_player_type
+    hass.states.async_set(
+        "media_player.wrapped_ma",
+        "idle",
+        {"mass_player_type": "group"},
+    )
+    # Normal physical player without mass_player_type
+    hass.states.async_set("media_player.real_sq", "idle", {"volume_level": 0.5})
+    # Non-media_player state with mass_player_type must not leak into excluded decoders
+    hass.states.async_set("sensor.ma_helper", "ok", {"mass_player_type": "player"})
+
+    assert async_decoder_platform_problem(hass, "media_player.ma_kitchen") == "music_assistant"
+    assert async_decoder_platform_problem(hass, "media_player.unreg_ma") == "music_assistant"
+    assert async_decoder_platform_problem(hass, "media_player.wrapped_ma") == "music_assistant"
+    assert async_decoder_platform_problem(hass, "media_player.real_sq") is None
+
+    excluded = async_get_excluded_decoders(hass)
+    assert "media_player.ma_kitchen" in excluded
+    assert "media_player.unreg_ma" in excluded
+    assert "media_player.wrapped_ma" in excluded
+    assert "media_player.real_sq" not in excluded
+    assert "sensor.ma_helper" not in excluded

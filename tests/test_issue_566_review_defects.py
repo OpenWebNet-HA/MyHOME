@@ -198,7 +198,10 @@ async def test_removing_an_entry_removes_its_repair_issues(hass: HomeAssistant) 
 
     from custom_components.myhome import async_remove_entry
     from custom_components.myhome.const import DOMAIN
-    from custom_components.myhome.repairs import async_create_primary_missing_issue
+    from custom_components.myhome.repairs import (
+        async_create_legacy_yaml_parse_error_issue,
+        async_create_primary_missing_issue,
+    )
 
     entry = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:00:12:34"}, entry_id="gone")
     other = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:00:12:35"}, entry_id="stays")
@@ -206,6 +209,11 @@ async def test_removing_an_entry_removes_its_repair_issues(hass: HomeAssistant) 
     other.add_to_hass(hass)
     async_create_primary_missing_issue(hass, "gone", "Gateway", "aa")
     async_create_primary_missing_issue(hass, "stays", "Other", "aa")
+    for gateway in (entry, other):
+        async_create_legacy_yaml_parse_error_issue(
+            hass, gateway.entry_id, gateway.title, "/config/myhome.yaml", "Invalid YAML"
+        )
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "legacy_yaml_parse_error_gone")
     ir.async_create_issue(
         hass, DOMAIN, "incompatible_decoder_platform_gone_media_player_x", is_fixable=False,
         severity=ir.IssueSeverity.WARNING, translation_key="incompatible_decoder_platform",
@@ -216,6 +224,7 @@ async def test_removing_an_entry_removes_its_repair_issues(hass: HomeAssistant) 
 
     remaining = {issue_id for domain, issue_id in ir.async_get(hass).issues if domain == DOMAIN}
     assert not [issue_id for issue_id in remaining if "gone" in issue_id]
+    assert "legacy_yaml_parse_error_stays" in remaining
 
 
 async def test_lovelace_resource_kept_on_multi_entry_and_deleted_on_final_entry(
@@ -457,9 +466,13 @@ async def test_ssdp_rediscovery_only_updates_the_host(hass: HomeAssistant) -> No
         }
         ssdp_headers = {"_host": "192.0.2.11"}
 
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=Info()
-    )
+    with patch(
+        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+        side_effect=lambda host, _port: "ack" if host == "192.0.2.11" else "dead",
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=Info()
+        )
 
     assert result["reason"] == "already_configured"
     assert entry.data["host"] == "192.0.2.11"  # the point of rediscovery
@@ -472,10 +485,12 @@ async def test_ssdp_rediscovery_only_updates_the_host(hass: HomeAssistant) -> No
 
 async def test_legacy_yaml_climate_without_a_zone_is_accepted(tmp_path) -> None:
     from homeassistant.const import CONF_MAC
+    from homeassistant.helpers import issue_registry as ir
 
     from custom_components.myhome.legacy_yaml import load_legacy_myhome_yaml
 
     hass = MagicMock(spec=HomeAssistant)
+    hass.data = {ir.DATA_REGISTRY: MagicMock()}
     hass.config = MagicMock()
     hass.config.path = MagicMock(side_effect=lambda p: str(tmp_path / p))
     hass.async_add_executor_job = AsyncMock(side_effect=lambda f, *args: f(*args))
@@ -520,7 +535,7 @@ async def test_a_restored_illuminance_sensor_keeps_its_registry_unique_id(hass: 
     from homeassistant.const import CONF_MAC
 
     from custom_components.myhome.const import CONF_ENTITY, CONF_PLATFORMS, DOMAIN
-    from custom_components.myhome.sensor import async_setup_entry
+    from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor, async_setup_entry
     from tests.conftest import attach_runtime
 
     mac = "00:11:22:33:44:55"
@@ -536,5 +551,6 @@ async def test_a_restored_illuminance_sensor_keeps_its_registry_unique_id(hass: 
     ), patch("custom_components.myhome.discovery.er.async_get", return_value=MagicMock()):
         attach_runtime(hass, config_entry)
         await async_setup_entry(hass, config_entry, added.extend)
+        added[:] = [e for e in added if not isinstance(e, MyHOMEGatewayDiagnosticSensor)]
 
     assert [e._attr_unique_id for e in added] == [registry_entry.unique_id]

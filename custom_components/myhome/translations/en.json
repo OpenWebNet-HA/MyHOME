@@ -7,7 +7,8 @@
         "title": "Pick your \"MyHome\" gateway",
         "description": "MyHOME keeps one permanent event connection plus one connection per command worker (default 1) open to the gateway. A gateway only accepts a handful of simultaneous OpenWebNet connections (4 on an MH201, around 10 on an F455), shared with everything else that talks to it: the Legrand/BTicino Home+Project app, other Home Assistant instances, other integrations. If the connections run out, either MyHOME or the other client gets refused or dropped. Close other clients you do not need, and keep the command worker count low.",
         "data": {
-          "host": "IP address"
+          "host": "IP address",
+          "serial": "Gateway"
         }
       },
       "port": {
@@ -50,10 +51,12 @@
         "data": {
           "host": "IP address",
           "port": "Port",
-          "password": "Password"
+          "password": "Password",
+          "clear_password": "Clear stored password"
         },
         "data_description": {
-          "password": "Leave blank to keep the current password."
+          "password": "Leave blank to keep the current password. If another field fails validation, re-enter any new password before submitting again.",
+          "clear_password": "Remove the stored gateway password (for example, if the gateway allows open-LAN connections without a password). Cannot be combined with entering a new password."
         }
       },
       "bus_topology": {
@@ -69,6 +72,29 @@
           "gateway_role": "Suggested from the capabilities of both gateways: secondary when this gateway supports subsystems the primary lacks, otherwise warm standby.",
           "delegated_whos": "Subsystems whose new devices this gateway discovers. Devices the primary already has stay on the primary."
         }
+      },
+      "serial": {
+        "title": "USB / Serial OpenZigBee gateway",
+        "description": "Select the BTicino 3578 / Legrand 088328 USB serial port (or enter a serial URL such as socket://host:port). Only one OpenWebNet Supervisor may run on a ZigBee mesh at a time; stop any other OpenWebNet bridge before continuing.",
+        "data": {
+          "serial_port": "Serial port or URL",
+          "name": "Gateway model"
+        }
+      },
+      "reconfigure_serial": {
+        "title": "Reconfigure USB / Serial {name} Gateway",
+        "description": "Update the serial port or URL for your {name} OpenZigBee gateway.",
+        "data": {
+          "serial_port": "Serial port or URL"
+        }
+      },
+      "unsupported_gateway": {
+        "title": "Unsupported gateway detected",
+        "description": "The gateway at {host} was recognized as **{name}**{firmware_info}.\n\n**{name} is not supported for local OpenWebNet control over LAN.** BTicino restricts the F460 to the Home + Control app and blocks remote LAN OpenWebNet subsystems (`BlockWho`: WHO {blocked_whos}). Even though authentication succeeds, lights, covers, climate, energy, and audio will **not** be discovered or controlled.\n\nFor local third-party OpenWebNet integration with Home Assistant, BTicino provides the **F461** (or another supported OpenWebNet gateway). Per BTicino documentation, **F460 and F461 are incompatible on the same installation** and cannot be used together.\n\nChoose whether to cancel setup or continue anyway (diagnostics only):",
+        "menu_options": {
+          "cancel_unsupported_gateway": "Cancel setup (recommended)",
+          "confirm_unsupported_gateway": "Continue setup anyway (limited to diagnostics)"
+        }
       }
     },
     "error": {
@@ -76,8 +102,10 @@
       "invalid_ip": "Invalid IP address",
       "invalid_mac": "Invalid MAC address",
       "invalid_password": "Invalid password",
+      "password_required": "A password is required to connect to this gateway.",
       "password_retry": "Gateway refusing password negotiation, wait 60s before retrying.",
       "password_error": "Invalid password",
+      "password_and_clear_conflict": "Cannot enter a new password and clear the stored password at the same time.",
       "primary_gateway_required": "A primary gateway must be selected for secondary or standby roles on a shared bus.",
       "primary_gateway_not_found": "The selected primary gateway could not be found.",
       "overlapping_delegated_whos": "One or more of the selected WHOs are already delegated to another secondary gateway on this bus.",
@@ -87,7 +115,11 @@
       "circular_gateway_reference": "Circular reference: the selected primary gateway already points to this gateway.",
       "primary_gateway_not_shared_primary": "The selected gateway must first be configured with bus topology Shared and role Primary.",
       "secondary_requires_shared_topology": "Secondary and warm standby roles require the bus topology to be set to Shared.",
-      "gateway_has_dependents": "Other gateways use this gateway as their primary. Point them at another primary (or make them standalone) first."
+      "gateway_has_dependents": "Other gateways use this gateway as their primary. Point them at another primary (or make them standalone) first.",
+      "cannot_connect": "Cannot connect to the gateway or serial port.",
+      "port_busy": "Serial port is already in use by another process or integration.",
+      "no_zigbee_interface": "The serial device did not respond as an OpenZigBee coordinator (*13*60*## / *#13**12##).",
+      "different_device": "The serial device at this port has a different IEEE EUI-64 address than this gateway entry."
     },
     "abort": {
       "discovery_timeout": "Unable to discover MyHome gateways",
@@ -106,7 +138,8 @@
       "already_configured": "This gateway is already configured",
       "already_in_progress": "The configuration of this gateway is already in progress",
       "reauth_successful": "Password change successful",
-      "reconfigure_successful": "Gateway connection reconfigured successfully."
+      "reconfigure_successful": "Gateway connection reconfigured successfully.",
+      "unsupported_gateway": "Setup cancelled: {name} blocks remote LAN OpenWebNet connections and is not supported. Use a BTicino F461 (incompatible alongside F460 on the same installation) or another supported OpenWebNet gateway."
     }
   },
   "config_subentries": {
@@ -335,6 +368,7 @@
           "address": "IP address",
           "name": "Gateway model",
           "password": "Password",
+          "clear_password": "Clear stored password",
           "command_worker_count": "Number of concurrent command sessions",
           "generate_events": "Generate events in Home Assistant for each message received",
           "broadcast_resync": "Sweep group/area/general light addresses for status after a debounced silence window",
@@ -372,18 +406,35 @@
           "auto_join_streaming": "Auto-join streaming groups",
           "ignored_addresses": "Ignored addresses",
           "standalone_zones": "Standalone thermostats",
+          "clear_migrated_yaml": "Clear saved myhome.yaml configuration",
           "tuner_pictures": "Tuner pictures"
         },
         "data_description": {
-          "password": "Leave blank to keep the current password.",
+          "password": "Leave blank to keep the current password. If another field fails validation, re-enter any new password before submitting again.",
+          "clear_password": "Remove the stored gateway password (for example, if the gateway allows open-LAN connections without a password). Cannot be combined with entering a new password.",
           "decoder_1_pre_gain": "Calibrate against the hardware, not a guess: if this decoder's line-out feeds a BTicino Ingresso RCA (L/N/NT4560) or Controllo Stereo (L4561) module, raise Pre-Gain while playing until that module's signal LED blinks orange — not steady green (signal too low) or steady red/orange (clipping). Always wire the decoder's fixed line-out ('OUT'), never a variable headphone/AUX output — a second uncontrolled gain stage there causes the same distortion BTicino's own troubleshooting guide warns about.",
           "delegated_whos": "Secondary role only: subsystems whose new devices this gateway discovers. Devices the primary already has stay on the primary.",
           "auto_join_streaming": "Automatically join an active streaming group when turning on a room or adjusting volume from a physical wall control.",
           "ignored_addresses": "Permanently ignore listed addresses (e.g. 1/74, 1/74#4#01): skips discovery, entities and fault tracking. Separate multiple entries with newlines or commas.",
           "standalone_zones": "Thermostat zones (1-99, e.g. 2, 7) that are not managed by the central unit although the plant has one: their setpoint and mode are written to the thermostat itself (`*#4*Z*#14*...`) instead of through the central unit (`*#4*#Z*#14*...`). Leave empty to let the integration find out from the bus. Same as `standalone: true` in myhome.yaml.",
+          "clear_migrated_yaml": "Deletes the cached copy of myhome.yaml from this gateway’s options and reloads this gateway entry. If the file still contains a section for this gateway, Home Assistant automatically imports it again on reload. To stop using YAML, first delete or rename the file or this gateway’s section. Existing entities stay in the Home Assistant entity registry until you remove them there.",
           "tuner_pictures": "One MHz=URL per line (e.g. 96.2=/local/radio/one.png): the picture shown while a tuner is on that frequency. Your own images; none are bundled.",
           "command_worker_count": "Recommended for the {model}: {session_default}. It accepts at most {session_limit} command session(s), and each one plus the event session uses one of its few connections, which the Legrand/BTicino app and other clients need too. Raise it only if commands queue up.",
           "reapply_actuator_locks": "Re-send `*14*0*WHERE##` on startup (before the initial bus sweep) and every event-session reconnect for actuators tracked as locked in Home Assistant. Useful when SCS bus power cuts clear volatile actuator RAM locks; leave off if external clients unlock actuators while Home Assistant is disconnected."
+        }
+      },
+      "init": {
+        "title": "MyHOME",
+        "menu_options": {
+          "panel": "MyHOME panel",
+          "user": "Gateway settings"
+        }
+      },
+      "panel": {
+        "title": "MyHOME panel",
+        "description": "[Open the MyHOME panel]({panel_url}) for this gateway.\n\nSidebar visibility is shared across all gateways and administrators. The panel remains accessible through this link when the shortcut is hidden.",
+        "data": {
+          "show_sidebar": "Show MyHOME in the sidebar"
         }
       }
     },
@@ -395,6 +446,7 @@
       "invalid_config_path": "Configuration file does not exist at this path",
       "invalid_password": "Invalid password",
       "password_error": "Invalid password",
+      "password_and_clear_conflict": "Cannot enter a new password and clear the stored password at the same time.",
       "not_a_media_player": "Must be a media_player entity (e.g. media_player.cambridge_audio_cxn)",
       "companion_same_as_decoder": "The streaming companion must be a different entity than the decoder itself.",
       "companion_without_decoder": "A streaming companion can only be configured for a slot that has a decoder entity.",
@@ -412,6 +464,7 @@
       "secondary_requires_shared_topology": "Secondary and warm standby roles require the bus topology to be set to Shared.",
       "multiple_shared_primaries": "Another gateway is already configured as the primary gateway for this shared bus. Select Secondary or Warm standby.",
       "duplicate_decoder_source": "Each decoder must be connected to a different matrix source input.",
+      "panel_save_failed": "Could not save the preference. Try again.",
       "invalid_ignored_address": "Invalid ignored address format (expected 'WHO/WHERE', e.g. '1/74' or '1/74#4#01')"
     }
   },
@@ -505,6 +558,10 @@
         "force": {
           "name": "Force probe",
           "description": "Force sweep across all subsystems (including Alarm and Energy) regardless of gateway profile restrictions, including the general requests the gateway firmware normally drops."
+        },
+        "probe_capabilities": {
+          "name": "Probe gateway capabilities",
+          "description": "Run additional read-only checks and save the results in Diagnostics. Unemulated SCS gateways run these checks automatically. ZigBee gateways use their own scan."
         }
       }
     },
@@ -651,6 +708,56 @@
           "description": "The gateway's MAC address (optional; defaults to primary gateway)."
         }
       }
+    },
+    "announce": {
+      "name": "Play audio announcement",
+      "description": "Plays a TTS message or audio clip across one or more MyHOME audio zones, optionally prepending a chime merged into a single gapless stream, then atomically restores prior amplifier power, matrix sources, volumes, and groups.",
+      "fields": {
+        "message": {
+          "name": "Message",
+          "description": "Text to synthesize via text-to-speech (mutually exclusive with media_content_id)."
+        },
+        "tts_entity": {
+          "name": "TTS entity",
+          "description": "Text-to-speech entity to synthesize message (required when message is set and no default TTS engine is configured)."
+        },
+        "language": {
+          "name": "Language",
+          "description": "Optional language override passed to the TTS engine (e.g. nl-NL, en-US)."
+        },
+        "tts_options": {
+          "name": "TTS options",
+          "description": "Optional engine-specific TTS options (for example voice name)."
+        },
+        "media_content_id": {
+          "name": "Media content ID",
+          "description": "Audio URL, /local/... path, or media-source:// URI to play (mutually exclusive with message)."
+        },
+        "media_content_type": {
+          "name": "Media content type",
+          "description": "Media MIME or Home Assistant content type for media_content_id."
+        },
+        "pre_announce_url": {
+          "name": "Pre-announce chime URL",
+          "description": "Optional chime URL, /local/... path, or media-source:// URI merged ahead of the announcement into a single stream."
+        },
+        "volume": {
+          "name": "Announcement volume",
+          "description": "Temporary amplifier volume (0.0–1.0) applied to targeted zones during the announcement."
+        },
+        "restore": {
+          "name": "Restore previous state",
+          "description": "Restore pre-announcement amplifier power, matrix sources, volumes, and groups after playback."
+        },
+        "lead_in_ms": {
+          "name": "Lead-in silence",
+          "description": "Optional leading silence (0–2000 ms; automatic 500 ms warm / 1800 ms cold when omitted) prepended before the chime/speech when merging audio so Cast/network DAC output unmute never clips the opening of the announcement."
+        },
+        "timeout": {
+          "name": "Playback timeout",
+          "description": "Maximum seconds to wait for announcement playback to finish before restoring hardware state (5–300 s)."
+        }
+      }
     }
   },
   "issues": {
@@ -710,6 +817,10 @@
       "title": "Gateway model corrected to {corrected}",
       "description": "The gateway was configured as {previous} but reports model code {code}, which the OpenWebNet device-type table (WHO=13) or the gateway diagnostic catalogue (WHO=1013, codes prefixed 1013-1-) identifies as {corrected}. The model, gateway profile and device registry were updated to {corrected}. If that is wrong, open the integration's options (Configure) and set the model explicitly."
     },
+    "unsupported_gateway_remote_blocked": {
+      "title": "Unsupported gateway {model}: OpenWebNet blocked over LAN ({gateway})",
+      "description": "{gateway} is recognized as **{model}**, whose firmware blocks remote LAN OpenWebNet traffic (`BlockWho`: WHO {blocked_whos}). Although TCP authentication and gateway identification succeed, lights, covers, climate, energy, and audio cannot be discovered or controlled over LAN.\n\nBTicino restricts the F460 exclusively to the Home + Control app. For Home Assistant / OpenWebNet integration, replace it with a **BTicino F461** (note: per BTicino documentation, F460 and F461 cannot be used together on the same installation) or another supported OpenWebNet gateway."
+    },
     "shared_bus_detected": {
       "title": "Shared OpenWebNet bus detected ({gateway_a} & {gateway_b})",
       "fix_flow": {
@@ -737,6 +848,10 @@
       "title": "Legacy myhome.yaml imported for {gateway}",
       "description": "The device configuration in `myhome.yaml` for {gateway} has been copied into Home Assistant's config entry options. While `myhome.yaml` exists it stays in charge and the copy follows its changes. If the file is removed or becomes unreadable, the devices keep the configuration of the last copy."
     },
+    "legacy_yaml_parse_error": {
+      "title": "Could not load myhome.yaml for {gateway}",
+      "description": "MyHOME could not read or validate `{path}` for {gateway}.\n\n```\n{error}\n```\n\nHome Assistant ignores this file and uses the last imported copy if available. Fix the error in the file shown above, then reload the MyHOME gateway under **Settings → Devices & services**."
+    },
     "incompatible_decoder_platform": {
       "title": "Decoder {decoder} uses unsupported integration ({platform})",
       "fix_flow": {
@@ -761,7 +876,7 @@
         "step": {
           "init": {
             "title": "Set cover travel time",
-            "description": "Auto-calibration ended after {seconds} s at the actuator's {limit} s run-time limit rather than the physical end stop.\n\nChoose how you want to calibrate **{name}**:",
+            "description": "Auto-calibration ended after {seconds} s at the actuator's {limit} s run-time limit rather than the physical end stop.\n\nFor guided basic calibration, tape-measure refinement, and shared cover profiles, [open the MyHOME panel]({panel_url}) (**Covers · WHO 2 → Calibration**). You can also calibrate **{name}** directly here as a fallback:",
             "menu_options": {
               "timed_close_ready": "Guided Start → Stop measurement",
               "manual_entry": "Enter travel times manually",
@@ -770,15 +885,17 @@
           },
           "timed_close_ready": {
             "title": "Step 1 of 2: Ready to time closing",
-            "description": "Make sure **{name}** is fully open, then click **Submit** to start closing it. Be ready to click **Submit** again the instant it reaches the bottom end stop."
+            "description": "Make sure **{name}** is fully open, then click **Start closing**. Be ready to click **Stop** the instant it reaches the bottom end stop.",
+            "submit": "Start closing"
           },
           "timed_close_stop": {
-            "title": "Step 1 of 2: Closing — click Submit at end stop",
-            "description": "**{name}** is closing. Click **Submit** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately)."
+            "title": "Step 1 of 2: Closing — click Stop at bottom end stop",
+            "description": "**{name}** is closing. Click **Stop** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
           },
           "timed_close_retry": {
             "title": "Step 1 of 2: Closing run discarded",
-            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
+            "description": "**{name}** stopped before you clicked **Stop** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
             "menu_options": {
               "timed_close_ready": "Repeat closing measurement",
               "manual_entry": "Enter travel times manually"
@@ -786,7 +903,7 @@
           },
           "timed_close_check": {
             "title": "Step 1 of 2: Confirm bottom end stop",
-            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Submit**?",
+            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Stop**?",
             "menu_options": {
               "timed_open_ready": "Yes — continue to opening measurement",
               "timed_close_ready": "No — repeat closing measurement",
@@ -795,15 +912,17 @@
           },
           "timed_open_ready": {
             "title": "Step 2 of 2: Ready to time opening",
-            "description": "Confirmed closing time for **{name}**: **{down} s**. Opening is measured separately because lifting the cover's weight against gravity is usually slower.\n\nMake sure **{name}** is fully closed, then click **Submit** to start opening it. Be ready to click **Submit** again the instant it reaches the top end stop."
+            "description": "Confirmed closing time for **{name}**: **{down} s**. Opening is measured separately because lifting the cover's weight against gravity is usually slower.\n\nMake sure **{name}** is fully closed, then click **Start opening**. Be ready to click **Stop** the instant it reaches the top end stop.",
+            "submit": "Start opening"
           },
           "timed_open_stop": {
-            "title": "Step 2 of 2: Opening — click Submit at end stop",
-            "description": "**{name}** is opening. Click **Submit** the instant it reaches the top end stop (closing this dialog stops the motor immediately)."
+            "title": "Step 2 of 2: Opening — click Stop at top end stop",
+            "description": "**{name}** is opening. Click **Stop** the instant it reaches the top end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
           },
           "timed_open_retry": {
             "title": "Step 2 of 2: Opening run discarded",
-            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
+            "description": "**{name}** stopped before you clicked **Stop** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
             "menu_options": {
               "timed_open_ready": "Repeat opening measurement",
               "manual_entry": "Enter travel times manually"
@@ -811,7 +930,7 @@
           },
           "timed_open_check": {
             "title": "Step 2 of 2: Confirm top end stop",
-            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Submit**?",
+            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Stop**?",
             "menu_options": {
               "confirm_save": "Yes — review and save travel times",
               "timed_open_ready": "No — repeat opening measurement",
@@ -824,19 +943,22 @@
             "data": {
               "travel_time_down": "Travel time down (seconds)",
               "travel_time_up": "Travel time up (seconds)"
-            }
+            },
+            "submit": "Save"
           },
           "confirm_save": {
             "title": "Review and save travel times",
-            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Submit** to save.",
+            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Save**.",
             "data": {
               "travel_time_down": "Travel time down (seconds)",
               "travel_time_up": "Travel time up (seconds)"
-            }
+            },
+            "submit": "Save"
           },
           "reset_default": {
             "title": "Reset cover travel time",
-            "description": "Click **Submit** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default."
+            "description": "Click **Reset** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default.",
+            "submit": "Reset"
           }
         },
         "abort": {
@@ -845,9 +967,12 @@
           "cover_locked": "The cover actuator is currently locked (WHO=14). Unlock the cover before running guided timing.",
           "calibration_in_progress": "Another calibration or guided timing session is already active for this cover or gateway.",
           "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply and the stale entry was cleared.",
+          "cover_not_calibratable": "Travel-time calibration does not apply to group, area, general, or explicit simple covers.",
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
           "invalid_travel_time": "Enter valid travel times within the allowed range.",
           "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply."
         }
@@ -859,7 +984,7 @@
         "step": {
           "init": {
             "title": "Set cover travel time",
-            "description": "Stored travel times are {down} s (closing) and {up} s (opening), which matches an actuator run-time limit.\n\nChoose how you want to calibrate **{name}**:",
+            "description": "The saved travel times are {down} s (closing) and {up} s (opening), which match an actuator run-time limit.\n\nFor guided basic calibration, tape-measure refinement, and shared cover profiles, [open the MyHOME panel]({panel_url}) (**Covers · WHO 2 → Calibration**). You can also calibrate **{name}** directly here as a fallback:",
             "menu_options": {
               "timed_close_ready": "Guided Start → Stop measurement",
               "manual_entry": "Enter travel times manually",
@@ -868,15 +993,17 @@
           },
           "timed_close_ready": {
             "title": "Step 1 of 2: Ready to time closing",
-            "description": "Make sure **{name}** is fully open, then click **Submit** to start closing it. Be ready to click **Submit** again the instant it reaches the bottom end stop."
+            "description": "Make sure **{name}** is fully open, then click **Start closing**. Be ready to click **Stop** the instant it reaches the bottom end stop.",
+            "submit": "Start closing"
           },
           "timed_close_stop": {
-            "title": "Step 1 of 2: Closing — click Submit at end stop",
-            "description": "**{name}** is closing. Click **Submit** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately)."
+            "title": "Step 1 of 2: Closing — click Stop at bottom end stop",
+            "description": "**{name}** is closing. Click **Stop** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
           },
           "timed_close_retry": {
             "title": "Step 1 of 2: Closing run discarded",
-            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
+            "description": "**{name}** stopped before you clicked **Stop** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
             "menu_options": {
               "timed_close_ready": "Repeat closing measurement",
               "manual_entry": "Enter travel times manually"
@@ -884,7 +1011,7 @@
           },
           "timed_close_check": {
             "title": "Step 1 of 2: Confirm bottom end stop",
-            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Submit**?",
+            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Stop**?",
             "menu_options": {
               "timed_open_ready": "Yes — continue to opening measurement",
               "timed_close_ready": "No — repeat closing measurement",
@@ -893,15 +1020,17 @@
           },
           "timed_open_ready": {
             "title": "Step 2 of 2: Ready to time opening",
-            "description": "Confirmed closing time for **{name}**: **{down} s**. Opening is measured separately because lifting the cover's weight against gravity is usually slower.\n\nMake sure **{name}** is fully closed, then click **Submit** to start opening it. Be ready to click **Submit** again the instant it reaches the top end stop."
+            "description": "Confirmed closing time for **{name}**: **{down} s**. Opening is measured separately because lifting the cover's weight against gravity is usually slower.\n\nMake sure **{name}** is fully closed, then click **Start opening**. Be ready to click **Stop** the instant it reaches the top end stop.",
+            "submit": "Start opening"
           },
           "timed_open_stop": {
-            "title": "Step 2 of 2: Opening — click Submit at end stop",
-            "description": "**{name}** is opening. Click **Submit** the instant it reaches the top end stop (closing this dialog stops the motor immediately)."
+            "title": "Step 2 of 2: Opening — click Stop at top end stop",
+            "description": "**{name}** is opening. Click **Stop** the instant it reaches the top end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
           },
           "timed_open_retry": {
             "title": "Step 2 of 2: Opening run discarded",
-            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
+            "description": "**{name}** stopped before you clicked **Stop** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
             "menu_options": {
               "timed_open_ready": "Repeat opening measurement",
               "manual_entry": "Enter travel times manually"
@@ -909,7 +1038,7 @@
           },
           "timed_open_check": {
             "title": "Step 2 of 2: Confirm top end stop",
-            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Submit**?",
+            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Stop**?",
             "menu_options": {
               "confirm_save": "Yes — review and save travel times",
               "timed_open_ready": "No — repeat opening measurement",
@@ -922,19 +1051,22 @@
             "data": {
               "travel_time_down": "Travel time down (seconds)",
               "travel_time_up": "Travel time up (seconds)"
-            }
+            },
+            "submit": "Save"
           },
           "confirm_save": {
             "title": "Review and save travel times",
-            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Submit** to save.",
+            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Save**.",
             "data": {
               "travel_time_down": "Travel time down (seconds)",
               "travel_time_up": "Travel time up (seconds)"
-            }
+            },
+            "submit": "Save"
           },
           "reset_default": {
             "title": "Reset cover travel time",
-            "description": "Click **Submit** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default."
+            "description": "Click **Reset** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default.",
+            "submit": "Reset"
           }
         },
         "abort": {
@@ -943,9 +1075,12 @@
           "cover_locked": "The cover actuator is currently locked (WHO=14). Unlock the cover before running guided timing.",
           "calibration_in_progress": "Another calibration or guided timing session is already active for this cover or gateway.",
           "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply and the stale entry was cleared.",
+          "cover_not_calibratable": "Travel-time calibration does not apply to group, area, general, or explicit simple covers.",
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
           "invalid_travel_time": "Enter valid travel times within the allowed range.",
           "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply."
         }
@@ -965,6 +1100,15 @@
     "fan_speed_no_fancoil_in_cooling_season": {
       "message": "{name} has no fan coil in the cooling season"
     },
+    "four_zone_master_write": {
+      "message": "{name} is the integrated master zone of the 4-zone central unit {controller}. Set the temperature or mode on the central unit."
+    },
+    "four_zone_slave_auto": {
+      "message": "{name} follows the 4-zone central unit {controller}. Select AUTO on the central unit to avoid a manual override."
+    },
+    "four_zone_candidate_auto": {
+      "message": "{name} may belong to the 4-zone central unit {controller}. Before selecting AUTO, wait for a #Z#C report or specify the topology in YAML with zone: \"#Z#C\" or standalone: true."
+    },
     "auto_standalone_zone": {
       "message": "{name} is a standalone thermostat: the central unit has no program for it"
     },
@@ -974,8 +1118,20 @@
     "setpoint_refused": {
       "message": "{name}: the gateway refused the setpoint write ({frame})"
     },
+    "local_offset_uncertain": {
+      "message": "{name}: the local dial offset is unconfirmed. Wait for the zone to report its setpoint and retry"
+    },
+    "invalid_temperature": {
+      "message": "{name}: target temperature must be a finite number"
+    },
+    "setpoint_out_of_offset_range": {
+      "message": "{name}: target {requested} °C with local dial offset {offset} °C requires nominal {nominal} °C outside the 5.0–40.0 °C bus range (reachable effective range: {min_reachable}–{max_reachable} °C; physical hardware regulation beyond 5.0–40.0 °C is unverified)"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} has not reported a setpoint yet: set a temperature first"
+    },
+    "zone_delivery_timeout": {
+      "message": "{name}: the queued command timed out and was withdrawn before transmission"
     },
     "zone_command_refused": {
       "message": "{name}: the gateway refused {frame}"
@@ -988,6 +1144,36 @@
     },
     "central_command_unconfirmed": {
       "message": "{name}: the gateway did not confirm {frame}; it may still have reached the central unit"
+    },
+    "central_remote_control_disabled": {
+      "message": "{name}: remote control (Telegestione) is disabled on the central unit; enable remote control on the physical unit before sending commands"
+    },
+    "central_turn_on_season_conflict": {
+      "message": "{name} is in the {season} season, which is disabled in its configuration"
+    },
+    "gateway_direct_zone_write_unsupported": {
+      "message": "The gateway cannot send setpoint, mode or season changes directly to {name}. Use a compatible gateway or adjust the thermostat locally."
+    },
+    "gateway_fan_speed_write_unsupported": {
+      "message": "The gateway cannot set the fan speed for {name}. Adjust it on the thermostat."
+    },
+    "central_discovery_pending": {
+      "message": "The gateway is still checking for a central unit. Wait for discovery to finish and try again."
+    },
+    "central_address_collapsed": {
+      "message": "{name} cannot be addressed safely. This gateway firmware rewrites #0#N to #0 on the SCS bus. Use a gateway that preserves the central unit address."
+    },
+    "central_season_unsupported": {
+      "message": "{name} cannot switch seasons because this gateway firmware rejects *4*1*#0## and *4*0*#0##. Change the season on the physical central unit."
+    },
+    "central_state_unconfirmed": {
+      "message": "{name} could not confirm the central unit's season and operating mode. Check the physical central unit and try again."
+    },
+    "central_turn_on_season_unknown": {
+      "message": "{name}: the active season is unknown and the central unit did not answer a status query; select Heat or Cool explicitly"
+    },
+    "slave_turn_on_season_unknown": {
+      "message": "{name} follows the 4-zone central unit {controller}, whose active season is unknown; select Heat or Cool explicitly or wait for the central unit to report"
     },
     "setpoint_not_taken_via_central": {
       "message": "{name} did not take the setpoint {temperature} °C sent through the central unit ({frame}): it still reports {reported} °C. If it is a standalone thermostat, list its zone under \"Standalone thermostats\" in the gateway options (or set `standalone: true` in myhome.yaml)"
@@ -1030,6 +1216,9 @@
     },
     "cover_reports_position": {
       "message": "{name} reports its position (Dimension 10 / advanced: true); travel-time calibration does not apply to it. If this is a standard timed actuator (e.g. F411) that does not support Dimension 10, set advanced: false or remove advanced: true in myhome.yaml."
+    },
+    "cover_not_calibratable": {
+      "message": "{name}: travel-time calibration does not apply to group, area, general, or explicit simple covers."
     },
     "calibration_in_progress": {
       "message": "{name} is already being calibrated"
@@ -1111,6 +1300,9 @@
     },
     "seek_not_supported": {
       "message": "{entity_id}: seek is only supported on tuner source entities"
+    },
+    "panel_timing_managed": {
+      "message": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services."
     },
     "tuner_only_operation": {
       "message": "{entity_id}: this action is only supported on tuner source entities"
@@ -1195,9 +1387,56 @@
     },
     "bus_recording_io_error": {
       "message": "Failed to start bus trace recording due to a disk I/O error; check storage permissions and available disk space"
+    },
+    "cover_travel_time_save_failed": {
+      "message": "{name}: could not save cover travel times: {error}"
+    },
+    "announce_no_target_zones": {
+      "message": "No valid MyHOME audio zone entities were selected; FM tuner sources cannot play announcements"
+    },
+    "announce_no_decoders": {
+      "message": "No streaming decoders are configured on {entry_title}; map at least one decoder in the integration options to enable announcements"
+    },
+    "announce_invalid_source": {
+      "message": "Specify either message or media_content_id, but not both"
+    },
+    "announce_queue_full": {
+      "message": "Announcement queue is full ({max_pending} pending announcements); try again once the current announcement finishes"
+    },
+    "announce_bus_unreachable": {
+      "message": "{entity_id}: could not deliver announcement commands to the SCS bus; check the gateway connection"
+    },
+    "announce_tts_unavailable": {
+      "message": "Could not resolve text-to-speech audio for {entity_id}: {error}"
+    },
+    "announce_invalid_media_url": {
+      "message": "Invalid announcement audio URL for {entity_id}: {error}"
+    },
+    "announce_media_prepare_failed": {
+      "message": "Could not prepare announcement audio for {entity_id}: {error}"
+    },
+    "announce_no_compatible_decoders": {
+      "message": "No stream-compatible decoders are available on gateway {gateway} for announcement."
+    },
+    "zigbee_timed_dim2_unsupported": {
+      "message": "{name}: ZigBee timed turn-on supports only fixed presets (0.5s, 30s, 1m, 2m, 3m, 4m, 5m, 15m; WHO=1 WHAT 11..18); variable SCS Dimension 2 timers are not supported"
+    },
+    "gateway_unreachable": {
+      "message": "Gateway could not be reached or connection failed at {endpoint}"
+    },
+    "gateway_auth_failed": {
+      "message": "Gateway rejected the OpenWebNet password ({reason})"
+    },
+    "gateway_connection_test_failed": {
+      "message": "Gateway connection test failed at {endpoint}: {reason}"
     }
   },
   "entity": {
+    "binary_sensor": {
+      "load_disconnected": {
+        "name": "Load disconnected"
+      }
+    },
     "button": {
       "lock": {
         "name": "Lock"
@@ -1205,17 +1444,20 @@
       "unlock": {
         "name": "Unlock"
       },
-      "calibrate_travel_time": {
-        "name": "Calibrate travel time"
-      },
-      "calibrate_all_covers": {
-        "name": "Calibrate all covers"
-      },
       "tuner_seek_up": {
         "name": "Seek up"
       },
       "tuner_seek_down": {
         "name": "Seek down"
+      },
+      "load_control_enable": {
+        "name": "Enable"
+      },
+      "load_control_force": {
+        "name": "Force"
+      },
+      "load_control_end_force": {
+        "name": "End force"
       }
     },
     "number": {
@@ -1235,11 +1477,30 @@
       },
       "actuator_output_level": {
         "name": "Actuator {actuator} output level"
+      },
+      "connected_since": {
+        "name": "Connected since"
+      },
+      "event_connections": {
+        "name": "Event connections"
       }
     },
     "switch": {
       "invert_state": {
         "name": "Invert state"
+      },
+      "zigbee_unit": {
+        "name": "Unit {unit}"
+      }
+    },
+    "light": {
+      "zigbee_unit": {
+        "name": "Unit {unit}"
+      }
+    },
+    "cover": {
+      "zigbee_unit": {
+        "name": "Unit {unit}"
       }
     }
   },

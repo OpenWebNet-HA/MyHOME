@@ -29,6 +29,7 @@ import sys
 import tomllib
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CUSTOM_COMPONENTS_DIR = REPO_ROOT / "custom_components" / "myhome"
@@ -41,6 +42,8 @@ WEBSOCKET_PY = CUSTOM_COMPONENTS_DIR / "websocket.py"
 DEVICE_TRIGGER_PY = CUSTOM_COMPONENTS_DIR / "device_trigger.py"
 GATEWAY_PY = CUSTOM_COMPONENTS_DIR / "gateway.py"
 BUS_CARD_JS = CUSTOM_COMPONENTS_DIR / "frontend" / "myhome-bus-card.js"
+BUS_VIEW_JS = CUSTOM_COMPONENTS_DIR / "frontend" / "panel" / "panel-bus-monitor-view.js"
+BUS_TRANSLATIONS_JS = CUSTOM_COMPONENTS_DIR / "frontend" / "panel" / "panel-bus-translations.js"
 UPDATE_TRACE_MATRIX_PY = REPO_ROOT / "scripts" / "update_trace_matrix.py"
 BLUEPRINTS_DIR = REPO_ROOT / "blueprints" / "automation" / "myhome"
 MKDOCS_YML = REPO_ROOT / "mkdocs.yml"
@@ -49,6 +52,7 @@ README_MD = REPO_ROOT / "README.md"
 ROADMAP_MD = REPO_ROOT / "ROADMAP.md"
 CONTRIBUTING_MD = REPO_ROOT / "CONTRIBUTING.md"
 PYPROJECT_TOML = REPO_ROOT / "pyproject.toml"
+REQUIREMENTS_DOCS_TXT = REPO_ROOT / "requirements-docs.txt"
 ISSUE_TEMPLATE_CONFIG = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml"
 DOCS_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "docs.yml"
 DOCS_DIR = REPO_ROOT / "docs"
@@ -60,6 +64,11 @@ ROADMAP_DOC_TARGETS = [
 ]
 
 CANONICAL_DOCS_URL = "https://openwebnet-ha.github.io/MyHOME/"
+_V21_PREVIEW_README_SLUGS: tuple[str, ...] = (
+    "configuration/openzigbee/",
+    "configuration/intercom/",
+    "sidepanel/",
+)
 _LEGACY_WIKI_RE = re.compile(
     r"github\.com/(?:OpenWebNet-HA|anotherjulien)/MyHOME/wiki",
     re.IGNORECASE,
@@ -832,7 +841,7 @@ def extract_manifest_version_info() -> tuple[str, str]:
 
 
 def sync_version_references(update: bool = False) -> tuple[bool, list[str]]:
-    """Verify and synchronize integration version and OWNd requirements across documentation."""
+    """Verify and synchronize integration version, frontend CARD_VERSION, and OWNd requirements."""
     messages: list[str] = []
     all_ok = True
 
@@ -925,6 +934,34 @@ def sync_version_references(update: bool = False) -> tuple[bool, list[str]]:
             else:
                 messages.append(f"OWNd requirement '{ownd_req}' in sync: {rel_path(roadmap_doc)}")
 
+    # 5. Check fallback CARD_VERSION in panel-bus-monitor-view.js
+    if BUS_VIEW_JS.exists():
+        view_content = BUS_VIEW_JS.read_text(encoding="utf-8")
+        card_version_re = re.compile(r'(const\s+CARD_VERSION\s*=\s*["\'])([^"\']+)(["\']\s*;)')
+        card_match = card_version_re.search(view_content)
+        if not card_match:
+            messages.append(f"Could not read CARD_VERSION from {rel_path(BUS_VIEW_JS)}")
+            all_ok = False
+        elif card_match.group(2) != const_version:
+            if update:
+                new_view = card_version_re.sub(
+                    lambda match: f"{match.group(1)}{const_version}{match.group(3)}",
+                    view_content,
+                    count=1,
+                )
+                BUS_VIEW_JS.write_text(new_view, encoding="utf-8")
+                messages.append(
+                    f"Updated CARD_VERSION to '{const_version}' in {rel_path(BUS_VIEW_JS)}"
+                )
+            else:
+                messages.append(
+                    f"Outdated CARD_VERSION in {rel_path(BUS_VIEW_JS)} "
+                    f"(got '{card_match.group(2)}', expected '{const_version}')"
+                )
+                all_ok = False
+        else:
+            messages.append(f"CARD_VERSION '{const_version}' in sync: {rel_path(BUS_VIEW_JS)}")
+
     return all_ok, messages
 
 
@@ -985,6 +1022,12 @@ def check_markdown_link_health() -> tuple[bool, list[str]]:
                         )
                         all_ok = False
                         resolved_md = None
+                    elif root_dir == DOCS_DIR and not resolved.is_relative_to(root_dir.resolve()):
+                        messages.append(
+                            f"Relative link escapes docs/ directory in {rel_path(md_file)}: [{text}]({url_clean})"
+                        )
+                        all_ok = False
+                        resolved_md = None
                     elif resolved.is_file() and resolved.suffix.lower() == ".md":
                         resolved_md = resolved
                     else:
@@ -994,8 +1037,8 @@ def check_markdown_link_health() -> tuple[bool, list[str]]:
                     target_text = resolved_md.read_text(encoding="utf-8")
                     gh_slugs = _github_heading_slugs(target_text)
                     mkdocs_slugs = {re.sub(r"-+", "-", s).strip("-") for s in gh_slugs}
-                    explicit_ids = set(re.findall(r"\{\s*#([\w-]+)\s*\}", target_text))
-                    if frag_str not in (gh_slugs | mkdocs_slugs | explicit_ids):
+                    explicit_ids = _extract_explicit_anchor_ids(target_text)
+                    if frag_str not in (mkdocs_slugs | explicit_ids):
                         messages.append(
                             f"Broken heading anchor '#{frag_str}' in {rel_path(md_file)}: [{text}]({url_clean})"
                         )
@@ -1010,6 +1053,16 @@ def check_markdown_link_health() -> tuple[bool, list[str]]:
 # ─────────────────────────────────────────────────────────────────────────────
 # 9. Starting README, License & Versioned Site Standards
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _extract_explicit_anchor_ids(markdown_text: str) -> set[str]:
+    """Extract explicit ``{ #id }`` and HTML ``<a id="...">`` anchors outside code fences."""
+    stripped = re.sub(r"```.*?```", "", markdown_text, flags=re.DOTALL)
+    attr_ids = set(re.findall(r"\{\s*#([\w-]+)\s*\}", stripped))
+    html_ids = set(
+        re.findall(r"""<a\s+[^>]*\bid=["']([\w-]+)["']""", stripped, flags=re.IGNORECASE)
+    )
+    return attr_ids | html_ids
+
 
 def _github_heading_slugs(markdown_text: str) -> set[str]:
     """Compute GitHub-flavored Markdown anchor slugs for all headings outside code fences."""
@@ -1047,6 +1100,9 @@ def _validate_canonical_site_urls(text: str, source_label: str) -> list[str]:
         if sub.startswith("latest/"):
             target_root = DOCS_DIR
             rel_url = sub[len("latest/") :]
+        elif sub.startswith("dev/"):
+            target_root = DOCS_DIR
+            rel_url = sub[len("dev/") :]
         elif sub.startswith("0.9.4/") or sub.startswith("legacy/"):
             target_root = DOCS_V09_DIR
             rel_url = sub.split("/", 1)[1]
@@ -1076,9 +1132,9 @@ def _validate_canonical_site_urls(text: str, source_label: str) -> list[str]:
         if frag:
             target_text = md_target.read_text(encoding="utf-8")
             gh_slugs = _github_heading_slugs(target_text)
-            mkdocs_slugs = {re.sub(r"-+", "-", s) for s in gh_slugs}
-            explicit_ids = set(re.findall(r"\{\s*#([\w-]+)\s*\}", target_text))
-            if frag not in (gh_slugs | mkdocs_slugs | explicit_ids):
+            mkdocs_slugs = {re.sub(r"-+", "-", s).strip("-") for s in gh_slugs}
+            explicit_ids = _extract_explicit_anchor_ids(target_text)
+            if frag not in (mkdocs_slugs | explicit_ids):
                 errs.append(
                     f"{source_label} links to missing anchor '#{frag}' in {rel_path(md_target)} ('{full_url}')"
                 )
@@ -1376,6 +1432,29 @@ def check_readme_and_site_standards() -> tuple[bool, list[str]]:
                 ".github/workflows/docs.yml must fetch origin/gh-pages explicitly before running mike"
             )
             all_ok = False
+        if "chore/release-*" not in wf_text:
+            messages.append(
+                ".github/workflows/docs.yml must trigger on 'chore/release-*' branches to deploy '/dev/' previews"
+            )
+            all_ok = False
+        if (
+            "mkdocs build --strict -f mkdocs.yml" not in wf_text
+            or "mkdocs build --strict -f mkdocs-v0.9.yml" not in wf_text
+        ):
+            messages.append(
+                ".github/workflows/docs.yml must run 'mkdocs build --strict' on both mkdocs.yml and mkdocs-v0.9.yml"
+            )
+            all_ok = False
+        if "STALE_DEV_ALIASES" not in wf_text or "dev beta" not in wf_text:
+            messages.append(
+                ".github/workflows/docs.yml must attach 'beta' alias to 'dev' during pre-releases and strip it on stable deploys"
+            )
+            all_ok = False
+        if "NEWER_RELEASE_BRANCH" not in wf_text or "refs/remotes/origin/chore/release-*" not in wf_text:
+            messages.append(
+                ".github/workflows/docs.yml must guard '/dev/' and 'beta' from older master pushes when a newer origin/chore/release-* branch exists"
+            )
+            all_ok = False
 
     if all_ok:
         messages.append(
@@ -1417,7 +1496,7 @@ def _extract_who_labels_ast(trace_script: Path) -> dict[int, str]:
 
 
 def _extract_bus_card_who_catalog(bus_card_js: Path) -> dict[int, tuple[str, str]]:
-    """Extract {who_int: (name, short)} from WHO_CATALOG in myhome-bus-card.js."""
+    """Extract {who_int: (name, short)} from the monitor implementation."""
     text = bus_card_js.read_text(encoding="utf-8")
     match = re.search(r"const\s+WHO_CATALOG\s*=\s*\{(.*?)\n\};", text, re.DOTALL)
     if not match:
@@ -1455,15 +1534,15 @@ def _who_labels_semantically_aligned(short_label: str, catalog_name: str, catalo
 
 
 def check_who_labels_parity() -> tuple[bool, list[str]]:
-    """Verify WHO_LABELS in update_trace_matrix.py aligns with myhome-bus-card.js WHO_CATALOG."""
+    """Verify WHO_LABELS in update_trace_matrix.py aligns with panel-bus-monitor-view.js WHO_CATALOG."""
     messages: list[str] = []
     if not UPDATE_TRACE_MATRIX_PY.exists():
         return False, [f"Trace matrix script missing: {rel_path(UPDATE_TRACE_MATRIX_PY)}"]
-    if not BUS_CARD_JS.exists():
-        return False, [f"Bus monitor card JS missing: {rel_path(BUS_CARD_JS)}"]
+    if not BUS_VIEW_JS.exists():
+        return False, [f"Bus monitor view JS missing: {rel_path(BUS_VIEW_JS)}"]
 
     who_labels = _extract_who_labels_ast(UPDATE_TRACE_MATRIX_PY)
-    who_catalog = _extract_bus_card_who_catalog(BUS_CARD_JS)
+    who_catalog = _extract_bus_card_who_catalog(BUS_VIEW_JS)
     if not who_labels or not who_catalog:
         return False, ["Could not parse WHO_LABELS or WHO_CATALOG for parity check"]
 
@@ -1495,14 +1574,14 @@ def check_who_labels_parity() -> tuple[bool, list[str]]:
             if not _who_labels_semantically_aligned(label, cat_name, cat_short):
                 messages.append(
                     f"WHO {who_code} label drift: update_trace_matrix.py has {label!r} vs "
-                    f"myhome-bus-card.js WHO_CATALOG {cat_name!r} ({cat_short!r})"
+                    f"panel-bus-monitor-view.js WHO_CATALOG {cat_name!r} ({cat_short!r})"
                 )
                 all_ok = False
 
     if all_ok:
         messages.append(
             f"Canonical WHO labels verified across update_trace_matrix.py ({len(who_labels)}) "
-            f"and myhome-bus-card.js WHO_CATALOG ({len(who_catalog)})."
+            f"and panel-bus-monitor-view.js WHO_CATALOG ({len(who_catalog)})."
         )
     return all_ok, messages
 
@@ -1880,6 +1959,7 @@ def check_discovery_and_subsystem_docs() -> tuple[bool, list[str]]:
         ("sensor", "1"): True,
         ("sensor", "4"): True,
         ("media_player", "16"): True,
+        ("media_player", "22"): True,
         ("alarm_control_panel", "5"): True,
         ("lock", "6"): False,
     }
@@ -2076,8 +2156,10 @@ def _extract_websocket_contract(ws_py: Path) -> tuple[set[str], int | None]:
     return ws_types, history_max
 
 
-def _extract_bus_card_toolbar_buttons(js_text: str) -> list[str]:
-    """Extract toolbar action button labels (including dynamic Stop Trace toggle) from myhome-bus-card.js."""
+def _extract_bus_card_toolbar_buttons(js_text: str, translations_text: str = "") -> list[str]:
+    """Extract toolbar labels from the shared view and its English translations."""
+    english = re.search(r'"en"\s*:\s*(\{.*?\n  \})', translations_text, re.DOTALL)
+    translations = json.loads(english.group(1)) if english else {}
     labels: list[str] = []
     toolbar_match = re.search(
         r'<div class="toolbar\b[^>]*>(.*?)</div>\s*</div>\s*<div id="help-panel"',
@@ -2085,12 +2167,13 @@ def _extract_bus_card_toolbar_buttons(js_text: str) -> list[str]:
         re.DOTALL,
     )
     toolbar_html = toolbar_match.group(1) if toolbar_match else js_text
-    for btn_body in re.findall(
-        r'<button\s+id="btn-(?!help\b)[a-z0-9_-]+"[^>]*>(.*?)</button>',
+    for attrs, btn_body in re.findall(
+        r'<button\b([^>]*\bid="btn-(?!help\b)[a-z0-9_-]+"[^>]*)>(.*?)</button>',
         toolbar_html,
         re.DOTALL,
     ):
-        cleaned = " ".join(btn_body.split())
+        key = re.search(r'data-bus-text="([^"]+)"', attrs)
+        cleaned = translations.get(key.group(1), " ".join(btn_body.split())) if key else " ".join(btn_body.split())
         if cleaned and cleaned not in labels:
             labels.append(cleaned)
 
@@ -2100,6 +2183,7 @@ def _extract_bus_card_toolbar_buttons(js_text: str) -> list[str]:
     )
     if trace_toggle:
         for lbl in (trace_toggle.group(1).strip(), trace_toggle.group(2).strip()):
+            lbl = translations.get(lbl, lbl)
             if lbl and lbl not in labels:
                 labels.append(lbl)
     return labels
@@ -2108,14 +2192,16 @@ def _extract_bus_card_toolbar_buttons(js_text: str) -> list[str]:
 def check_bus_monitor_and_ws_docs() -> tuple[bool, list[str]]:
     """Verify Bus Monitor Lovelace card & WebSocket API contracts across docs."""
     messages: list[str] = []
-    if not WEBSOCKET_PY.exists() or not BUS_CARD_JS.exists():
-        return False, ["Missing websocket.py or myhome-bus-card.js for Bus Monitor check"]
+    if not all(path.exists() for path in (WEBSOCKET_PY, BUS_CARD_JS, BUS_VIEW_JS, BUS_TRANSLATIONS_JS)):
+        return False, ["Missing WebSocket, card, shared monitor view or translations for Bus Monitor check"]
 
     all_ok = True
     ws_types, ws_history_max = _extract_websocket_contract(WEBSOCKET_PY)
     js_text = BUS_CARD_JS.read_text(encoding="utf-8")
-    who_catalog = _extract_bus_card_who_catalog(BUS_CARD_JS)
-    toolbar_buttons = _extract_bus_card_toolbar_buttons(js_text)
+    who_catalog = _extract_bus_card_who_catalog(BUS_VIEW_JS)
+    toolbar_buttons = _extract_bus_card_toolbar_buttons(
+        BUS_VIEW_JS.read_text(encoding="utf-8"), BUS_TRANSLATIONS_JS.read_text(encoding="utf-8")
+    )
     card_tags = set(re.findall(r'\.define\(\s*"([^"]+)"', js_text))
     max_frames_match = re.search(
         r'name:\s*"max_frames".*?max:\s*(\d+)', js_text, re.DOTALL
@@ -2123,7 +2209,7 @@ def check_bus_monitor_and_ws_docs() -> tuple[bool, list[str]]:
     card_max_frames = int(max_frames_match.group(1)) if max_frames_match else None
 
     if not toolbar_buttons:
-        messages.append("Could not extract toolbar button labels from myhome-bus-card.js")
+        messages.append("Could not extract toolbar button labels from the shared monitor view")
         all_ok = False
 
     if ws_history_max is None or card_max_frames is None:
@@ -2160,7 +2246,7 @@ def check_bus_monitor_and_ws_docs() -> tuple[bool, list[str]]:
         missing_buttons = [btn for btn in toolbar_buttons if btn not in bus_text]
         if missing_buttons:
             messages.append(
-                f"{rel_path(bus_doc)} is missing toolbar button label(s) from myhome-bus-card.js: {missing_buttons}"
+                f"{rel_path(bus_doc)} is missing toolbar button label(s) from the shared monitor view: {missing_buttons}"
             )
             all_ok = False
 
@@ -2200,10 +2286,18 @@ def check_bus_monitor_and_ws_docs() -> tuple[bool, list[str]]:
 # 13. Blueprint Schema & Version-Aware Branch-URL Sentinel (Gate 6)
 # ─────────────────────────────────────────────────────────────────────────────
 
+_KNOWN_BRANCH_PLAIN_RE = r"(?:master|v2-phase1-architecture|chore/release-\d+\.\d+\.\d+)"
+_KNOWN_BRANCH_ENC_RE = r"(?:master|v2-phase1-architecture|chore%2Frelease-\d+\.\d+\.\d+)"
+
+
 def _expected_repo_branch(manifest_version: str) -> tuple[str, str]:
     """Return (expected_branch, stale_branch) from manifest.json version."""
-    if re.search(r"(?:a|b|rc)\d+", manifest_version):
-        return "v2-phase1-architecture", "master"
+    m = re.match(r"^(\d+\.\d+\.\d+)(?:a|b|rc)\d+$", manifest_version.strip())
+    if m:
+        base_ver = m.group(1)
+        if base_ver == "2.0.0":
+            return "v2-phase1-architecture", "master"
+        return f"chore/release-{base_ver}", "master"
     return "master", "v2-phase1-architecture"
 
 
@@ -2242,7 +2336,8 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
     if not manifest_version:
         return False, ["Could not read version from manifest.json for branch-URL check"]
 
-    expected_branch, stale_branch = _expected_repo_branch(manifest_version)
+    expected_branch, _ = _expected_repo_branch(manifest_version)
+    expected_branch_enc = quote(expected_branch, safe="")
 
     # 1. Blueprint YAML schema, source_url, and lock-only "Open Gate" safety check
     if BLUEPRINTS_DIR.exists():
@@ -2252,16 +2347,18 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
                 f"https://github.com/OpenWebNet-HA/MyHOME/blob/{expected_branch}/"
                 f"blueprints/automation/myhome/{bp_file.name}"
             )
-            stale_url = (
-                f"https://github.com/OpenWebNet-HA/MyHOME/blob/{stale_branch}/"
-                f"blueprints/automation/myhome/{bp_file.name}"
+            bp_url_re = re.compile(
+                rf"https://github\.com/OpenWebNet-HA/MyHOME/blob/{_KNOWN_BRANCH_PLAIN_RE}/"
+                rf"blueprints/automation/myhome/{re.escape(bp_file.name)}"
             )
-            if stale_url in raw_text and update:
-                raw_text = raw_text.replace(stale_url, expected_url)
-                bp_file.write_text(raw_text, encoding="utf-8")
-                messages.append(
-                    f"Updated blueprint source_url branch to '{expected_branch}' in {rel_path(bp_file)}"
-                )
+            if update:
+                new_text = bp_url_re.sub(lambda _: expected_url, raw_text)
+                if new_text != raw_text:
+                    raw_text = new_text
+                    bp_file.write_text(raw_text, encoding="utf-8")
+                    messages.append(
+                        f"Updated blueprint source_url branch to '{expected_branch}' in {rel_path(bp_file)}"
+                    )
 
             try:
                 bp_data = yaml.load(raw_text, Loader=_BlueprintLoader) or {}
@@ -2318,54 +2415,148 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
                     all_ok = False
 
     # 2. mkdocs.yml and mkdocs-v0.9.yml edit_uri branch check
-    for mk_file, expected_dir_slug in ((MKDOCS_YML, "docs"), (MKDOCS_V09_YML, "docs-v0.9")):
+    #    mkdocs.yml tracks the active release/default branch; frozen legacy mkdocs-v0.9.yml
+    #    stays permanently pinned to 'master' so deleted release branches never 404 v0.9.4 edit links.
+    for mk_file, expected_dir_slug, mk_branch in (
+        (MKDOCS_YML, "docs", expected_branch),
+        (MKDOCS_V09_YML, "docs-v0.9", "master"),
+    ):
         if not mk_file.exists():
             continue
         mk_text = mk_file.read_text(encoding="utf-8")
-        expected_uri = f"edit/{expected_branch}/{expected_dir_slug}/"
-        stale_uri = f"edit/{stale_branch}/{expected_dir_slug}/"
-        if stale_uri in mk_text:
+        expected_uri = f"edit/{mk_branch}/{expected_dir_slug}/"
+        edit_uri_re = re.compile(
+            rf"edit/{_KNOWN_BRANCH_PLAIN_RE}/{re.escape(expected_dir_slug)}/"
+        )
+        found_uris = edit_uri_re.findall(mk_text)
+        stale_uris = [uri for uri in found_uris if uri != expected_uri]
+        if stale_uris:
             if update:
-                mk_text = mk_text.replace(stale_uri, expected_uri)
+                mk_text = edit_uri_re.sub(lambda _: expected_uri, mk_text)
                 mk_file.write_text(mk_text, encoding="utf-8")
-                messages.append(f"Updated edit_uri branch to '{expected_branch}' in {rel_path(mk_file)}")
+                messages.append(
+                    f"Updated edit_uri branch to '{mk_branch}' in {rel_path(mk_file)}"
+                )
             else:
                 messages.append(
-                    f"Outdated edit_uri in {rel_path(mk_file)}: found {stale_uri!r}, expected {expected_uri!r}"
+                    f"Outdated edit_uri in {rel_path(mk_file)}: found {stale_uris[0]!r}, expected {expected_uri!r}"
                 )
                 all_ok = False
-        elif f"edit_uri: {expected_uri}" not in mk_text:
+        if (not stale_uris or update) and f"edit_uri: {expected_uri}" not in mk_text:
             messages.append(
                 f"{rel_path(mk_file)} missing expected 'edit_uri: {expected_uri}'"
             )
             all_ok = False
 
-    # 3. hardware-coupled-sensors.md blueprint import URL branch check
-    hw_sensors_doc = DOCS_DIR / "guides" / "hardware-coupled-sensors.md"
-    if hw_sensors_doc.exists():
-        hw_text = hw_sensors_doc.read_text(encoding="utf-8")
-        stale_enc = f"blob%2F{stale_branch}%2Fblueprints%2F"
-        exp_enc = f"blob%2F{expected_branch}%2Fblueprints%2F"
-        stale_plain = f"blob/{stale_branch}/blueprints/"
-        exp_plain = f"blob/{expected_branch}/blueprints/"
-        if stale_enc in hw_text or stale_plain in hw_text:
+    # 3. Blueprint import URL branch checks in docs (hardware-coupled-sensors.md & intercom.md)
+    blueprint_doc_targets = (
+        DOCS_DIR / "guides" / "hardware-coupled-sensors.md",
+        DOCS_DIR / "configuration" / "intercom.md",
+    )
+    exp_enc = f"blob%2F{expected_branch_enc}%2Fblueprints%2F"
+    exp_plain = f"blob/{expected_branch}/blueprints/"
+    enc_re = re.compile(rf"blob%2F{_KNOWN_BRANCH_ENC_RE}%2Fblueprints%2F")
+    plain_re = re.compile(rf"blob/{_KNOWN_BRANCH_PLAIN_RE}/blueprints/")
+    for bp_doc in blueprint_doc_targets:
+        if not bp_doc.exists():
+            continue
+        doc_text = bp_doc.read_text(encoding="utf-8")
+        stale_enc_matches = [m for m in enc_re.findall(doc_text) if m != exp_enc]
+        stale_plain_matches = [m for m in plain_re.findall(doc_text) if m != exp_plain]
+        if stale_enc_matches or stale_plain_matches:
             if update:
-                hw_text = hw_text.replace(stale_enc, exp_enc).replace(stale_plain, exp_plain)
-                hw_sensors_doc.write_text(hw_text, encoding="utf-8")
+                doc_text = enc_re.sub(lambda _: exp_enc, doc_text)
+                doc_text = plain_re.sub(lambda _: exp_plain, doc_text)
+                bp_doc.write_text(doc_text, encoding="utf-8")
                 messages.append(
-                    f"Updated blueprint import URL branch to '{expected_branch}' in {rel_path(hw_sensors_doc)}"
+                    f"Updated blueprint import URL branch to '{expected_branch}' in {rel_path(bp_doc)}"
                 )
             else:
+                stale_sample = (stale_enc_matches or stale_plain_matches)[0]
                 messages.append(
-                    f"Outdated blueprint import branch '{stale_branch}' in {rel_path(hw_sensors_doc)} "
+                    f"Outdated blueprint import URL {stale_sample!r} in {rel_path(bp_doc)} "
                     f"(expected '{expected_branch}' for version {manifest_version})"
                 )
                 all_ok = False
-        elif exp_enc not in hw_text and exp_plain not in hw_text:
+        if (not (stale_enc_matches or stale_plain_matches) or update) and (
+            exp_enc not in doc_text and exp_plain not in doc_text
+        ):
             messages.append(
-                f"{rel_path(hw_sensors_doc)} missing blueprint URL targeting branch '{expected_branch}'"
+                f"{rel_path(bp_doc)} missing blueprint URL targeting branch '{expected_branch}'"
             )
             all_ok = False
+
+    # 4. General GitHub blob/<branch>/... links across docs/**/*.md:
+    #    While on a pre-release branch (e.g. chore/release-2.1.0), both 'master' (existing files)
+    #    and expected_branch (new pre-release files) are valid; once manifest.json becomes a
+    #    stable release (expected_branch == 'master'), only 'master' is allowed and any
+    #    chore/release-* or v2-phase1-architecture blob links are flagged / flipped to 'master'.
+    if DOCS_DIR.is_dir():
+        allowed_doc_branches = {"master", expected_branch}
+        doc_blob_re = re.compile(
+            rf"(https://github\.com/OpenWebNet-HA/MyHOME/blob/)({_KNOWN_BRANCH_PLAIN_RE})(/(?!blueprints/))"
+        )
+        for md_doc in sorted(DOCS_DIR.rglob("*.md")):
+            md_text = md_doc.read_text(encoding="utf-8")
+            stale_branches = [
+                m.group(2)
+                for m in doc_blob_re.finditer(md_text)
+                if m.group(2) not in allowed_doc_branches
+            ]
+            if stale_branches:
+                if update:
+                    new_md_text = doc_blob_re.sub(
+                        lambda m: (
+                            f"{m.group(1)}{expected_branch}{m.group(3)}"
+                            if m.group(2) not in allowed_doc_branches
+                            else m.group(0)
+                        ),
+                        md_text,
+                    )
+                    md_doc.write_text(new_md_text, encoding="utf-8")
+                    messages.append(
+                        f"Updated GitHub blob URL branch to '{expected_branch}' in {rel_path(md_doc)}"
+                    )
+                else:
+                    messages.append(
+                        f"Outdated GitHub blob URL branch {stale_branches[0]!r} in {rel_path(md_doc)} "
+                        f"(expected '{expected_branch}' for version {manifest_version})"
+                    )
+                    all_ok = False
+
+    # 5. README.md v2.1 preview manual URLs (/dev/... on chore/release-2.1.0 vs /latest/... on stable):
+    default_readme = REPO_ROOT / "README.md"
+    default_manifest = REPO_ROOT / "custom_components" / "myhome" / "manifest.json"
+    readme_target = (
+        README_MD
+        if (README_MD != default_readme or MANIFEST_JSON == default_manifest)
+        else (MANIFEST_JSON.parent / "README.md")
+    )
+    if readme_target.is_file():
+        expected_channel = "dev" if expected_branch == "chore/release-2.1.0" else "latest"
+        stale_channel = "latest" if expected_channel == "dev" else "dev"
+        rm_text = readme_target.read_text(encoding="utf-8")
+        new_rm_text = rm_text
+        stale_found: list[str] = []
+        for slug in _V21_PREVIEW_README_SLUGS:
+            stale_u = f"{CANONICAL_DOCS_URL}{stale_channel}/{slug}"
+            exp_u = f"{CANONICAL_DOCS_URL}{expected_channel}/{slug}"
+            if stale_u in new_rm_text:
+                stale_found.append(stale_u)
+                if update:
+                    new_rm_text = new_rm_text.replace(stale_u, exp_u)
+        if stale_found:
+            if update:
+                readme_target.write_text(new_rm_text, encoding="utf-8")
+                messages.append(
+                    f"Updated v2.1 manual preview URLs to '/{expected_channel}/' in {rel_path(readme_target)}"
+                )
+            else:
+                messages.append(
+                    f"Outdated manual channel URL {stale_found[0]!r} in {rel_path(readme_target)} "
+                    f"(expected '/{expected_channel}/' for version {manifest_version})"
+                )
+                all_ok = False
 
     if all_ok:
         messages.append(
@@ -2462,6 +2653,59 @@ def sync_packaging_metadata(update: bool = False) -> tuple[bool, list[str]]:
     if needs_toml_update:
         PYPROJECT_TOML.write_text(new_toml, encoding="utf-8")
 
+    default_req_docs = REPO_ROOT / "requirements-docs.txt"
+    default_pyproject = REPO_ROOT / "pyproject.toml"
+    req_docs_file = (
+        REQUIREMENTS_DOCS_TXT
+        if (REQUIREMENTS_DOCS_TXT != default_req_docs or PYPROJECT_TOML == default_pyproject)
+        else (PYPROJECT_TOML.parent / "requirements-docs.txt")
+    )
+    needs_req_docs_update = False
+    if req_docs_file.exists():
+        def _extract_ownd_req_lines(text: str) -> list[str]:
+            extracted: list[str] = []
+            for raw_line in text.splitlines():
+                code_part = raw_line.split("#", 1)[0].strip()
+                if code_part and re.match(r"^OWNd\b", code_part, flags=re.IGNORECASE):
+                    extracted.append(code_part)
+            return extracted
+
+        req_docs_text = req_docs_file.read_text(encoding="utf-8")
+        ownd_lines = _extract_ownd_req_lines(req_docs_text)
+        if ownd_lines != [ownd_req]:
+            if update and ownd_lines:
+                rewritten_lines: list[str] = []
+                replaced_first = False
+                for raw_line in req_docs_text.splitlines():
+                    code_part, sep, comment_part = raw_line.partition("#")
+                    if code_part.strip() and re.match(r"^OWNd\b", code_part.strip(), flags=re.IGNORECASE):
+                        if not replaced_first:
+                            if sep:
+                                rewritten_lines.append(f"{ownd_req}  #{comment_part}")
+                            else:
+                                rewritten_lines.append(ownd_req)
+                            replaced_first = True
+                        # Drop any duplicate OWNd lines
+                    else:
+                        rewritten_lines.append(raw_line)
+                trailing_nl = "\n" if req_docs_text.endswith(("\n", "\r")) else ""
+                new_req_docs = "\n".join(rewritten_lines) + trailing_nl
+                req_docs_file.write_text(new_req_docs, encoding="utf-8")
+                verified_lines = _extract_ownd_req_lines(req_docs_file.read_text(encoding="utf-8"))
+                if len(verified_lines) == 1 and verified_lines == [ownd_req]:
+                    needs_req_docs_update = True
+                    messages.append(f"Updated {rel_path(req_docs_file)} dependency to '{ownd_req}'")
+                else:
+                    messages.append(
+                        f"{rel_path(req_docs_file)} post-update verification failed for '{ownd_req}' (got {verified_lines})"
+                    )
+                    all_ok = False
+            else:
+                messages.append(
+                    f"{rel_path(req_docs_file)} missing exact '{ownd_req}' pin (got {ownd_lines})"
+                )
+                all_ok = False
+
     if CONTRIBUTING_MD.exists():
         contrib_text = CONTRIBUTING_MD.read_text(encoding="utf-8")
         if "Python 3.14" not in contrib_text:
@@ -2471,9 +2715,9 @@ def sync_packaging_metadata(update: bool = False) -> tuple[bool, list[str]]:
             messages.append("CONTRIBUTING.md references stale pre-3.14 Python version")
             all_ok = False
 
-    if all_ok and not needs_toml_update:
+    if all_ok and not needs_toml_update and not needs_req_docs_update:
         messages.append(
-            f"Packaging metadata verified cleanly (pyproject.toml v{manifest_version}, >=3.14, {ownd_req})."
+            f"Packaging metadata verified cleanly (pyproject.toml & requirements-docs.txt v{manifest_version}, >=3.14, {ownd_req})."
         )
     return all_ok, messages
 

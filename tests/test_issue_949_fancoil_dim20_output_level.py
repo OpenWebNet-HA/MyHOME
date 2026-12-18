@@ -356,7 +356,11 @@ async def test_issue_949_nine_captured_frames_unseeded(
             added_climates.append(ent)
 
     def _add_sensors(entities: list[Any], update_before_add: bool = False) -> None:
+        from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+
         for ent in entities:
+            if isinstance(ent, MyHOMEGatewayDiagnosticSensor):
+                continue
             ent.hass = hass
             ent.platform = MagicMock()
             suffix = "temp" if isinstance(ent, MyHOMEClimateTemperatureSensor) else "output_level"
@@ -464,7 +468,11 @@ async def test_issue_949_ramp_with_seeded_zone_context_and_paired_writes(
             added_climates.append(ent)
 
     def _add_sensors(entities: list[Any], update_before_add: bool = False) -> None:
+        from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+
         for ent in entities:
+            if isinstance(ent, MyHOMEGatewayDiagnosticSensor):
+                continue
             ent.hass = hass
             ent.platform = MagicMock()
             ent.entity_id = f"sensor.zone_{ent._where.replace('#', '_')}_output_level"
@@ -1383,6 +1391,8 @@ async def test_actuator_output_sensor_router_isolation(
             for e in ents
         ],
     )
+    from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+
     await sensor_setup_entry(
         hass,
         entry,
@@ -1395,6 +1405,7 @@ async def test_actuator_output_sensor_router_isolation(
                 sensors.append(e),
             )
             for e in ents
+            if not isinstance(e, MyHOMEGatewayDiagnosticSensor)
         ],
     )
 
@@ -1802,7 +1813,11 @@ async def test_issue_952_full_221_frame_live_cycle_unseeded(
             added_climates.append(ent)
 
     def _add_sensors(entities: list[Any], update_before_add: bool = False) -> None:
+        from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+
         for ent in entities:
+            if isinstance(ent, MyHOMEGatewayDiagnosticSensor):
+                continue
             ent.hass = hass
             ent.platform = MagicMock()
             ent.entity_id = f"sensor.zone_{ent._where.replace('#', '_')}_output_level"

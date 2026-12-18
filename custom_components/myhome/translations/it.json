@@ -7,7 +7,8 @@
         "title": "Scegli il tuo gateway \"MyHome\"",
         "description": "MyHOME mantiene aperta una connessione permanente per gli eventi, più una connessione per ogni worker di comando (1 di default). Un gateway accetta solo poche connessioni OpenWebNet contemporanee (4 su un MH201, circa 10 su un F455), condivise con tutto ciò che vi si collega: l'app Legrand/BTicino Home+Project, altre istanze di Home Assistant, altre integrazioni. Se le connessioni si esauriscono, MyHOME o l'altro client viene rifiutato o disconnesso. Chiudi i client non necessari e mantieni basso il numero di worker di comando.",
         "data": {
-          "host": "Indirizzo Ip"
+          "host": "Indirizzo Ip",
+          "serial": "Gateway"
         }
       },
       "port": {
@@ -50,10 +51,12 @@
         "data": {
           "host": "Indirizzo IP",
           "port": "Porta",
-          "password": "Password"
+          "password": "Password",
+          "clear_password": "Cancella la password salvata"
         },
         "data_description": {
-          "password": "Lascia vuoto per mantenere la password attuale."
+          "password": "Lascia vuoto per mantenere la password attuale. Se un altro campo non supera la validazione, reinserisci l'eventuale nuova password prima di inviare nuovamente.",
+          "clear_password": "Rimuove la password salvata del gateway (ad esempio, se il gateway consente connessioni LAN aperte senza password). Non può essere combinato con l'inserimento di una nuova password."
         }
       },
       "bus_topology": {
@@ -69,6 +72,29 @@
           "gateway_role": "Suggerito in base alle capacità dei due gateway: secondario se questo gateway supporta sottosistemi che mancano al primario, altrimenti di riserva.",
           "delegated_whos": "Sottosistemi di cui questo gateway rileva i nuovi dispositivi. I dispositivi che il primario ha già restano sul primario."
         }
+      },
+      "serial": {
+        "title": "Gateway USB / Seriale OpenZigBee",
+        "description": "Seleziona la porta seriale USB BTicino 3578 / Legrand 088328 (o inserisci un URL seriale come socket://host:porta). Solo un supervisore OpenWebNet può essere attivo alla volta su una rete ZigBee; arresta eventuali altri bridge OpenWebNet prima di continuare.",
+        "data": {
+          "serial_port": "Porta seriale o URL",
+          "name": "Modello gateway"
+        }
+      },
+      "reconfigure_serial": {
+        "title": "Riconfigura gateway USB / Seriale {name}",
+        "description": "Aggiorna la porta seriale o l'URL del tuo gateway OpenZigBee {name}.",
+        "data": {
+          "serial_port": "Porta seriale o URL"
+        }
+      },
+      "unsupported_gateway": {
+        "title": "Gateway non supportato rilevato",
+        "description": "Il gateway all'indirizzo {host} è stato riconosciuto come **{name}**{firmware_info}.\n\n**{name} non è supportato per il controllo locale OpenWebNet su LAN.** BTicino limita F460 esclusivamente all'app Home + Control e blocca i sottosistemi OpenWebNet remoti su LAN (`BlockWho`: WHO {blocked_whos}). Anche se l'autenticazione riesce, luci, tapparelle, termoregolazione, energia e audio **non** verranno rilevati né controllati.\n\nPer l'integrazione locale OpenWebNet di terze parti con Home Assistant, BTicino fornisce **F461** (o un altro gateway OpenWebNet supportato). Secondo la documentazione BTicino, **F460 e F461 sono incompatibili sullo stesso impianto** e non possono essere usati insieme.\n\nScegli se annullare la configurazione o continuare comunque (solo diagnostica):",
+        "menu_options": {
+          "cancel_unsupported_gateway": "Annulla configurazione (consigliato)",
+          "confirm_unsupported_gateway": "Continua comunque (limitato a diagnostica)"
+        }
       }
     },
     "error": {
@@ -76,8 +102,10 @@
       "invalid_ip": "Indirizzo IP non valido",
       "invalid_mac": "Indirizzo MAC non valido",
       "invalid_password": "Password non valida",
+      "password_required": "È richiesta una password per connettersi a questo gateway.",
       "password_retry": "Il gateway non ha accettato la password, aspetta 60s prima di riprovare.",
       "password_error": "Password non valida",
+      "password_and_clear_conflict": "Impossibile inserire una nuova password e cancellare la password salvata contemporaneamente.",
       "primary_gateway_required": "Per i ruoli secondario o di riserva su un bus condiviso è necessario selezionare un gateway primario.",
       "primary_gateway_not_found": "Il gateway primario selezionato non è stato trovato.",
       "overlapping_delegated_whos": "Uno o più sottosistemi WHO selezionati sono già delegati a un altro gateway secondario su questo bus.",
@@ -87,7 +115,11 @@
       "circular_gateway_reference": "Riferimento circolare: il gateway primario selezionato punta già a questo gateway.",
       "primary_gateway_not_shared_primary": "Il gateway selezionato deve prima essere configurato con topologia del bus Condiviso e ruolo Primario.",
       "secondary_requires_shared_topology": "I ruoli secondario e di riserva richiedono che la topologia del bus sia impostata su Condiviso.",
-      "gateway_has_dependents": "Altri gateway usano questo gateway come primario. Prima falli puntare a un altro primario (o rendili autonomi)."
+      "gateway_has_dependents": "Altri gateway usano questo gateway come primario. Prima falli puntare a un altro primario (o rendili autonomi).",
+      "cannot_connect": "Impossibile connettersi al gateway o alla porta seriale.",
+      "port_busy": "La porta seriale è già in uso da un altro processo o integrazione.",
+      "no_zigbee_interface": "Il dispositivo seriale non ha risposto come coordinatore OpenZigBee (*13*60*## / *#13**12##).",
+      "different_device": "Il dispositivo seriale su questa porta ha un indirizzo IEEE EUI-64 diverso da questa configurazione."
     },
     "abort": {
       "discovery_timeout": "Impossibile trovare il gateway MyHome",
@@ -106,7 +138,8 @@
       "already_configured": "Questo gateway è già configurato",
       "already_in_progress": "La configurazione di questo gateway è già in corso",
       "reauth_successful": "Nuova password accettata",
-      "reconfigure_successful": "Connessione del gateway riconfigurata con successo."
+      "reconfigure_successful": "Connessione del gateway riconfigurata con successo.",
+      "unsupported_gateway": "Configurazione annullata: {name} blocca le connessioni OpenWebNet su LAN e non è supportato. Usa un BTicino F461 (incompatibile insieme a F460 sullo stesso impianto) o un altro gateway OpenWebNet supportato."
     }
   },
   "config_subentries": {
@@ -335,6 +368,7 @@
           "address": "Indirizzo IP",
           "name": "Modello del gateway",
           "password": "Password",
+          "clear_password": "Cancella la password salvata",
           "command_worker_count": "Numero di sessioni di comando simultanee",
           "generate_events": "Genera eventi in Home Assistant per ogni messaggio ricevuto",
           "broadcast_resync": "Interroga gli indirizzi di gruppo/area/generale dopo una finestra di silenzio",
@@ -372,18 +406,35 @@
           "auto_join_streaming": "Unisci automaticamente ai gruppi di streaming",
           "ignored_addresses": "Indirizzi ignorati",
           "standalone_zones": "Termostati autonomi",
+          "clear_migrated_yaml": "Cancella la configurazione salvata di myhome.yaml",
           "tuner_pictures": "Immagini dei sintonizzatori"
         },
         "data_description": {
-          "password": "Lascia vuoto per mantenere la password attuale.",
+          "password": "Lascia vuoto per mantenere la password attuale. Se un altro campo non supera la validazione, reinserisci l'eventuale nuova password prima di inviare nuovamente.",
+          "clear_password": "Rimuove la password salvata del gateway (ad esempio, se il gateway consente connessioni LAN aperte senza password). Non può essere combinato con l'inserimento di una nuova password.",
           "decoder_1_pre_gain": "Calibra in base all'hardware, non a occhio: se l'uscita di linea di questo decoder alimenta un modulo BTicino Ingresso RCA (L/N/NT4560) o Controllo Stereo (L4561), aumenta il Pre-Gain durante la riproduzione finché il led di segnale di quel modulo lampeggia arancione — non fisso verde (segnale troppo basso) né fisso rosso/arancione (distorsione). Collega sempre l'uscita di linea fissa ('OUT') del decoder, mai un'uscita cuffia/AUX dipendente dal volume: un secondo stadio di guadagno incontrollato in quel punto causa esattamente la distorsione contro cui mette in guardia la guida guasti BTicino.",
           "delegated_whos": "Solo per il ruolo secondario: sottosistemi di cui questo gateway rileva i nuovi dispositivi. I dispositivi che il primario ha già restano sul primario.",
           "auto_join_streaming": "Unisce automaticamente a un gruppo di streaming attivo quando si accende una stanza o si regola il volume da un comando fisico a parete.",
           "ignored_addresses": "Ignora permanentemente gli indirizzi elencati (es. 1/74, 1/74#4#01): salta il rilevamento, le entità e il tracciamento guasti. Separa le voci con a capo o virgole.",
           "standalone_zones": "Zone termostato (1-99, es. 2, 7) non gestite dalla centrale anche se nell'impianto ne è presente una: il loro setpoint e la modalità vengono scritti direttamente sul termostato (`*#4*Z*#14*...`) invece che tramite la centrale (`*#4*#Z*#14*...`). Lascia vuoto per lasciare che l'integrazione lo rilevi dal bus. Equivale a `standalone: true` in myhome.yaml.",
+          "clear_migrated_yaml": "Elimina la copia di myhome.yaml memorizzata nelle opzioni di questo gateway e ricarica la relativa voce di configurazione. Se il file contiene ancora una sezione per questo gateway, Home Assistant la importa di nuovo automaticamente al ricaricamento. Per smettere di usare YAML, elimina o rinomina prima il file o la sezione del gateway. Le entità esistenti rimangono nel registro delle entità di Home Assistant finché non le rimuovi dal registro.",
           "tuner_pictures": "Una voce MHz=URL per riga (es. 96.2=/local/radio/one.png): l'immagine mostrata finché un sintonizzatore è su quella frequenza. Immagini tue; nessuna è inclusa.",
           "command_worker_count": "Consigliato per il {model}: {session_default}. Accetta al massimo {session_limit} sessione/i di comando, e ognuna, insieme alla sessione eventi, occupa una delle sue poche connessioni, necessarie anche all'app Legrand/BTicino e ad altri client. Aumenta solo se i comandi si accodano.",
           "reapply_actuator_locks": "Invia nuovamente `*14*0*WHERE##` all'avvio (prima della scansione iniziale del bus) e a ogni riconnessione della sessione eventi per gli attuatori tracciati come bloccati in Home Assistant. Utile quando le interruzioni di alimentazione del bus SCS azzerano i blocchi volatili degli attuatori; lasciare disattivato se altri client sbloccano gli attuatori mentre Home Assistant è disconnesso."
+        }
+      },
+      "init": {
+        "title": "MyHOME",
+        "menu_options": {
+          "panel": "Pannello MyHOME",
+          "user": "Impostazioni gateway"
+        }
+      },
+      "panel": {
+        "title": "Pannello MyHOME",
+        "description": "[Apri il pannello MyHOME]({panel_url}) per questo gateway.\n\nLa visibilità nella barra laterale è condivisa da tutti i gateway e dagli amministratori. Il pannello resta accessibile da questo collegamento anche quando la voce è nascosta.",
+        "data": {
+          "show_sidebar": "Mostra MyHOME nella barra laterale"
         }
       }
     },
@@ -395,6 +446,7 @@
       "invalid_config_path": "Il file di configurazione non esiste in questo percorso",
       "invalid_password": "Password non valida",
       "password_error": "Errore password",
+      "password_and_clear_conflict": "Impossibile inserire una nuova password e cancellare la password salvata contemporaneamente.",
       "not_a_media_player": "Deve essere un'entità media_player (ad es. media_player.cambridge_audio_cxn)",
       "companion_same_as_decoder": "Il compagno di streaming deve essere un'entità diversa dal decoder stesso.",
       "companion_without_decoder": "È possibile configurare un compagno di streaming solo per uno slot che ha un'entità decoder.",
@@ -412,6 +464,7 @@
       "secondary_requires_shared_topology": "I ruoli secondario e di riserva richiedono che la topologia del bus sia impostata su Condiviso.",
       "multiple_shared_primaries": "Un altro gateway è già configurato come gateway primario per questo bus condiviso. Selezionare Secondario o Riserva attiva.",
       "duplicate_decoder_source": "Ciascun decoder deve essere collegato a un ingresso sorgente della matrice diverso.",
+      "panel_save_failed": "Impossibile salvare la preferenza. Riprova.",
       "invalid_ignored_address": "Formato indirizzo ignorato non valido (atteso 'WHO/WHERE', es. '1/74' o '1/74#4#01')"
     }
   },
@@ -505,34 +558,10 @@
         "force": {
           "name": "Forza scansione",
           "description": "Forza la scansione su tutti i sottosistemi (inclusi Antifurto ed Energia) indipendentemente dalle restrizioni del profilo del gateway, comprese le richieste generali normalmente scartate dal firmware."
-        }
-      }
-    },
-    "tuner_seek_up": {
-      "name": "Ricerca frequenza successiva sintonizzatore",
-      "description": "Cerca in avanti la frequenza radio FM ricevibile successiva su una sorgente sintonizzatore F500."
-    },
-    "tuner_seek_down": {
-      "name": "Ricerca frequenza precedente sintonizzatore",
-      "description": "Cerca all'indietro la frequenza radio FM ricevibile precedente su una sorgente sintonizzatore F500."
-    },
-    "tuner_set_frequency": {
-      "name": "Imposta frequenza sintonizzatore",
-      "description": "Sintonizza direttamente una frequenza radio FM manuale (87,50–108,00 MHz) su una sorgente sintonizzatore F500 / F500N.",
-      "fields": {
-        "frequency": {
-          "name": "Frequenza",
-          "description": "Frequenza radio FM desiderata in MHz (87,50–108,00 MHz, passi di 0,05 MHz)."
-        }
-      }
-    },
-    "tuner_store_station": {
-      "name": "Memorizza stazione sintonizzatore",
-      "description": "Memorizza la frequenza radio FM attuale in una posizione preimpostata (1–15) su una sorgente sintonizzatore F500 / F500N.",
-      "fields": {
-        "station": {
-          "name": "Stazione",
-          "description": "Numero della memoria preimpostata (1–15). Le posizioni 6–15 richiedono il supporto WHO = 22 del gateway (1–5 sui gateway solo WHO = 16)."
+        },
+        "probe_capabilities": {
+          "name": "Verifica le funzionalità del gateway",
+          "description": "Esegue controlli aggiuntivi in sola lettura e salva i risultati nella diagnostica. I controlli sono automatici per i gateway SCS non emulati. I gateway ZigBee usano la propria scansione."
         }
       }
     },
@@ -583,6 +612,34 @@
     "reset_cover_travel_time": {
       "name": "Reimposta il tempo di corsa della tapparella",
       "description": "Dimentica i tempi di corsa misurati o impostati manualmente e torna al travel_time di myhome.yaml o al valore predefinito di 25 s (solo amministratori)."
+    },
+    "tuner_seek_up": {
+      "name": "Ricerca frequenza successiva sintonizzatore",
+      "description": "Cerca in avanti la frequenza radio FM ricevibile successiva su una sorgente sintonizzatore F500."
+    },
+    "tuner_seek_down": {
+      "name": "Ricerca frequenza precedente sintonizzatore",
+      "description": "Cerca all'indietro la frequenza radio FM ricevibile precedente su una sorgente sintonizzatore F500."
+    },
+    "tuner_set_frequency": {
+      "name": "Imposta frequenza sintonizzatore",
+      "description": "Sintonizza direttamente una frequenza radio FM manuale (87,50–108,00 MHz) su una sorgente sintonizzatore F500 / F500N.",
+      "fields": {
+        "frequency": {
+          "name": "Frequenza",
+          "description": "Frequenza radio FM desiderata in MHz (87,50–108,00 MHz, passi di 0,05 MHz)."
+        }
+      }
+    },
+    "tuner_store_station": {
+      "name": "Memorizza stazione sintonizzatore",
+      "description": "Memorizza la frequenza radio FM attuale in una posizione preimpostata (1–15) su una sorgente sintonizzatore F500 / F500N.",
+      "fields": {
+        "station": {
+          "name": "Stazione",
+          "description": "Numero della memoria preimpostata (1–15). Le posizioni 6–15 richiedono il supporto WHO = 22 del gateway (1–5 sui gateway solo WHO = 16)."
+        }
+      }
     },
     "send_scenario_plus_command": {
       "name": "Invia comando scenario plus",
@@ -651,6 +708,56 @@
           "description": "L'indirizzo MAC del gateway (facoltativo; predefinito gateway principale)."
         }
       }
+    },
+    "announce": {
+      "name": "Riproduci annuncio audio",
+      "description": "Riproduce un messaggio TTS o un clip audio su una o più zone audio MyHOME, anteponendo facoltativamente un segnale acustico unito in un unico flusso continuo, quindi ripristina atomicamente alimentazione degli amplificatori, sorgenti della matrice, volumi e gruppi precedenti.",
+      "fields": {
+        "message": {
+          "name": "Messaggio",
+          "description": "Testo da sintetizzare tramite sintesi vocale TTS (mutuamente esclusivo con media_content_id)."
+        },
+        "tts_entity": {
+          "name": "Entità TTS",
+          "description": "Entità di sintesi vocale per generare il messaggio (obbligatoria quando message è impostato e non è configurato alcun motore TTS predefinito)."
+        },
+        "language": {
+          "name": "Lingua",
+          "description": "Lingua facoltativa passata al motore TTS (es. it-IT, en-US)."
+        },
+        "tts_options": {
+          "name": "Opzioni TTS",
+          "description": "Opzioni facoltative specifiche del motore TTS (ad esempio il nome della voce)."
+        },
+        "media_content_id": {
+          "name": "ID contenuto multimediale",
+          "description": "URL audio, percorso /local/... o URI media-source:// da riprodurre (mutuamente esclusivo con message)."
+        },
+        "media_content_type": {
+          "name": "Tipo di contenuto multimediale",
+          "description": "Tipo MIME o tipo di contenuto Home Assistant per media_content_id."
+        },
+        "pre_announce_url": {
+          "name": "URL del segnale di pre-annuncio",
+          "description": "URL facoltativo di un segnale acustico, percorso /local/... o URI media-source:// unito prima dell'annuncio in un unico flusso."
+        },
+        "volume": {
+          "name": "Volume annuncio",
+          "description": "Volume temporaneo degli amplificatori (0,0–1,0) applicato alle zone selezionate durante l'annuncio."
+        },
+        "restore": {
+          "name": "Ripristina stato precedente",
+          "description": "Ripristina alimentazione degli amplificatori, sorgenti della matrice, volumi e gruppi precedenti al termine della riproduzione."
+        },
+        "lead_in_ms": {
+          "name": "Silenzio iniziale",
+          "description": "Silenzio iniziale facoltativo (0–2000 ms; automatico 500 ms a caldo / 1800 ms a freddo se omesso) anteposto al segnale/messaggio durante l'unione audio affinché lo sblocco dell'uscita DAC Cast/di rete non tagli l'inizio dell'annuncio."
+        },
+        "timeout": {
+          "name": "Timeout di riproduzione",
+          "description": "Secondi massimi di attesa del completamento dell'annuncio prima di ripristinare lo stato hardware (5–300 s)."
+        }
+      }
     }
   },
   "issues": {
@@ -670,36 +777,6 @@
       "title": "La zona di riscaldamento {device} non risponde più ({gateway})",
       "description": "La zona di riscaldamento {device} su {gateway} non ha risposto alla richiesta di stato per due riavvii consecutivi, quindi MyHOME ha smesso di interrogarla all'avvio (ogni richiesta senza risposta costa diversi secondi alla coda comandi del gateway). Se la zona non esiste più, rimuovi il relativo dispositivo o entità in Home Assistant. Se esiste ancora, questo avviso si risolve automaticamente appena la zona invia un frame e verrà nuovamente interrogata dopo una settimana."
     },
-    "unconfigured_timezone": {
-      "title": "Fuso orario non configurato sul gateway MyHOME ({gateway})",
-      "description": "Il gateway MyHOME {gateway} segnala un fuso orario non configurato (codice segnaposto '999'). Ciò può causare errori nell'analisi di data e ora o la perdita di messaggi diagnostici del gateway.\n\nAccedi all'interfaccia web del gateway o a MyHOME Suite, configura un fuso orario valido e riavvia il gateway."
-    },
-    "unknown_gateway_model": {
-      "title": "Codice tipo dispositivo gateway sconosciuto ({code})",
-      "description": "Il gateway ha segnalato un codice del tipo di dispositivo hardware ({code}) sconosciuto all'integrazione MyHOME. Fai clic su 'Ulteriori informazioni' per aprire una segnalazione su GitHub e allegare una traccia diagnostica per consentirci di aggiungere il supporto per questo modello."
-    },
-    "incompatible_decoder_platform": {
-      "title": "Il decoder {decoder} usa un'integrazione non supportata ({platform})",
-      "fix_flow": {
-        "step": {
-          "confirm_companion": {
-            "title": "Usa compagno di streaming DLNA",
-            "description": "Il decoder configurato `{decoder}` ({platform}) non supporta gli URL di streaming HTTP diretti. Tuttavia, per questo dispositivo è stato rilevato un DLNA Digital Media Renderer compatibile: `{companion}`.\n\nFai clic su **Invia** per aggiornare automaticamente la configurazione del decoder MyHOME in modo da usare `{companion}`."
-          },
-          "missing_companion": {
-            "title": "Renderer DLNA non trovato",
-            "description": "Il decoder configurato `{decoder}` ({platform}) richiede l'integrazione DLNA Digital Media Renderer per accettare gli URL di streaming da Music Assistant.\n\nHome Assistant non ha ancora configurato DLNA per questo dispositivo. Vai su **Impostazioni → Dispositivi e servizi**, aggiungi l'integrazione **DLNA Digital Media Renderer** per il tuo dispositivo e fai clic su **Invia** per completare."
-          }
-        },
-        "abort": {
-          "companion_still_missing": "Non è stata trovata alcuna entità DLNA Digital Media Renderer per questo dispositivo. Configura DLNA e riprova."
-        }
-      }
-    },
-    "gateway_authentication_failed": {
-      "title": "Autenticazione non riuscita sul gateway MyHOME {gateway}",
-      "description": "Il gateway ha rifiutato le credenziali OpenWebNet. Riconfigura la password."
-    },
     "central_remote_control_disabled": {
       "title": "Telegestione disabilitata sulla centrale di termoregolazione {device} ({gateway})",
       "description": "La centrale {device} (WHO {who}, indirizzo `{where}`) su {gateway} ha segnalato lo stato OpenWebNet `*4*20*{where}##` (`Remote control disabled` / *Telegestione disabilitata*).\n\nFinché la telegestione è disabilitata sulla centrale fisica (es. BTicino 3550 / 4695), il gateway conferma i comandi OpenWebNet con `*#*1##`, ma la centrale ignora le modifiche di modalità e setpoint inviate da Home Assistant.\n\nAbilita la **Telegestione** (*Controllo remoto*) nel menu impostazioni della centrale fisica. Questo avviso si risolve automaticamente appena la centrale segnala `*4*21*{where}##` (`Remote control enabled`)."
@@ -707,6 +784,18 @@
     "central_battery_fault": {
       "title": "Guasto batteria tampone sulla centrale di termoregolazione {device} ({gateway})",
       "description": "La centrale {device} (WHO {who}, indirizzo `{where}`) su {gateway} ha segnalato lo stato OpenWebNet `*4*31*{where}##` (`Central unit battery KO`).\n\nControlla o sostituisci la batteria tampone nella centrale fisica (es. BTicino 3550 / 4695) per preservare i programmi settimanali e l'orologio durante le interruzioni di corrente. Questo avviso si risolve automaticamente al successivo rapporto di stato (`*#4*{where}##`) quando `*4*31*{where}##` non è più presente."
+    },
+    "gateway_authentication_failed": {
+      "title": "Autenticazione non riuscita sul gateway MyHOME {gateway}",
+      "description": "Il gateway ha rifiutato le credenziali OpenWebNet. Riconfigura la password."
+    },
+    "unconfigured_timezone": {
+      "title": "Fuso orario non configurato sul gateway MyHOME ({gateway})",
+      "description": "Il gateway MyHOME {gateway} segnala un fuso orario non configurato (codice segnaposto '999'). Ciò può causare errori nell'analisi di data e ora o la perdita di messaggi diagnostici del gateway.\n\nAccedi all'interfaccia web del gateway o a MyHOME Suite, configura un fuso orario valido e riavvia il gateway."
+    },
+    "unknown_gateway_model": {
+      "title": "Codice tipo dispositivo gateway sconosciuto ({code})",
+      "description": "Il gateway ha segnalato un codice del tipo di dispositivo hardware ({code}) sconosciuto all'integrazione MyHOME. Fai clic su 'Ulteriori informazioni' per aprire una segnalazione su GitHub e allegare una traccia diagnostica per consentirci di aggiungere il supporto per questo modello."
     },
     "unmapped_device_status": {
       "title": "{device} segnala uno stato non documentato",
@@ -727,6 +816,10 @@
     "gateway_identity_corrected": {
       "title": "Modello del gateway corretto in {corrected}",
       "description": "Il gateway era configurato come {previous} ma segnala il codice modello {code} che identifica {corrected}. Il profilo e il registro del dispositivo sono stati aggiornati."
+    },
+    "unsupported_gateway_remote_blocked": {
+      "title": "Gateway non supportato {model}: OpenWebNet bloccato su LAN ({gateway})",
+      "description": "{gateway} è riconosciuto come **{model}**, il cui firmware blocca il traffico OpenWebNet remoto su LAN (`BlockWho`: WHO {blocked_whos}). Sebbene l'autenticazione TCP e l'identificazione del gateway riescano, luci, tapparelle, termoregolazione, energia e audio non possono essere rilevati né controllati su LAN.\n\nBTicino limita F460 esclusivamente all'app Home + Control. Per l'integrazione con Home Assistant / OpenWebNet, sostituiscilo con un **BTicino F461** (nota: secondo la documentazione BTicino, F460 e F461 non possono essere usati insieme sullo stesso impianto) o con un altro gateway OpenWebNet supportato."
     },
     "shared_bus_detected": {
       "title": "Rilevato bus OpenWebNet condiviso ({gateway_a} e {gateway_b})",
@@ -755,13 +848,35 @@
       "title": "Configurazione myhome.yaml importata per {gateway}",
       "description": "La configurazione dei dispositivi in `myhome.yaml` per {gateway} è stata copiata nelle opzioni della voce di configurazione di Home Assistant. Finché `myhome.yaml` esiste resta il riferimento e la copia ne segue le modifiche. Se il file viene rimosso o diventa illeggibile, i dispositivi mantengono la configurazione dell'ultima copia."
     },
+    "legacy_yaml_parse_error": {
+      "title": "Impossibile caricare myhome.yaml per {gateway}",
+      "description": "MyHOME non ha potuto leggere o convalidare il file `{path}` per {gateway}.\n\n```\n{error}\n```\n\nHome Assistant ignora questo file e usa l’ultima copia importata, se disponibile. Correggi l’errore nel file indicato, quindi ricarica il gateway MyHOME in **Impostazioni → Dispositivi e servizi**."
+    },
+    "incompatible_decoder_platform": {
+      "title": "Il decoder {decoder} usa un'integrazione non supportata ({platform})",
+      "fix_flow": {
+        "step": {
+          "confirm_companion": {
+            "title": "Usa compagno di streaming DLNA",
+            "description": "Il decoder configurato `{decoder}` ({platform}) non supporta gli URL di streaming HTTP diretti. Tuttavia, per questo dispositivo è stato rilevato un DLNA Digital Media Renderer compatibile: `{companion}`.\n\nFai clic su **Invia** per aggiornare automaticamente la configurazione del decoder MyHOME in modo da usare `{companion}`."
+          },
+          "missing_companion": {
+            "title": "Renderer DLNA non trovato",
+            "description": "Il decoder configurato `{decoder}` ({platform}) richiede l'integrazione DLNA Digital Media Renderer per accettare gli URL di streaming da Music Assistant.\n\nHome Assistant non ha ancora configurato DLNA per questo dispositivo. Vai su **Impostazioni → Dispositivi e servizi**, aggiungi l'integrazione **DLNA Digital Media Renderer** per il tuo dispositivo e fai clic su **Invia** per completare."
+          }
+        },
+        "abort": {
+          "companion_still_missing": "Non è stata trovata alcuna entità DLNA Digital Media Renderer per questo dispositivo. Configura DLNA e riprova."
+        }
+      }
+    },
     "cover_calibration_cutoff": {
       "title": "{name}: l'attuatore si è fermato al limite di {limit} s",
       "fix_flow": {
         "step": {
           "init": {
             "title": "Imposta il tempo di corsa della tapparella",
-            "description": "La calibrazione automatica è terminata dopo {seconds} s al limite di {limit} s dell'attuatore anziché al finecorsa fisico.\n\nScegli come calibrare **{name}**:",
+            "description": "La calibrazione automatica è terminata dopo {seconds} s al limite di {limit} s dell'attuatore anziché al finecorsa fisico.\n\nPer la calibrazione di base guidata, il perfezionamento con il metro e i profili condivisi, [apri il pannello MyHOME]({panel_url}) (**Tapparelle · WHO 2 → Calibrazione**). Puoi anche calibrare **{name}** direttamente qui come alternativa:",
             "menu_options": {
               "timed_close_ready": "Misurazione guidata Avvia → Ferma",
               "manual_entry": "Inserisci manualmente i tempi di corsa",
@@ -770,15 +885,17 @@
           },
           "timed_close_ready": {
             "title": "Passaggio 1 di 2: pronto per misurare la chiusura",
-            "description": "Assicurati che la tapparella **{name}** sia completamente aperta, quindi fai clic su **Invia** per avviare la chiusura. Preparati a fare di nuovo clic su **Invia** non appena raggiunge il finecorsa inferiore."
+            "description": "Assicurati che la tapparella **{name}** sia completamente aperta, quindi fai clic su **Avvia chiusura**. Preparati a fare clic su **Ferma** non appena raggiunge il finecorsa inferiore.",
+            "submit": "Avvia chiusura"
           },
           "timed_close_stop": {
-            "title": "Passaggio 1 di 2: chiusura in corso — fai clic su Invia al finecorsa",
-            "description": "**{name}** si sta chiudendo. Fai clic su **Invia** non appena raggiunge il finecorsa inferiore (chiudere questa finestra ferma subito il motore)."
+            "title": "Passaggio 1 di 2: chiusura in corso — fai clic su Ferma al finecorsa inferiore",
+            "description": "**{name}** si sta chiudendo. Fai clic su **Ferma** non appena raggiunge il finecorsa inferiore (chiudere questa finestra ferma subito il motore).",
+            "submit": "Ferma"
           },
           "timed_close_retry": {
             "title": "Passaggio 1 di 2: corsa di chiusura scartata",
-            "description": "La tapparella **{name}** si è fermata prima del clic su **Invia** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente aperta e ferma, poi ripeti la misurazione in chiusura o inserisci i tempi manualmente:",
+            "description": "La tapparella **{name}** si è fermata prima del clic su **Ferma** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente aperta e ferma, poi ripeti la misurazione in chiusura o inserisci i tempi manualmente:",
             "menu_options": {
               "timed_close_ready": "Ripeti la misurazione in chiusura",
               "manual_entry": "Inserisci manualmente i tempi di corsa"
@@ -786,7 +903,7 @@
           },
           "timed_close_check": {
             "title": "Passaggio 1 di 2: conferma il finecorsa inferiore",
-            "description": "Tempo di chiusura registrato per **{name}**: **{down} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente chiuso** nell'istante in cui hai fatto clic su **Invia**?",
+            "description": "Tempo di chiusura registrato per **{name}**: **{down} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente chiuso** nell'istante in cui hai fatto clic su **Ferma**?",
             "menu_options": {
               "timed_open_ready": "Sì — passa alla misurazione in apertura",
               "timed_close_ready": "No — ripeti la misurazione in chiusura",
@@ -795,15 +912,17 @@
           },
           "timed_open_ready": {
             "title": "Passaggio 2 di 2: pronto per misurare l'apertura",
-            "description": "Tempo di chiusura confermato per **{name}**: **{down} s**. L'apertura si misura separatamente perché sollevare il peso della tapparella contro la gravità richiede di solito più tempo.\n\nAssicurati che **{name}** sia completamente chiusa, quindi fai clic su **Invia** per avviare l'apertura. Preparati a fare di nuovo clic su **Invia** non appena raggiunge il finecorsa superiore."
+            "description": "Tempo di chiusura confermato per **{name}**: **{down} s**. L'apertura si misura separatamente perché sollevare il peso della tapparella contro la gravità richiede di solito più tempo.\n\nAssicurati che **{name}** sia completamente chiusa, quindi fai clic su **Avvia apertura**. Preparati a fare clic su **Ferma** non appena raggiunge il finecorsa superiore.",
+            "submit": "Avvia apertura"
           },
           "timed_open_stop": {
-            "title": "Passaggio 2 di 2: apertura in corso — fai clic su Invia al finecorsa",
-            "description": "**{name}** si sta aprendo. Fai clic su **Invia** non appena raggiunge il finecorsa superiore (chiudere questa finestra ferma subito il motore)."
+            "title": "Passaggio 2 di 2: apertura in corso — fai clic su Ferma al finecorsa superiore",
+            "description": "**{name}** si sta aprendo. Fai clic su **Ferma** non appena raggiunge il finecorsa superiore (chiudere questa finestra ferma subito il motore).",
+            "submit": "Ferma"
           },
           "timed_open_retry": {
             "title": "Passaggio 2 di 2: corsa di apertura scartata",
-            "description": "La tapparella **{name}** si è fermata prima del clic su **Invia** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente chiusa e ferma, poi ripeti la misurazione in apertura o inserisci i tempi manualmente:",
+            "description": "La tapparella **{name}** si è fermata prima del clic su **Ferma** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente chiusa e ferma, poi ripeti la misurazione in apertura o inserisci i tempi manualmente:",
             "menu_options": {
               "timed_open_ready": "Ripeti la misurazione in apertura",
               "manual_entry": "Inserisci manualmente i tempi di corsa"
@@ -811,7 +930,7 @@
           },
           "timed_open_check": {
             "title": "Passaggio 2 di 2: conferma il finecorsa superiore",
-            "description": "Tempo di apertura registrato per **{name}**: **{up} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente aperto** nell'istante in cui hai fatto clic su **Invia**?",
+            "description": "Tempo di apertura registrato per **{name}**: **{up} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente aperto** nell'istante in cui hai fatto clic su **Ferma**?",
             "menu_options": {
               "confirm_save": "Sì — verifica e salva i tempi di corsa",
               "timed_open_ready": "No — ripeti la misurazione in apertura",
@@ -824,19 +943,22 @@
             "data": {
               "travel_time_down": "Tempo di corsa in chiusura (secondi)",
               "travel_time_up": "Tempo di corsa in apertura (secondi)"
-            }
+            },
+            "submit": "Salva"
           },
           "confirm_save": {
             "title": "Verifica e salva i tempi di corsa",
-            "description": "Tempi di corsa misurati per **{name}**: chiusura **{down} s**, apertura **{up} s**.\n\nModificali se necessario e fai clic su **Invia** per salvare.",
+            "description": "Tempi di corsa misurati per **{name}**: chiusura **{down} s**, apertura **{up} s**.\n\nModificali se necessario e fai clic su **Salva**.",
             "data": {
               "travel_time_down": "Tempo di corsa in chiusura (secondi)",
               "travel_time_up": "Tempo di corsa in apertura (secondi)"
-            }
+            },
+            "submit": "Salva"
           },
           "reset_default": {
             "title": "Reimposta il tempo di corsa della tapparella",
-            "description": "Fai clic su **Invia** per cancellare i tempi di corsa salvati per **{name}** e tornare a `myhome.yaml` o al valore predefinito di 25 s."
+            "description": "Fai clic su **Reimposta** per cancellare i tempi di corsa salvati per **{name}** e tornare a `myhome.yaml` o al valore predefinito di 25 s.",
+            "submit": "Reimposta"
           }
         },
         "abort": {
@@ -845,9 +967,12 @@
           "cover_locked": "L'attuatore della tapparella è attualmente bloccato (WHO=14). Sbloccalo prima di avviare la misurazione guidata.",
           "calibration_in_progress": "Un'altra calibrazione o sessione di misurazione guidata è già attiva per questa tapparella o questo gateway.",
           "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica e la voce obsoleta è stata rimossa.",
+          "cover_not_calibratable": "La calibrazione del tempo di corsa non si applica alle tapparelle di gruppo, di area, generali o configurate esplicitamente in modalità semplice.",
+          "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
+          "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
           "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito.",
           "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica."
         }
@@ -859,7 +984,7 @@
         "step": {
           "init": {
             "title": "Imposta il tempo di corsa della tapparella",
-            "description": "I tempi di corsa salvati sono {down} s (chiusura) e {up} s (apertura), valori che corrispondono a un limite dell'attuatore.\n\nScegli come calibrare **{name}**:",
+            "description": "I tempi di corsa salvati sono {down} s (chiusura) e {up} s (apertura), valori che corrispondono a un limite dell'attuatore.\n\nPer la calibrazione di base guidata, il perfezionamento con il metro e i profili condivisi, [apri il pannello MyHOME]({panel_url}) (**Tapparelle · WHO 2 → Calibrazione**). Puoi anche calibrare **{name}** direttamente qui come alternativa:",
             "menu_options": {
               "timed_close_ready": "Misurazione guidata Avvia → Ferma",
               "manual_entry": "Inserisci manualmente i tempi di corsa",
@@ -868,15 +993,17 @@
           },
           "timed_close_ready": {
             "title": "Passaggio 1 di 2: pronto per misurare la chiusura",
-            "description": "Assicurati che la tapparella **{name}** sia completamente aperta, quindi fai clic su **Invia** per avviare la chiusura. Preparati a fare di nuovo clic su **Invia** non appena raggiunge il finecorsa inferiore."
+            "description": "Assicurati che la tapparella **{name}** sia completamente aperta, quindi fai clic su **Avvia chiusura**. Preparati a fare clic su **Ferma** non appena raggiunge il finecorsa inferiore.",
+            "submit": "Avvia chiusura"
           },
           "timed_close_stop": {
-            "title": "Passaggio 1 di 2: chiusura in corso — fai clic su Invia al finecorsa",
-            "description": "**{name}** si sta chiudendo. Fai clic su **Invia** non appena raggiunge il finecorsa inferiore (chiudere questa finestra ferma subito il motore)."
+            "title": "Passaggio 1 di 2: chiusura in corso — fai clic su Ferma al finecorsa inferiore",
+            "description": "**{name}** si sta chiudendo. Fai clic su **Ferma** non appena raggiunge il finecorsa inferiore (chiudere questa finestra ferma subito il motore).",
+            "submit": "Ferma"
           },
           "timed_close_retry": {
             "title": "Passaggio 1 di 2: corsa di chiusura scartata",
-            "description": "La tapparella **{name}** si è fermata prima del clic su **Invia** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente aperta e ferma, poi ripeti la misurazione in chiusura o inserisci i tempi manualmente:",
+            "description": "La tapparella **{name}** si è fermata prima del clic su **Ferma** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente aperta e ferma, poi ripeti la misurazione in chiusura o inserisci i tempi manualmente:",
             "menu_options": {
               "timed_close_ready": "Ripeti la misurazione in chiusura",
               "manual_entry": "Inserisci manualmente i tempi di corsa"
@@ -884,7 +1011,7 @@
           },
           "timed_close_check": {
             "title": "Passaggio 1 di 2: conferma il finecorsa inferiore",
-            "description": "Tempo di chiusura registrato per **{name}**: **{down} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente chiuso** nell'istante in cui hai fatto clic su **Invia**?",
+            "description": "Tempo di chiusura registrato per **{name}**: **{down} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente chiuso** nell'istante in cui hai fatto clic su **Ferma**?",
             "menu_options": {
               "timed_open_ready": "Sì — passa alla misurazione in apertura",
               "timed_close_ready": "No — ripeti la misurazione in chiusura",
@@ -893,15 +1020,17 @@
           },
           "timed_open_ready": {
             "title": "Passaggio 2 di 2: pronto per misurare l'apertura",
-            "description": "Tempo di chiusura confermato per **{name}**: **{down} s**. L'apertura si misura separatamente perché sollevare il peso della tapparella contro la gravità richiede di solito più tempo.\n\nAssicurati che **{name}** sia completamente chiusa, quindi fai clic su **Invia** per avviare l'apertura. Preparati a fare di nuovo clic su **Invia** non appena raggiunge il finecorsa superiore."
+            "description": "Tempo di chiusura confermato per **{name}**: **{down} s**. L'apertura si misura separatamente perché sollevare il peso della tapparella contro la gravità richiede di solito più tempo.\n\nAssicurati che **{name}** sia completamente chiusa, quindi fai clic su **Avvia apertura**. Preparati a fare clic su **Ferma** non appena raggiunge il finecorsa superiore.",
+            "submit": "Avvia apertura"
           },
           "timed_open_stop": {
-            "title": "Passaggio 2 di 2: apertura in corso — fai clic su Invia al finecorsa",
-            "description": "**{name}** si sta aprendo. Fai clic su **Invia** non appena raggiunge il finecorsa superiore (chiudere questa finestra ferma subito il motore)."
+            "title": "Passaggio 2 di 2: apertura in corso — fai clic su Ferma al finecorsa superiore",
+            "description": "**{name}** si sta aprendo. Fai clic su **Ferma** non appena raggiunge il finecorsa superiore (chiudere questa finestra ferma subito il motore).",
+            "submit": "Ferma"
           },
           "timed_open_retry": {
             "title": "Passaggio 2 di 2: corsa di apertura scartata",
-            "description": "La tapparella **{name}** si è fermata prima del clic su **Invia** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente chiusa e ferma, poi ripeti la misurazione in apertura o inserisci i tempi manualmente:",
+            "description": "La tapparella **{name}** si è fermata prima del clic su **Ferma** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente chiusa e ferma, poi ripeti la misurazione in apertura o inserisci i tempi manualmente:",
             "menu_options": {
               "timed_open_ready": "Ripeti la misurazione in apertura",
               "manual_entry": "Inserisci manualmente i tempi di corsa"
@@ -909,7 +1038,7 @@
           },
           "timed_open_check": {
             "title": "Passaggio 2 di 2: conferma il finecorsa superiore",
-            "description": "Tempo di apertura registrato per **{name}**: **{up} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente aperto** nell'istante in cui hai fatto clic su **Invia**?",
+            "description": "Tempo di apertura registrato per **{name}**: **{up} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente aperto** nell'istante in cui hai fatto clic su **Ferma**?",
             "menu_options": {
               "confirm_save": "Sì — verifica e salva i tempi di corsa",
               "timed_open_ready": "No — ripeti la misurazione in apertura",
@@ -922,19 +1051,22 @@
             "data": {
               "travel_time_down": "Tempo di corsa in chiusura (secondi)",
               "travel_time_up": "Tempo di corsa in apertura (secondi)"
-            }
+            },
+            "submit": "Salva"
           },
           "confirm_save": {
             "title": "Verifica e salva i tempi di corsa",
-            "description": "Tempi di corsa misurati per **{name}**: chiusura **{down} s**, apertura **{up} s**.\n\nModificali se necessario e fai clic su **Invia** per salvare.",
+            "description": "Tempi di corsa misurati per **{name}**: chiusura **{down} s**, apertura **{up} s**.\n\nModificali se necessario e fai clic su **Salva**.",
             "data": {
               "travel_time_down": "Tempo di corsa in chiusura (secondi)",
               "travel_time_up": "Tempo di corsa in apertura (secondi)"
-            }
+            },
+            "submit": "Salva"
           },
           "reset_default": {
             "title": "Reimposta il tempo di corsa della tapparella",
-            "description": "Fai clic su **Invia** per cancellare i tempi di corsa salvati per **{name}** e tornare a `myhome.yaml` o al valore predefinito di 25 s."
+            "description": "Fai clic su **Reimposta** per cancellare i tempi di corsa salvati per **{name}** e tornare a `myhome.yaml` o al valore predefinito di 25 s.",
+            "submit": "Reimposta"
           }
         },
         "abort": {
@@ -943,9 +1075,12 @@
           "cover_locked": "L'attuatore della tapparella è attualmente bloccato (WHO=14). Sbloccalo prima di avviare la misurazione guidata.",
           "calibration_in_progress": "Un'altra calibrazione o sessione di misurazione guidata è già attiva per questa tapparella o questo gateway.",
           "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica e la voce obsoleta è stata rimossa.",
+          "cover_not_calibratable": "La calibrazione del tempo di corsa non si applica alle tapparelle di gruppo, di area, generali o configurate esplicitamente in modalità semplice.",
+          "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
+          "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
           "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito.",
           "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica."
         }
@@ -953,17 +1088,11 @@
     }
   },
   "exceptions": {
+    "panel_timing_managed": {
+      "message": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi."
+    },
     "alarm_read_only": {
       "message": "{name} è di sola lettura: inserisci e disinserisci l'allarme con i comandi AUX programmati sulla centrale"
-    },
-    "central_command_not_written": {
-      "message": "{name}: il gateway non ha scritto {frame} entro 15 secondi; il comando è stato annullato"
-    },
-    "central_command_refused": {
-      "message": "{name}: il gateway ha rifiutato {frame}"
-    },
-    "central_command_unconfirmed": {
-      "message": "{name}: il gateway non ha confermato {frame}; potrebbe comunque aver raggiunto la centrale"
     },
     "fan_speed_zone_only": {
       "message": "{name} non ha una velocità del ventilatore propria: solo una zona (1-99) può averne una"
@@ -974,6 +1103,15 @@
     "fan_speed_no_fancoil_in_cooling_season": {
       "message": "{name} non ha un ventilconvettore nella stagione di condizionamento"
     },
+    "four_zone_master_write": {
+      "message": "{name} è la zona principale integrata della centrale a 4 zone {controller}. Imposta la temperatura o la modalità sulla centrale."
+    },
+    "four_zone_slave_auto": {
+      "message": "{name} segue la centrale a 4 zone {controller}. Seleziona AUTO sulla centrale per evitare una forzatura manuale."
+    },
+    "four_zone_candidate_auto": {
+      "message": "{name} potrebbe appartenere alla centrale a 4 zone {controller}. Prima di selezionare AUTO, attendi un messaggio #Z#C o specifica la topologia in YAML con zone: \"#Z#C\" o standalone: true."
+    },
     "auto_standalone_zone": {
       "message": "{name} è un termostato autonomo: la centrale non ha un programma per esso"
     },
@@ -983,11 +1121,62 @@
     "setpoint_refused": {
       "message": "{name}: il gateway ha rifiutato la scrittura del setpoint ({frame})"
     },
+    "local_offset_uncertain": {
+      "message": "{name}: l'offset locale della manopola non è confermato. Attendi che la zona segnali il setpoint e riprova"
+    },
+    "invalid_temperature": {
+      "message": "{name}: la temperatura obiettivo deve essere un numero finito"
+    },
+    "setpoint_out_of_offset_range": {
+      "message": "{name}: un target di {requested} °C con offset locale {offset} °C richiede un setpoint nominale di {nominal} °C fuori dall'intervallo bus 5.0–40.0 °C (intervallo effettivo raggiungibile: {min_reachable}–{max_reachable} °C; la regolazione hardware oltre 5.0–40.0 °C non è verificata)"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} non ha ancora segnalato alcun setpoint: imposta prima una temperatura"
     },
+    "zone_delivery_timeout": {
+      "message": "{name}: il tempo di attesa è scaduto e il comando è stato rimosso dalla coda prima dell’invio"
+    },
     "zone_command_refused": {
       "message": "{name}: il gateway ha rifiutato {frame}"
+    },
+    "central_command_refused": {
+      "message": "{name}: il gateway ha rifiutato {frame}"
+    },
+    "central_command_not_written": {
+      "message": "{name}: il gateway non ha scritto {frame} entro 15 secondi; il comando è stato annullato"
+    },
+    "central_command_unconfirmed": {
+      "message": "{name}: il gateway non ha confermato {frame}; potrebbe comunque aver raggiunto la centrale"
+    },
+    "central_remote_control_disabled": {
+      "message": "{name}: la telegestione è disabilitata sulla centrale; abilita la telegestione sul dispositivo prima di inviare comandi"
+    },
+    "central_turn_on_season_conflict": {
+      "message": "{name} è nella stagione {season}, che è disabilitata nella sua configurazione"
+    },
+    "gateway_direct_zone_write_unsupported": {
+      "message": "Il gateway non può modificare direttamente la temperatura impostata, la modalità o la stagione di {name}. Usa un gateway compatibile o regola il termostato sul posto."
+    },
+    "gateway_fan_speed_write_unsupported": {
+      "message": "Il gateway non può impostare la velocità della ventola di {name}. Regolala sul termostato."
+    },
+    "central_discovery_pending": {
+      "message": "Il gateway sta ancora cercando una centrale. Attendi il termine del rilevamento e riprova."
+    },
+    "central_address_collapsed": {
+      "message": "Impossibile controllare {name} in sicurezza. Il firmware di questo gateway sostituisce #0#N con #0 sul bus SCS. Usa un gateway che mantenga l’indirizzo della centrale."
+    },
+    "central_season_unsupported": {
+      "message": "Impossibile cambiare la stagione di {name} perché il firmware di questo gateway rifiuta *4*1*#0## e *4*0*#0##. Cambia la stagione direttamente sulla centrale."
+    },
+    "central_state_unconfirmed": {
+      "message": "Impossibile confermare la stagione e la modalità di funzionamento della centrale per {name}. Controlla la centrale e riprova."
+    },
+    "central_turn_on_season_unknown": {
+      "message": "{name}: la stagione attiva è sconosciuta e la centrale non ha risposto alla richiesta di stato; seleziona esplicitamente Riscaldamento o Raffrescamento"
+    },
+    "slave_turn_on_season_unknown": {
+      "message": "{name} segue la centrale a 4 zone {controller}, la cui stagione attiva è sconosciuta; seleziona Riscaldamento o Raffrescamento o attendi un report dalla centrale"
     },
     "setpoint_not_taken_via_central": {
       "message": "{name} non ha accettato il setpoint di {temperature} °C inviato tramite la centrale ({frame}): segnala ancora {reported} °C. Se si tratta di un termostato autonomo, elenca la sua zona in \"Termostati autonomi\" nelle opzioni del gateway (oppure imposta `standalone: true` in myhome.yaml)"
@@ -997,6 +1186,15 @@
     },
     "zone_cool_in_heating_season": {
       "message": "{name} segue la centrale, che è nella stagione di riscaldamento: cambia la stagione sulla centrale"
+    },
+    "command_rejected": {
+      "message": "{name}: il gateway {gateway} ha rifiutato il comando ({frame}) con NACK"
+    },
+    "command_not_delivered": {
+      "message": "{name}: impossibile inviare il comando ({frame}) al gateway {gateway}, oppure la connessione è caduta prima della risposta; il comando potrebbe essere stato eseguito"
+    },
+    "command_not_confirmed": {
+      "message": "{name}: il gateway {gateway} non ha confermato il comando ({frame}) in tempo; potrebbe essere stato eseguito"
     },
     "command_delivery_cancelled": {
       "message": "{name}: l'invio del comando di direzione è stato annullato prima di raggiungere il bus"
@@ -1021,6 +1219,9 @@
     },
     "cover_reports_position": {
       "message": "{name} segnala la propria posizione (Dimension 10 / advanced: true); la calibrazione del tempo di corsa non si applica. Se si tratta di un attuatore temporizzato standard (es. F411) che non supporta la dimensione 10, impostare advanced: false o rimuovere advanced: true da myhome.yaml."
+    },
+    "cover_not_calibratable": {
+      "message": "{name}: la calibrazione del tempo di corsa non si applica alle tapparelle di gruppo, di area, generali o configurate esplicitamente in modalità semplice."
     },
     "calibration_in_progress": {
       "message": "{name} è già in fase di calibrazione"
@@ -1079,14 +1280,14 @@
     "routing_unsupported": {
       "message": "{entity_id}: l'amplificatore {where} non ha un indirizzo di instradamento nella matrice (ambiente 0, o amplificatore non a due cifre); cambia la sorgente da un pannello a parete"
     },
+    "decoder_incompatible_platform": {
+      "message": "{entity_id}: il decoder {decoder} ({platform}) non supporta gli URL di streaming; configuralo invece tramite DLNA DMR"
+    },
     "foreign_entity_not_supported": {
       "message": "{entity_id}: impossibile unire l'entità esterna {member}; solo le zone audio MyHOME possono essere raggruppate"
     },
     "grouping_unavailable": {
       "message": "{entity_id}: il raggruppamento audio non è ancora disponibile; il pool di decoder non è stato inizializzato"
-    },
-    "decoder_incompatible_platform": {
-      "message": "{entity_id}: il decoder {decoder} ({platform}) non supporta gli URL di streaming; configuralo invece tramite DLNA DMR"
     },
     "decoder_wake_timeout": {
       "message": "{entity_id}: il decoder {decoder} non si è riattivato entro 5 secondi"
@@ -1126,6 +1327,21 @@
     },
     "scenario_plus_command_invalid": {
       "message": "Impossibile costruire il comando scenario plus per l'indirizzo WHERE \"{where}\" e l'azione \"{action}\""
+    },
+    "gateway_not_found": {
+      "message": "Gateway \"{gateway}\" non trovato"
+    },
+    "no_gateway_loaded": {
+      "message": "Nessun gateway MyHOME configurato"
+    },
+    "send_message_invalid_frame": {
+      "message": "\"{message}\" non è un frame OpenWebNet valido; non è stato inviato nulla"
+    },
+    "send_message_refused_frame": {
+      "message": "Invio di \"{message}\" rifiutato: questo frame è bloccato per precauzione di sicurezza; non è stato inviato nulla"
+    },
+    "sync_time_unsupported_offset": {
+      "message": "Impossibile sincronizzare l'orologio del gateway per il fuso orario \"{timezone}\": {error}. OpenWebNet supporta solo offset UTC di ore intere."
     },
     "thermo_switch_no_timer": {
       "message": "{name} è un attuatore di termoregolazione WHO=4 e non supporta i timer hardware su bus WHO=1; utilizza invece un ritardo nelle automazioni di Home Assistant."
@@ -1169,35 +1385,58 @@
     "lock_command_failed": {
       "message": "{name}: comando di apertura serratura non riuscito: {error}"
     },
-    "command_rejected": {
-      "message": "{name}: il gateway {gateway} ha rifiutato il comando ({frame}) con NACK"
-    },
-    "command_not_delivered": {
-      "message": "{name}: impossibile inviare il comando ({frame}) al gateway {gateway}, oppure la connessione è caduta prima della risposta; il comando potrebbe essere stato eseguito"
-    },
-    "command_not_confirmed": {
-      "message": "{name}: il gateway {gateway} non ha confermato il comando ({frame}) in tempo; potrebbe essere stato eseguito"
-    },
-    "gateway_not_found": {
-      "message": "Gateway \"{gateway}\" non trovato"
-    },
-    "no_gateway_loaded": {
-      "message": "Nessun gateway MyHOME configurato"
-    },
-    "send_message_invalid_frame": {
-      "message": "\"{message}\" non è un frame OpenWebNet valido; non è stato inviato nulla"
-    },
-    "send_message_refused_frame": {
-      "message": "Invio di \"{message}\" rifiutato: questo frame è bloccato per precauzione di sicurezza; non è stato inviato nulla"
-    },
-    "sync_time_unsupported_offset": {
-      "message": "Impossibile sincronizzare l'orologio del gateway per il fuso orario \"{timezone}\": {error}. OpenWebNet supporta solo offset UTC di ore intere."
-    },
     "bus_recording_io_error": {
       "message": "Impossibile avviare la registrazione della traccia del bus a causa di un errore di I/O su disco; verifica i permessi e lo spazio disponibile su disco"
+    },
+    "cover_travel_time_save_failed": {
+      "message": "{name}: impossibile salvare i tempi di corsa della tapparella: {error}"
+    },
+    "announce_no_target_zones": {
+      "message": "Nessuna zona audio MyHOME valida selezionata; le sorgenti tuner FM non possono riprodurre annunci"
+    },
+    "announce_no_decoders": {
+      "message": "Nessun decoder di streaming configurato su {entry_title}; associa almeno un decoder nelle opzioni dell'integrazione per abilitare gli annunci"
+    },
+    "announce_invalid_source": {
+      "message": "Specifica message oppure media_content_id, ma non entrambi"
+    },
+    "announce_queue_full": {
+      "message": "La coda degli annunci è piena ({max_pending} annunci in sospeso); riprova al termine dell'annuncio corrente"
+    },
+    "announce_bus_unreachable": {
+      "message": "{entity_id}: impossibile inviare i comandi di annuncio sul bus SCS; verifica la connessione del gateway"
+    },
+    "announce_tts_unavailable": {
+      "message": "Impossibile risolvere l'audio di sintesi vocale per {entity_id}: {error}"
+    },
+    "announce_invalid_media_url": {
+      "message": "URL audio dell'annuncio non valido per {entity_id}: {error}"
+    },
+    "announce_media_prepare_failed": {
+      "message": "Impossibile preparare l'audio dell'annuncio per {entity_id}: {error}"
+    },
+    "announce_no_compatible_decoders": {
+      "message": "Nessun decoder compatibile con lo streaming disponibile sul gateway {gateway} per l'annuncio."
+    },
+    "zigbee_timed_dim2_unsupported": {
+      "message": "{name}: l'accensione temporizzata ZigBee supporta solo i preset fissi (0,5 s, 30 s, 1 min, 2 min, 3 min, 4 min, 5 min, 15 min; WHO=1 WHAT 11..18); i timer SCS variabili (Dimensione 2) non sono supportati"
+    },
+    "gateway_unreachable": {
+      "message": "Impossibile raggiungere il gateway o connessione non riuscita su {endpoint}"
+    },
+    "gateway_auth_failed": {
+      "message": "Il gateway ha rifiutato la password OpenWebNet ({reason})"
+    },
+    "gateway_connection_test_failed": {
+      "message": "Test di connessione al gateway non riuscito su {endpoint}: {reason}"
     }
   },
   "entity": {
+    "binary_sensor": {
+      "load_disconnected": {
+        "name": "Carico scollegato"
+      }
+    },
     "button": {
       "lock": {
         "name": "Blocca"
@@ -1205,17 +1444,20 @@
       "unlock": {
         "name": "Sblocca"
       },
-      "calibrate_travel_time": {
-        "name": "Calibra il tempo di corsa"
-      },
-      "calibrate_all_covers": {
-        "name": "Calibra tutte le tapparelle"
-      },
       "tuner_seek_up": {
         "name": "Ricerca avanti"
       },
       "tuner_seek_down": {
         "name": "Ricerca indietro"
+      },
+      "load_control_enable": {
+        "name": "Abilita"
+      },
+      "load_control_force": {
+        "name": "Forza"
+      },
+      "load_control_end_force": {
+        "name": "Fine forzatura"
       }
     },
     "number": {
@@ -1235,11 +1477,30 @@
       },
       "actuator_output_level": {
         "name": "Livello uscita attuatore {actuator}"
+      },
+      "connected_since": {
+        "name": "Ultima connessione"
+      },
+      "event_connections": {
+        "name": "Connessioni eventi"
       }
     },
     "switch": {
       "invert_state": {
         "name": "Inverti stato"
+      },
+      "zigbee_unit": {
+        "name": "Unità {unit}"
+      }
+    },
+    "light": {
+      "zigbee_unit": {
+        "name": "Unità {unit}"
+      }
+    },
+    "cover": {
+      "zigbee_unit": {
+        "name": "Unità {unit}"
       }
     }
   },

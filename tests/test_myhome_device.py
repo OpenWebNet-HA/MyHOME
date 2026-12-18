@@ -11,7 +11,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.myhome.button import CalibrateCoverButtonEntity
+from custom_components.myhome.button import DisableCommandButtonEntity
 from custom_components.myhome.const import DOMAIN
 from custom_components.myhome.cover import MyHOMECover
 from custom_components.myhome.device_health import DeviceHealth, Fault, FaultKind, fault_issue_id
@@ -54,13 +54,16 @@ def test_display_name_prefers_registry_and_device_user_renames() -> None:
         model="F411",
         gateway=gw,
     )
-    button = CalibrateCoverButtonEntity(
+    button = DisableCommandButtonEntity(
         None,
         platform="button",
+        name="Rolluik Woonkamer",
         device_id="22#4#02",
+        who="2",
         where="22",
         interface="02",
-        name="Rolluik Woonkamer",
+        manufacturer="BTicino",
+        model="F411",
         gateway=gw,
     )
     sensor = MyHOMETemperatureSensor(
@@ -77,7 +80,7 @@ def test_display_name_prefers_registry_and_device_user_renames() -> None:
 
     # (v) Unregistered fallback to self._device_name (main entity own=None vs companion own name)
     assert cover._display_name == "Rolluik Woonkamer"
-    assert button._display_name == "Rolluik Woonkamer Calibrate travel time"
+    assert button._display_name == "Rolluik Woonkamer Lock"
     assert sensor._display_name == "Zone 1 Temperature"
 
     # Defensive: bare MagicMock registry/device entries without string fields still fall back safely
@@ -92,7 +95,7 @@ def test_display_name_prefers_registry_and_device_user_renames() -> None:
     button.device_entry = SimpleNamespace(id="dev-1", name="Registry Cover", name_by_user=None)
     sensor.device_entry = SimpleNamespace(id="dev-2", name="Registry Zone", name_by_user=None)
     assert cover._display_name == "Registry Cover"
-    assert button._display_name == "Registry Cover Calibrate travel time"
+    assert button._display_name == "Registry Cover Lock"
     assert sensor._display_name == "Registry Zone Temperature"
 
     # (iii) device_entry.name_by_user overrides device_entry.name while preserving companion own name
@@ -100,7 +103,7 @@ def test_display_name_prefers_registry_and_device_user_renames() -> None:
     button.device_entry = SimpleNamespace(id="dev-1", name="Registry Cover", name_by_user="Gordijn Woonkamer")
     sensor.device_entry = SimpleNamespace(id="dev-2", name="Registry Zone", name_by_user="Living Room")
     assert cover._display_name == "Gordijn Woonkamer"
-    assert button._display_name == "Gordijn Woonkamer Calibrate travel time"
+    assert button._display_name == "Gordijn Woonkamer Lock"
     assert sensor._display_name == "Living Room Temperature"
 
     # (ii) Mocked HA 2026.11+ registry_entry.compat_name returned directly when registry_entry.name is unset/empty

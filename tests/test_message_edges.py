@@ -1,5 +1,5 @@
 """Tests targeting remaining uncovered branches in message.py to maximize coverage."""
-import datetime
+import datetime as dt
 from unittest.mock import patch
 
 import pytest
@@ -900,11 +900,11 @@ class TestMoreEdgeCoverage:
         assert cmd._timezone == ""
 
     def test_energy_commands(self):
-        now = datetime.date.today()
+        now = dt.date.today()
         c_hourly = OWNEnergyCommand.get_hourly_consumption("51", now)
         assert c_hourly is not None
 
-        c_hourly_old = OWNEnergyCommand.get_hourly_consumption("51", datetime.date(2000, 1, 1))
+        c_hourly_old = OWNEnergyCommand.get_hourly_consumption("51", dt.date(2000, 1, 1))
         assert c_hourly_old is None
 
         c_part_d = OWNEnergyCommand.get_partial_daily_consumption("51")
@@ -987,7 +987,7 @@ class TestMoreEdgeCoverage:
         assert past_511._type is not None
 
         # Feb 29 in leap year 2024 with today Jan 1 -> _raw_message_date in future -> 2023-02-29 raises ValueError
-        real_date = datetime.date
+        real_date = dt.date
 
         class MockDate(real_date):
             @classmethod
@@ -1024,7 +1024,7 @@ class TestMoreEdgeCoverage:
         assert gw_evt_no_tz._timezone == ""
 
         # 10. OWNEnergyCommand get_daily_consumption branches (lines 2174, 2180, 2182, 2184, 2186)
-        now = datetime.date.today()
+        now = dt.date.today()
         # Future date -> None
         assert OWNEnergyCommand.get_daily_consumption("1", now.year + 1, 1) is None
         # Within last year

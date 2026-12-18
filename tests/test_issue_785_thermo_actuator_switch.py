@@ -1153,8 +1153,8 @@ async def test_who4_switch_at_11_does_not_block_who1_light_11_or_create_buttons(
 
     added_buttons: list = []
     await button_setup_entry(hass, entry, added_buttons.extend)
-    # Only CalibrateAllCoversButtonEntity is created; zero lock/unlock buttons for WHO=4!
-    assert [getattr(b, "_where", None) for b in added_buttons if getattr(b, "_where", None)] == []
+    # Zero lock/unlock buttons for WHO=4!
+    assert added_buttons == []
 
 
 @pytest.mark.asyncio

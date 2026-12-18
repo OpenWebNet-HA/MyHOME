@@ -5,7 +5,7 @@ Covers all six protocol & scheduling root causes identified from the 41-zone MyH
 1. Autonomous Dimension 7 (`*#4*Z*7*1*1*TTTT##` / `*#4*Z*7*3##`) + Dimension 0 (`*#4*Z*0*TTTT##`)
    broadcasts clear `_hvac_mode_restored` / `_target_temperature_restored` and set
    `_bus_state_complete = True`, skipping redundant post-discovery `*#4*Z##` polls.
-2. Coalesced `ALL_ZONE_REQUESTS` humidity sweep (`*#4*0*60##` on F459, F460, F461, MyHomeServer1)
+2. Coalesced `ALL_ZONE_REQUESTS` humidity sweep (`*#4*0*60##` on F459, F461, MyHomeServer1)
    and startup ordering: `["*#4*#0*20##", "*#4*0*60##"]` run before any per-zone `*#4*Z##` poll,
    eliminating 24 per-zone `*#4*Z*60##` queries and 60 s starvation of `*#4*#0*20##`, while pacing
    remaining silent zones one at a time.
@@ -205,16 +205,20 @@ async def test_humidity_capable_zone_waits_for_live_humidity_before_marking_comp
 # ── 2. Coalesced `*#4*0*60##` + startup ordering across 41 zones ───────────────
 
 
-@pytest.mark.parametrize("model", ["F459", "F460", "F461", "MyHomeServer1"])
+@pytest.mark.parametrize("model", ["F459", "F461", "MyHomeServer1"])
 def test_all_zone_humidity_sweep_enabled_for_oracle_verified_gateways(
     hass: Any, model: str
 ) -> None:
-    """F459, F460, F461, and MyHomeServer1 coalesce Dim 60 into `*#4*0*60##`."""
+    """F459, F461, and MyHomeServer1 coalesce Dim 60 into `*#4*0*60##`."""
     assert ALL_ZONE_REQUESTS[model.upper()][60] == "*#4*0*60##"
     handler = _make_handler(hass, model)
     assert handler.all_zone_request(60) == "*#4*0*60##"
     if model in ("F461", "MyHomeServer1"):
         assert handler.all_zone_request(20) == "*#4*0#0*20##"
+
+
+def test_unsupported_gateway_has_no_coalesced_zone_requests() -> None:
+    assert "F460" not in ALL_ZONE_REQUESTS
 
 
 def test_humidity_refusing_gateway_skips_zone_dimension_60(hass: Any) -> None:

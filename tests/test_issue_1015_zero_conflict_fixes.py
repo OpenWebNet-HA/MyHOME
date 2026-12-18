@@ -671,7 +671,7 @@ async def test_prune_climate_preserves_companions_when_sibling_climate_exists_an
 async def test_prune_climate_preserves_four_zone_central_output_sensors_and_cu_device(
     hass: HomeAssistant,
 ) -> None:
-    """[P0-1]: unifying Zone N into #0#N preserves -output-level & cu_device across all 4 timing states."""
+    """Unification preserves the master probe, actuator outputs and central unit device."""
     dev_reg = dr.async_get(hass)
     ent_reg = er.async_get(hass)
 
@@ -717,7 +717,7 @@ async def test_prune_climate_preserves_four_zone_central_output_sensors_and_cu_d
     )
     prune_entity(hass, ent_reg, clim_a, entry_a.entry_id)
     assert ent_reg.async_get(clim_a.entity_id) is None
-    assert ent_reg.async_get(temp_a.entity_id) is None
+    assert ent_reg.async_get(temp_a.entity_id) == temp_a
     assert ent_reg.async_get(hum_a.entity_id) is None
     assert ent_reg.async_get(out_a.entity_id) is not None
     assert dev_reg.async_get(dev_z1_a.id) is None
@@ -761,7 +761,8 @@ async def test_prune_climate_preserves_four_zone_central_output_sensors_and_cu_d
         "sensor", DOMAIN, f"{mac_b}-4-1#1-output-level", config_entry=entry_b, device_id=cu_dev_b.id
     )
     prune_entity(hass, ent_reg, clim_b, entry_b.entry_id)
-    assert ent_reg.async_get(temp_b.entity_id) is None
+    moved_b = ent_reg.async_get(temp_b.entity_id)
+    assert moved_b.id == temp_b.id and moved_b.device_id == cu_dev_b.id
     assert ent_reg.async_get(out_b.entity_id) is not None
     assert dev_reg.async_get(dev_z1_b.id) is None
     assert dev_reg.async_get(cu_dev_b.id) is not None
@@ -811,7 +812,9 @@ async def test_prune_climate_preserves_four_zone_central_output_sensors_and_cu_d
             "sensor", DOMAIN, f"{mac_c}-4-{z}#1-output-level", config_entry=entry_c
         )
         prune_entity(hass, ent_reg, clim_c, entry_c.entry_id)
-        assert ent_reg.async_get(temp_c.entity_id) is None
+        moved_c = ent_reg.async_get(temp_c.entity_id)
+        assert moved_c.id == temp_c.id
+        assert (DOMAIN, f"{mac_c}-4-#0#{z}") in dev_reg.async_get(moved_c.device_id).identifiers
         assert ent_reg.async_get(out_c.entity_id) is not None
 
     # Standalone master zones (in CONF_STANDALONE_ZONES or explicit YAML zone) are NOT unified:

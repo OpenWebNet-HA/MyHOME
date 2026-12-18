@@ -96,7 +96,8 @@ DOMAIN_METADATA: dict[str, dict[str, str]] = {
         "label": "**`binary_sensor`**",
         "capabilities": (
             "Magnetic contacts, door/window sensors, PIR motion, AUX channels (1–9), "
-            "dry contacts (F482/3477), zone-0 circulation pumps (`WHO=4` `0#1`..`0#9`), inverted contacts"
+            "dry contacts (F482/3477), zone-0 circulation pumps (`WHO=4` `0#1`..`0#9`), "
+            "F522/F523 load-control disconnected status (`WHO=18` Dimension 71, `71#0`..`763#0`), inverted contacts"
         ),
     },
     "sensor": {
@@ -105,14 +106,15 @@ DOMAIN_METADATA: dict[str, dict[str, str]] = {
             "Power meters, energy counters (total/daily/monthly), temperature probes (3475), "
             "passive climate zone companion temperature & dynamic humidity sensors (WHO=4 Dimension 0 / 60), "
             "0–10 V proportional actuator output level sensors (`%`, WHO=4 Dimension 20 `100..200`), "
-            "illuminance / lux sensors"
+            "illuminance / lux sensors, gateway diagnostic sensors (`Connected since` timestamp & "
+            "disabled-by-default `Event connections` counter)"
         ),
     },
     "button": {
         "label": "**`button`**",
         "capabilities": (
             "Hardware actuator lock/unlock for lights, switches & covers (WHO=14), "
-            "cover travel time calibration buttons (per cover & gateway-wide, WHO=2), "
+            "F522/F523 load-control Enable / Force / End-force buttons (WHO=18, `71#0`..`763#0`), "
             "F500/F500N FM tuner Seek up / Seek down buttons (WHO=16 / 22)"
         ),
     },
@@ -127,16 +129,18 @@ DOMAIN_METADATA: dict[str, dict[str, str]] = {
     "media_player": {
         "label": "**`media_player`**",
         "capabilities": (
-            "F441/F441M audio zones, F500/F500N FM radio tuners (presets, RDS, Media Browser, "
-            "manual frequency & preset storage on WHO=16 & WHO=22), volume normalization, "
-            "software mute, streaming dynamic proxy (Music Assistant / Spotify Connect)"
+            "F441/F441M (`WHO=16`) and `WHO=22`-only (`MyHomeServer1`, `F461`, `3488`) room audio zones, "
+            "native `MEDIA_ANNOUNCE` & `myhome.announce` intercom announcements with chime merging and atomic restore, "
+            "F500/F500N FM radio tuners (presets, RDS, Media Browser, manual frequency & preset storage on WHO=16 & WHO=22), "
+            "volume normalization, software mute, streaming dynamic proxy (Music Assistant / Spotify Connect)"
         ),
     },
     "device_trigger": {
         "label": "**`device_trigger`** *(Automations)*",
         "capabilities": (
             'Stateless CEN & CEN+ scenario pushbuttons with string-preserved addressing (`"0001"`), '
-            "gateway MAC isolation, and 8 native UI trigger types (short press, long press start, held, release, rotary dials)"
+            "gateway MAC isolation, and 12 native UI device trigger types "
+            "(9 CEN/CEN+ press, hold, release & rotary triggers + 3 gateway centralized shutter triggers)"
         ),
     },
 }

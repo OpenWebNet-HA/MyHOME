@@ -37,12 +37,48 @@ jobs:
 
       - name: Install dependencies
         shell: bash
+        env:
+          OWND_REF: ${{ github.head_ref || github.ref_name }}
         run: |
           set -euo pipefail
+          has_paired_ownd_branch() {
+            case "$OWND_REF" in
+              ""|"master"|"main"|*..*|*[*?\[]*) return 1 ;;
+            esac
+            if [[ ! "$OWND_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+              return 1
+            fi
+            local out
+            out=$(git ls-remote --heads https://github.com/OpenWebNet-HA/OWNd.git -- "refs/heads/${OWND_REF}" 2>/dev/null) || return 1
+            printf '%s\n' "$out" | cut -f2 | grep -Fx -- "refs/heads/${OWND_REF}" >/dev/null
+          }
           RUFF_PIN="$(python -c 'import pathlib, tomllib; deps = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]["test"]; print(next(d for d in deps if d.startswith("ruff==")))')"
           python -m pip install --upgrade pip
-          pip install pytest-homeassistant-custom-component pytest-cov pytest-socket time-machine python-dateutil pytz freezegun requests-mock respx paho-mqtt tqdm jsonschema pyyaml "${RUFF_PIN}"
-          python -c "import homeassistant.const as c; print('Home Assistant', c.__version__)"
+          pip install pytest-homeassistant-custom-component
+          HA_CONSTRAINTS=$(python -c 'import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), "package_constraints.txt"))')
+          CONSTRAINT_ARGS=()
+          if [ -f "$HA_CONSTRAINTS" ]; then
+            echo "PIP_CONSTRAINT=$HA_CONSTRAINTS" >> "$GITHUB_ENV"
+            CONSTRAINT_ARGS=(-c "$HA_CONSTRAINTS")
+          fi
+          pip install "${CONSTRAINT_ARGS[@]}" pytest-cov pytest-socket pytest-freezer time-machine python-dateutil pytz freezegun requests-mock respx paho-mqtt tqdm jsonschema pyyaml "${RUFF_PIN}"
+          OWND_PIN=$(python -c "import json; print(next(r for r in json.load(open('custom_components/myhome/manifest.json'))['requirements'] if r.startswith('OWNd==')))")
+          OWND_VER="${OWND_PIN#OWNd==}"
+          if ! pip install "${CONSTRAINT_ARGS[@]}" "$OWND_PIN"; then
+            IS_RELEASED=$(OWND_VER="$OWND_VER" python -c "import json, os, urllib.request; ver = os.environ['OWND_VER']; req = urllib.request.Request('https://pypi.org/pypi/OWNd/json', headers={'User-Agent': 'MyHOME-Coverage-CI'}); data = json.loads(urllib.request.urlopen(req, timeout=10).read().decode('utf-8')); print('1' if ver in data.get('releases', {}) else '0')" 2>/dev/null || echo "0")
+            if [ "$IS_RELEASED" = "1" ]; then
+              echo "::error::Failed to install published $OWND_PIN from PyPI."
+              exit 1
+            fi
+            echo "::notice::Pinned $OWND_PIN is not yet on PyPI; falling back to paired OWNd branch ($OWND_REF / master) for test-coverage."
+            if has_paired_ownd_branch; then
+              pip install "${CONSTRAINT_ARGS[@]}" "git+https://github.com/OpenWebNet-HA/OWNd.git@${OWND_REF}" \
+                || pip install "${CONSTRAINT_ARGS[@]}" "git+https://github.com/OpenWebNet-HA/OWNd.git@master"
+            else
+              pip install "${CONSTRAINT_ARGS[@]}" "git+https://github.com/OpenWebNet-HA/OWNd.git@master"
+            fi
+          fi
+          python -c "import homeassistant.const as c, OWNd; print('Home Assistant', c.__version__, '| OWNd', OWNd.__version__)"
 
       - name: Verify Home Assistant Architectural Standards
         run: |

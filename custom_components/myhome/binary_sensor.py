@@ -1,4 +1,4 @@
-"""Support for MyHome binary sensors (dry contacts, auxiliary channels, motion sensors, and WHO=4 circulation pumps)."""
+"""Support for MyHome binary sensors (dry contacts, auxiliary channels, motion sensors, WHO=4 circulation pumps, and WHO=18 load-control actuators)."""
 from __future__ import annotations
 
 import inspect
@@ -41,6 +41,7 @@ from OWNd.message import (
     OWNCommand,
     OWNDryContactCommand,
     OWNDryContactEvent,
+    OWNEnergyEvent,
     OWNHeatingCommand,
     OWNHeatingEvent,
     OWNLightingCommand,
@@ -62,25 +63,39 @@ from .const import (
     LOGGER,
     SIGNAL_BINARY_SENSOR_INVERTED,
     SIGNAL_NEW_BINARY_SENSOR,
+    SIGNAL_NEW_MOTION_SENSOR,
     normalize_where,
 )
 from .discovery import (
     Address,
     DeviceContext,
     PlatformDiscovery,
+    is_broadcast_where,
     is_motion_end,
     prune_companions_for_removed_entity,
 )
-from .gateway import MyHOMEGatewayHandler
-from .myhome_device import MyHOMEEntity
+from .gateway import MyHOMEGatewayHandler, actuator_status_frame
+from .load_control import (
+    SIGNAL_NEW_LOAD_CONTROL_ACTUATOR,
+    LoadControlStatus,
+    build_request_actuator_status,
+    extract_load_control_where,
+    normalize_load_control_where,
+    parse_actuator_status,
+    resolve_load_control_device_name,
+    wire_load_control_where,
+)
+from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
 from .where_grammar import (
     bus_interface_from_message,
     canonical_contact_where,
     canonical_point_spelling,
     contact_where_aliases,
+    effective_message_where,
     padded_contact_where,
     parse_thermo_actuator_where,
+    parse_zigbee_where,
     thermo_dim20_is_active,
     thermo_dim20_level,
     thermo_pump_call_info,
@@ -89,6 +104,7 @@ from .where_grammar import (
 )
 
 PARALLEL_UPDATES = 0
+ZIGBEE_MOTION_DEV_IDS: frozenset[int] = frozenset({259, 268, 269, 270})
 
 # Grace margin above the detector's reported DIMENSION 7 timeout so continuous
 # motion re-triggers (e.g. K4659 in Scenarios mode, ~0.55 s jitter) do not flap.
@@ -233,8 +249,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             entity_name=cfg.get(CONF_ENTITY_NAME),
             inverted=resolve_binary_sensor_inverted(config_entry, "25", where, cfg),
             device_class=device_class or BinarySensorDeviceClass.OPENING,
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
-            model=cfg.get(CONF_DEVICE_MODEL, model),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            model=cfg.get(CONF_DEVICE_MODEL) or model,
             gateway=gateway,
         )
         if ctx.registry_entry is not None:
@@ -266,8 +282,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             entity_name=cfg.get(CONF_ENTITY_NAME),
             inverted=resolve_binary_sensor_inverted(config_entry, "9", where, cfg),
             device_class=device_class,
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
-            model=cfg.get(CONF_DEVICE_MODEL, "Auxiliary Channel"),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            model=cfg.get(CONF_DEVICE_MODEL) or "Auxiliary Channel",
             gateway=gateway,
         )
         if ctx.registry_entry is not None:
@@ -300,6 +316,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         else:
             cfg, where, device_id = {}, ctx.address.key, ctx.address.key
             name = f"Motion Sensor {ctx.address.suffix}"
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(gateway) == "zigbee"
+            else "BTicino"
+        )
         motion = MyHOMEMotionSensor(
             hass=hass,
             device_id=device_id,
@@ -309,8 +330,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             entity_name=cfg.get(CONF_ENTITY_NAME),
             inverted=cfg.get(CONF_INVERTED, False),
             device_class=BinarySensorDeviceClass.MOTION,
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
-            model=cfg.get(CONF_DEVICE_MODEL, "Motion Sensor"),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or default_mfg,
+            model=cfg.get(CONF_DEVICE_MODEL) or "Motion Sensor",
             gateway=gateway,
         )
         if ctx.registry_entry is not None:
@@ -362,14 +383,27 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
     @callback
     def anonymous_sensor_reply(message: typing.Any) -> None:
-        """Route a WHERE=0 PIR dimension reply to the sensor whose request is in flight (#777)."""
+        """Route a WHERE=0 / 00#4#IF PIR dimension reply to the sensor whose request is in flight (#777, #1096)."""
         dimension = getattr(message, "dimension", None)
         if dimension not in (5, 7):
             return
+        valid_iface, reply_iface = _bus_interface_from_message(message)
+        if not valid_iface:
+            return
         claim = getattr(gateway, "claim_in_flight_dimension_where", None)
-        where = claim(1, dimension) if callable(claim) else None
-        if isinstance(where, str) and where and any(k in ctx_discovery["1"].known for k in _motion_spellings(where)):
-            ctx_discovery["1"].route(message, Address.from_device_id(where))
+        if not callable(claim):
+            return
+        try:
+            where = claim(1, dimension, interface=reply_iface)
+        except TypeError:
+            where = claim(1, dimension)
+        if not isinstance(where, str) or not where:
+            return
+        target = Address.from_device_id(where)
+        if reply_iface is not None and target.interface != reply_iface:
+            return
+        if any(k in ctx_discovery["1"].known for k in _motion_spellings(where)):
+            ctx_discovery["1"].route(message, target)
 
     # ── WHO 4: zone-0 circulation pump binary sensors (``0#1``..``0#9``) ──
     def who4_pump_registry_address(entry: Any) -> Address | None:
@@ -480,6 +514,129 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             return [f"thermo_pump_bs_bus:{call_iface or 'local'}"]
         return []
 
+    # ── WHO 18: load-control actuators (F522 / F523, Dimension 71, 71#0..763#0) ──
+    def _who18_load_control_config(norm: str) -> tuple[str | None, dict[str, Any]]:
+        """Return ``(cfg_key, cfg)`` for a WHO=18 YAML entry matching ``norm``, or ``(None, {})``."""
+        for cand_key in (f"18-{norm}", f"18-{norm}#0", norm, f"{norm}#0"):
+            raw_cfg = configured.get(cand_key)
+            if isinstance(raw_cfg, Mapping) and str(raw_cfg.get(CONF_WHO) or "") == "18":
+                return cand_key, dict(raw_cfg)
+        for cfg_key, raw_cfg in configured.items():
+            if not isinstance(raw_cfg, Mapping) or str(raw_cfg.get(CONF_WHO) or "") != "18":
+                continue
+            if normalize_load_control_where(raw_cfg.get(CONF_WHERE, cfg_key)) == norm:
+                return str(cfg_key), dict(raw_cfg)
+        return None, {}
+
+    def who18_load_control_registry_address(entry: Any) -> Address | None:
+        classified = _classify_registry_entry(entry, gateway.mac, mac, configured=configured)
+        if classified is None or classified[0] != "18":
+            return None
+        norm = normalize_load_control_where(classified[1])
+        return Address(norm) if norm is not None else None
+
+    def duplicate_load_control(entry: Any, ctx: DeviceContext) -> bool:
+        norm = ctx.address.clean_where
+        return norm in ctx_discovery["18"].known or f"load_control:{norm}" in ctx_discovery["18"].known
+
+    def accept_load_control(ctx: DeviceContext) -> bool:
+        if getattr(gateway, "is_zigbee_address_family", False) is True:
+            return False
+        if ctx.source == "yaml":
+            return str(ctx.cfg.get(CONF_WHO) or "") == "18"
+        return True
+
+    def build_load_control(ctx: DeviceContext) -> MyHOMELoadControlBinarySensor | None:
+        norm = normalize_load_control_where(ctx.address.clean_where)
+        if norm is None:
+            return None
+        if isinstance(ctx.cfg, Mapping) and str(ctx.cfg.get(CONF_WHO) or "") == "18":
+            cfg: dict[str, Any] = dict(ctx.cfg)
+        else:
+            _, cfg = _who18_load_control_config(norm)
+        name = resolve_load_control_device_name(
+            hass,
+            config_entry.entry_id,
+            str(gateway.mac),
+            norm,
+            cfg.get(CONF_NAME),
+        )
+        raw_entity_name = cfg.get(CONF_ENTITY_NAME)
+        entity_name = str(raw_entity_name) if raw_entity_name is not None else None
+        raw_cls = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class")
+        device_class = (
+            BinarySensorDeviceClass(str(raw_cls))
+            if raw_cls is not None and str(raw_cls) in BinarySensorDeviceClass._value2member_map_
+            else BinarySensorDeviceClass.PROBLEM
+        )
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino")
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Load Control Actuator")
+        sensor = MyHOMELoadControlBinarySensor(
+            hass=hass,
+            name=name,
+            entity_name=entity_name,
+            device_id=norm,
+            where=norm,
+            manufacturer=manufacturer,
+            model=model,
+            gateway=gateway,
+            device_class=device_class,
+        )
+        if ctx.registry_entry is not None:
+            sensor._attr_unique_id = ctx.registry_entry.unique_id
+        return sensor
+
+    def load_control_known_keys(ctx: DeviceContext) -> list[str]:
+        norm = normalize_load_control_where(ctx.address.clean_where) or ctx.address.clean_where
+        cfg_key, _ = _who18_load_control_config(norm)
+        return [
+            k
+            for k in dict.fromkeys(
+                (
+                    ctx.key,
+                    norm,
+                    f"{norm}#0",
+                    f"18-{norm}",
+                    ctx.config_id or "",
+                    cfg_key or "",
+                    f"load_control:{norm}",
+                )
+            )
+            if k
+        ]
+
+    def load_control_subscribe_keys(ctx: DeviceContext) -> list[str]:
+        norm = normalize_load_control_where(ctx.address.clean_where) or ctx.address.clean_where
+        return [f"load_control:{norm}"]
+
+    def load_control_bus_address(message: Any) -> Address | None:
+        if getattr(gateway, "is_zigbee_address_family", False) is True:
+            return None
+        if parse_actuator_status(message) is None:
+            return None
+        norm = extract_load_control_where(message)
+        return Address(norm) if norm is not None else None
+
+    def load_control_route_keys(message: Any, address: Address | None) -> list[str]:
+        norm = extract_load_control_where(message)
+        return [f"load_control:{norm}"] if norm is not None else []
+
+    def motion_bus_address(message: Any) -> Address | None:
+        if _is_zigbee_motion_keepalive(message):
+            zb_where = effective_message_where(message, address_family="zigbee") or ""
+            if (
+                zb_where
+                and not is_broadcast_where(zb_where)
+                and not zb_where.startswith("#")
+                and (
+                    any(k in ctx_discovery["1"].known for k in _motion_spellings(zb_where))
+                    or _is_zigbee_inventory_motion_sensor(gateway, zb_where)
+                )
+            ):
+                return Address(zb_where, None)
+            return None
+        return _motion_address(message)
+
     common = dict(hass=hass, config_entry=config_entry, async_add_entities=async_add_entities, platform=PLATFORM)
     ctx_discovery["25"] = PlatformDiscovery(
         who="25", event_type=OWNDryContactEvent, build=build_dry_contact,
@@ -497,7 +654,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         registry_address=registry_address("1"), reject_registry_entry=duplicate,
         accept=yaml_who(1, BinarySensorDeviceClass.MOTION),
         known_keys=known_keys, subscribe_keys=motion_subscribe_keys,
-        route_keys=motion_route_keys, address=_motion_address,
+        route_keys=motion_route_keys, address=motion_bus_address,
         peer_spellings=_motion_peer_spellings,
         on_general=anonymous_sensor_reply, **common,  # type: ignore
     )
@@ -509,6 +666,18 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         known_keys=thermo_pump_known_keys, route_keys=thermo_pump_route_keys,
         address=thermo_pump_bus_address,
         yaml_device_id=lambda address: f"4-{address.clean_key}", **common,  # type: ignore
+    )
+    ctx_discovery["18"] = PlatformDiscovery(
+        who="18", event_type=OWNEnergyEvent, build=build_load_control,
+        announce=False,
+        registry_address=who18_load_control_registry_address,
+        reject_registry_entry=duplicate_load_control,
+        accept=accept_load_control,
+        known_keys=load_control_known_keys,
+        subscribe_keys=load_control_subscribe_keys,
+        route_keys=load_control_route_keys,
+        address=load_control_bus_address,
+        **common,  # type: ignore[arg-type]
     )
 
     entities: list[Entity] = []
@@ -716,6 +885,8 @@ def binary_sensor_canonical_where(who: str, where: str) -> str:
     raw = str(where).removeprefix(f"{who}-")
     if str(who) == "9":
         return raw
+    if str(who) == "18":
+        return normalize_load_control_where(raw) or raw.removesuffix("#0")
     base, sep, iface = raw.partition(BUS_ROUTING)
     if str(who) == "25" and base.isascii() and base.isdigit():
         norm_base = base.lstrip("0") or "0"
@@ -788,7 +959,14 @@ def _strip_mac_prefix(unique_id: str, *macs: str) -> str:
 
 
 _FOREIGN_MAC_PREFIX_RE = re.compile(
-    r"^(?:[0-9a-f]{2}(?::[0-9a-f]{2}){5}|[0-9a-f]{2}(?:-[0-9a-f]{2}){5}|[0-9a-f]{12})-",
+    r"^(?:"
+    r"[0-9a-f]{2}(?::[0-9a-f]{2}){7}|"
+    r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}|"
+    r"[0-9a-f]{2}(?:-[0-9a-f]{2}){7}|"
+    r"[0-9a-f]{2}(?:-[0-9a-f]{2}){5}|"
+    r"[0-9a-f]{16}|"
+    r"[0-9a-f]{12}"
+    r")-",
     re.ASCII | re.IGNORECASE,
 )
 
@@ -833,6 +1011,14 @@ def classify_binary_sensor_registry_entry(
         if _is_configured_symbolic_who_key("9", full_cand, configured):
             return "9", full_cand
         return "9", clean_rem
+    if after_mac.startswith("18-"):
+        rem = after_mac[3:]
+        if rem.endswith("-load-control"):
+            return "18", rem[: -len("-load-control")]
+        if rem.endswith("-problem") or entry.original_device_class == BinarySensorDeviceClass.PROBLEM:
+            cand_18 = normalize_load_control_where(rem.removesuffix("-problem"))
+            if cand_18 is not None:
+                return "18", cand_18
     if (
         after_mac.startswith("25-")
         or entry.original_device_class in (
@@ -890,6 +1076,32 @@ def _aux_address(message) -> Address | None:  # type: ignore
     return Address(str(message.channel))
 
 
+def _is_zigbee_motion_keepalive(message: Any) -> bool:
+    """Return True when ``message`` is a ZigBee WHO=1 WHAT 32 occupancy keepalive."""
+    return getattr(message, "is_zigbee", False) is True and (
+        getattr(message, "is_toggle", False) is True
+        or getattr(message, "what", None) in (32, "32")
+    )
+
+
+def _is_zigbee_inventory_motion_sensor(gateway: Any, zb_where: str) -> bool:
+    """Return True when ``gateway.zigbee_inventory`` marks ``zb_where`` as 259/268/269/270."""
+    zb_parts = parse_zigbee_where(zb_where, address_family="zigbee")
+    if zb_parts is None:
+        return False
+    products = getattr(getattr(gateway, "zigbee_inventory", None), "products", None)
+    units = (
+        products.get(zb_parts[0], {}).get("units")
+        if isinstance(products, dict)
+        else None
+    )
+    unit_rec = units.get(zb_parts[1]) if isinstance(units, dict) else None
+    return (
+        isinstance(unit_rec, dict)
+        and unit_rec.get("dev_id") in ZIGBEE_MOTION_DEV_IDS
+    )
+
+
 def _motion_address(message) -> Address | None:  # type: ignore
     """Motion / PIR frames of a WHO=1 sensor; ``None`` for anything else on WHO=1."""
     # Do not check ``message.is_sensor`` here: OWNLightingEvent.is_sensor is also True
@@ -904,6 +1116,17 @@ def _motion_address(message) -> Address | None:  # type: ignore
         or is_motion_end(message)
     )
     raw_where = getattr(message, "where", None)
+    if getattr(message, "is_zigbee", False) is True:
+        zb_where = getattr(message, "zigbee_where", None)
+        zb_str = str(zb_where).strip() if isinstance(zb_where, str) and zb_where else ""
+        if (
+            not is_motion
+            or not zb_str
+            or is_broadcast_where(zb_str)
+            or zb_str.startswith("#")
+        ):
+            return None
+        return Address(zb_str, None)
     where_str = str(raw_where).strip() if raw_where is not None else ""
     if not is_motion or not where_str:
         return None
@@ -1195,16 +1418,20 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         self._attr_unique_id = f"{gateway.mac}-{self._device_id}-{self._attr_device_class}"
         self._attr_should_poll = False
         self._attr_is_on = False
-        where_str = str(self._where).partition(BUS_ROUTING)[0]
-        half = len(where_str) // 2
-        a_val = where_str[:half] if half > 0 else "0"
-        pl_val = where_str[half:] if half > 0 else where_str
+        if self._is_zigbee:
+            addr_attrs = extra_where_attributes(self._where, None, gateway)
+        else:
+            where_str = str(self._where).partition(BUS_ROUTING)[0]
+            half = len(where_str) // 2
+            a_val = where_str[:half] if half > 0 else "0"
+            pl_val = where_str[half:] if half > 0 else where_str
+            addr_attrs = {"A": a_val, "PL": pl_val}
         self._attr_extra_state_attributes = {
-            "A": a_val,
-            "PL": pl_val,
+            **addr_attrs,
             "Timeout": self._timeout.total_seconds(),
-            "Sensitivity": PIR_SENSITIVITY[1],
         }
+        if not self._is_zigbee:
+            self._attr_extra_state_attributes["Sensitivity"] = PIR_SENSITIVITY[1]
 
     @property
     def _effective_timeout(self) -> timedelta:
@@ -1308,9 +1535,21 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         if self._has_been_removed:
             self._sync_active_timeout(dt_util.utcnow(), schedule_on_expire=True)
             return
-        await self._gateway_handler.send_status_request(OWNLightingCommand.get_pir_sensitivity(self._where))
-        await self._gateway_handler.send_status_request(OWNLightingCommand.get_motion_timeout(self._where))
-        self._last_timeout_query_at = dt_util.utcnow()
+        if not self._is_zigbee:
+            await self._gateway_handler.send_status_request(
+                OWNLightingCommand.get_pir_sensitivity(self._where)
+            )
+            await self._gateway_handler.send_status_request(
+                OWNLightingCommand.get_motion_timeout(self._where)
+            )
+            self._last_timeout_query_at = dt_util.utcnow()
+            target_hass = self.hass or self._hass
+            if target_hass is not None:
+                async_dispatcher_send(
+                    target_hass,
+                    SIGNAL_NEW_MOTION_SENSOR.format(str(self._gateway_handler.mac)),
+                    self._where,
+                )
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity is removed from hass."""
@@ -1344,9 +1583,13 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
                 self._timeout.total_seconds(),
             )
             target_hass = self.hass or self._hass
-            if target_hass is not None and (
-                self._last_timeout_query_at is None
-                or (now - self._last_timeout_query_at) >= STALE_TIMEOUT_RETRIGGER_WINDOW
+            if (
+                not self._is_zigbee
+                and target_hass is not None
+                and (
+                    self._last_timeout_query_at is None
+                    or (now - self._last_timeout_query_at) >= STALE_TIMEOUT_RETRIGGER_WINDOW
+                )
             ):
                 self._last_timeout_query_at = now
                 target_hass.async_create_task(
@@ -1359,11 +1602,20 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
     def handle_event(self, message: OWNLightingEvent) -> None:
         """Handle an event message."""
         motion_end = is_motion_end(message)
-        if not motion_end and message.message_type not in [
-            MESSAGE_TYPE_MOTION,
-            MESSAGE_TYPE_MOTION_TIMEOUT,
-            MESSAGE_TYPE_PIR_SENSITIVITY,
-        ]:
+        motion_keepalive = self._is_zigbee and (
+            getattr(message, "is_toggle", False) is True
+            or getattr(message, "what", None) in (32, "32")
+        )
+        if (
+            not motion_end
+            and not motion_keepalive
+            and message.message_type
+            not in [
+                MESSAGE_TYPE_MOTION,
+                MESSAGE_TYPE_MOTION_TIMEOUT,
+                MESSAGE_TYPE_PIR_SENSITIVITY,
+            ]
+        ):
             return True  # type: ignore
 
         LOGGER.debug(
@@ -1380,10 +1632,13 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
             self._cleared_by_timeout_at = None
             self._attr_is_on = self._inverted
             self._last_updated = now
-        elif message.message_type == MESSAGE_TYPE_MOTION and message.motion:
+        elif motion_keepalive or (
+            message.message_type == MESSAGE_TYPE_MOTION and message.motion
+        ):
+            is_active = True if motion_keepalive else bool(message.motion)
             self._maybe_adapt_stale_timeout(now)
             self._cleared_by_timeout_at = None
-            self._attr_is_on = message.motion != self._inverted
+            self._attr_is_on = is_active != self._inverted
             self._last_updated = now
             self._last_motion_at = now
             self._schedule_timeout_timer()
@@ -1508,19 +1763,16 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
 
     async def async_update(self) -> None:
         """Request Dimension 20 status of this pump (``*#4*0#N*20##``) when forwarded."""
-        read_refused = getattr(self._gateway_handler, "actuator_read_refused", None)
-        refused = read_refused(self._full_where) if callable(read_refused) else None
-        if not isinstance(refused, bool):
-            refused = getattr(self._gateway_handler, "actuator_request_refused", False) is True
-        if refused:
-            return
         if (
             self._interface is not None
             and getattr(self._gateway_handler, "interface_zone_request_refused", False)
             is True
         ):
             return
-        cmd = cast(OWNCommand, OWNCommand.parse(f"*#4*{self._full_where}*20##"))
+        frame = actuator_status_frame(self._gateway_handler, self._full_where)
+        if frame is None:
+            return
+        cmd = cast(OWNCommand, OWNCommand.parse(frame))
         await self._gateway_handler.send_status_request(cmd)
 
     @callback
@@ -1538,7 +1790,6 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
             if dim20_active is None:
                 return
             dim20_level = thermo_dim20_level(message)
-            prev_on = self._attr_is_on
             self._attr_is_on = dim20_active
             if dim20_level is not None:
                 self._output_level = dim20_level
@@ -1547,7 +1798,7 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
                     self._output_level = None
                 else:
                     self._output_level = 0
-            if prev_on is True and not dim20_active:
+            if not dim20_active:
                 self._requesting_zones.clear()
             self._bus_state_complete = True
             LOGGER.debug(
@@ -1590,3 +1841,155 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
                 message.human_readable_log,
             )
             self._publish_state()
+
+
+class MyHOMELoadControlBinarySensor(MyHOMEEntity, BinarySensorEntity):
+    """WHO=18 Dimension 71 load-control actuator status (F522 / F523, ``71#0``..``763#0``).
+
+    Reports ``is_on = True`` (Problem) when the actuator is disabled/shed by the
+    load control unit (e.g. F521), and ``is_on = False`` (OK) when enabled.
+    Exposes ``forced``, ``below_threshold`` (``bool`` when ``advanced=True``,
+    ``None`` on non-sensing ``basic`` actuators such as F523), ``protection``,
+    ``local_phase``, ``advanced``, and ``advanced_mode`` as state attributes.
+    """
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(
+        self,
+        hass: HomeAssistant | None,
+        name: str,
+        entity_name: str | None,
+        device_id: str,
+        where: str,
+        manufacturer: str | None,
+        model: str | None,
+        gateway: MyHOMEGatewayHandler,
+        device_class: BinarySensorDeviceClass = BinarySensorDeviceClass.PROBLEM,
+    ) -> None:
+        norm_where = normalize_load_control_where(where) or str(where).removesuffix("#0")
+        norm_dev = normalize_load_control_where(device_id) or str(device_id).removesuffix("#0")
+        super().__init__(
+            hass=hass,
+            name=name,
+            platform=PLATFORM,
+            device_id=norm_dev,
+            who="18",
+            where=norm_where,
+            manufacturer=manufacturer or "BTicino",
+            model=model or "Load Control Actuator",
+            gateway=gateway,
+            entity_name=entity_name,
+            translation_key=None if entity_name else "load_disconnected",
+        )
+        if entity_name:
+            self._attr_name = entity_name
+        self._attr_device_class = device_class
+        self._wire_where: str = wire_load_control_where(norm_where) or f"{norm_where}#0"
+        self._attr_unique_id = f"{gateway.mac}-18-{norm_dev}-load-control"
+        self._attr_is_on: bool | None = None
+        self._status: LoadControlStatus | None = None
+        self._poll_on_add = getattr(gateway, "supports_who18_actuator_commands", True) is not False
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return Dimension 71 diagnostic flags and wire address."""
+        attrs: dict[str, Any] = {"where": self._wire_where}
+        if self._status is not None:
+            attrs.update(
+                {
+                    "forced": self._status.forced,
+                    "below_threshold": (
+                        self._status.below_threshold if self._status.advanced else None
+                    ),
+                    "protection": self._status.protection,
+                    "local_phase": self._status.local_phase,
+                    "advanced": self._status.advanced,
+                    "advanced_mode": self._status.advanced_mode,
+                }
+            )
+        return attrs
+
+    async def async_restore_last_state(self, last_state: State) -> None:
+        """Restore last known disconnected state and Dimension 71 flags across restarts."""
+        if (
+            self._status is None
+            and self._attr_is_on is None
+            and last_state is not None
+            and last_state.state not in ("unknown", "unavailable")
+        ):
+            disabled = last_state.state == STATE_ON
+            self._attr_is_on = disabled
+            attrs = last_state.attributes
+            adv_flag = bool(attrs.get("advanced", False))
+            below_raw = attrs.get("below_threshold")
+            if all(
+                isinstance(attrs.get(k), bool)
+                for k in ("forced", "protection", "local_phase")
+            ) and (isinstance(below_raw, bool) or (not adv_flag and below_raw is None)):
+                adv_mode = attrs.get("advanced_mode")
+                if not isinstance(adv_mode, str) or not adv_mode:
+                    adv_mode = "advanced" if adv_flag else "basic"
+                self._status = LoadControlStatus(
+                    disabled=disabled,
+                    forced=bool(attrs["forced"]),
+                    below_threshold=below_raw if isinstance(below_raw, bool) else False,
+                    protection=bool(attrs["protection"]),
+                    local_phase=bool(attrs["local_phase"]),
+                    advanced=adv_flag,
+                    advanced_mode=adv_mode,
+                    advanced_raw=1 if adv_flag else 0,
+                )
+
+    async def async_added_to_hass(self) -> None:
+        """Announce this actuator to the button platform and start lifecycle."""
+        self._register_entity_ref("load-control")
+        target_hass = self.hass or self._hass
+        if target_hass is not None:
+            gw_mac = str(self._gateway_handler.mac)
+            async_dispatcher_send(
+                target_hass,
+                SIGNAL_NEW_LOAD_CONTROL_ACTUATOR.format(gw_mac),
+                {
+                    "who": "18",
+                    "where": self._where,
+                    "device_id": self._device_id,
+                    "name": self._live_device_name,
+                    "manufacturer": self._manufacturer,
+                    "model": self._model,
+                },
+            )
+        await super().async_added_to_hass()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Clean up runtime entity reference on removal."""
+        self._unregister_entity_ref("load-control")
+
+    async def async_removed_from_registry(self) -> None:
+        """Prune companion Enable / Force / End force buttons when deleted."""
+        await super().async_removed_from_registry()
+        prune_companions_for_removed_entity(self)
+
+    async def async_update(self) -> None:
+        """Request Dimension 71 status (``*#18*7N#0*71##``) when supported by the gateway."""
+        if getattr(self._gateway_handler, "live_supports_who18_actuator_commands", True) is False:
+            return
+        cmd = build_request_actuator_status(self._where)
+        if cmd is not None:
+            await self._gateway_handler.send_status_request(cmd)
+
+    @callback
+    def handle_event(self, message: OWNEnergyEvent) -> None:
+        """Update disconnected state and flags from a Dimension 71 status event."""
+        status = parse_actuator_status(message)
+        if status is None:
+            return
+        LOGGER.debug(
+            "%s %s",
+            self._gateway_handler.log_id,
+            getattr(message, "human_readable_log", str(message)),
+        )
+        self._status = status
+        self._attr_is_on = status.disabled
+        self._bus_state_complete = True
+        self._publish_state()

@@ -7,7 +7,8 @@
         "title": "Kies uw \"MyHome\" gateway",
         "description": "MyHOME houdt één permanente eventverbinding open, plus één verbinding per commandoworker (standaard 1). Een gateway accepteert maar een handvol gelijktijdige OpenWebNet-verbindingen (4 bij een MH201, ongeveer 10 bij een F455), gedeeld met alles wat er verbinding mee maakt: de Legrand/BTicino Home+Project-app, andere Home Assistant-installaties, andere integraties. Als de verbindingen op zijn, wordt MyHOME of de andere client geweigerd of verbroken. Sluit clients die u niet nodig hebt en houd het aantal commandoworkers laag.",
         "data": {
-          "host": "IP adres"
+          "host": "IP adres",
+          "serial": "Gateway"
         }
       },
       "port": {
@@ -50,10 +51,12 @@
         "data": {
           "host": "IP-adres",
           "port": "Poort",
-          "password": "Wachtwoord"
+          "password": "Wachtwoord",
+          "clear_password": "Opgeslagen wachtwoord wissen"
         },
         "data_description": {
-          "password": "Laat leeg om het huidige wachtwoord te behouden."
+          "password": "Laat leeg om het huidige wachtwoord te behouden. Als een ander veld niet gevalideerd kan worden, voer dan een nieuw wachtwoord opnieuw in voordat u weer opslaat.",
+          "clear_password": "Verwijdert het opgeslagen wachtwoord van de gateway (bijvoorbeeld als de gateway open-LAN-verbindingen zonder wachtwoord toestaat). Kan niet worden gecombineerd met het invoeren van een nieuw wachtwoord."
         }
       },
       "bus_topology": {
@@ -69,6 +72,29 @@
           "gateway_role": "Voorgesteld op basis van de mogelijkheden van beide gateways: secundair als deze gateway subsystemen ondersteunt die de primaire mist, anders stand-by.",
           "delegated_whos": "Subsystemen waarvan deze gateway nieuwe apparaten detecteert. Apparaten die de primaire gateway al heeft, blijven bij de primaire."
         }
+      },
+      "serial": {
+        "title": "USB / Seriële OpenZigBee-gateway",
+        "description": "Selecteer de seriële USB-poort van de BTicino 3578 / Legrand 088328 (of voer een seriële URL in zoals socket://host:poort). Er mag slechts één OpenWebNet-supervisor tegelijk op een ZigBee-netwerk actief zijn; stop andere OpenWebNet-bridges voordat u doorgaat.",
+        "data": {
+          "serial_port": "Seriële poort of URL",
+          "name": "Gatewaymodel"
+        }
+      },
+      "reconfigure_serial": {
+        "title": "USB / Seriële {name}-gateway opnieuw configureren",
+        "description": "Werk de seriële poort of URL bij voor uw {name} OpenZigBee-gateway.",
+        "data": {
+          "serial_port": "Seriële poort of URL"
+        }
+      },
+      "unsupported_gateway": {
+        "title": "Niet-ondersteunde gateway gedetecteerd",
+        "description": "De gateway op {host} is herkend als **{name}**{firmware_info}.\n\n**{name} wordt niet ondersteund voor lokale OpenWebNet-bediening via LAN.** BTicino beperkt de F460 tot de Home + Control-app en blokkeert OpenWebNet-subsystemen vanaf het LAN (`BlockWho`: WHO {blocked_whos}). Hoewel authenticatie slaagt, worden verlichting, raambedekkingen, klimaat, energie en audio **niet** ontdekt of bediend.\n\nVoor lokale OpenWebNet-integratie met Home Assistant levert BTicino de **F461** (of een andere ondersteunde OpenWebNet-gateway). Volgens de BTicino-documentatie zijn **F460 en F461 incompatibel in dezelfde installatie** en kunnen ze niet samen worden gebruikt.\n\nKies of u de installatie wilt annuleren of toch wilt doorgaan (alleen diagnostiek):",
+        "menu_options": {
+          "cancel_unsupported_gateway": "Installatie annuleren (aanbevolen)",
+          "confirm_unsupported_gateway": "Toch doorgaan (beperkt tot diagnostiek)"
+        }
       }
     },
     "error": {
@@ -76,8 +102,10 @@
       "invalid_ip": "Ongeldig IP-adres",
       "invalid_mac": "Ongeldig MAC-adres",
       "invalid_password": "Ongeldig wachtwoord",
+      "password_required": "Er is een wachtwoord vereist om verbinding te maken met deze gateway.",
       "password_retry": "De gateway weigert de wachtwoordonderhandeling, wacht 60 s voordat u het opnieuw probeert.",
       "password_error": "Ongeldig wachtwoord",
+      "password_and_clear_conflict": "U kunt niet tegelijkertijd een nieuw wachtwoord invoeren en het opgeslagen wachtwoord wissen.",
       "primary_gateway_required": "Voor de rollen secundair en stand-by op een gedeelde bus moet een primaire gateway worden gekozen.",
       "primary_gateway_not_found": "De gekozen primaire gateway is niet gevonden.",
       "overlapping_delegated_whos": "Een of meer van de geselecteerde WHO-subsystemen zijn al gedelegeerd aan een andere secundaire gateway op deze bus.",
@@ -87,7 +115,11 @@
       "circular_gateway_reference": "Kringverwijzing: de gekozen primaire gateway verwijst al naar deze gateway.",
       "primary_gateway_not_shared_primary": "De gekozen gateway moet eerst worden ingesteld met bustopologie Gedeeld en rol Primair.",
       "secondary_requires_shared_topology": "Voor secundaire en warm-stand-by rollen moet de bustopologie zijn ingesteld op Gedeeld.",
-      "gateway_has_dependents": "Andere gateways gebruiken deze gateway als primaire gateway. Laat ze eerst naar een andere primaire gateway verwijzen (of maak ze zelfstandig)."
+      "gateway_has_dependents": "Andere gateways gebruiken deze gateway als primaire gateway. Laat ze eerst naar een andere primaire gateway verwijzen (of maak ze zelfstandig).",
+      "cannot_connect": "Kan geen verbinding maken met de gateway of seriële poort.",
+      "port_busy": "De seriële poort wordt al gebruikt door een ander proces of integratie.",
+      "no_zigbee_interface": "Het seriële apparaat reageerde niet als OpenZigBee-coördinator (*13*60*## / *#13**12##).",
+      "different_device": "Het seriële apparaat op deze poort heeft een ander IEEE EUI-64-adres dan deze gateway."
     },
     "abort": {
       "discovery_timeout": "Geen MyHome gateway gevonden",
@@ -106,7 +138,8 @@
       "already_configured": "Deze gateway is reeds geconfigureerd",
       "already_in_progress": "De configuratie van deze gateway is reeds begonnen",
       "reauth_successful": "Paswoord is gewijzigd",
-      "reconfigure_successful": "Gatewayverbinding succesvol opnieuw geconfigureerd."
+      "reconfigure_successful": "Gatewayverbinding succesvol opnieuw geconfigureerd.",
+      "unsupported_gateway": "Installatie geannuleerd: {name} blokkeert OpenWebNet-verbindingen vanaf het LAN en wordt niet ondersteund. Gebruik een BTicino F461 (incompatibel naast F460 in dezelfde installatie) of een andere ondersteunde OpenWebNet-gateway."
     }
   },
   "config_subentries": {
@@ -335,6 +368,7 @@
           "address": "IP-adres",
           "name": "Gatewaymodel",
           "password": "Wachtwoord",
+          "clear_password": "Opgeslagen wachtwoord wissen",
           "command_worker_count": "Aantal open command sessies",
           "generate_events": "Genereer gebeurtenissen in Home Assistant voor elk ontvangen bericht",
           "broadcast_resync": "Bevraag groep-/gebied-/algemene adressen na een stille periode",
@@ -372,18 +406,35 @@
           "auto_join_streaming": "Automatisch aansluiten bij streaminggroepen",
           "ignored_addresses": "Genegeerde adressen",
           "standalone_zones": "Zelfstandige thermostaten",
+          "clear_migrated_yaml": "Opgeslagen configuratie van myhome.yaml wissen",
           "tuner_pictures": "Tunerafbeeldingen"
         },
         "data_description": {
-          "password": "Laat leeg om het huidige wachtwoord te behouden.",
+          "password": "Laat leeg om het huidige wachtwoord te behouden. Als een ander veld niet gevalideerd kan worden, voer dan een nieuw wachtwoord opnieuw in voordat u weer opslaat.",
+          "clear_password": "Verwijdert het opgeslagen wachtwoord van de gateway (bijvoorbeeld als de gateway open-LAN-verbindingen zonder wachtwoord toestaat). Kan niet worden gecombineerd met het invoeren van een nieuw wachtwoord.",
           "decoder_1_pre_gain": "Kalibreer aan de hand van de hardware, niet op gevoel: voedt de line-out van deze decoder een BTicino Ingresso RCA-module (L/N/NT4560) of Controllo Stereo (L4561), verhoog dan Pre-Gain tijdens het afspelen tot het signaal-ledje van die module oranje knippert — niet vast groen (signaal te laag) of vast rood/oranje (clipping). Sluit altijd de vaste line-out ('OUT') van de decoder aan, nooit een volume-afhankelijke hoofdtelefoon-/AUX-uitgang: een tweede ongecontroleerde versterkingstrap daar veroorzaakt precies de vervorming waar BTicino's eigen storingzoektabel voor waarschuwt.",
           "delegated_whos": "Alleen voor de rol secundair: subsystemen waarvan deze gateway nieuwe apparaten detecteert. Apparaten die de primaire gateway al heeft, blijven bij de primaire.",
           "auto_join_streaming": "Sluit automatisch aan bij een actieve streaminggroep wanneer een ruimte wordt aangezet of het volume wordt aangepast via een fysieke wandbediening.",
           "ignored_addresses": "Negeer vermelde adressen permanent (bijv. 1/74, 1/74#4#01): slaat detectie, entiteiten en storingsregistratie over. Scheid meerdere vermeldingen met nieuwe regels of komma's.",
           "standalone_zones": "Thermostaatzones (1-99, bijv. 2, 7) die niet door de centrale worden beheerd hoewel de installatie er wel een heeft: hun setpoint en modus worden rechtstreeks naar de thermostaat geschreven (`*#4*Z*#14*...`) in plaats van via de centrale (`*#4*#Z*#14*...`). Laat leeg om de integratie dit zelf vanaf de bus te laten bepalen. Gelijk aan `standalone: true` in myhome.yaml.",
+          "clear_migrated_yaml": "Wist de kopie van myhome.yaml uit de opties van deze gateway en laadt de configuratie van deze gateway opnieuw. Als het bestand nog een sectie voor deze gateway bevat, importeert Home Assistant die automatisch opnieuw bij het herladen. Verwijder of hernoem eerst het bestand of de sectie voor deze gateway om YAML niet meer te gebruiken. Bestaande entiteiten blijven in het entiteitenregister van Home Assistant staan totdat je ze daar verwijdert.",
           "tuner_pictures": "Eén MHz=URL per regel (bijv. 96.2=/local/radio/one.png): de afbeelding die wordt getoond zolang een tuner op die frequentie staat. Je eigen afbeeldingen; er worden er geen meegeleverd.",
           "command_worker_count": "Aanbevolen voor de {model}: {session_default}. Hij accepteert maximaal {session_limit} commandosessie(s), en elke sessie gebruikt samen met de eventsessie een van de weinige verbindingen, die ook de Legrand/BTicino-app en andere clients nodig hebben. Verhoog alleen als commando's in de wachtrij komen.",
           "reapply_actuator_locks": "Verstuurt `*14*0*WHERE##` opnieuw bij opstarten (vóór de initiële busscan) en bij elke herverbinding van de eventsessie voor actuatoren die in Home Assistant als vergrendeld worden bijgehouden. Handig wanneer stroomonderbrekingen op de SCS-bus vluchtige actuatorvergrendelingen wissen; laat uitgeschakeld als externe clients actuatoren ontgrendelen terwijl Home Assistant niet verbonden is."
+        }
+      },
+      "init": {
+        "title": "MyHOME",
+        "menu_options": {
+          "panel": "MyHOME-paneel",
+          "user": "Gatewayinstellingen"
+        }
+      },
+      "panel": {
+        "title": "MyHOME-paneel",
+        "description": "[Open het MyHOME-paneel]({panel_url}) voor deze gateway.\n\nDe zichtbaarheid in de zijbalk geldt voor alle gateways en beheerders. Het paneel blijft via deze link bereikbaar wanneer de snelkoppeling verborgen is.",
+        "data": {
+          "show_sidebar": "MyHOME in de zijbalk tonen"
         }
       }
     },
@@ -395,6 +446,7 @@
       "invalid_config_path": "Ongeldig path voor configuratie bestand",
       "invalid_password": "Ongeldig wachtwoord",
       "password_error": "Ongeldig wachtwoord",
+      "password_and_clear_conflict": "U kunt niet tegelijkertijd een nieuw wachtwoord invoeren en het opgeslagen wachtwoord wissen.",
       "not_a_media_player": "Moet een media_player-entiteit zijn (bijv. media_player.cambridge_audio_cxn)",
       "companion_same_as_decoder": "De begeleidende streaming-entiteit moet een andere entiteit zijn dan de decoder zelf.",
       "companion_without_decoder": "Een begeleidende streaming-entiteit kan alleen worden geconfigureerd voor een slot met een decoderentiteit.",
@@ -412,6 +464,7 @@
       "secondary_requires_shared_topology": "Voor secundaire en warm-stand-by rollen moet de bustopologie zijn ingesteld op Gedeeld.",
       "multiple_shared_primaries": "Er is al een andere gateway ingesteld als primaire gateway voor deze gedeelde bus. Selecteer Secundair of Warm-stand-by.",
       "duplicate_decoder_source": "Elke decoder moet aangesloten zijn op een andere matrix broningang.",
+      "panel_save_failed": "De voorkeur kon niet worden opgeslagen. Probeer het opnieuw.",
       "invalid_ignored_address": "Ongeldig formaat voor genegeerd adres (verwacht 'WHO/WHERE', bijv. '1/74' of '1/74#4#01')"
     }
   },
@@ -505,34 +558,10 @@
         "force": {
           "name": "Scan forceren",
           "description": "Forceer een scan over alle subsystemen (inclusief Alarm en Energie) ongeacht de beperkingen van het gatewayprofiel, inclusief de algemene verzoeken die de gatewayfirmware normaal negeert."
-        }
-      }
-    },
-    "tuner_seek_up": {
-      "name": "Tuner vooruit zoeken",
-      "description": "Zoek vooruit naar de volgende ontvangbare FM-frequentie op een F500-tunerbron."
-    },
-    "tuner_seek_down": {
-      "name": "Tuner achteruit zoeken",
-      "description": "Zoek achteruit naar de vorige ontvangbare FM-frequentie op een F500-tunerbron."
-    },
-    "tuner_set_frequency": {
-      "name": "Tunerfrequentie instellen",
-      "description": "Stem direct af op een handmatige FM-radiofrequentie (87,50–108,00 MHz) op een F500 / F500N-tunerbron.",
-      "fields": {
-        "frequency": {
-          "name": "Frequentie",
-          "description": "Gewenste FM-radiofrequentie in MHz (87,50–108,00 MHz, stappen van 0,05 MHz)."
-        }
-      }
-    },
-    "tuner_store_station": {
-      "name": "Tunerzender opslaan",
-      "description": "Sla de huidig afgestemde FM-frequentie op onder een voorkeuzezender (1–15) op een F500 / F500N-tunerbron.",
-      "fields": {
-        "station": {
-          "name": "Zender",
-          "description": "Nummer van het voorkeuzegeheugen (1–15). Voorkeuzeplaatsen 6–15 vereisen WHO = 22-ondersteuning op de gateway (1–5 op gateways met alleen WHO = 16)."
+        },
+        "probe_capabilities": {
+          "name": "Mogelijkheden van de gateway testen",
+          "description": "Voer extra controles uit die alleen gegevens uitlezen en sla de resultaten op in de diagnostiek. Niet-geëmuleerde SCS-gateways voeren deze controles automatisch uit. ZigBee-gateways gebruiken hun eigen scan."
         }
       }
     },
@@ -583,6 +612,34 @@
     "reset_cover_travel_time": {
       "name": "Looptijd raambedekking terugzetten",
       "description": "Vergeet de gemeten of handmatig ingestelde looptijden en valt terug op travel_time uit myhome.yaml of de standaardwaarde van 25 s (alleen voor beheerders)."
+    },
+    "tuner_seek_up": {
+      "name": "Tuner vooruit zoeken",
+      "description": "Zoek vooruit naar de volgende ontvangbare FM-frequentie op een F500-tunerbron."
+    },
+    "tuner_seek_down": {
+      "name": "Tuner achteruit zoeken",
+      "description": "Zoek achteruit naar de vorige ontvangbare FM-frequentie op een F500-tunerbron."
+    },
+    "tuner_set_frequency": {
+      "name": "Tunerfrequentie instellen",
+      "description": "Stem direct af op een handmatige FM-radiofrequentie (87,50–108,00 MHz) op een F500 / F500N-tunerbron.",
+      "fields": {
+        "frequency": {
+          "name": "Frequentie",
+          "description": "Gewenste FM-radiofrequentie in MHz (87,50–108,00 MHz, stappen van 0,05 MHz)."
+        }
+      }
+    },
+    "tuner_store_station": {
+      "name": "Tunerzender opslaan",
+      "description": "Sla de huidig afgestemde FM-frequentie op onder een voorkeuzezender (1–15) op een F500 / F500N-tunerbron.",
+      "fields": {
+        "station": {
+          "name": "Zender",
+          "description": "Nummer van het voorkeuzegeheugen (1–15). Voorkeuzeplaatsen 6–15 vereisen WHO = 22-ondersteuning op de gateway (1–5 op gateways met alleen WHO = 16)."
+        }
+      }
     },
     "send_scenario_plus_command": {
       "name": "Scenario Plus-commando verzenden",
@@ -651,6 +708,56 @@
           "description": "Het MAC-adres van de gateway (optioneel; standaard de primaire gateway)."
         }
       }
+    },
+    "announce": {
+      "name": "Audio-aankondiging afspelen",
+      "description": "Speelt een TTS-bericht of audiofragment af over een of meer MyHOME-audiozones, optioneel voorafgegaan door een beltoon samengevoegd tot één doorlopende stream, en herstelt daarna atomisch de vorige versterkerstatus, matrixbronnen, volumes en groepen.",
+      "fields": {
+        "message": {
+          "name": "Bericht",
+          "description": "Tekst om via tekst-naar-spraak (TTS) uit te spreken (sluit media_content_id uit)."
+        },
+        "tts_entity": {
+          "name": "TTS-entiteit",
+          "description": "Tekst-naar-spraak-entiteit om het bericht te genereren (vereist wanneer message is opgegeven en er geen standaard TTS-engine is ingesteld)."
+        },
+        "language": {
+          "name": "Taal",
+          "description": "Optionele taaloverschrijving voor de TTS-engine (bijv. nl-NL, en-US)."
+        },
+        "tts_options": {
+          "name": "TTS-opties",
+          "description": "Optionele engine-specifieke TTS-opties (bijvoorbeeld een stemnaam)."
+        },
+        "media_content_id": {
+          "name": "Media-inhouds-ID",
+          "description": "Audio-URL, /local/...-pad of media-source://-URI om af te spelen (sluit message uit)."
+        },
+        "media_content_type": {
+          "name": "Type media-inhoud",
+          "description": "MIME-type of Home Assistant-inhoudstype voor media_content_id."
+        },
+        "pre_announce_url": {
+          "name": "URL voor vooraankondigingsgeluid",
+          "description": "Optionele beltoon-URL, /local/...-pad of media-source://-URI die vóór de aankondiging tot één stream wordt samengevoegd."
+        },
+        "volume": {
+          "name": "Aankondigingsvolume",
+          "description": "Tijdelijk versterkervolume (0,0–1,0) dat tijdens de aankondiging op de doelzones wordt toegepast."
+        },
+        "restore": {
+          "name": "Vorige status herstellen",
+          "description": "Herstelt na het afspelen de versterkervoeding, matrixbronnen, volumes en groepen van vóór de aankondiging."
+        },
+        "lead_in_ms": {
+          "name": "Aanloopstilte",
+          "description": "Optionele stilte vooraf (0–2000 ms; automatisch 500 ms warm / 1800 ms koud indien weggelaten) vóór het geluid of de spraak bij het samenvoegen, zodat het vrijgeven van een Cast-/netwerk-DAC-uitgang het begin nooit afsnijdt."
+        },
+        "timeout": {
+          "name": "Afspeeltime-out",
+          "description": "Maximaal aantal seconden om te wachten tot de aankondiging is afgelopen voordat de hardwarestatus wordt hersteld (5–300 s)."
+        }
+      }
     }
   },
   "issues": {
@@ -670,36 +777,6 @@
       "title": "Verwarmingszone {device} reageert niet meer ({gateway})",
       "description": "Verwarmingszone {device} op {gateway} heeft bij twee herstarts op rij niet geantwoord op het statusverzoek, dus MyHOME vraagt er bij het opstarten niet meer naar (elk onbeantwoord verzoek kost de commandowachtrij van de gateway enkele seconden). Als de zone niet meer bestaat, verwijder dan het apparaat of de entiteit in Home Assistant. Bestaat de zone nog wel, dan verdwijnt deze melding zodra de zone weer een frame stuurt en wordt deze na een week opnieuw bevraagd."
     },
-    "unconfigured_timezone": {
-      "title": "Niet-geconfigureerde tijdzone op MyHOME-gateway ({gateway})",
-      "description": "De MyHOME-gateway {gateway} meldt een niet-geconfigureerde tijdzone (tijdelijke code '999'). Dit kan fouten veroorzaken bij het verwerken van datum en tijd of leiden tot weggevallen diagnostische berichten van de gateway.\n\nLog in op de webinterface van de gateway of in MyHOME Suite, configureer een geldige tijdzone en herstart de gateway."
-    },
-    "unknown_gateway_model": {
-      "title": "Onbekende apparaattypecode voor gateway ({code})",
-      "description": "De gateway heeft een hardware-apparaattypecode ({code}) gerapporteerd die onbekend is bij de MyHOME-integratie. Klik op 'Meer informatie' om een GitHub-issue te openen en een diagnostische trace bij te voegen, zodat we ondersteuning voor dit model kunnen toevoegen."
-    },
-    "incompatible_decoder_platform": {
-      "title": "Decoder {decoder} gebruikt een niet-ondersteunde integratie ({platform})",
-      "fix_flow": {
-        "step": {
-          "confirm_companion": {
-            "title": "Begeleidende DLNA-streaming-entiteit gebruiken",
-            "description": "De geconfigureerde decoder `{decoder}` ({platform}) ondersteunt geen directe HTTP-stream-URL's. Er is echter een compatibele DLNA Digital Media Renderer gevonden voor dit apparaat: `{companion}`.\n\nKlik op **Verzenden** om uw MyHOME-decoderconfiguratie automatisch bij te werken zodat `{companion}` wordt gebruikt."
-          },
-          "missing_companion": {
-            "title": "DLNA-renderer niet gevonden",
-            "description": "De geconfigureerde decoder `{decoder}` ({platform}) vereist de integratie DLNA Digital Media Renderer om stream-URL's van Music Assistant te kunnen ontvangen.\n\nHome Assistant heeft nog geen DLNA voor dit apparaat geconfigureerd. Ga naar **Instellingen → Apparaten en diensten**, voeg de integratie **DLNA Digital Media Renderer** voor uw apparaat toe en klik op **Verzenden** om af te ronden."
-          }
-        },
-        "abort": {
-          "companion_still_missing": "Er is geen DLNA Digital Media Renderer-entiteit gevonden voor dit apparaat. Configureer DLNA en probeer het opnieuw."
-        }
-      }
-    },
-    "gateway_authentication_failed": {
-      "title": "Authenticatie mislukt voor MyHOME-gateway {gateway}",
-      "description": "De gateway heeft de OpenWebNet-inloggegevens geweigerd. Configureer het wachtwoord opnieuw."
-    },
     "central_remote_control_disabled": {
       "title": "Afstandsbediening uitgeschakeld op centrale verwarmingseenheid {device} ({gateway})",
       "description": "De centrale eenheid {device} (WHO {who}, adres `{where}`) op {gateway} meldde OpenWebNet-status `*4*20*{where}##` (`Remote control disabled` / *Telegestione disabilitata*).\n\nZolang afstandsbediening is uitgeschakeld op de fysieke centrale eenheid (bijv. BTicino 3550 / 4695), bevestigt de gateway OpenWebNet-opdrachten nog wel met `*#*1##`, maar negeert de centrale eenheid modus- en setpointwijzigingen vanuit Home Assistant.\n\nSchakel **Afstandsbediening** (*Telegestione*) in via het instellingenmenu op de fysieke centrale eenheid. Dit probleem verdwijnt automatisch zodra de centrale eenheid `*4*21*{where}##` (`Remote control enabled`) meldt."
@@ -707,6 +784,18 @@
     "central_battery_fault": {
       "title": "Storing noodbatterij op centrale verwarmingseenheid {device} ({gateway})",
       "description": "De centrale eenheid {device} (WHO {who}, adres `{where}`) op {gateway} meldde OpenWebNet-status `*4*31*{where}##` (`Central unit battery KO`).\n\nControleer of vervang de noodbatterij in de fysieke centrale eenheid (bijv. BTicino 3550 / 4695) zodat weekprogramma's en klokinstellingen behouden blijven bij stroomuitval. Dit probleem verdwijnt automatisch bij het volgende statusrapport (`*#4*{where}##`) zodra `*4*31*{where}##` niet meer wordt gemeld."
+    },
+    "gateway_authentication_failed": {
+      "title": "Authenticatie mislukt voor MyHOME-gateway {gateway}",
+      "description": "De gateway heeft de OpenWebNet-inloggegevens geweigerd. Configureer het wachtwoord opnieuw."
+    },
+    "unconfigured_timezone": {
+      "title": "Niet-geconfigureerde tijdzone op MyHOME-gateway ({gateway})",
+      "description": "De MyHOME-gateway {gateway} meldt een niet-geconfigureerde tijdzone (tijdelijke code '999'). Dit kan fouten veroorzaken bij het verwerken van datum en tijd of leiden tot weggevallen diagnostische berichten van de gateway.\n\nLog in op de webinterface van de gateway of in MyHOME Suite, configureer een geldige tijdzone en herstart de gateway."
+    },
+    "unknown_gateway_model": {
+      "title": "Onbekende apparaattypecode voor gateway ({code})",
+      "description": "De gateway heeft een hardware-apparaattypecode ({code}) gerapporteerd die onbekend is bij de MyHOME-integratie. Klik op 'Meer informatie' om een GitHub-issue te openen en een diagnostische trace bij te voegen, zodat we ondersteuning voor dit model kunnen toevoegen."
     },
     "unmapped_device_status": {
       "title": "{device} meldt een ongedocumenteerde status",
@@ -727,6 +816,10 @@
     "gateway_identity_corrected": {
       "title": "Gatewaymodel gecorrigeerd naar {corrected}",
       "description": "De gateway was geconfigureerd als {previous}, maar meldt modelcode {code} die {corrected} identificeert. Het profiel en het apparaatregister zijn bijgewerkt."
+    },
+    "unsupported_gateway_remote_blocked": {
+      "title": "Niet-ondersteunde gateway {model}: OpenWebNet geblokkeerd via LAN ({gateway})",
+      "description": "{gateway} is herkend als **{model}**, waarvan de firmware extern OpenWebNet-verkeer via LAN blokkeert (`BlockWho`: WHO {blocked_whos}). Hoewel TCP-authenticatie en gateway-identificatie slagen, kunnen verlichting, raambedekkingen, klimaat, energie en audio niet via LAN worden ontdekt of bediend.\n\nBTicino beperkt de F460 uitsluitend tot de Home + Control-app. Vervang deze voor Home Assistant / OpenWebNet door een **BTicino F461** (let op: volgens de BTicino-documentatie kunnen F460 en F461 niet samen in dezelfde installatie worden gebruikt) of een andere ondersteunde OpenWebNet-gateway."
     },
     "shared_bus_detected": {
       "title": "Gedeelde OpenWebNet-bus gedetecteerd ({gateway_a} & {gateway_b})",
@@ -755,13 +848,35 @@
       "title": "Verouderde myhome.yaml geïmporteerd voor {gateway}",
       "description": "De apparaatconfiguratie in `myhome.yaml` voor {gateway} is gekopieerd naar de configuratie-opties van Home Assistant. Zolang `myhome.yaml` bestaat, blijft dat bestand leidend en volgt de kopie de wijzigingen. Wordt het bestand verwijderd of onleesbaar, dan houden de apparaten de configuratie van de laatste kopie."
     },
+    "legacy_yaml_parse_error": {
+      "title": "Kan myhome.yaml voor {gateway} niet laden",
+      "description": "MyHOME kon het bestand `{path}` voor {gateway} niet lezen of valideren.\n\n```\n{error}\n```\n\nHome Assistant negeert dit bestand en gebruikt de laatst geïmporteerde kopie als die beschikbaar is. Los de fout in het aangegeven bestand op en laad de MyHOME-gateway opnieuw via **Instellingen → Apparaten en diensten**."
+    },
+    "incompatible_decoder_platform": {
+      "title": "Decoder {decoder} gebruikt een niet-ondersteunde integratie ({platform})",
+      "fix_flow": {
+        "step": {
+          "confirm_companion": {
+            "title": "Begeleidende DLNA-streaming-entiteit gebruiken",
+            "description": "De geconfigureerde decoder `{decoder}` ({platform}) ondersteunt geen directe HTTP-stream-URL's. Er is echter een compatibele DLNA Digital Media Renderer gevonden voor dit apparaat: `{companion}`.\n\nKlik op **Verzenden** om uw MyHOME-decoderconfiguratie automatisch bij te werken zodat `{companion}` wordt gebruikt."
+          },
+          "missing_companion": {
+            "title": "DLNA-renderer niet gevonden",
+            "description": "De geconfigureerde decoder `{decoder}` ({platform}) vereist de integratie DLNA Digital Media Renderer om stream-URL's van Music Assistant te kunnen ontvangen.\n\nHome Assistant heeft nog geen DLNA voor dit apparaat geconfigureerd. Ga naar **Instellingen → Apparaten en diensten**, voeg de integratie **DLNA Digital Media Renderer** voor uw apparaat toe en klik op **Verzenden** om af te ronden."
+          }
+        },
+        "abort": {
+          "companion_still_missing": "Er is geen DLNA Digital Media Renderer-entiteit gevonden voor dit apparaat. Configureer DLNA en probeer het opnieuw."
+        }
+      }
+    },
     "cover_calibration_cutoff": {
       "title": "{name}: actuator stopte op de looptijdgrens van {limit} s",
       "fix_flow": {
         "step": {
           "init": {
             "title": "Looptijd raambedekking instellen",
-            "description": "De automatische kalibratie stopte na {seconds} s op de looptijdgrens van {limit} s van de actuator in plaats van op de fysieke eindstop.\n\nKies hoe u **{name}** wilt kalibreren:",
+            "description": "De automatische kalibratie stopte na {seconds} s op de looptijdgrens van {limit} s van de actuator in plaats van op de fysieke eindstop.\n\n[Open het MyHOME-paneel]({panel_url}) (**Covers · WHO 2 → Calibration**) voor begeleide basiskalibratie, verfijning met een meetlint en gedeelde profielen voor raambedekking. U kunt **{name}** ook rechtstreeks hier kalibreren als alternatief:",
             "menu_options": {
               "timed_close_ready": "Begeleide Start → Stop-meting",
               "manual_entry": "Looptijden handmatig invoeren",
@@ -770,15 +885,17 @@
           },
           "timed_close_ready": {
             "title": "Stap 1 van 2: Klaar om sluiten te meten",
-            "description": "Zorg dat **{name}** helemaal open staat en klik op **Verzenden** om het sluiten te starten. Klik direct opnieuw op **Verzenden** zodra de raambedekking de onderste eindstop bereikt."
+            "description": "Zorg dat **{name}** helemaal open staat en klik op **Sluiten starten**. Klik direct op **Stop** zodra de raambedekking de onderste eindstop bereikt.",
+            "submit": "Sluiten starten"
           },
           "timed_close_stop": {
-            "title": "Stap 1 van 2: Bezig met sluiten — klik op Verzenden bij de eindstop",
-            "description": "**{name}** is aan het sluiten. Klik op **Verzenden** zodra de onderste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
+            "title": "Stap 1 van 2: Bezig met sluiten — klik op Stop bij de onderste eindstop",
+            "description": "**{name}** is aan het sluiten. Klik op **Stop** zodra de onderste eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
+            "submit": "Stop"
           },
           "timed_close_retry": {
             "title": "Stap 1 van 2: Sluitmeting verworpen",
-            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal open is en stilstaat en kies vervolgens om het sluiten opnieuw te meten of de looptijden handmatig in te voeren:",
+            "description": "**{name}** stopte voordat u op **Stop** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal open is en stilstaat en kies vervolgens om het sluiten opnieuw te meten of de looptijden handmatig in te voeren:",
             "menu_options": {
               "timed_close_ready": "Sluitmeting herhalen",
               "manual_entry": "Looptijden handmatig invoeren"
@@ -786,7 +903,7 @@
           },
           "timed_close_check": {
             "title": "Stap 1 van 2: Onderste eindstop bevestigen",
-            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nHeeft **{name}** fysiek de **volledig gesloten** onderste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nHeeft **{name}** fysiek de **volledig gesloten** onderste eindstop bereikt op het moment dat u op **Stop** klikte?",
             "menu_options": {
               "timed_open_ready": "Ja — doorgaan naar openingsmeting",
               "timed_close_ready": "Nee — sluitmeting herhalen",
@@ -795,15 +912,17 @@
           },
           "timed_open_ready": {
             "title": "Stap 2 van 2: Klaar om openen te meten",
-            "description": "Bevestigde sluittijd voor **{name}**: **{down} s**. Het openen wordt apart gemeten omdat het optillen van het gewicht van de raambedekking meestal langzamer gaat.\n\nZorg dat **{name}** helemaal gesloten is en klik op **Verzenden** om het openen te starten. Klik direct opnieuw op **Verzenden** zodra de bovenste eindstop wordt bereikt."
+            "description": "Bevestigde sluittijd voor **{name}**: **{down} s**. Het openen wordt apart gemeten omdat het optillen van het gewicht van de raambedekking meestal langzamer gaat.\n\nZorg dat **{name}** helemaal gesloten is en klik op **Openen starten**. Klik direct op **Stop** zodra de bovenste eindstop wordt bereikt.",
+            "submit": "Openen starten"
           },
           "timed_open_stop": {
-            "title": "Stap 2 van 2: Bezig met openen — klik op Verzenden bij de eindstop",
-            "description": "**{name}** is aan het openen. Klik op **Verzenden** zodra de bovenste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
+            "title": "Stap 2 van 2: Bezig met openen — klik op Stop bij de bovenste eindstop",
+            "description": "**{name}** is aan het openen. Klik op **Stop** zodra de bovenste eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
+            "submit": "Stop"
           },
           "timed_open_retry": {
             "title": "Stap 2 van 2: Openingsmeting verworpen",
-            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal gesloten is en stilstaat en kies vervolgens om het openen opnieuw te meten of de looptijden handmatig in te voeren:",
+            "description": "**{name}** stopte voordat u op **Stop** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal gesloten is en stilstaat en kies vervolgens om het openen opnieuw te meten of de looptijden handmatig in te voeren:",
             "menu_options": {
               "timed_open_ready": "Openingsmeting herhalen",
               "manual_entry": "Looptijden handmatig invoeren"
@@ -811,7 +930,7 @@
           },
           "timed_open_check": {
             "title": "Stap 2 van 2: Bovenste eindstop bevestigen",
-            "description": "Gemeten openingstijd voor **{name}**: **{up} s**.\n\nHeeft **{name}** fysiek de **volledig geopende** bovenste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "description": "Gemeten openingstijd voor **{name}**: **{up} s**.\n\nHeeft **{name}** fysiek de **volledig geopende** bovenste eindstop bereikt op het moment dat u op **Stop** klikte?",
             "menu_options": {
               "confirm_save": "Ja — looptijden controleren en opslaan",
               "timed_open_ready": "Nee — openingsmeting herhalen",
@@ -824,19 +943,22 @@
             "data": {
               "travel_time_down": "Looptijd omlaag (seconden)",
               "travel_time_up": "Looptijd omhoog (seconden)"
-            }
+            },
+            "submit": "Opslaan"
           },
           "confirm_save": {
             "title": "Looptijden controleren en opslaan",
-            "description": "Gemeten looptijden voor **{name}**: sluiten **{down} s**, openen **{up} s**.\n\nPas zo nodig aan en klik op **Verzenden** om op te slaan.",
+            "description": "Gemeten looptijden voor **{name}**: sluiten **{down} s**, openen **{up} s**.\n\nPas zo nodig aan en klik op **Opslaan**.",
             "data": {
               "travel_time_down": "Looptijd omlaag (seconden)",
               "travel_time_up": "Looptijd omhoog (seconden)"
-            }
+            },
+            "submit": "Opslaan"
           },
           "reset_default": {
             "title": "Looptijd raambedekking terugzetten",
-            "description": "Klik op **Verzenden** om de opgeslagen looptijden voor **{name}** te wissen en terug te keren naar `myhome.yaml` of de standaardwaarde van 25 s."
+            "description": "Klik op **Terugzetten** om de opgeslagen looptijden voor **{name}** te wissen en terug te keren naar `myhome.yaml` of de standaardwaarde van 25 s.",
+            "submit": "Terugzetten"
           }
         },
         "abort": {
@@ -845,9 +967,12 @@
           "cover_locked": "De actuator van deze raambedekking is vergrendeld (WHO=14). Ontgrendel de raambedekking voordat u een begeleide meting start.",
           "calibration_in_progress": "Er is al een andere kalibratie of begeleide meting actief voor deze raambedekking of gateway.",
           "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing en de verouderde instelling is gewist.",
+          "cover_not_calibratable": "Looptijdkalibratie is niet van toepassing op groeps-, zone-, algemene of expliciet als eenvoudig ingestelde raambedekkingen.",
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in.",
           "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing."
         }
@@ -859,7 +984,7 @@
         "step": {
           "init": {
             "title": "Looptijd raambedekking instellen",
-            "description": "De opgeslagen looptijden zijn {down} s (sluiten) en {up} s (openen), wat overeenkomt met een looptijdgrens van de actuator.\n\nKies hoe u **{name}** wilt kalibreren:",
+            "description": "De opgeslagen looptijden zijn {down} s (sluiten) en {up} s (openen), wat overeenkomt met een looptijdgrens van de actuator.\n\n[Open het MyHOME-paneel]({panel_url}) (**Covers · WHO 2 → Calibration**) voor begeleide basiskalibratie, verfijning met een meetlint en gedeelde profielen voor raambedekking. U kunt **{name}** ook rechtstreeks hier kalibreren als alternatief:",
             "menu_options": {
               "timed_close_ready": "Begeleide Start → Stop-meting",
               "manual_entry": "Looptijden handmatig invoeren",
@@ -868,15 +993,17 @@
           },
           "timed_close_ready": {
             "title": "Stap 1 van 2: Klaar om sluiten te meten",
-            "description": "Zorg dat **{name}** helemaal open staat en klik op **Verzenden** om het sluiten te starten. Klik direct opnieuw op **Verzenden** zodra de raambedekking de onderste eindstop bereikt."
+            "description": "Zorg dat **{name}** helemaal open staat en klik op **Sluiten starten**. Klik direct op **Stop** zodra de raambedekking de onderste eindstop bereikt.",
+            "submit": "Sluiten starten"
           },
           "timed_close_stop": {
-            "title": "Stap 1 van 2: Bezig met sluiten — klik op Verzenden bij de eindstop",
-            "description": "**{name}** is aan het sluiten. Klik op **Verzenden** zodra de onderste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
+            "title": "Stap 1 van 2: Bezig met sluiten — klik op Stop bij de onderste eindstop",
+            "description": "**{name}** is aan het sluiten. Klik op **Stop** zodra de onderste eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
+            "submit": "Stop"
           },
           "timed_close_retry": {
             "title": "Stap 1 van 2: Sluitmeting verworpen",
-            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal open is en stilstaat en kies vervolgens om het sluiten opnieuw te meten of de looptijden handmatig in te voeren:",
+            "description": "**{name}** stopte voordat u op **Stop** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal open is en stilstaat en kies vervolgens om het sluiten opnieuw te meten of de looptijden handmatig in te voeren:",
             "menu_options": {
               "timed_close_ready": "Sluitmeting herhalen",
               "manual_entry": "Looptijden handmatig invoeren"
@@ -884,7 +1011,7 @@
           },
           "timed_close_check": {
             "title": "Stap 1 van 2: Onderste eindstop bevestigen",
-            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nHeeft **{name}** fysiek de **volledig gesloten** onderste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nHeeft **{name}** fysiek de **volledig gesloten** onderste eindstop bereikt op het moment dat u op **Stop** klikte?",
             "menu_options": {
               "timed_open_ready": "Ja — doorgaan naar openingsmeting",
               "timed_close_ready": "Nee — sluitmeting herhalen",
@@ -893,15 +1020,17 @@
           },
           "timed_open_ready": {
             "title": "Stap 2 van 2: Klaar om openen te meten",
-            "description": "Bevestigde sluittijd voor **{name}**: **{down} s**. Het openen wordt apart gemeten omdat het optillen van het gewicht van de raambedekking meestal langzamer gaat.\n\nZorg dat **{name}** helemaal gesloten is en klik op **Verzenden** om het openen te starten. Klik direct opnieuw op **Verzenden** zodra de bovenste eindstop wordt bereikt."
+            "description": "Bevestigde sluittijd voor **{name}**: **{down} s**. Het openen wordt apart gemeten omdat het optillen van het gewicht van de raambedekking meestal langzamer gaat.\n\nZorg dat **{name}** helemaal gesloten is en klik op **Openen starten**. Klik direct op **Stop** zodra de bovenste eindstop wordt bereikt.",
+            "submit": "Openen starten"
           },
           "timed_open_stop": {
-            "title": "Stap 2 van 2: Bezig met openen — klik op Verzenden bij de eindstop",
-            "description": "**{name}** is aan het openen. Klik op **Verzenden** zodra de bovenste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
+            "title": "Stap 2 van 2: Bezig met openen — klik op Stop bij de bovenste eindstop",
+            "description": "**{name}** is aan het openen. Klik op **Stop** zodra de bovenste eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
+            "submit": "Stop"
           },
           "timed_open_retry": {
             "title": "Stap 2 van 2: Openingsmeting verworpen",
-            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal gesloten is en stilstaat en kies vervolgens om het openen opnieuw te meten of de looptijden handmatig in te voeren:",
+            "description": "**{name}** stopte voordat u op **Stop** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal gesloten is en stilstaat en kies vervolgens om het openen opnieuw te meten of de looptijden handmatig in te voeren:",
             "menu_options": {
               "timed_open_ready": "Openingsmeting herhalen",
               "manual_entry": "Looptijden handmatig invoeren"
@@ -909,7 +1038,7 @@
           },
           "timed_open_check": {
             "title": "Stap 2 van 2: Bovenste eindstop bevestigen",
-            "description": "Gemeten openingstijd voor **{name}**: **{up} s**.\n\nHeeft **{name}** fysiek de **volledig geopende** bovenste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "description": "Gemeten openingstijd voor **{name}**: **{up} s**.\n\nHeeft **{name}** fysiek de **volledig geopende** bovenste eindstop bereikt op het moment dat u op **Stop** klikte?",
             "menu_options": {
               "confirm_save": "Ja — looptijden controleren en opslaan",
               "timed_open_ready": "Nee — openingsmeting herhalen",
@@ -922,19 +1051,22 @@
             "data": {
               "travel_time_down": "Looptijd omlaag (seconden)",
               "travel_time_up": "Looptijd omhoog (seconden)"
-            }
+            },
+            "submit": "Opslaan"
           },
           "confirm_save": {
             "title": "Looptijden controleren en opslaan",
-            "description": "Gemeten looptijden voor **{name}**: sluiten **{down} s**, openen **{up} s**.\n\nPas zo nodig aan en klik op **Verzenden** om op te slaan.",
+            "description": "Gemeten looptijden voor **{name}**: sluiten **{down} s**, openen **{up} s**.\n\nPas zo nodig aan en klik op **Opslaan**.",
             "data": {
               "travel_time_down": "Looptijd omlaag (seconden)",
               "travel_time_up": "Looptijd omhoog (seconden)"
-            }
+            },
+            "submit": "Opslaan"
           },
           "reset_default": {
             "title": "Looptijd raambedekking terugzetten",
-            "description": "Klik op **Verzenden** om de opgeslagen looptijden voor **{name}** te wissen en terug te keren naar `myhome.yaml` of de standaardwaarde van 25 s."
+            "description": "Klik op **Terugzetten** om de opgeslagen looptijden voor **{name}** te wissen en terug te keren naar `myhome.yaml` of de standaardwaarde van 25 s.",
+            "submit": "Terugzetten"
           }
         },
         "abort": {
@@ -943,9 +1075,12 @@
           "cover_locked": "De actuator van deze raambedekking is vergrendeld (WHO=14). Ontgrendel de raambedekking voordat u een begeleide meting start.",
           "calibration_in_progress": "Er is al een andere kalibratie of begeleide meting actief voor deze raambedekking of gateway.",
           "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing en de verouderde instelling is gewist.",
+          "cover_not_calibratable": "Looptijdkalibratie is niet van toepassing op groeps-, zone-, algemene of expliciet als eenvoudig ingestelde raambedekkingen.",
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in.",
           "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing."
         }
@@ -953,6 +1088,9 @@
     }
   },
   "exceptions": {
+    "panel_timing_managed": {
+      "message": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt."
+    },
     "alarm_read_only": {
       "message": "{name} is alleen-lezen: in- en uitschakelen gebeurt via de AUX-opdrachten waarvoor de centrale is geprogrammeerd"
     },
@@ -965,6 +1103,15 @@
     "fan_speed_no_fancoil_in_cooling_season": {
       "message": "{name} heeft geen ventilatorconvector in het koelseizoen"
     },
+    "four_zone_master_write": {
+      "message": "{name} is de geïntegreerde hoofdzone van de 4-zonecentrale {controller}. Stel de temperatuur of modus in op de centrale."
+    },
+    "four_zone_slave_auto": {
+      "message": "{name} volgt de 4-zonecentrale {controller}. Kies AUTO op de centrale om een handmatige wijziging te voorkomen."
+    },
+    "four_zone_candidate_auto": {
+      "message": "{name} hoort mogelijk bij de 4-zonecentrale {controller}. Wacht vóór het kiezen van AUTO op een #Z#C-melding of geef de topologie in YAML op met zone: \"#Z#C\" of standalone: true."
+    },
     "auto_standalone_zone": {
       "message": "{name} is een zelfstandige thermostaat: de centrale heeft er geen programma voor"
     },
@@ -974,8 +1121,20 @@
     "setpoint_refused": {
       "message": "{name}: de gateway heeft het schrijven van het setpoint geweigerd ({frame})"
     },
+    "local_offset_uncertain": {
+      "message": "{name}: de lokale draaiknop-offset is niet bevestigd. Wacht tot de zone haar setpoint meldt en probeer opnieuw"
+    },
+    "invalid_temperature": {
+      "message": "{name}: de doeltemperatuur moet een eindig getal zijn"
+    },
+    "setpoint_out_of_offset_range": {
+      "message": "{name}: doel {requested} °C met lokale draaiknop-offset {offset} °C vereist nominaal {nominal} °C buiten het busbereik 5.0–40.0 °C (bereikbaar effectief bereik: {min_reachable}–{max_reachable} °C; fysieke hardwareregeling buiten 5.0–40.0 °C is niet geverifieerd)"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} heeft nog geen setpoint gemeld: stel eerst een temperatuur in"
+    },
+    "zone_delivery_timeout": {
+      "message": "{name}: de wachttijd is verstreken en de opdracht is vóór verzending uit de wachtrij verwijderd"
     },
     "zone_command_refused": {
       "message": "{name}: de gateway heeft {frame} geweigerd"
@@ -989,6 +1148,36 @@
     "central_command_unconfirmed": {
       "message": "{name}: de gateway heeft {frame} niet bevestigd; de opdracht heeft de centrale mogelijk toch bereikt"
     },
+    "central_remote_control_disabled": {
+      "message": "{name}: afstandsbediening (Telegestione) is uitgeschakeld op de centrale eenheid; schakel deze op het apparaat in voordat je opdrachten verzendt"
+    },
+    "central_turn_on_season_conflict": {
+      "message": "{name} staat in het seizoen {season}, dat in de configuratie is uitgeschakeld"
+    },
+    "gateway_direct_zone_write_unsupported": {
+      "message": "De gateway kan de ingestelde temperatuur, modus of het seizoen van {name} niet rechtstreeks wijzigen. Gebruik een compatibele gateway of pas de instellingen op de thermostaat aan."
+    },
+    "gateway_fan_speed_write_unsupported": {
+      "message": "De gateway kan de ventilatorsnelheid van {name} niet instellen. Stel de snelheid op de thermostaat in."
+    },
+    "central_discovery_pending": {
+      "message": "De gateway zoekt nog naar een centrale. Wacht tot het zoeken is voltooid en probeer het opnieuw."
+    },
+    "central_address_collapsed": {
+      "message": "{name} kan niet veilig worden aangestuurd. De firmware van deze gateway vervangt #0#N door #0 op de SCS-bus. Gebruik een gateway die het adres van de centrale behoudt."
+    },
+    "central_season_unsupported": {
+      "message": "Het seizoen van {name} kan niet worden gewijzigd omdat de firmware van deze gateway *4*1*#0## en *4*0*#0## weigert. Wijzig het seizoen op de centrale zelf."
+    },
+    "central_state_unconfirmed": {
+      "message": "Het seizoen en de bedrijfsmodus van de centrale konden voor {name} niet worden bevestigd. Controleer de centrale en probeer het opnieuw."
+    },
+    "central_turn_on_season_unknown": {
+      "message": "{name}: het actieve seizoen is onbekend en de centrale eenheid heeft niet op de statusaanvraag gereageerd; kies expliciet Verwarmen of Koelen"
+    },
+    "slave_turn_on_season_unknown": {
+      "message": "{name} volgt de 4-zone centrale {controller}, waarvan het actieve seizoen onbekend is; kies Verwarmen of Koelen of wacht op een rapport van de centrale"
+    },
     "setpoint_not_taken_via_central": {
       "message": "{name} heeft het setpoint {temperature} °C dat via de centrale is verzonden ({frame}) niet overgenomen: deze meldt nog steeds {reported} °C. Als dit een zelfstandige thermostaat is, vermeld de zone dan onder \"Zelfstandige thermostaten\" in de gateway-opties (of stel `standalone: true` in myhome.yaml in)"
     },
@@ -997,6 +1186,15 @@
     },
     "zone_cool_in_heating_season": {
       "message": "{name} volgt de centrale, die in het stookseizoen staat: wijzig het seizoen op de centrale"
+    },
+    "command_rejected": {
+      "message": "{name}: gateway {gateway} heeft het commando ({frame}) afgewezen met NACK"
+    },
+    "command_not_delivered": {
+      "message": "{name}: het commando ({frame}) kon niet naar gateway {gateway} worden verzonden, of de verbinding is verbroken vóór het antwoord; het is mogelijk wel uitgevoerd"
+    },
+    "command_not_confirmed": {
+      "message": "{name}: gateway {gateway} heeft het commando ({frame}) niet op tijd bevestigd; het is mogelijk wel uitgevoerd"
     },
     "command_delivery_cancelled": {
       "message": "{name}: de aflevering van het richtingscommando is geannuleerd voordat het de bus bereikte"
@@ -1021,6 +1219,9 @@
     },
     "cover_reports_position": {
       "message": "{name} meldt zijn positie (Dimension 10 / advanced: true); looptijdkalibratie is daarop niet van toepassing. Als dit een standaard tijdgestuurde actuator is (bijv. F411) die dimensie 10 niet ondersteunt, stel dan advanced: false in of verwijder advanced: true uit myhome.yaml."
+    },
+    "cover_not_calibratable": {
+      "message": "{name}: looptijdkalibratie is niet van toepassing op groeps-, zone-, algemene of expliciet als eenvoudig ingestelde raambedekkingen."
     },
     "calibration_in_progress": {
       "message": "{name} wordt al gekalibreerd"
@@ -1079,14 +1280,14 @@
     "routing_unsupported": {
       "message": "{entity_id}: versterker {where} heeft geen routeringsadres in de matrix (omgeving 0, of geen tweecijferige versterker); wissel de bron via een bedieningspaneel"
     },
+    "decoder_incompatible_platform": {
+      "message": "{entity_id}: decoder {decoder} ({platform}) ondersteunt geen streaming-URL's; configureer deze via DLNA DMR"
+    },
     "foreign_entity_not_supported": {
       "message": "{entity_id}: kan externe entiteit {member} niet koppelen; alleen MyHOME-audiozones kunnen worden gegroepeerd"
     },
     "grouping_unavailable": {
       "message": "{entity_id}: audiogroepering is nog niet beschikbaar; de decoderpool is nog niet geïnitialiseerd"
-    },
-    "decoder_incompatible_platform": {
-      "message": "{entity_id}: decoder {decoder} ({platform}) ondersteunt geen streaming-URL's; configureer deze via DLNA DMR"
     },
     "decoder_wake_timeout": {
       "message": "{entity_id}: decoder {decoder} werd niet binnen 5 seconden wakker"
@@ -1111,6 +1312,36 @@
     },
     "volume_not_finite": {
       "message": "{entity_id}: volumeniveau {volume} is geen geldig eindig getal"
+    },
+    "scenario_plus_gateway_not_found": {
+      "message": "Gateway \"{gateway}\" niet gevonden voor Scenario Plus-commando"
+    },
+    "scenario_plus_no_gateway": {
+      "message": "Geen actieve MyHOME-gateways gevonden"
+    },
+    "scenario_plus_missing_where": {
+      "message": "Geen WHERE-adres/object opgegeven voor Scenario Plus-commando"
+    },
+    "scenario_plus_unknown_action": {
+      "message": "Onbekende Scenario Plus-actie \"{action}\""
+    },
+    "scenario_plus_command_invalid": {
+      "message": "Kon geen Scenario Plus-commando opbouwen voor WHERE-adres \"{where}\" en actie \"{action}\""
+    },
+    "gateway_not_found": {
+      "message": "Gateway \"{gateway}\" niet gevonden"
+    },
+    "no_gateway_loaded": {
+      "message": "Er is geen MyHOME-gateway ingesteld"
+    },
+    "send_message_invalid_frame": {
+      "message": "\"{message}\" is geen geldig OpenWebNet-frame; er is niets verzonden"
+    },
+    "send_message_refused_frame": {
+      "message": "Verzenden van \"{message}\" geweigerd: dit frame is uit veiligheidsvoorzorg geblokkeerd; er is niets verzonden"
+    },
+    "sync_time_unsupported_offset": {
+      "message": "Kan de gatewayklok niet synchroniseren voor tijdzone \"{timezone}\": {error}. OpenWebNet ondersteunt alleen hele UTC-uren."
     },
     "thermo_switch_no_timer": {
       "message": "{name} is een WHO=4 thermo-actuator en ondersteunt geen WHO=1 hardware-bustimers; gebruik in plaats daarvan een vertraging in een Home Assistant-automatisering."
@@ -1154,50 +1385,58 @@
     "lock_command_failed": {
       "message": "{name}: ontgrendelcommando voor deurintercom mislukt: {error}"
     },
-    "command_rejected": {
-      "message": "{name}: gateway {gateway} heeft het commando ({frame}) afgewezen met NACK"
-    },
-    "command_not_delivered": {
-      "message": "{name}: het commando ({frame}) kon niet naar gateway {gateway} worden verzonden, of de verbinding is verbroken vóór het antwoord; het is mogelijk wel uitgevoerd"
-    },
-    "command_not_confirmed": {
-      "message": "{name}: gateway {gateway} heeft het commando ({frame}) niet op tijd bevestigd; het is mogelijk wel uitgevoerd"
-    },
-    "scenario_plus_gateway_not_found": {
-      "message": "Gateway \"{gateway}\" niet gevonden voor Scenario Plus-commando"
-    },
-    "scenario_plus_no_gateway": {
-      "message": "Geen actieve MyHOME-gateways gevonden"
-    },
-    "scenario_plus_missing_where": {
-      "message": "Geen WHERE-adres/object opgegeven voor Scenario Plus-commando"
-    },
-    "scenario_plus_unknown_action": {
-      "message": "Onbekende Scenario Plus-actie \"{action}\""
-    },
-    "scenario_plus_command_invalid": {
-      "message": "Kon geen Scenario Plus-commando opbouwen voor WHERE-adres \"{where}\" en actie \"{action}\""
-    },
-    "gateway_not_found": {
-      "message": "Gateway \"{gateway}\" niet gevonden"
-    },
-    "no_gateway_loaded": {
-      "message": "Er is geen MyHOME-gateway ingesteld"
-    },
-    "send_message_invalid_frame": {
-      "message": "\"{message}\" is geen geldig OpenWebNet-frame; er is niets verzonden"
-    },
-    "send_message_refused_frame": {
-      "message": "Verzenden van \"{message}\" geweigerd: dit frame is uit veiligheidsvoorzorg geblokkeerd; er is niets verzonden"
-    },
-    "sync_time_unsupported_offset": {
-      "message": "Kan de gatewayklok niet synchroniseren voor tijdzone \"{timezone}\": {error}. OpenWebNet ondersteunt alleen hele UTC-uren."
-    },
     "bus_recording_io_error": {
       "message": "Kan bustrace-opname niet starten vanwege een schijf-I/O-fout; controleer de schrijfrechten en beschikbare schijfruimte"
+    },
+    "cover_travel_time_save_failed": {
+      "message": "{name}: kan de looptijden van de raambedekking niet opslaan: {error}"
+    },
+    "announce_no_target_zones": {
+      "message": "Geen geldige MyHOME-audiozones geselecteerd; FM-tunerbronnen kunnen geen aankondigingen afspelen"
+    },
+    "announce_no_decoders": {
+      "message": "Er zijn geen streaming-decoders geconfigureerd op {entry_title}; koppel minstens één decoder in de integratie-opties om aankondigingen in te schakelen"
+    },
+    "announce_invalid_source": {
+      "message": "Geef óf message óf media_content_id op, maar niet beide"
+    },
+    "announce_queue_full": {
+      "message": "De wachtrij voor aankondigingen is vol ({max_pending} wachtende aankondigingen); probeer het opnieuw zodra de huidige aankondiging is afgelopen"
+    },
+    "announce_bus_unreachable": {
+      "message": "{entity_id}: kon de aankondigingsopdrachten niet op de SCS-bus afleveren; controleer de gatewayverbinding"
+    },
+    "announce_tts_unavailable": {
+      "message": "Kon de tekst-naar-spraak-audio voor {entity_id} niet ophalen: {error}"
+    },
+    "announce_invalid_media_url": {
+      "message": "Ongeldige audio-URL voor aankondiging voor {entity_id}: {error}"
+    },
+    "announce_media_prepare_failed": {
+      "message": "Kon de aankondigingsaudio voor {entity_id} niet voorbereiden: {error}"
+    },
+    "announce_no_compatible_decoders": {
+      "message": "Geen stream-compatibele decoders beschikbaar op gateway {gateway} voor de aankondiging."
+    },
+    "zigbee_timed_dim2_unsupported": {
+      "message": "{name}: tijdgestuurd inschakelen via ZigBee ondersteunt alleen vaste voorinstellingen (0,5 s, 30 s, 1 m, 2 m, 3 m, 4 m, 5 m, 15 m; WHO=1 WHAT 11..18); variabele SCS Dimension 2-timers worden niet ondersteund"
+    },
+    "gateway_unreachable": {
+      "message": "Gateway is onbereikbaar of verbinding mislukt op {endpoint}"
+    },
+    "gateway_auth_failed": {
+      "message": "Gateway weigerde het OpenWebNet-wachtwoord ({reason})"
+    },
+    "gateway_connection_test_failed": {
+      "message": "Verbindingstest van gateway mislukt op {endpoint}: {reason}"
     }
   },
   "entity": {
+    "binary_sensor": {
+      "load_disconnected": {
+        "name": "Belasting ontkoppeld"
+      }
+    },
     "button": {
       "lock": {
         "name": "Vergrendelen"
@@ -1205,17 +1444,20 @@
       "unlock": {
         "name": "Ontgrendelen"
       },
-      "calibrate_travel_time": {
-        "name": "Looptijd kalibreren"
-      },
-      "calibrate_all_covers": {
-        "name": "Alle raambedekkingen kalibreren"
-      },
       "tuner_seek_up": {
         "name": "Vooruit zoeken"
       },
       "tuner_seek_down": {
         "name": "Achteruit zoeken"
+      },
+      "load_control_enable": {
+        "name": "Inschakelen"
+      },
+      "load_control_force": {
+        "name": "Forceren"
+      },
+      "load_control_end_force": {
+        "name": "Forceren beëindigen"
       }
     },
     "number": {
@@ -1235,11 +1477,30 @@
       },
       "actuator_output_level": {
         "name": "Uitgangsniveau actuator {actuator}"
+      },
+      "connected_since": {
+        "name": "Verbonden sinds"
+      },
+      "event_connections": {
+        "name": "Eventverbindingen"
       }
     },
     "switch": {
       "invert_state": {
         "name": "Status omkeren"
+      },
+      "zigbee_unit": {
+        "name": "Eenheid {unit}"
+      }
+    },
+    "light": {
+      "zigbee_unit": {
+        "name": "Eenheid {unit}"
+      }
+    },
+    "cover": {
+      "zigbee_unit": {
+        "name": "Eenheid {unit}"
       }
     }
   },

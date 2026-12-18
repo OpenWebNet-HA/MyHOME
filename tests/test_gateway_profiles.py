@@ -5,6 +5,7 @@ import copy
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -66,12 +67,14 @@ def test_generate_gateway_profiles_table():
     table = generate_gateway_profiles_table()
     assert "| Gateway Model | Protocol Support | Max Command Workers | Inter-Frame Delay | UPnP Discovery | Notes |" in table
     assert "| **F454** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 49153 |" in table
+    assert "| **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 80 |" in table
     assert "| **MH202** | OpenWebNet / HMAC | 2 workers | 100 ms | ✅ Port 49153 |" in table
-    assert "| **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 49153 |" in table
+    assert "| **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 80 |" in table
     assert "| **MH200N** | OpenWebNet | 1 worker | 150 ms | ✅ SSDP |" in table
     assert "| **MH200** *(Legacy)* | OpenWebNet | 1 worker | 150 ms | ✅ SSDP |" in table
     assert "| **H4890 / AM4890** | OpenWebNet | 1 worker | 50 ms | ✅ SSDP |" in table
-    assert "Legrand 3578" not in table
+    assert "| **Legrand 3578 / BTicino 3578** | Serial (USB) | 1 worker | 50 ms | ❌ Serial (USB) |" in table
+    assert "| **F460** *(Unsupported over LAN)* | HMAC / identification only | — | — |" in table
 
     for gw in GATEWAY_METADATA:
         assert gw["model"] in table
@@ -151,6 +154,16 @@ def test_calibrate_metadata_with_ownd():
     assert f454["delay"] == "50 ms"
     assert f454["upnp"] == "✅ Port 49153"
 
+    f455 = next(gw for gw in calibrated if "F455" in str(gw["model"]))
+    assert f455["max_workers"] == "4 workers"
+    assert f455["delay"] == "50 ms"
+    assert f455["upnp"] == "✅ Port 80"
+
+    mh201 = next(gw for gw in calibrated if "MH201" in str(gw["model"]))
+    assert mh201["max_workers"] == "1 worker"
+    assert mh201["delay"] == "100 ms"
+    assert mh201["upnp"] == "✅ Port 80"
+
     mh202 = next(gw for gw in calibrated if "MH202" in str(gw["model"]))
     assert mh202["max_workers"] == "2 workers"
     assert mh202["delay"] == "100 ms"
@@ -176,8 +189,8 @@ def _sound_row_cells(profile_name: str) -> str:
     from OWNd.profiles import get_gateway_profile
 
     if get_gateway_profile(profile_name).supports_who(16):
-        return "WHO 1, 2, 4, 16, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`, `*#16*0*5##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`)"
-    return "WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`)"
+        return "WHO 1, 2, 4, 16, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`, `*#16*0*5##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`)"
+    return "WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`)"
 
 
 def test_generate_gateway_discovery_table_and_verify_oracle():
@@ -186,18 +199,25 @@ def test_generate_gateway_discovery_table_and_verify_oracle():
     assert ugp.DISCOVERY_START_MARKER in block
     assert ugp.DISCOVERY_END_MARKER in block
     # Rows whose profile has not changed between OWNd releases: the literal cells.
-    assert "| **F454** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **F459** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **F454** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    assert "| **F459** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) |" in block
+    assert "| **L4686SDK** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 16, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
     assert "| **F452 / F452V** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 4, 16, 18 |" in block
-    assert "| **F453 / F453AV** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **3488 / 067259** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **F460** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **F455** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **F450** | WHO 4 | none (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **MH200** *(Legacy)* | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`) |" in block
-    assert "| **MH200N** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **MH201** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
-    assert "| **H4684 / H/L4684** | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`) |" in block
+    assert "| **F453 / F453AV** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; deferred `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    assert "| **3488 / 067259** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) |" in block
+    assert "| **F460** *(Unsupported over LAN)* | none | none |" in block
+    assert "| **F455** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*0#0*20##`; deferred `*#4*#0##`) |" in block
+    assert "| **F450** | WHO 4 | none (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    assert "| **MH200** *(Legacy)* | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`; deferred `*#4*#0##`) |" in block
+    assert "| **MH200N** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; deferred `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    assert "| **MH201** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`) |" in block
+    mh202 = next(row for row in block.splitlines() if row.startswith("| **MH202** |"))
+    assert "cold boot on an empty bus, `*#4*#0##` returned only `*#*1##` in 2.018 s" in mh202
+    assert "With a 3550, it returned `*4*1101*#0##`, `*4*21*#0##` and `*#*1##` in 116 ms" in mh202
+    assert "After removal, `coso` replayed `#0` state retained in RAM" in mh202
+    assert "`*4*1100*#0##`, `*4*21*#0##` and `*#*1##` in 106 ms" in mh202
+    assert "Automatic `#0` probing remains disabled. Known central units are still polled." in mh202
+    assert "| **H4684 / H/L4684** | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`; deferred `*#4*#0##`) |" in block
     # Rows that follow the OWNd profile (WHO 16 on the F461 / MyHomeServer1 is being dropped
     # in OWNd): derived from the installed profile, so the test is right before and after.
     assert f"| **F461** | {_sound_row_cells('F461')} |" in block
@@ -227,9 +247,12 @@ def test_discovery_whos_follow_the_runtime_gate():
     """``discovery_whos_for`` follows ``_profile_supports_who`` for real profiles; without ``supports_who`` it yields no rows (the runtime gate assumes everything)."""
     from OWNd.profiles import get_gateway_profile
 
-    for name in ("F454", "F455", "F461", "MH200N", "MH202", "MyHomeServer1"):
+    for name in ("F454", "F455", "F461", "L4686SDK", "MH200N", "MH202", "MyHomeServer1"):
         prof = get_gateway_profile(name)
         assert ugp.discovery_whos_for(prof) == [w for w in ugp.STARTUP_DISCOVERY_WHOS if prof.supports_who(w)]
+    partial = SimpleNamespace(supports_who=lambda w: w in (1, 2, 4), remote_blocked_who=(2,))
+    assert ugp.discovery_whos_for(partial) == [1, 4]
+    assert ugp.discovery_whos_for(get_gateway_profile("F460")) == []
     assert ugp.discovery_whos_for(None) == []
     assert ugp.discovery_whos_for(object()) == []
 
@@ -277,10 +300,10 @@ def test_discovery_row_drops_who16_when_the_profile_does(monkeypatch: pytest.Mon
     assert rows["**MH202**"]["sweep_omits"] == ["*#4*0##"]
     block = ugp.build_discovery_block()
     assert (
-        "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) | "
+        "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) | "
         "Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only"
     ) in block
-    assert "| **MyHomeServer1** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) | " in block
+    assert "| **MyHomeServer1** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) | " in block
 
 
 def test_discovery_table_without_ownd_uses_the_pinned_rows(monkeypatch: pytest.MonkeyPatch):
@@ -293,10 +316,8 @@ def test_discovery_table_without_ownd_uses_the_pinned_rows(monkeypatch: pytest.M
         assert row["queried_whos"] == pinned[model]
         assert "pinned_whos" not in row
         assert "notes_without_who16" not in row
-    # Whether the F461 / MyHomeServer1 rows carry WHO 16 is the pin's business (the committed
-    # docs pin it, see the next test), not this test's: it stays right across the pin bump.
-    assert all(row["queried_whos"] for row in rows.values())
-    assert "| none |" not in ugp.generate_gateway_discovery_table()
+    assert [row["profile_name"] for row in rows.values() if not row["queried_whos"]] == ["F460"]
+    assert "| **F460** *(Unsupported over LAN)* | none | none |" in ugp.generate_gateway_discovery_table()
 
 
 def test_discovery_table_without_ownd_matches_the_committed_docs(monkeypatch: pytest.MonkeyPatch):
@@ -496,11 +517,13 @@ def test_discovery_table_without_ownd_follows_the_pinned_rows_at_the_pin_bump(mo
         assert calibrated[model]["queried_whos"] == [1, 2, 4, 18]
         assert calibrated[model]["sweep_omits"] == ["*#4*0##"]
         assert "WHO 22 only" in str(calibrated[model]["notes"])
+    assert calibrated["**L4686SDK**"]["queried_whos"] == [1, 2, 4, 16, 18]
+    assert calibrated["**L4686SDK**"]["sweep_replaces"] == ["*#4*#0##", "*#4*0#0*20##"]
     assert calibrated["**MH202**"]["queried_whos"] == [1, 2, 4, 5, 16, 18]
     assert calibrated["**MH202**"]["sweep_omits"] == ["*#4*0##"]
     monkeypatch.setattr(ugp, "GATEWAY_DISCOVERY_METADATA", rows)
     block = ugp.build_discovery_block()
-    assert "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) | Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only" in block
+    assert "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) | Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only" in block
     assert "| **MH202** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`) |" in block
 
 
@@ -638,12 +661,12 @@ def test_oracle_check_enforces_who16_pin_now_that_manifest_pins_ownd_2_0_0b13(
 
 
 def test_generate_gateway_options_table_introspects_and_validates_parity(tmp_path: Path):
-    """Options table introspects all 49 Options Flow keys and raises ValueError on any drift."""
+    """Options table introspects all 51 Options Flow keys and raises ValueError on any drift."""
     import json
 
     flow_keys = ugp.extract_options_flow_keys()
     strings_keys = ugp.extract_strings_options_keys()
-    assert len(flow_keys) == 49
+    assert len(flow_keys) == 51
     assert flow_keys == strings_keys
 
     table = ugp.generate_gateway_options_table()
@@ -656,8 +679,10 @@ def test_generate_gateway_options_table_introspects_and_validates_parity(tmp_pat
         "`reapply_actuator_locks`",
         "`address`",
         "`password`",
+        "`clear_password`",
         "`name`",
         "`ignored_addresses`",
+        "`clear_migrated_yaml`",
         "`bus_topology`",
         "`gateway_role`",
         "`primary_gateway`",

@@ -87,6 +87,11 @@ MODEL_CANONICAL_ALIASES: dict[str, str] = {
     "573958": "573958",
     "078479": "078479",
     "H4684": "H4684",
+    "Legrand 3578": "Legrand 3578",
+    "BTicino 3578": "Legrand 3578",
+    "Legrand 088328": "Legrand 3578",
+    "3578": "Legrand 3578",
+    "088328": "Legrand 3578",
 }
 
 _CASE_INSENSITIVE_MODELS: dict[str, str] = {
@@ -106,6 +111,11 @@ class GatewayRoadmapRowSpec:
     covered_note: str
     missing_target: str
     deferred_note: str = ""
+    unsupported_note: str = ""
+    untraced_status_cell: str = ""
+    untraced_evidence: str = ""
+    untraced_mermaid_subtitle: str = ""
+    untraced_mermaid_class: str = "needed"
     optional_submodel_families: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
@@ -173,12 +183,20 @@ GATEWAY_ROADMAP_ROWS: tuple[GatewayRoadmapRowSpec, ...] = (
     ),
     GatewayRoadmapRowSpec(
         key="f460",
-        display_name="**F460 Web Server**",
+        display_name="**F460 Web Server** *(Unsupported over LAN)*",
         mermaid_id="GW_F460",
         mermaid_title="F460",
         models=("F460",),
-        covered_note="*None needed — DIN Ethernet Web Server plant active in CI.*",
-        missing_target="**Production plant trace**: Physical WHO 1013 & OpenWebNet capture from an F460 gateway (oracle-verified on `020012`).",
+        covered_note="*Not applicable — unsupported over LAN.*",
+        missing_target=(
+            "*Not applicable — use BTicino **F461** (mutually exclusive with F460 per "
+            "`ST-00002702`) or another supported OpenWebNet gateway.*"
+        ),
+        unsupported_note=(
+            "Home + Control only — stock `cfg/openserver` sets `BlockWho` on all non-localhost "
+            "LAN clients (emulated `020012` & live fw `2.0.18`, "
+            "[#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080))"
+        ),
     ),
     GatewayRoadmapRowSpec(
         key="f461",
@@ -255,20 +273,25 @@ GATEWAY_ROADMAP_ROWS: tuple[GatewayRoadmapRowSpec, ...] = (
     ),
     GatewayRoadmapRowSpec(
         key="legrand_3578",
-        display_name="**Legrand 3578 USB/Serial**",
+        display_name="**Legrand 3578 / BTicino 3578 (088328) USB/Serial**",
         mermaid_id="GW_3578",
         mermaid_title="Legrand 3578",
-        models=(),
+        models=("Legrand 3578", "BTicino 3578", "Legrand 088328"),
         covered_note="*Physical OpenZigBee USB/Serial stream active in CI.*",
         missing_target=(
-            "**Hardware tester & raw serial stream**: Active tester + raw byte capture "
-            "([Issue #466](https://github.com/OpenWebNet-HA/MyHOME/issues/466)) from a physical "
-            "OpenZigBee installation (`WHERE=<id>#9`)."
+            "**Live OpenZigBee mesh trace**: Physical USB/serial Bus Monitor or trace-recorder capture "
+            "([Issue #233](https://github.com/OpenWebNet-HA/MyHOME/issues/233), "
+            "[Issue #466](https://github.com/OpenWebNet-HA/MyHOME/issues/466)) from a "
+            "`BTicino 3578` / `Legrand 088328` installation (`WHERE=<id>#9`)."
         ),
-        deferred_note=(
-            "Deferred out of `v2.0.0` "
-            "([Discussion #879](https://github.com/orgs/OpenWebNet-HA/discussions/879))"
+        untraced_status_cell="🟡 **Shipped (v2.1.0 · Trace Needed)**",
+        untraced_evidence=(
+            "Shipped in `v2.1.0` ([#956](https://github.com/OpenWebNet-HA/MyHOME/pull/956), "
+            "[#233](https://github.com/OpenWebNet-HA/MyHOME/issues/233)) — unit & mock-serial tests only "
+            "(0 physical captures in `tests/fixtures/`)"
         ),
+        untraced_mermaid_subtitle="🟡 Legrand 3578<br/>(Shipped v2.1.0 · trace needed)",
+        untraced_mermaid_class="partial",
     ),
 )
 
@@ -634,6 +657,10 @@ _FREE_TEXT_MODEL_TOKENS: tuple[str, ...] = (
     "067292",
     "573958",
     "078479",
+    "Legrand 3578",
+    "BTicino 3578",
+    "Legrand 088328",
+    "088328",
 )
 
 
@@ -1155,7 +1182,14 @@ def evaluate_gateway_rows(summary: FixtureCorpusSummary) -> list[EvaluatedRow]:
 
         functional_whos = phys_whos - DIAGNOSTIC_ONLY_WHOS
 
-        if phys_rx > 0 and functional_whos:
+        if spec.unsupported_note:
+            status_cell = "⛔ **Unsupported (LAN)**"
+            mermaid_class = "needed"
+            active_in_harness = False
+            evidence_cell = spec.unsupported_note
+            target_cell = spec.missing_target
+            mermaid_subtitle = f"⛔ {spec.mermaid_title}<br/>(Unsupported over LAN · #1080)"
+        elif phys_rx > 0 and functional_whos:
             status_cell = "🟢 **Covered**"
             mermaid_class = "covered"
             active_in_harness = True
@@ -1216,6 +1250,19 @@ def evaluate_gateway_rows(summary: FixtureCorpusSummary) -> list[EvaluatedRow]:
             )
             target_cell = spec.missing_target
             mermaid_subtitle = f"🟡 {spec.mermaid_title}<br/>(Firmware oracle only)"
+        elif spec.untraced_status_cell:
+            status_cell = spec.untraced_status_cell
+            mermaid_class = spec.untraced_mermaid_class
+            active_in_harness = False
+            evidence_cell = (
+                spec.untraced_evidence
+                or "Unit / profile tests only (0 physical captures in `tests/fixtures/`)"
+            )
+            target_cell = spec.missing_target
+            mermaid_subtitle = (
+                spec.untraced_mermaid_subtitle
+                or f"🟡 {spec.mermaid_title}<br/>(Physical capture needed)"
+            )
         else:
             status_cell = "🔴 **Needed**"
             mermaid_class = "needed"

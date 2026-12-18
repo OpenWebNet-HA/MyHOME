@@ -199,8 +199,9 @@ async def test_primary_leaves_a_delegated_who_to_its_secondary(hass: HomeAssista
 
     gw_p.send_status_request = AsyncMock()
     await gw_p.initial_discovery()
-    # MH201 omits *#4*0## (asks *#4*0#0*20## instead) and has no WHO 16; WHO 1 and 2 are delegated away
+    # MH201 omits *#4*0## (asks central status and actuators instead) and has no WHO 16; WHO 1 and 2 are delegated away
     assert [str(c.args[0]) for c in gw_p.send_status_request.await_args_list] == [
+        "*#4*#0##",
         "*#4*0#0*20##",
         "*#18*51*51##",
         "*#18*51*113##",
@@ -382,6 +383,7 @@ async def test_role_change_reloads_once_the_options_are_saved(hass: HomeAssistan
         await _set_up(hass, SB, "192.168.0.36", {})
         with patch.object(hass.config_entries, "async_reload", return_value=True) as reload:
             form = await hass.config_entries.options.async_init(entry.entry_id)
+            form = await hass.config_entries.options.async_configure(form["flow_id"], {"next_step_id": "user"})
             assert form["type"] == FlowResultType.FORM
             result = await hass.config_entries.options.async_configure(
                 form["flow_id"],
@@ -518,7 +520,7 @@ def test_profile_who_support_ipv6_door_entry_and_fallback_stubs(hass: HomeAssist
         rx_only_who=(),
         remote_blocked_who=(18,),
     )
-    with patch.object(type(gw), "_model_key", new_callable=lambda: property(lambda self: "F460")):
+    with patch.object(type(gw), "_model_key", new_callable=lambda: property(lambda self: "CUSTOM")):
         assert gw._profile_supports_who_tx(18) is False
         gw.gateway.host = "127.0.0.1"
         assert gw._profile_supports_who_tx(18) is True

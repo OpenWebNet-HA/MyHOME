@@ -85,6 +85,34 @@ No action is required unless the correction was incorrect. If your physical hard
 
 ---
 
+## Unsupported Gateway Blocks LAN OpenWebNet (BTicino F460)
+
+**Repair Key**: `unsupported_gateway_remote_blocked`  
+**Severity**: `ERROR`  
+**Auto-Resolving**: Yes
+
+### What it means
+The gateway was recognized (via `WHO=1013` `OBJECT_MODEL = 132` or manual configuration) as a model whose stock firmware blocks remote LAN OpenWebNet clients — specifically the **BTicino F460 (MyHOME Server)**.
+
+Although TCP port `20000`, HMAC-SHA256 authentication (`*98*2##`), and gateway identification (`*#13**15##`, `*#13**16##`, `*#1013**1##`) succeed, stock F460 firmware configures `cfg/openserver` with `BlockWho=0,1,2,9,4,14,15,18,22,29` for every non-localhost client (verified on emulated firmware `2.0.12` and confirmed live on physical firmware `2.0.18` in [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). As a result:
+
+- Status requests such as `*#1*0##` are immediately rejected with `*#*0##` (`NACK`).
+- Lighting (`WHO 1`), automation/shutters (`WHO 2`), thermoregulation (`WHO 4`), auxiliary (`WHO 9`), actuator lock (`WHO 14`), CEN (`WHO 15`), energy (`WHO 18`), and sound diffusion (`WHO 22`) events are hidden from the monitor session.
+- Home Assistant cannot discover or control devices through this gateway over LAN.
+
+### Why this happens
+Per BTicino official documentation and developer support, the **F460** is exclusively for the **Home + Control** app and does not support third-party OpenWebNet integration over LAN.
+
+### How to resolve
+1. Replace the **F460** with a **BTicino F461** (the dedicated DIN-rail MyHOME server for local third-party OpenWebNet integration) or use another supported OpenWebNet IP gateway (`F454`, `F455`, `F459`, `MyHomeServer1`, `MH202`, `MH201`, `MH200N`, etc.).
+   - **Important hardware constraint**: Per BTicino's F461 technical sheet (`ST-00002702`), **F460 and F461 are mutually exclusive and cannot be installed together on the same installation**.
+2. Remove the F460 gateway entry from **Settings → Devices & Services → MyHOME** (or update its host/model if you replaced the unit at the same IP).
+
+### How it clears
+Automatically, once the F460 entry is removed, or when its configured gateway model is updated to a supported OpenWebNet gateway.
+
+---
+
 ## Gateway Authentication Failed
 
 **Repair Key**: `gateway_authentication_failed`  
@@ -225,7 +253,7 @@ A configured streaming decoder belongs to an integration that does not accept di
 ### How to resolve
 1. **Interactive Repair Flow (Recommended)**:
     - Click **Submit** on the Repair issue card.
-    - If Home Assistant detects an active **DLNA Digital Media Renderer (DMR)** companion entity for the same physical player, the repair flow automatically updates your MyHOME decoder configuration to use the DLNA companion entity in 1 click.
+    - If Home Assistant detects an active **DLNA Digital Media Renderer (DMR)** companion entity for the same physical player, confirming the repair flow keeps your primary decoder slot intact and reloads the gateway entry so the dynamic companion bridge attaches the DLNA companion automatically in 1 click.
 2. **Manual Configuration**:
     - If the DLNA companion is not yet discovered or configured:
         - Enable UPnP / DLNA in the streamer's mobile app settings.
@@ -388,7 +416,27 @@ The first time the integration reads a valid `myhome.yaml` section for a gateway
 - If the file is removed, cannot be parsed, fails validation, or no longer has a section for this gateway, the gateway's devices load from the last copy instead, including their travel times and feature flags.
 
 ### How to resolve
-This notice is informational. Once you have verified your entities in Home Assistant, you can archive or remove `myhome.yaml` and dismiss the notice.
+This notice is informational. Once you have verified your entities in Home Assistant, you can archive or remove `myhome.yaml` and dismiss the notice. If you later want to clear the gateway's persisted `myhome.yaml` snapshot as well, open **Settings → Devices & Services → MyHOME → Configure → Gateway settings**, tick **Clear saved myhome.yaml configuration** (`clear_migrated_yaml`), and save (see [Clear a gateway’s saved YAML configuration](../migration/legacy-yaml.md#clear-a-gateways-saved-yaml-configuration)).
+
+---
+
+## Legacy YAML Load Error
+
+**Repair Key**: `legacy_yaml_parse_error`<br>
+**Severity**: `WARNING`<br>
+**Auto-Resolving**: Yes<br>
+**Fixable via UI**: No
+
+### What it means
+MyHOME could not read or validate `myhome.yaml`. The warning shows the gateway, file path and error. Home Assistant ignores the whole file, even when only one device has an invalid option. Existing entities may still appear, and the gateway uses its [last imported copy](#legacy-yaml-configuration-imported) if it has one.
+
+### How to resolve
+1. Check the path in the warning. A custom `config_file_path` may point to a different file than `/config/myhome.yaml`. Make sure Home Assistant can read it.
+2. Correct the reported YAML syntax or option. For example, remove `open_time` and `close_time` from `cover:` and use [cover calibration](../configuration/covers.md) to set travel times. Configure the gateway host, port and password in Home Assistant. If several gateways are enabled, put each gateway's platforms under its MAC address.
+3. Under **Settings → Devices & Services → MyHOME**, open the affected gateway's menu and select **Reload**. If another error appears, correct it and reload again.
+
+### How it clears
+On the next reload or restart, the warning clears if the file validates, is empty or has been removed. A valid file with sections only for other gateways also clears the warning. Removing the file leaves the saved copy in use.
 
 ---
 
@@ -400,22 +448,24 @@ This notice is informational. Once you have verified your entities in Home Assis
 **Fixable via UI**: Yes (Guided Start → Stop Repair Flow)
 
 ### What it means
-During automated on-bus travel-time calibration (`button.<cover>_calibrate_travel_time`, `button.<gateway>_calibrate_all_covers`, or `myhome.calibrate_cover`), the cover actuator did not report a stop frame at the physical end stop and instead ran until its hardware run-time cutoff timer expired (for example `~60 s` at factory default `M=0`, `~120 s` at `M=1`, or another whole-minute configurator step).
+During automated on-bus travel-time calibration (`myhome.calibrate_cover`), the cover actuator did not report a stop frame at the physical end stop and instead ran until its hardware run-time cutoff timer expired (for example `~60 s` at factory default `M=0`, `~120 s` at `M=1`, or another whole-minute configurator step).
 
 Because saving the actuator's relay cutoff as the cover's travel time would produce inaccurate position estimates, MyHOME rejects the measurement, logs a clean warning, posts a persistent notification, and creates this fixable Repair Issue.
 
 ### How to resolve
-1. **Guided Start → Stop Repair Flow (Recommended)**:
+1. **MyHOME Panel (Covers · WHO 2 → Calibration) (Recommended)**:
+   - Open the [**MyHOME** administration panel](../sidepanel.md) (the link in the Repair dialog deep-links straight to that cover's **Covers · WHO 2 → Calibration** view, or open it from the cover device's configuration link, the **MyHOME** sidebar, or **Settings → Devices & Services → MyHOME → Configure → MyHOME panel**) for guided basic calibration, optional tape-measure refinement, and reusable shared cover profiles across identical covers (see the [Calibration UI overview](../panel-calibration-screens.md#current-behaviour)).
+2. **Guided Start → Stop Repair Flow (Native Fallback)**:
    - Open **Settings → System → Repairs** and click **Fix** on the issue card.
-   - Choose one of three options:
-     - **Guided Start → Stop measurement**: Verifies the cover is available, unlocked (`WHO = 14`), and not already calibrating (including queued or sequential batch runs), then times **closing and opening separately** (because lifting the cover's weight against gravity is usually slower than closing): first driving the cover closed and then driving it back open (disabling early timer settle under a `330 s` — `CALIBRATION_MAX_RUN + 30 s` — failsafe so tall covers up to `300 s` never settle prematurely, while automatically stopping the motor if the dialog is abandoned). Each timed run stops immediately when you click **Submit** at the physical end stop; if the cover stops on its own before **Submit** (for example at its `60 s` / `120 s` actuator run-time cutoff or due to an external command) or the measured duration falls outside `1.0–300.0 s`, the run is automatically discarded into a retry prompt. After each valid run, the wizard asks you to confirm that the cover physically reached its end stop before keeping the time, then lets you review and save both durations (`1.0–300.0 s`, `calibration_source: manual`) and anchors the cover at `100 %` open. Closing the dialog mid-run automatically stops the motor.
-     - **Enter travel times manually**: Enter known `travel_time_down` and `travel_time_up` values (`1.0–300.0 s`).
-     - **Reset to default**: Clears stored calibration and returns to `myhome.yaml` or the `25 s` default.
-2. **Manual Service Action**:
+   - Choose one of the available options:
+     - **Guided Start → Stop measurement**: Verifies the cover is available, unlocked (`WHO = 14`), calibratable (not a native `Dimension 10`, scope, or explicit `strategy: simple` cover), and not already calibrating (including queued or sequential batch runs), then times **closing and opening separately** (because lifting the cover's weight against gravity is usually slower than closing): first driving the cover closed and then driving it back open using dedicated **Start closing** / **Start opening** and **Stop** buttons (disabling early timer settle under a `330 s` — `CALIBRATION_MAX_RUN + 30 s` — failsafe so tall covers up to `300 s` never settle prematurely, while automatically stopping the motor if the dialog is closed or abandoned). Each timed run stops immediately when you click **Stop** at the physical end stop; if the cover stops on its own before **Stop** (for example at its `60 s` / `120 s` actuator run-time cutoff or due to an external command) or the measured duration falls outside `1.0–300.0 s`, the run is automatically discarded into a retry prompt. After each valid run, the wizard asks you to confirm that the cover physically reached its end stop before keeping the time, then lets you review and click **Save** (`1.0–300.0 s`, `calibration_source: manual`) and anchors the cover at `100 %` open. Closing the dialog mid-run automatically stops the motor.
+     - **Enter travel times manually**: Enter known `travel_time_down` and `travel_time_up` values (`1.0–300.0 s`) and click **Save**.
+     - **Reset to default travel time** *(shown when stored travel times exist)*: Click **Reset** to clear stored calibration and return to `myhome.yaml` or the `25 s` default.
+3. **Manual Service Action**:
    - Time a closing and opening run manually using the cover's `last_run_seconds` attribute and call `myhome.set_cover_travel_time` (see [Covers → Method 3](../configuration/covers.md#method-3-set-explicit-travel-time-via-service-action)).
 
 ### How it clears
-Automatically deleted (along with the cover's calibration persistent notification) as soon as travel times are saved via the Repair Flow or `myhome.set_cover_travel_time`, reset via `myhome.reset_cover_travel_time`, or replaced by a subsequent successful calibration.
+Automatically deleted (along with the cover's calibration persistent notification) as soon as you save a calibration, assign a shared cover profile, or set complete directional (opening and closing) travel-time overrides in the **MyHOME** panel (**Covers · WHO 2 → Calibration**), or when travel times are saved via the Repair Flow or `myhome.set_cover_travel_time`, reset via `myhome.reset_cover_travel_time`, or replaced by a subsequent successful calibration.
 
 ---
 
@@ -429,13 +479,14 @@ Automatically deleted (along with the cover's calibration persistent notificatio
 ### What it means
 At startup or entry reload, MyHOME inspects persisted `cover_travel_times` entries whose `source` is unset (saved by an older release before the cutoff guard) or `"measured"`. When a stored closing (`down`) or opening (`up`) duration matches a whole-minute actuator cutoff window (such as `59–65 s` for factory `M=0` `60 s` or `119–130 s` for `M=1` `120 s`), the saved duration is likely the actuator's hardware relay timer rather than the cover's real physical travel time.
 
-Entries saved with `source: "manual"` or `source: "copied"`, native `Dimension 10` position-reporting covers, disabled or deleted entities, ignored addresses, and `slat_time`- or `min_motor_pulse`-only records are never flagged.
+Entries governed by an assigned **MyHOME** panel profile or complete directional (opening and closing) panel overrides, entries saved with `source: "manual"` or `source: "copied"`, native `Dimension 10` position-reporting covers, explicit `strategy: simple` covers, disabled or deleted entities, ignored addresses, and `slat_time`- or `min_motor_pulse`-only records are never flagged.
 
 ### How to resolve
-1. Open **Settings → System → Repairs** and click **Fix** on the issue card to launch the interactive **Guided Start → Stop** Repair Flow (times closing and opening separately under a `330 s` failsafe with pre-Submit cutoff/interruption rejection, post-run end-stop confirmation, `WHO = 14` actuator lock and active/queued calibration checks, and `100 %` open anchoring on save — or lets you enter exact manual travel times or reset to default).
-2. Alternatively, call `myhome.set_cover_travel_time` with the cover's measured travel times or `myhome.reset_cover_travel_time`.
+1. **MyHOME Panel (Covers · WHO 2 → Calibration) (Recommended)**: Open the [**MyHOME** administration panel](../sidepanel.md) (the link in the Repair dialog deep-links straight to that cover's **Covers · WHO 2 → Calibration** view, see [Calibration UI overview](../panel-calibration-screens.md#current-behaviour)) for guided basic calibration, optional tape-measure refinement, and reusable shared cover profiles across identical covers.
+2. **Guided Start → Stop Repair Flow (Native Fallback)**: Open **Settings → System → Repairs** and click **Fix** on the issue card to launch the built-in **Guided Start → Stop** Repair Flow (times closing and opening separately using dedicated **Start closing** / **Start opening** and **Stop** buttons under a `330 s` failsafe with pre-Stop cutoff/interruption rejection, post-run end-stop confirmation, `WHO = 14` actuator lock and active/queued calibration checks, and `100 %` open anchoring on **Save** — or lets you enter exact manual travel times or click **Reset** to return to default).
+3. Alternatively, call `myhome.set_cover_travel_time` with the cover's measured travel times or `myhome.reset_cover_travel_time`.
 
 ### How it clears
-Automatically deleted (and any calibration persistent notification dismissed) as soon as the cover's travel times are saved manually (`source: "manual"`), re-calibrated cleanly, reset to default, or when the cover entity is removed, promoted to native `Dimension 10` positioning, or added to **Ignored addresses**.
+Automatically deleted (and any calibration persistent notification dismissed) as soon as you save a calibration, assign a shared cover profile, or set complete directional (opening and closing) travel-time overrides in the **MyHOME** panel (**Covers · WHO 2 → Calibration**), or as soon as the cover's travel times are saved manually (`source: "manual"`), re-calibrated cleanly, reset to default, or when the cover entity is removed, promoted to native `Dimension 10` positioning, or added to **Ignored addresses**.
 
 

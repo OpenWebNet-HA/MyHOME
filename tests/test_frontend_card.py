@@ -1,10 +1,12 @@
-"""Run the bus-monitor Lovelace card's node:test suite as part of pytest.
+"""Run dependency-free frontend node:test suites as part of pytest.
 
-The card (custom_components/myhome/frontend/myhome-bus-card.js) has no build
-step and no JS toolchain; its behaviour tests live in tests/frontend/ and run
-on node's built-in test runner (node >= 20). GitHub's ubuntu runners ship node,
-so CI always executes them; locally the test is skipped when node is missing
-unless CI is set, in which case it fails loudly.
+The bus-monitor card (`bus_card.test.mjs`) and calibration hygiene guard
+(`calibration-hygiene.test.mjs`, which also scans backend `cover_*.py` modules,
+Python cover tests, and calibration docs) have no build step and no jsdom/npm
+dependencies; their tests run on node's built-in test runner (node >= 20).
+GitHub's ubuntu runners ship node, so CI always executes them on every PR;
+locally the tests are skipped when node is missing unless CI is set, in which
+case they fail loudly.
 """
 from __future__ import annotations
 
@@ -24,19 +26,14 @@ def _node() -> str | None:
     return shutil.which("node")
 
 
-@pytest.mark.skipif(
-    _node() is None and not os.environ.get("CI"),
-    reason="node is not installed; the card tests run in CI",
-)
-def test_bus_monitor_card_node_suite() -> None:
-    """The card's workflow, export and transmit-guard tests must pass under node --test."""
+def _run_node_suite(test_file: Path) -> None:
+    """Execute a dependency-free node:test file with TAP output and verify all tests pass."""
     node = _node()
     assert node is not None, "node is required in CI to run tests/frontend"
 
-    # The TAP reporter is the same on every node version and whether or not stdout
-    # is a terminal (the default reporter is not: spec on a TTY, tap in CI).
+    # The TAP reporter is identical across node versions and regardless of TTY.
     result = subprocess.run(
-        [node, "--test", "--test-reporter=tap", *sorted(str(p) for p in FRONTEND_TESTS.glob("*.test.mjs"))],
+        [node, "--test", "--test-reporter=tap", str(test_file)],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -47,7 +44,28 @@ def test_bus_monitor_card_node_suite() -> None:
     )
     summary = "\n".join(line for line in result.stdout.splitlines() if line.startswith(("not ok", "# ")))
     assert result.returncode == 0, (
-        f"node --test failed (exit {result.returncode})\n{summary}\n{result.stderr[-2000:]}"
+        f"node --test {test_file.name} failed (exit {result.returncode})\n"
+        f"{summary}\n{result.stderr[-2000:]}"
     )
     counts = dict(re.findall(r"^# (tests|pass|fail) (\d+)$", result.stdout, re.M))
     assert counts.get("fail") == "0" and int(counts.get("pass", "0")) == int(counts.get("tests", "-1")) > 0, summary
+
+
+@pytest.mark.skipif(
+    _node() is None and not os.environ.get("CI"),
+    reason="node is not installed; the card tests run in CI",
+)
+def test_bus_monitor_card_node_suite() -> None:
+    """The card's workflow, export and transmit-guard tests must pass under node --test."""
+    # Run the dependency-free upstream card suite here. The full panel suite
+    # requires jsdom and runs after npm ci in the dedicated panel-tests workflow.
+    _run_node_suite(FRONTEND_TESTS / "bus_card.test.mjs")
+
+
+@pytest.mark.skipif(
+    _node() is None and not os.environ.get("CI"),
+    reason="node is not installed; the calibration hygiene tests run in CI",
+)
+def test_calibration_hygiene_node_suite() -> None:
+    """Calibration hygiene checks (covering Python, docs, and panel files) must pass on every PR."""
+    _run_node_suite(FRONTEND_TESTS / "calibration-hygiene.test.mjs")

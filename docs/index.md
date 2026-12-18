@@ -2,19 +2,21 @@
 
 Welcome to the official documentation for the **MyHOME** Home Assistant integration.
 
-This integration connects your BTicino / Legrand MyHOME SCS bus systems via OpenWebNet TCP/IP gateways (such as **F454**, **F455**, **MH200**, **MH200N**, **MH201**, **MH202**, **MyHomeServer1**, or **F461**) directly into Home Assistant.
+This integration connects your BTicino / Legrand MyHOME SCS bus systems via OpenWebNet TCP/IP gateways (such as **F454**, **F455**, **F459**, **F461**, **MH200**, **MH200N**, **MH201**, **MH202**, **MyHomeServer1**, or **3488**) and USB/serial OpenZigBee gateways (**BTicino 3578** / **Legrand 088328**) directly into Home Assistant.
 
 ---
 
-## 🌟 Next-Gen Architecture: v2.0
+## 🌟 Next-Gen Architecture: v2.1
 
-The v2.0 architecture represents a complete modernization of the integration, featuring:
+The v2.1 architecture builds on the modernized v2 foundation with integrated administration tooling, native audio intercom, USB OpenZigBee gateways, and expanded energy load control:
 
-- **UI-First Configuration**: Streamlined gateway setup, automatic on-wire bus discovery, and device management via Home Assistant's native Config Flow and Options Flow (with backward compatibility for existing `myhome.yaml` files and SCS groups).
-- **Native Automation Device Triggers**: Automate physical CEN (`WHO = 15`) and CEN+ (`WHO = 25`) scenario pushbuttons directly in Home Assistant's automation builder (Short press, Long press, Release, and Rotary Encoder dials).
-- **In-Band Diagnostic Bus Monitor**: Real-time Lovelace card (`custom:myhome-openwebnet-bus-monitor`) providing live OpenWebNet frame monitoring, filtering, bus sweeping, and 1-click trace export without consuming extra gateway sockets.
-- **Diffusione Sonora & Dynamic Proxy**: Stream music from Music Assistant or Spotify into BTicino analog audio matrix amplifier zones (`WHO = 16`, with `WHO = 22` active-source area tracking), control F500/F500N FM RDS radio tuners (`WHO = 16` / `WHO = 22`), and get automatic power management with anti-hiss gain staging.
-- **Decoupled OWNd 2.0 Engine**: Clean protocol abstraction preventing drift, backed by 5,700+ automated tests with 100% statement coverage.
+- **UI-First Configuration & MyHOME Administration Sidepanel**: Streamlined gateway setup, automatic on-wire bus discovery, and an integrated administrator [MyHOME Sidepanel](sidepanel.md) featuring gateway status, searchable WHO-grouped inventory, inline name/area editing, guided WHO=2 cover calibration with reusable travel profiles and `homeassistant://` device deep-links, and an embedded per-gateway Bus Monitor (with backward compatibility for existing `myhome.yaml` files and SCS groups).
+- **Native Intercom, `MEDIA_ANNOUNCE` & `WHO = 22` Room Audio Zones**: Door-entry call events (`WHO = 8`), electric strike locks (`WHO = 6`), native `MediaPlayerEntityFeature.MEDIA_ANNOUNCE` (`tts.speak`, Assist, Music Assistant) and `myhome.announce` chime/TTS orchestration with atomic power/source/volume/group restore, plus full `WHO = 22`-only room amplifier zone support (`MyHomeServer1`, `F461`, `3488`) alongside `WHO = 16` F441/F441M matrices, F500/F500N FM RDS tuners, and `DecoderPool` streaming proxy with anti-hiss gain staging.
+- **USB / Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**: Native `19200 8N1` serial transport (direct USB or remote `socket://` / `rfc2217://`), zero-RF `.storage` startup, yield-aware mesh discovery, and `#9` lighting, cover, motion, and wireless switch support.
+- **Energy Metering & `WHO = 18` Load Control**: Instantaneous power and cumulative energy sensors (`F520` / `F521` / `3522`) plus `F522` / `F523` load-control `Dimension 71` disconnected status (`binary_sensor`) and Enable / Force / End-force buttons (`WHO = 18`).
+- **Native Automation Device Triggers & Bus Projection (`expose`)**: Automate physical CEN (`WHO = 15`) and CEN+ (`WHO = 25`) scenario pushbuttons directly in Home Assistant's automation builder (Short press, Long press, Release, and Rotary Encoder dials), and project HA entities back onto the SCS bus.
+- **In-Band Diagnostic Bus Monitor & Lossless Trace Recorder**: Real-time Lovelace card (`custom:myhome-openwebnet-bus-monitor`) and admin-only gzipped background trace recorder (`myhome.start_bus_recording`) providing live frame monitoring, filtering, bus sweeping, and trace export without consuming extra gateway sockets.
+- **Decoupled OWNd Engine**: Clean async protocol abstraction preventing drift, backed by strict typing, Platinum Quality Scale alignment, and 100% statement test coverage.
 
 ---
 
@@ -32,7 +34,13 @@ The v2.0 architecture represents a complete modernization of the integration, fe
 
     ---
 
-    F454, MyHomeServer1, MH200N, HMAC authentication, keep-alive, and worker tuning.
+    F454, F461, MyHomeServer1, MH200N, HMAC authentication, keep-alive, and worker tuning.
+
+-   :material-usb-port: __[OpenZigBee USB Gateways](configuration/openzigbee.md)__
+
+    ---
+
+    `BTicino 3578` / `Legrand 088328` USB/serial setup, `#9` mesh discovery, and wireless devices.
 
 -   :material-lightbulb: __[Lighting & Dimming](configuration/lights.md)__
 
@@ -44,7 +52,7 @@ The v2.0 architecture represents a complete modernization of the integration, fe
 
     ---
 
-    Timed-cover positioning model, full-run calibration, and hardware status tracking.
+    Timed-cover positioning model, full-run calibration, nonlinear profiles, and hardware status tracking.
 
 -   :material-thermostat: __[Climate & Probes](configuration/climate.md)__
 
@@ -56,7 +64,13 @@ The v2.0 architecture represents a complete modernization of the integration, fe
 
     ---
 
-    F441/F441M matrix routing, F500/F500N FM RDS tuners (`WHO = 16` / `WHO = 22`), multiroom streaming proxy, and decoder pooling.
+    F441/F441M (`WHO = 16`) & `WHO = 22`-only room zones, F500/F500N FM RDS tuners, multiroom streaming proxy, and decoder pooling.
+
+-   :material-doorbell-video: __[Intercom & Door Entry](configuration/intercom.md)__
+
+    ---
+
+    2-wire door entry (`WHO = 6 / 8`), electric strikes, `MEDIA_ANNOUNCE` / `myhome.announce` house intercom, and ready-to-use blueprints.
 
 -   :material-gesture-tap-button: __[CEN & CEN+ Triggers](configuration/cen_cenplus.md)__
 
@@ -64,11 +78,17 @@ The v2.0 architecture represents a complete modernization of the integration, fe
 
     Physical wall buttons, scenario triggers, and ready-to-use blueprints.
 
+-   :material-view-dashboard-edit: __[Administration Panel](sidepanel.md)__
+
+    ---
+
+    Built-in MyHOME sidepanel for gateway inventory, guided cover calibration, reusable travel profiles, and live bus monitoring.
+
 -   :material-monitor-dashboard: __[Bus Monitor & Tools](configuration/bus_monitor.md)__
 
     ---
 
-    Real-time Lovelace bus monitor card, trace capture, and bus sweep utility.
+    Real-time Lovelace bus monitor card, lossless trace recorder, and bus sweep utility.
 
 -   :material-wrench: __[Repairs & Diagnostics](diagnostics/repair-issues.md)__
 
@@ -93,22 +113,26 @@ The v2.0 architecture represents a complete modernization of the integration, fe
 |---|---|---|---|---|---|
 | **F454** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 49153 | Full high-speed multi-session support |
 | **F459** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Web server gateway (F454 successor; WHO 4 humidity DIM 60, WHO 5/8/16/22) |
-| **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 49153 | Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN) |
+| **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 80 | Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN) |
 | **F450** | OpenWebNet | 1 worker | 100 ms | ❌ Manual | BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient) |
-| **F460** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | DIN Ethernet Web Server (mandatory HMAC-SHA256; non-localhost BlockWho restricted) |
+| **F460** *(Unsupported over LAN)* | HMAC / identification only | — | — | ❌ Manual | ❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Use **F461** instead (F460 & F461 are mutually exclusive). |
 | **F461** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Compact DIN Ethernet Web Server |
 | **3488 / 067259** | OpenWebNet / HMAC | 2 workers | 50 ms | ❌ Manual | 7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000) |
 | **MH202** | OpenWebNet / HMAC | 2 workers | 100 ms | ✅ Port 49153 | Modern scenario programmer gateway |
-| **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 49153 | Second-generation scenario programmer |
+| **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 80 | Second-generation scenario programmer |
 | **MyHomeServer1** | OpenWebNet / HMAC | 4 workers | 20 ms | ✅ SSDP | Cloud/local hybrid gateway |
 | **MH200N** | OpenWebNet | 1 worker | 150 ms | ✅ SSDP | Second-generation scenario programmer |
 | **MH200** *(Legacy)* | OpenWebNet | 1 worker | 150 ms | ✅ SSDP | Strict single-session pacing; watchdog hardened |
 | **H4890 / AM4890** | OpenWebNet | 1 worker | 50 ms | ✅ SSDP | 3.5" Touch screen display IP gateway (Axolute / Livinglight) |
 | **F452 / F453 / F453AV** | OpenWebNet | 1 worker | 150 ms | ✅ Port 49153 | Audio/video & web server gateway |
 | **H4684 / H/L4684** | OpenWebNet | 1 worker | 50 ms | ✅ SSDP | Colour touch screen IP gateway (Axolute / LivingLight) |
+| **Legrand 3578 / BTicino 3578** | Serial (USB) | 1 worker | 50 ms | ❌ Serial (USB) | OpenZigBee USB coordinator (`19200 8N1`, `WHO 1, 2, 13`; `Legrand 088328`) |
 <!-- GATEWAY_PROFILES_END -->
 
 See [Hardware Compatibility](getting-started/hardware-compatibility.md) for per-gateway startup discovery capabilities and firmware details.
+
+> [!WARNING]
+> **BTicino F460 is NOT supported over LAN**: BTicino restricts the **F460** exclusively to the **Home + Control** app and blocks remote LAN OpenWebNet subsystems (`BlockWho` on WHO `0, 1, 2, 4, 9, 14, 15, 18, 22, 29`, confirmed live on firmware `2.0.18`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). Use a **BTicino F461** (not compatible alongside F460 on the same installation per BTicino `ST-00002702`) or another supported OpenWebNet gateway.
 
 ---
 

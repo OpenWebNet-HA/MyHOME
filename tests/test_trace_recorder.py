@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -468,6 +469,10 @@ async def test_redaction_zero_pii_on_disk_and_diagnostics(hass: HomeAssistant) -
     gz_files = list(trace_dir.glob("myhome_trace_*.jsonl.gz"))
     assert len(gz_files) == 1
     assert expected_tag in gz_files[0].name
+    assert re.fullmatch(
+        rf"myhome_trace_{re.escape(expected_tag)}_\d{{8}}_\d{{6}}(?:_\d+)?\.jsonl\.gz",
+        gz_files[0].name,
+    )
 
     decompressed = gzip.decompress(gz_files[0].read_bytes()).decode("utf-8")
     state_file = trace_dir / f".active_recording_{entry.entry_id}.json"
@@ -512,10 +517,15 @@ async def test_redaction_zero_pii_on_disk_and_diagnostics(hass: HomeAssistant) -
     assert frames[7]["raw"] == "*#REDACTED##"
     assert frames[8]["raw"] == "*#REDACTED##"
     assert frames[9]["raw"] == "*#REDACTED##"
+    # Strip the UTC wall-clock stamp (_YYYYMMDD_HHMMSS) before checking numeric secrets
+    # so times like 11:43:21 UTC (114321) do not false-match synthetic PIN "4321".
+    filename_without_timestamp = re.sub(
+        r"_\d{8}_\d{6}(?:_\d+)?(?=\.jsonl\.gz$)", "", gz_files[0].name
+    )
     for numeric_secret in ("987654", "4321", "49152", "8443"):
         assert numeric_secret not in frames[10]["raw"]
         assert numeric_secret not in json.dumps(diag["config_entry"])
-        assert numeric_secret not in gz_files[0].name
+        assert numeric_secret not in filename_without_timestamp
     assert frames[11]["raw"] == "*#18*51*113*987654##"
     assert handler.trace_recorder._scrub_raw("") == ""
 
@@ -596,8 +606,17 @@ async def test_duration_hours_auto_stop_timer_and_lazy_guard(hass: HomeAssistant
 
     await recorder.async_start(duration_hours=0.1, max_megabytes=10, redact=True)
     recorder.record_frame(channel="event", direction="rx", raw="*1*1*11##")
+    duration_fired = asyncio.Event()
+    orig_on_duration = recorder._on_duration_reached
+
+    def _notify_duration_reached() -> None:
+        orig_on_duration()
+        duration_fired.set()
+
+    recorder._on_duration_reached = _notify_duration_reached  # type: ignore[method-assign]
     recorder._arm_duration_timer(0.01)
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(duration_fired.wait(), timeout=2.0)
+    recorder._on_duration_reached = orig_on_duration  # type: ignore[method-assign]
     if recorder._duration_task is not None:
         await recorder._duration_task
 
@@ -702,21 +721,31 @@ async def test_resume_edge_cases_hass_stop_and_entry_removal(hass: HomeAssistant
     handler.trace_recorder = recorder
 
     # 1. Periodic 20ms flush timer flushes buffered frame automatically
+    flush_fired = asyncio.Event()
+    orig_on_flush = recorder._on_flush_timer
+
+    def _notify_flush_timer() -> None:
+        orig_on_flush()
+        flush_fired.set()
+
+    recorder._on_flush_timer = _notify_flush_timer  # type: ignore[method-assign]
     await recorder.async_start(duration_hours=12.0, max_megabytes=10)
     recorder.record_frame(channel="event", direction="rx", raw="*1*1*15##")
     assert recorder.status()["buffered_bytes"] > 0
-    await asyncio.sleep(0.06)
-    if recorder._flush_task is not None:
-        await recorder._flush_task
+    await asyncio.wait_for(flush_fired.wait(), timeout=2.0)
+    recorder._on_flush_timer = orig_on_flush  # type: ignore[method-assign]
+    assert recorder._flush_task is not None
+    await recorder._flush_task
     assert recorder.status()["buffered_bytes"] == 0
 
     # 2. Await in-flight _flush_task inside async_suspend and async_stop
     gate_suspend = asyncio.Event()
     recorder._flush_task = asyncio.create_task(gate_suspend.wait())
     recorder.record_frame(channel="event", direction="rx", raw="*1*0*15##")
-    gate_suspend.set()
     hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0)
+    gate_suspend.set()
+    await hass.async_block_till_done()
     assert recorder.is_recording is False
     assert recorder.status()["stop_reason"] == "suspended"
 

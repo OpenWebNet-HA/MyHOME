@@ -1,35 +1,45 @@
 # Gateways & Connection Architecture (`WHO = 13`)
 
-This guide details the network connection, authentication, and resilience architecture for Legrand / BTicino OpenWebNet gateways in Home Assistant.
+This guide details the connection, authentication, and resilience architecture for Legrand / BTicino OpenWebNet TCP/IP SCS gateways and USB/serial OpenZigBee gateways (`BTicino 3578` / `Legrand 088328`) in Home Assistant.
 
 ---
 
 ## 🏛️ Supported Gateway Hardware
 
-The MyHOME integration communicates with SCS bus gateways over TCP/IP:
+The MyHOME integration communicates with SCS bus gateways over TCP/IP and OpenZigBee USB coordinators over serial (`19200 8N1`):
 
 <!-- GATEWAY_PROFILES_START -->
 | Gateway Model | Protocol Support | Max Command Workers | Inter-Frame Delay | UPnP Discovery | Notes |
 |---|---|---|---|---|---|
 | **F454** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 49153 | Full high-speed multi-session support |
 | **F459** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Web server gateway (F454 successor; WHO 4 humidity DIM 60, WHO 5/8/16/22) |
-| **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 49153 | Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN) |
+| **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 80 | Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN) |
 | **F450** | OpenWebNet | 1 worker | 100 ms | ❌ Manual | BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient) |
-| **F460** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | DIN Ethernet Web Server (mandatory HMAC-SHA256; non-localhost BlockWho restricted) |
+| **F460** *(Unsupported over LAN)* | HMAC / identification only | — | — | ❌ Manual | ❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Use **F461** instead (F460 & F461 are mutually exclusive). |
 | **F461** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Compact DIN Ethernet Web Server |
 | **3488 / 067259** | OpenWebNet / HMAC | 2 workers | 50 ms | ❌ Manual | 7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000) |
 | **MH202** | OpenWebNet / HMAC | 2 workers | 100 ms | ✅ Port 49153 | Modern scenario programmer gateway |
-| **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 49153 | Second-generation scenario programmer |
+| **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 80 | Second-generation scenario programmer |
 | **MyHomeServer1** | OpenWebNet / HMAC | 4 workers | 20 ms | ✅ SSDP | Cloud/local hybrid gateway |
 | **MH200N** | OpenWebNet | 1 worker | 150 ms | ✅ SSDP | Second-generation scenario programmer |
 | **MH200** *(Legacy)* | OpenWebNet | 1 worker | 150 ms | ✅ SSDP | Strict single-session pacing; watchdog hardened |
 | **H4890 / AM4890** | OpenWebNet | 1 worker | 50 ms | ✅ SSDP | 3.5" Touch screen display IP gateway (Axolute / Livinglight) |
 | **F452 / F453 / F453AV** | OpenWebNet | 1 worker | 150 ms | ✅ Port 49153 | Audio/video & web server gateway |
 | **H4684 / H/L4684** | OpenWebNet | 1 worker | 50 ms | ✅ SSDP | Colour touch screen IP gateway (Axolute / LivingLight) |
+| **Legrand 3578 / BTicino 3578** | Serial (USB) | 1 worker | 50 ms | ❌ Serial (USB) | OpenZigBee USB coordinator (`19200 8N1`, `WHO 1, 2, 13`; `Legrand 088328`) |
 <!-- GATEWAY_PROFILES_END -->
+
+> [!WARNING]
+> **BTicino F460 is NOT supported over LAN**: Although TCP port `20000`, HMAC-SHA256 authentication, and `WHO=13` / `WHO=1013` model identification (`OBJECT_MODEL = 132`) succeed, BTicino restricts the **F460** exclusively to the **Home + Control** app and blocks remote LAN OpenWebNet subsystems (`BlockWho=0,1,2,9,4,14,15,18,22,29`, confirmed live on firmware `2.0.18`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). When MyHOME recognizes an F460 on a LAN IP, the Config Flow displays an explicit warning step before creating the entry, and runtime startup/identification raises an `unsupported_gateway_remote_blocked` Repair issue. Use a **BTicino F461** (incompatible alongside F460 on the same installation per BTicino `ST-00002702`) or another supported OpenWebNet gateway instead.
+
+> [!NOTE]
+> **Home + Control Weekly Climate Schedules (`MyHomeServer1` / `F460`)**: When **Home + Control** is used (`MyHomeServer1`, or `F460` alongside another OpenWebNet gateway — note `F460` blocks LAN OpenWebNet per [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)), weekly thermostat schedules and the per-zone *"Manual until changed"* mode are managed by the **Legrand / Netatmo Home + Control cloud** outside OpenWebNet `WHO = 4`. Local OpenWebNet setpoint writes (`climate.set_temperature`) act as overrides until the next scheduled transition; see [Home + Control Weekly Schedules](climate.md#home-control-weekly-schedules).
 
 > [!NOTE]
 > **MH201 Configuration & Firmware Updates**: Because the **MH201** belongs to Legrand / BTicino's hotel product line (*MH201 hotel room scenario manager*), updating its firmware (for example to `3.6.44`) requires **MyHotelSuite** — plain **MyHOME_Suite** fails with a null-reference error when attempting to update an MH201.
+
+> [!TIP]
+> **OpenZigBee USB / Serial Coordinators (`BTicino 3578` / `Legrand 088328`)**: For dedicated setup, `/dev/serial/by-id/...` and `socket://` / `rfc2217://` transport configuration, the single `*13*66*##` Supervisor rule, zero-RF `.storage` boot, `#9` addressing, and wireless toggle events, see the [OpenZigBee USB / Serial Gateways Guide](openzigbee.md).
 
 ---
 
@@ -37,10 +47,10 @@ The MyHOME integration communicates with SCS bus gateways over TCP/IP:
 
 ### Step 1: Initial Discovery
 - On local networks, MyHOME gateways announce themselves via **SSDP / UPnP** (mDNS / `.local` hostnames are not used by OpenWebNet gateways).
-- If discovered automatically over SSDP, Home Assistant displays a discovery card prompting you to **Configure** the gateway, or lists discovered gateways in the setup picker alongside **"Custom (IP Gateway)"**.
-- If configuring manually: Go to **Settings** -> **Devices & Services** -> **Add Integration** -> search **MyHOME** -> choose **Custom (IP Gateway)**.
-- A later announcement of a configured gateway that was found over SSDP updates its address when that changed, and the change reloads the entry. The port is not announced and stays as configured. The friendly name, the UDN and the firmware are stored only while the entry has none: the firmware kept is the version the gateway reports over `WHO=13` dimension 16, not the announced UPnP `modelNumber`. A gateway added by hand (**Custom (IP Gateway)**) and an ignored gateway are not updated by SSDP.
-- An `F455` is found under the manufacturer names `BTicino S.p.A.` and `Legrand S.p.A.`. An F455 1.0.76 that reports `Legrand S.p.A.` answers Home Assistant's search with `ST: ssdp:all` and announces itself with `NT: upnp:rootdevice` every 6 to 7 minutes; it has a matcher for each of the two.
+- If discovered automatically over SSDP, Home Assistant displays a discovery card prompting you to **Configure** the gateway, or lists discovered gateways in the setup picker alongside **"Custom (IP Gateway)"** and **"USB / Serial Gateway (BTicino 3578 / Legrand 088328)"**.
+- If configuring manually: Go to **Settings** -> **Devices & Services** -> **Add Integration** -> search **MyHOME** -> choose **Custom (IP Gateway)** (or **USB / Serial Gateway** for `19200 8N1` OpenZigBee USB sticks and `socket://` / `rfc2217://` bridges; only one OpenWebNet Supervisor may be active on the ZigBee mesh at a time per `ownkb:claim:c001829`).
+- A later announcement of a configured gateway that was found over SSDP updates its address (and keeps `ssdp_location` in sync) when that changed, and the change reloads the entry. The port is not announced and stays as configured. The friendly name, the UDN and the firmware are stored only while the entry has none: the firmware kept is the version the gateway reports over `WHO=13` dimension 16, not the announced UPnP `modelNumber`. A gateway added by hand (**Custom (IP Gateway)**) and an ignored gateway are not updated by SSDP.
+- Every SSDP-capable gateway in `manifest.json` is matched by `manufacturer` and `modelName` without restricting on `st`/`nt`, so both `M-SEARCH` replies (including bare-metal `MH201` and `F455` gateways that echo `ST: ssdp:all`) and unsolicited `NOTIFY` announcements (`NT: upnp:rootdevice` and sibling advertisements) are matched reliably regardless of packet order. An `F455` is matched under both `BTicino S.p.A.` and `Legrand S.p.A.`.
 
 ### Step 2: Installation Parameters Reference
 
@@ -94,21 +104,23 @@ OpenWebNet gateways manage communication using two distinct connection modes:
 You can adjust integration runtime parameters at any time without re-adding the gateway:
 
 1. Navigate to **Settings → Devices & Services → MyHOME**.
-2. Click **Configure** on the gateway integration card.
+2. Click **Configure** on the gateway integration card and select **Gateway settings**.
 
 <!-- GATEWAY_OPTIONS_START -->
 | Option | Key | Selector / Type | Default | Session / Model Limits | Description |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| **Command Worker Concurrency** | `command_worker_count` | Integer | `1` (`2` on F455 and MyHomeServer1, via `command_session_default`) | Range 1–4 capped by model (`1` on single-session models, `2` on 3488/MH202, `4` on F454/F455/F459/F460/F461/MyHomeServer1; `1–10` on Generic) | Number of concurrent asynchronous command sessions (`*99*0##`) dispatched to the gateway. |
+| **Command Worker Concurrency** | `command_worker_count` | Integer | `1` (`2` on F455 and MyHomeServer1, via `command_session_default`) | Range 1–4 capped by model (`1` on single-session models, `2` on 3488/MH202, `4` on F454/F455/F459/F461/MyHomeServer1; `1–10` on Generic) | Number of concurrent asynchronous command sessions (`*99*0##`) dispatched to the gateway. |
 | **Dimmer Transition Mode** | `transition_mode` | Select | `software_stepped` | `software_stepped`, `native`, `auto` | Home Assistant software-stepped fade interpolation vs native hardware speed parameter (`auto` aliases `software_stepped`). |
 | **Event Bus Broadcasting** | `generate_events` | Boolean | `False` | All gateways | Emits raw OpenWebNet bus frames onto the Home Assistant event bus as `myhome_message_event`. |
 | **Broadcast Re-sync** | `broadcast_resync` | Boolean | `True` | All gateways | Sweeps group (`#G`), area, and general (`WHERE = 0`) light addresses for status after a debounced silence window. |
 | **Re-apply Actuator Locks on Reconnect** | `reapply_actuator_locks` | Boolean | `False` | `WHO = 14` TX-capable primary / standalone gateways (excludes standalone `F450`, `F455`, `L4686SDK`, and remote-LAN `F460`; inherited by shared-bus followers) | Re-sends `*14*0*<WHERE>##` on startup (before the initial bus sweep) and every event-session reconnect for actuators tracked as locked in Home Assistant (restores volatile actuator RAM locks cleared by SCS bus power cuts). |
 | **Gateway Host Address** | `address` *(writes `entry.data["host"]`)* | IPv4 String | Current `host` | Valid IPv4 | In-place update of the gateway IPv4 address (`host`) without deleting the config entry. |
-| **Gateway Password** | `password` *(writes `entry.data["password"]`)* | Password | Blank *(keeps current)* | OPEN numeric / HMAC-SHA1 (F455) / HMAC-SHA256 | In-place update of the OpenWebNet password without deleting the config entry (leave blank to keep the current password). |
+| **Gateway Password** | `password` *(writes `entry.data["password"]`)* | Password | Blank *(keeps current)* | OPEN numeric / HMAC-SHA1 (F455) / HMAC-SHA256 | In-place update of the OpenWebNet password without deleting the config entry (leave blank to keep the current password; re-enter if another field fails validation). |
+| **Clear Stored Password** | `clear_password` *(clears `entry.data["password"]` to `None`; not persisted)* | Boolean | `False` | Shown only when a password is stored; cannot be combined with a new password | Removes the stored OpenWebNet password (for example after adding Home Assistant to the gateway's open-LAN IP whitelist) without reflecting the credential. |
 | **Gateway Hardware Model** | `name` *(writes `entry.data["name"]` / model)* | Select | Current model | `SUPPORTED_GATEWAY_MODELS` | In-place override of the gateway hardware model and active OWNd profile (`model_source = "manual"`). |
 | **Ignored Bus Addresses** | `ignored_addresses` | Multiline Text | `[]` | All gateways | Newline- or comma-separated `WHO/WHERE` addresses (e.g. `1/74`, `1/74#4#01`) silenced from discovery, entity creation, and fault tracking. |
 | **Standalone Thermostats** | `standalone_zones` | Text | `[]` | Zones `1`..`99` (local bus) | Comma-separated thermostat zones (e.g. `2, 7`) that are not managed by the central unit of a plant that has one: written as `*#4*Z*#14*...` instead of `*#4*#Z*#14*...`. Empty: found from the bus (see [Climate](climate.md)). Same as `standalone: true` in `myhome.yaml`. The emulated firmware of F453, F453AV, H4684, MH200 and MH200N refuses that direct form (own-firmware-oracle `trace-corpus.tsv:55`; not yet seen on a real gateway): a refused write fails the service call. |
+| **Clear saved myhome.yaml configuration** | `clear_migrated_yaml` *(one-time action)* | Boolean | `False` | Gateways with a saved YAML configuration | Clears the cached copy and reloads this gateway. Delete or rename the file or this gateway’s section first to prevent automatic re-import. Registered entities remain until you remove them from the Home Assistant entity registry. |
 | **Bus Topology** | `bus_topology` | Select | `standalone` | `standalone`, `shared` *(multi-gateway setups)* | Declares whether this gateway operates on an independent SCS bus (`standalone`) or shares a physical SCS bus with another configured gateway (`shared`). |
 | **Gateway Role** | `gateway_role` | Select | `primary` | `primary`, `secondary`, `standby` *(shared bus)* | Shared-bus coordination role: `primary` owns general bus discovery, `secondary` handles delegated `WHO` subsystems, and `standby` stays passive for hot failover. |
 | **Primary Gateway** | `primary_gateway` | Select | First peer gateway | Configured non-follower gateways | Target primary gateway MAC address paired with a `secondary` or `standby` follower on a shared SCS bus. |
@@ -127,9 +139,9 @@ You can adjust integration runtime parameters at any time without re-adding the 
 ### 1. Command Worker Concurrency (`command_worker_count`)
 - **Range**: `1` to `4` on profiled gateways (`1` to `10` on `Generic`).
 - Dynamically capped and validated against the gateway model's hardware limit:
-    - **1 worker**: `MH200`, `MH200N`, `MH201`, `F452`, `F452V`, `F453`, `F453AV`, `H4684`, `AM4890` / `H4890` / `LN4890`.
+    - **1 worker**: `MH200`, `MH200N`, `MH201`, `F450`, `F452`, `F452V`, `F453`, `F453AV`, `H4684`, `AM4890` / `H4890` / `LN4890`, `L4686SDK`, `3578`.
     - **Up to 2 workers**: `3488` / `067259`, `MH202` (default `1`).
-    - **Up to 4 workers**: `F454`, `F461` (default `1`); `F455`, `MyHomeServer1` (default `2`).
+    - **Up to 4 workers**: `F454`, `F459`, `F461` (default `1`); `F455`, `MyHomeServer1` (default `2`).
 - Prevents socket flooding and gateway CPU exhaustion while maximizing throughput on modern multi-session gateways.
 
 ### 2. Dimmer Transition Mode (`transition_mode`)
@@ -148,7 +160,7 @@ You can adjust integration runtime parameters at any time without re-adding the 
 ### 5. Re-apply Actuator Locks on Reconnect (`reapply_actuator_locks`)
 - Boolean switch (Default: `False`; shown on standalone and shared-bus primary gateways, and inherited automatically by `secondary` and `standby` followers).
 - Because BTicino/Legrand actuators store `WHO = 14` locks in volatile RAM and gateways do not support `*#14*<WHERE>##` status queries (`F461`, `MH200`, `MH201`, `MH200N`, `F450`, and `F455` return `*#*0##` `NACK`, while `MH202` silently stalls for `~8 s` without replying), cutting SCS bus power clears physical locks without notifying Home Assistant.
-- When enabled on a gateway with `WHO = 14` command TX support (standalone `F450`, `F455`, `L4686SDK`, and non-loopback `F460` under `BlockWho` refuse outbound `WHO = 14` and never emit NACK bursts unless delegated to a capable shared-bus secondary), the integration re-sends `*14*0*<WHERE>##` on startup (before the initial bus sweep) and on every event-session reconnect for every non-exposed actuator tracked as `actuator_locked: true` (idempotent when the actuator stayed locked across a gateway-only restart, and re-locks actuators that lost power). Leave off if external clients unlock actuators while Home Assistant is disconnected.
+- When enabled on a gateway with `WHO = 14` command TX support (standalone `F450`, `F455`, `L4686SDK`, and LAN-blocked `F460` refuse outbound `WHO = 14` and never emit NACK bursts unless delegated to a capable shared-bus secondary), the integration re-sends `*14*0*<WHERE>##` on startup (before the initial bus sweep) and on every event-session reconnect for every non-exposed actuator tracked as `actuator_locked: true` (idempotent when the actuator stayed locked across a gateway-only restart, and re-locks actuators that lost power). Leave off if external clients unlock actuators while Home Assistant is disconnected.
 
 ### 6. Multi-Room Audio Routing, Tuners & Dynamic Proxy Decoders (`WHO = 16` / `WHO = 22`)
 - **Audio Source Names & Tuner Flags (`source_1_name`..`source_4_name`, `source_1_tuner`..`source_4_tuner`)**: Assign friendly names for the physical inputs on the F441/F441M audio matrix (e.g. "Living Room HiFi", "FM Tuner"). Enable `source_1_tuner`..`source_4_tuner` on F500/F500N inputs so FM frequency, preset, and RDS controls are created across `WHO = 16` and `WHO = 22` (including `WHO = 22`-only gateways).
@@ -156,7 +168,7 @@ You can adjust integration runtime parameters at any time without re-adding the 
 - **Dynamic Proxy Decoders (`decoder_1_entity`..`decoder_4_entity`, `decoder_1_source`..`decoder_4_source`, `decoder_1_pre_gain`..`decoder_4_pre_gain`, `decoder_1_companion`..`decoder_4_companion`)**: Map external streaming players (e.g. Music Assistant, Squeezelite, WiiM, DLNA DMR) to physical matrix inputs (`WHO = 16`), with integer pre-gain trim (`0–100%`).
 
 ### 7. Reconfigure vs Configure (Options Flow)
-- **Reconfigure (`⋮ → Reconfigure`)**: Updates connection transport settings in place — `host` (IPv4), `port`, and `password` — verifying connectivity before saving.
+- **Reconfigure (`⋮ → Reconfigure`)**: Updates connection transport settings in place — `host` (IPv4), `port`, and `password` on TCP gateways, or `serial_port` on USB/serial OpenZigBee gateways — verifying connectivity before saving.
 - **Configure (`Configure` button / Options Flow)**: Changes the gateway hardware **model** (`name`), runtime worker/fade/audio options, shared-bus topology, or `address` / `password` in place without deleting devices or breaking entity IDs.
 
 ---
@@ -174,6 +186,91 @@ The integration includes enterprise-grade connection reliability safeguards:
 - **Bus Monitor Tap**: Zero-overhead in-band packet tap that copies incoming and outgoing frames directly to the diagnostic Lovelace bus card without opening additional sockets.
 
 See [Runtime Behaviour Notes](runtime_behaviour.md) for the reasoning behind each of these.
+
+---
+
+## 🩺 Gateway Diagnostic Sensors
+
+Every configured MyHOME gateway device — standalone LAN gateways, shared-bus primary, secondary, and warm-standby gateways, and USB/serial OpenZigBee (`BTicino 3578` / `Legrand 088328`) gateways — exposes two integration-level `EntityCategory.DIAGNOSTIC` sensors derived purely from Home Assistant's event-session lifecycle (zero extra OpenWebNet bus frames are sent or parsed; this is distinct from `WHO = 13` Dimension 19 gateway hardware uptime):
+
+| Entity | Device / State Class | Default | Semantics |
+| :--- | :--- | :---: | :--- |
+| **`Connected since`** (`sensor.<gateway>_connected_since`) | `device_class: timestamp` | **Enabled** | UTC timestamp of when *this* gateway's event session last connected. Updates immediately on initial connect, brief reconnects shorter than the 60 s grace window, OWNd in-band reconnects, and recovery after an outage. |
+| **`Event connections`** (`sensor.<gateway>_event_connections`) | `state_class: total_increasing` | **Disabled** | Monotonically increasing count of event-session connections (`1` on initial connect, incremented on every reconnect including brief `< 60 s` and OWNd in-band reconnects; resets across config-entry reload or Home Assistant restart). Enable in **Settings → Devices & Services → Entities** to monitor reconnect frequency and network stability trends. |
+
+### Availability & Shared-Bus Independence
+
+- **Own grace-filtered availability**: Both sensors follow *this* gateway's own event-session availability (`60 s` reconnect grace) — **never** standby-masked availability. They turn `unavailable` uniformly across all failure modes:
+  1. A sustained runtime disconnect lasting longer than the `60 s` grace period.
+  2. A runtime authentication refusal (immediately, with zero grace).
+  3. Boot-time connection failures retrying via `ConfigEntryNotReady`.
+- **Shared-bus visibility**: On a shared bus with a warm standby, when the primary gateway drops past `60 s`, the primary's `Connected since` turns `unavailable` even while bus child entities stay available via failover. Conversely, the warm-standby gateway owns zero child bus entities yet still exposes its own `Connected since` (and optional `Event connections`) sensor so you can monitor standby health directly.
+
+> [!NOTE]
+> **Why there is no `connectivity` binary sensor or gateway-offline Repair issue**: Following Home Assistant's Integration Quality Scale conventions (similar to Home Assistant Core's `knx` integration), gateway reachability is modeled through standard entity `unavailable` states rather than a duplicate `connectivity` `binary_sensor` or transient outage Repair issue. `Connected since` provides both uptime visibility and a clean outage/reconnect trigger in a single diagnostic entity.
+
+### Example: Gateway Outage & Recovery Notification
+
+Trigger directly on `sensor.<gateway>_connected_since` becoming `unavailable` (with an optional `for:` buffer on top of the built-in `60 s` reconnect grace) and recovering from `unavailable`. Include a `homeassistant` `start` trigger so an already-offline gateway is still reported after a Home Assistant restart, and guard the recovery branch with the same `60 s` outage threshold so short `unavailable` transitions (such as reloading the integration) do not send a false "back online" alert:
+
+```yaml
+automation:
+  - alias: "MyHOME Gateway Offline / Reconnected Alert"
+    id: myhome_gateway_offline_alert
+    mode: parallel
+    triggers:
+      - trigger: state
+        entity_id: sensor.f454_gateway_connected_since
+        to: "unavailable"
+        for: "00:01:00"
+        id: offline
+      - trigger: homeassistant
+        event: start
+        id: start
+      - trigger: state
+        entity_id: sensor.f454_gateway_connected_since
+        from: "unavailable"
+        not_to:
+          - "unavailable"
+          - "unknown"
+        id: online
+    actions:
+      - choose:
+          - conditions:
+              - condition: trigger
+                id: offline
+            sequence:
+              - action: notify.mobile_app_phone
+                data:
+                  title: "MyHOME gateway offline"
+                  message: "The F454 gateway has been unreachable for over 2 minutes."
+          - conditions:
+              - condition: trigger
+                id: start
+            sequence:
+              - delay: "00:01:00"
+              - condition: state
+                entity_id: sensor.f454_gateway_connected_since
+                state: "unavailable"
+              - action: notify.mobile_app_phone
+                data:
+                  title: "MyHOME gateway offline"
+                  message: "The F454 gateway is still unreachable 1 minute after Home Assistant started."
+          - conditions:
+              - condition: trigger
+                id: online
+              - condition: template
+                value_template: >-
+                  {{ trigger.from_state is not none and
+                     (now() - trigger.from_state.last_changed).total_seconds() >= 60 }}
+            sequence:
+              - action: notify.mobile_app_phone
+                data:
+                  title: "MyHOME gateway back online"
+                  message: >-
+                    The F454 gateway reconnected at
+                    {{ as_local(states('sensor.f454_gateway_connected_since') | as_datetime).strftime('%H:%M:%S') }}.
+```
 
 ---
 
@@ -204,6 +301,7 @@ The model label decides the gateway profile (command sessions, pacing, queue siz
 | :--- | :--- | :--- |
 | `ssdp` | The gateway announced its own `modelName` over UPnP/SSDP | Authoritative |
 | `manual` | You picked the model in the config flow | Trusted, but correctable by certain evidence |
+| `serial` | Probed over USB/serial (`Legrand 3578` / `BTicino 3578` / `Legrand 088328`) | Authoritative |
 | `who13` | No model was configured; labelled from the WHO=13 device-type reply | Best effort |
 
 **WHO=13 dimension 15 ("MODEL REQUEST", `*#13**15*<code>##`)** is the only in-band identity signal. Its official table — BTicino `OpenWebNet_Community_2_device` v1.0.0, 13 June 2006, §1.2.6 — is complete at six entries: `2` MHServer, `4` MH200, `6` F452, `7` F452V, `11` MHServer2, `13` H4684. Every gateway sold since (F454, F455, MH200N, MH202, MyHOMEServer1…) is absent and reuses or invents codes, so the reply can **corroborate** an identity but never establish one for a modern gateway. Field evidence: code `200` is reported by both the F454 (#370) and MyHOMEServer1 (#292/#297), corroborating modern gateway models without uniquely identifying either.
@@ -305,7 +403,7 @@ Without proper coordination on a shared bus:
     - Set `bus_topology: shared` and `gateway_role: standby`.
     - Select the **Primary Gateway** in the dropdown.
     - Functions as a warm backup (e.g. an MH202 or secondary F454 standing by behind a main F454).
-    - While the primary gateway is healthy, duplicate entity discovery and startup sweeps are suppressed.
+    - While the primary gateway is healthy, duplicate entity discovery and startup sweeps are suppressed. Both the primary and the warm-standby gateway still expose their own independent `Connected since` (and disabled-by-default `Event connections`) diagnostic sensors (see [Gateway Diagnostic Sensors](#gateway-diagnostic-sensors)).
     - **Transparent Failover**: If the primary gateway loses connection or becomes unresponsive:
         - Outbound commands and status polls are seamlessly dispatched via the standby gateway, and so are their replies.
         - Inbound bus frames received by the standby gateway are bridged to primary entities (only from the standby, so a secondary on the same bus does not deliver them twice).

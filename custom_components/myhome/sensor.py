@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import collections
+import inspect
 import math
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -17,6 +20,7 @@ from homeassistant.components.sensor import (
     RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
+    SensorEntityDescription,
     SensorStateClass,
 )
 from homeassistant.components.sensor.const import (
@@ -32,6 +36,7 @@ from homeassistant.const import (
     PERCENTAGE,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
+    EntityCategory,
     UnitOfEnergy,
     UnitOfPower,
     UnitOfTemperature,
@@ -75,6 +80,7 @@ from voluptuous import (
     Range,
 )
 
+from .binary_sensor import classify_binary_sensor_registry_entry
 from .climate_discovery import has_humidity_state, has_thermostat_state
 from .const import (
     BUS_ROUTING,
@@ -93,7 +99,9 @@ from .const import (
     LOGGER,
     SIGNAL_CLIMATE_HUMIDITY,
     SIGNAL_NEW_CLIMATE_ZONE,
+    SIGNAL_NEW_MOTION_SENSOR,
     central_mode_signal,
+    is_apl_address,
     normalize_where,
 )
 from .data import MyHOMEConfigEntry
@@ -108,14 +116,22 @@ from .discovery import (
 )
 from .expose import is_exposed_on_bus
 from .gateway import MyHOMEGatewayHandler
+from .gateway_sessions import RECENT_ACKED_DIMENSION_WINDOW_S
 from .ignored import IgnoredAddresses
 from .migrate import _carry_entity_customisations
-from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
+from .myhome_device import (
+    MyHOMEEntity,
+    bind_entity_lifecycle,
+    extra_where_attributes,
+    gateway_address_family,
+)
 from .thermo_switch import load_thermo_switch_subentries
 from .topology import peer_unique_id
 from .typing_compat import as_any
 from .where_grammar import (
     bus_interface_from_message,
+    canonical_central_zone,
+    canonical_point_spelling,
     canonical_thermo_zone,
     four_zone_central_where,
     four_zone_central_zone,
@@ -126,6 +142,7 @@ from .where_grammar import (
     is_four_zone_central_where,
     is_four_zone_controlled_zone_where,
     is_probe,
+    message_is_broadcast_where,
     parse_thermo_actuator_where,
     thermo_dim19_status,
     thermo_dim20_actuator_target,
@@ -149,6 +166,12 @@ SCAN_INTERVAL = timedelta(seconds=300)
 # (That read was the dimension 15 one; a slave probe is now asked for dimension 0, see
 # `MyHOMETemperatureSensor._fallback_read`.)
 PROBE_PUSH_FRESH = 900.0
+# How long an addressed illuminance reading (e.g. K4659 in Scenarios mode, observed
+# pushing every ~1-5 min on F461, issue #1096) suppresses periodic background polls.
+# Anonymous WHERE=0 / 00#4#IF replies (Stand-alone mode) never refresh this window,
+# so Stand-alone detectors are polled every SCAN_INTERVAL (5 min) while Scenarios-mode
+# detectors trigger zero background polls.
+ILLUMINANCE_PUSH_FRESH = 900.0
 # A single corrupted frame (e.g. zone 1 bit-7 flip -> 129) must not register a
 # permanent phantom probe sensor (#967). Unconfigured bus probes confirm passively
 # on a second independent reading within MAX_AGE; identical echoes within
@@ -300,6 +323,9 @@ def _probe_frame_without_reading(message: Any) -> bool:
 def _has_illuminance_reading(message: Any) -> bool:
     """Return True for a non-writing WHO 1 illuminance reading carrying a numeric lux value."""
     if getattr(message, "is_dimension_writing", False) is True:
+        return False
+    dim = getattr(message, "dimension", None)
+    if isinstance(dim, int) and not isinstance(dim, bool) and dim != 6:
         return False
     lux = getattr(message, "illuminance", None)
     return isinstance(lux, (int, float)) and not isinstance(lux, bool)
@@ -518,7 +544,9 @@ async def async_setup_entry(
             device_id = ctx.config_id or ctx.key
             common: dict[str, Any] = dict(
                 hass=hass, device_id=device_id, who=cfg[CONF_WHO], where=cfg[CONF_WHERE], name=cfg[CONF_NAME],
-                manufacturer=cfg[CONF_MANUFACTURER], model=cfg[CONF_DEVICE_MODEL], gateway=gateway,
+                manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+                model=cfg.get(CONF_DEVICE_MODEL) or ("Power Meter" if dev_class == SensorDeviceClass.POWER else "Energy Meter"),
+                gateway=gateway,
             )
             measurements = list(cfg[CONF_ENTITIES].keys())
             sensors: list[MyHOMEEntity] = []
@@ -585,6 +613,17 @@ async def async_setup_entry(
         if not _has_illuminance_reading(message):
             return None
         where = str(getattr(message, "where", "") or "").strip()
+        if getattr(message, "is_zigbee", False) is True:
+            zb_where = getattr(message, "zigbee_where", None)
+            zb_str = str(zb_where).strip() if isinstance(zb_where, str) and zb_where else ""
+            if (
+                getattr(message, "is_general", False) is True
+                or not zb_str
+                or is_broadcast_where(zb_str)
+                or zb_str.startswith("#")
+            ):
+                return None
+            return Address(zb_str, None)
         if getattr(message, "is_general", False) is True or not where or where in ("0", "00"):
             return None
         valid_iface, interface = bus_interface_from_message(message)
@@ -600,8 +639,9 @@ async def async_setup_entry(
                 return None
             return MyHOMEIlluminanceSensor(
                 hass=hass, device_id=ctx.config_id or ctx.key, who=cfg[CONF_WHO], where=ctx.address.key,
-                name=cfg[CONF_NAME], device_class=SensorDeviceClass.ILLUMINANCE, manufacturer=cfg[CONF_MANUFACTURER],
-                model=cfg[CONF_DEVICE_MODEL], gateway=gateway,
+                name=cfg[CONF_NAME], device_class=SensorDeviceClass.ILLUMINANCE,
+                manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+                model=cfg.get(CONF_DEVICE_MODEL) or "Light Sensor", gateway=gateway,
             )
         where = ctx.address.key
         clean = where.split("-")[-1]
@@ -609,9 +649,14 @@ async def async_setup_entry(
         if primary in ("0", "00") or ctx.address.clean_where in ("0", "00"):
             return None
         label_addr = Address.from_device_id(normalize_where(clean) or clean)
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(gateway) == "zigbee"
+            else "BTicino"
+        )
         sensor = MyHOMEIlluminanceSensor(
             hass=hass, device_id=primary, who="1", where=primary, name=f"Illuminance {label_addr.suffix}",
-            device_class=SensorDeviceClass.ILLUMINANCE, manufacturer="BTicino", model="Light Sensor", gateway=gateway,
+            device_class=SensorDeviceClass.ILLUMINANCE, manufacturer=default_mfg, model="Light Sensor", gateway=gateway,
         )
         if ctx.registry_entry is not None:
             # yaml-era ids are `{mac}-1-{where}-illuminance`; a rebuilt id would orphan
@@ -714,8 +759,9 @@ async def async_setup_entry(
             dev_id = f"4-{canon_key}" if raw_dev_id.startswith("4-") else raw_dev_id
             sensor = MyHOMETemperatureSensor(
                 hass=hass, device_id=dev_id, who=cfg[CONF_WHO], where=canon_key,
-                name=cfg[CONF_NAME], device_class=SensorDeviceClass.TEMPERATURE, manufacturer=cfg[CONF_MANUFACTURER],
-                model=cfg[CONF_DEVICE_MODEL], gateway=gateway,
+                name=cfg[CONF_NAME], device_class=SensorDeviceClass.TEMPERATURE,
+                manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+                model=cfg.get(CONF_DEVICE_MODEL) or "Temperature Probe", gateway=gateway,
             )
             _apply_legacy_compat_name(sensor, reg_obj)
             return sensor
@@ -769,17 +815,44 @@ async def async_setup_entry(
 
     def illuminance_route_keys(message: Any, address: Address | None) -> list[str]:
         """Route only validated WHO 1 illuminance readings onto the dedicated ``light_lux:`` namespace."""
-        if address is None:
+        if address is None or not _has_illuminance_reading(message):
             return []
-        where = str(message.where)
+        where = address.where
         iface = address.interface
-        raw_keys = [_sensor_address(message.who, where)[1], where, normalize_where(where)]
+        canon_where = canonical_point_spelling(normalize_where(where) or where)
+        raw_keys = [_sensor_address("1", where)[1], where, normalize_where(where), canon_where]
         keys = [
             Address(k, iface).key if iface and BUS_ROUTING not in k else k
             for k in raw_keys
             if k
         ]
         return [f"light_lux:{k}" for k in dict.fromkeys(keys)]
+
+    @callback
+    def anonymous_illuminance_reply(message: Any) -> None:
+        """Correlate a WHERE=0 / 00#4#IF DIMENSION 6 reply with the in-flight query (#1096)."""
+        if not _has_illuminance_reading(message):
+            return
+        valid_iface, reply_iface = bus_interface_from_message(message)
+        if not valid_iface:
+            return
+        claim = getattr(gateway, "claim_in_flight_dimension_where", None)
+        if not callable(claim):
+            return
+        try:
+            where = claim(1, 6, interface=reply_iface)
+        except TypeError:
+            where = claim(1, 6)
+        if not isinstance(where, str) or not where:
+            return
+        target = Address.from_device_id(where)
+        if reply_iface is not None and target.interface != reply_iface:
+            return
+        canon_target = Address(
+            canonical_point_spelling(normalize_where(target.clean_where) or target.clean_where),
+            target.interface,
+        )
+        discovery_for["1"].discover_and_route(message, canon_target)
 
     def temperature_subscribe_keys(ctx: DeviceContext) -> list[str]:
         """Namespace WHO 4 temperature probe/sensor router subscriptions away from climate zones."""
@@ -856,6 +929,13 @@ async def async_setup_entry(
             and not is_four_zone_central_where(str(z_cfg.get(CONF_ZONE, "")))
         )
 
+    def _climate_config_address(cfg_id: str, cfg: dict[str, Any]) -> Address:
+        """Accept both the original YAML zone and its validated central address."""
+        addr = Address.from_config(cfg_id, cfg)
+        if cfg.get(CONF_CENTRAL) and CONF_ZONE in cfg:
+            return Address(canonical_central_zone(addr.clean_where), addr.interface)
+        return addr
+
     def _unified_four_zone_central_meta(
         zone: str, iface: str | None
     ) -> tuple[str, str, str, str] | None:
@@ -870,7 +950,7 @@ async def async_setup_entry(
         cu_dev_id = f"#0#{zone}{BUS_ROUTING}{iface}" if iface else f"#0#{zone}"
         for cfg_id, cfg in configured_climate.items():
             if isinstance(cfg, dict):
-                addr = Address.from_config(str(cfg_id), cfg)
+                addr = _climate_config_address(str(cfg_id), cfg)
                 if four_zone_central_zone(addr.clean_where) == zone and addr.interface == iface:
                     return (
                         cu_dev_id,
@@ -1117,31 +1197,37 @@ async def async_setup_entry(
         if peer_sensor is not None and reg.async_get_entity_id("sensor", DOMAIN, peer_sensor) is not None:
             return True
         resolved_dev_id = zone_dev_id or _resolve_climate_device_meta(zone, iface)[0]
-        for dev_id in dict.fromkeys((zkey, resolved_dev_id)):
+        candidates = [zkey, resolved_dev_id]
+        if not _has_separate_master_zone(zone, iface):
+            candidates.append(f"#0#{zkey}")
+        for dev_id in dict.fromkeys(candidates):
             peer_climate = peer_unique_id(f"{gateway.mac}-4-{dev_id}", str(runtime.mac), primary_mac)
             if peer_climate is not None and reg.async_get_entity_id("climate", DOMAIN, peer_climate) is not None:
                 return True
         return False
 
-    def _has_central_climate_config(zone: str, iface: str | None) -> bool:
+    def _has_central_climate_config(
+        zone: str, iface: str | None, *, temperature: bool = False
+    ) -> bool:
         z_cfg = _climate_zone_config(configured_climate, zone, iface) or (
             _climate_zone_config(configured_climate, f"0{zone}", iface)
             if len(zone) == 1
             else {}
         )
-        return (
-            bool(z_cfg.get(CONF_CENTRAL, False))
-            or _unified_four_zone_central_meta(zone, iface) is not None
-        )
+        # A unified 4695 keeps the zone's temperature sensor, but never its humidity sensor.
+        central = bool(z_cfg.get(CONF_CENTRAL, False))
+        if temperature:
+            return central and _unified_four_zone_central_meta(zone, iface) is None
+        return central or _unified_four_zone_central_meta(zone, iface) is not None
 
     def _is_climate_companion_excluded(
-        zone: str, iface: str | None, *, has_live_climate: bool = False
+        zone: str, iface: str | None, *, has_live_climate: bool = False, temperature: bool = False
     ) -> bool:
         zkey = _zone_key(zone, iface)
         if (
             ignored_addresses.is_ignored(4, zone, iface)
             or is_exposed_on_bus(hass, config_entry, 4, zkey)
-            or _has_central_climate_config(zone, iface)
+            or _has_central_climate_config(zone, iface, temperature=temperature)
         ):
             return True
         pair = (zone, iface)
@@ -1164,7 +1250,7 @@ async def async_setup_entry(
         pair = (zone, iface)
         if pair in known_climate_temp or pair in yaml_zone_temp_pairs:
             return None
-        if _is_climate_companion_excluded(zone, iface, has_live_climate=has_live_climate):
+        if _is_climate_companion_excluded(zone, iface, has_live_climate=has_live_climate, temperature=True):
             return None
         meta_dev_id, meta_name, meta_mfg, meta_model, _ = _resolve_climate_device_meta(zone, iface)
         zone_dev_id = device_id or meta_dev_id
@@ -1180,7 +1266,7 @@ async def async_setup_entry(
             model=model or meta_model,
             gateway=gateway,
             initial_value=initial_value,
-            is_superseded=partial(_has_central_climate_config, zone, iface),
+            is_superseded=partial(_has_central_climate_config, zone, iface, temperature=True),
         )
         _apply_legacy_compat_name(sensor, reg)
         zkey = _zone_key(zone, iface)
@@ -1277,9 +1363,10 @@ async def async_setup_entry(
     live_climates = runtime.entities.get("climate", {})
 
     def _live_climate_seed(
-        zone: str, iface: str | None
+        zone: str, iface: str | None, device_id: str | None
     ) -> tuple[float | None, float | None, bool]:
-        clim_ent = live_climates.get(_zone_key(zone, iface))
+        key = _zone_key(zone, iface)
+        clim_ent = live_climates.get(device_id if device_id == f"#0#{key}" else key)
         if clim_ent is None:
             return (None, None, False)
         init_temp = (
@@ -1300,6 +1387,13 @@ async def async_setup_entry(
         )
 
     startup_zones: dict[tuple[str, str | None], tuple[str | None, bool]] = {}
+
+    def _record_master(addr: Address) -> None:
+        """Index a unified central unit under its probe's canonical zone and interface."""
+        master = four_zone_central_zone(addr.clean_where)
+        if master is not None and (meta := _unified_four_zone_central_meta(master, addr.interface)):
+            startup_zones[master, addr.interface] = (meta[0], False)
+
     for ent in reg_entries:
         if ent.domain != "climate" or not ent.unique_id:
             continue
@@ -1307,6 +1401,7 @@ async def async_setup_entry(
         if c_who != "4":
             continue
         c_addr = Address.from_device_id(c_dev_id)
+        _record_master(c_addr)
         if is_probe(c_addr.where) or is_actuator_where(c_addr.where):
             continue
         c_zone = canonical_thermo_zone(c_addr.where)
@@ -1333,9 +1428,10 @@ async def async_setup_entry(
         if not isinstance(cfg, dict) or id(cfg) in seen_climate_cfgs:
             continue
         seen_climate_cfgs.add(id(cfg))
+        c_addr = _climate_config_address(str(cfg_id), cfg)
+        _record_master(c_addr)
         if bool(cfg.get(CONF_CENTRAL, False)) or cfg.get(CONF_WHERE, cfg.get(CONF_ZONE)) is None:
             continue
-        c_addr = Address.from_config(str(cfg_id), cfg)
         if is_probe(c_addr.where) or is_actuator_where(c_addr.where):
             continue
         c_zone = canonical_thermo_zone(c_addr.where)
@@ -1350,6 +1446,7 @@ async def async_setup_entry(
 
     for zkey in live_climates:
         l_addr = Address.from_device_id(str(zkey))
+        _record_master(l_addr)
         if (l_zone := canonical_thermo_zone(l_addr.where)) is not None:
             l_pair = (l_zone, l_addr.interface)
             prev_dev_id, prev_hum = startup_zones.get(l_pair, (None, False))
@@ -1382,7 +1479,7 @@ async def async_setup_entry(
 
     companion_sensors: list[Entity] = []
     for (s_zone, s_iface), (s_dev_id, wants_hum) in startup_zones.items():
-        seed_temp, seed_hum, live_wants_hum = _live_climate_seed(s_zone, s_iface)
+        seed_temp, seed_hum, live_wants_hum = _live_climate_seed(s_zone, s_iface, s_dev_id)
         if (temp := _build_climate_temp(
             s_zone,
             s_iface,
@@ -1426,6 +1523,7 @@ async def async_setup_entry(
                         c_zone,
                         ctx.address.interface,
                         has_live_climate=pair in confirmed_climate_zones,
+                        temperature=True,
                     )
                     or _climate_companion_owned_by_primary(
                         reg_obj,
@@ -1451,7 +1549,8 @@ async def async_setup_entry(
         who="1", event_type=OWNLightingEvent, build=build_illuminance, accept=yaml_class(SensorDeviceClass.ILLUMINANCE),
         registry_address=class_registry_address("-illuminance", SensorDeviceClass.ILLUMINANCE),
         reject_registry_entry=duplicate_illuminance, address=illuminance_bus_address, known_keys=known_keys,
-        subscribe_keys=illuminance_subscribe_keys, route_keys=illuminance_route_keys, **common_args,
+        subscribe_keys=illuminance_subscribe_keys, route_keys=illuminance_route_keys,
+        on_general=anonymous_illuminance_reply, **common_args,
     )
     discovery_for["4"] = PlatformDiscovery(
         who="4", event_type=OWNHeatingEvent, build=build_temperature, accept=accept_temperature,
@@ -1480,8 +1579,11 @@ async def async_setup_entry(
     sensors: list[Entity] = list(companion_sensors)
     for discovery in discovery_for.values():
         sensors.extend(discovery.start(listen=False, add=False))
-    if sensors:
-        async_add_entities(sensors)
+    sensors.extend(
+        MyHOMEGatewayDiagnosticSensor(gateway, description)
+        for description in GATEWAY_DIAGNOSTIC_SENSORS
+    )
+    async_add_entities(sensors)
 
     @callback
     def _async_new_climate_zone(info: dict[str, Any]) -> None:
@@ -1514,9 +1616,16 @@ async def async_setup_entry(
             reg=cur_reg,
         )) is not None:
             added.append(temp)
-        elif init_temp is not None:
-            existing_temp = known_climate_temp.get((zone, iface))
-            if existing_temp is not None and not existing_temp._bus_state_complete:
+        elif (existing_temp := known_climate_temp.get((zone, iface))) is not None:
+            if zone_dev_id == f"#0#{_zone_key(zone, iface)}" and existing_temp._device_id != zone_dev_id:
+                existing_temp.rehome_to_four_zone_central(
+                    device_id=zone_dev_id,
+                    name=dev_name or existing_temp._device_name,
+                    manufacturer=mfg or existing_temp._manufacturer,
+                    model=model or "Central Unit (4695)",
+                    central_where=f"#0#{zone}",
+                )
+            if init_temp is not None and not existing_temp._bus_state_complete:
                 existing_temp._bus_state_complete = True
                 if existing_temp._attr_native_value != init_temp:
                     existing_temp._attr_native_value = init_temp
@@ -1601,6 +1710,101 @@ async def async_setup_entry(
                 zone, iface = target
                 runtime.router.publish("4", [f"climate_sensor_zone:{_zone_key(zone, iface)}"], message)
 
+    probed_motion_illuminance: set[str] = set()
+    pending_motion_probes: collections.deque[tuple[str, Address]] = collections.deque()
+    motion_probe_task: asyncio.Task[None] | None = None
+
+    def _illuminance_known(addr: Address) -> bool:
+        canon = canonical_point_spelling(normalize_where(addr.clean_where) or addr.clean_where)
+        candidates = (
+            addr.key,
+            Address(canon, addr.interface).key,
+            *(
+                Address(s, addr.interface).key if addr.interface and BUS_ROUTING not in s else s
+                for s in _spellings(addr.clean_where, "1")
+            ),
+        )
+        return any(k in discovery_for["1"].known for k in candidates if k)
+
+    async def _async_run_motion_illuminance_probes() -> None:
+        # Yield once so all motion sensors restored or discovered in the same turn
+        # batch into ``pending_motion_probes`` despite HA's ``eager_start=True``;
+        # ``CommandWorkerPool`` spaces immediate-ACK status queries automatically.
+        await asyncio.sleep(0)
+        while pending_motion_probes:
+            wait_disc = getattr(gateway, "wait_for_initial_discovery", None)
+            if callable(wait_disc) and (
+                getattr(gateway, "sweep_active", False) is True
+                or getattr(gateway, "initial_discovery_pending", False) is True
+            ):
+                wait_res = wait_disc()
+                if inspect.isawaitable(wait_res):
+                    await wait_res
+            probe_where, addr = pending_motion_probes.popleft()
+            if (
+                _illuminance_known(addr)
+                or getattr(gateway, "illuminance_request_refused", False) is True
+            ):
+                continue
+            req_res = gateway.send_status_request(OWNLightingCommand.get_illuminance(probe_where))
+            if inspect.isawaitable(req_res):
+                await req_res
+
+    @callback
+    def _maybe_probe_motion_illuminance(raw_where: str) -> None:
+        """Probe WHO=1 DIMENSION 6 once for a motion sensor with no illuminance entity yet (#1096)."""
+        nonlocal motion_probe_task
+        if not isinstance(raw_where, str) or not raw_where.strip():
+            return
+        if not discovery_for["1"]._discovers():
+            return
+        addr = Address.from_device_id(raw_where.strip().removeprefix("1-"))
+        clean = addr.clean_where
+        if is_broadcast_where(clean) or not is_apl_address(clean):
+            return
+        canon = canonical_point_spelling(normalize_where(clean) or clean)
+        canon_addr = Address(canon, addr.interface)
+        probe_where = canon_addr.key
+        if probe_where in probed_motion_illuminance:
+            return
+        if (
+            ignored_addresses.is_ignored(1, canon, canon_addr.interface)
+            or is_exposed_on_bus(hass, config_entry, 1, probe_where)
+            or _illuminance_known(canon_addr)
+        ):
+            return
+        probed_motion_illuminance.add(probe_where)
+        pending_motion_probes.append((probe_where, canon_addr))
+        if motion_probe_task is None or motion_probe_task.done():
+            task = hass.async_create_background_task(
+                _async_run_motion_illuminance_probes(),
+                name=f"myhome_{gateway.mac}_motion_illuminance_probes",
+            )
+            motion_probe_task = task if isinstance(task, asyncio.Task) else None
+
+    @callback
+    def _cancel_motion_probe_tasks() -> None:
+        nonlocal motion_probe_task
+        pending_motion_probes.clear()
+        if motion_probe_task is not None and not motion_probe_task.done():
+            motion_probe_task.cancel()
+        motion_probe_task = None
+
+    config_entry.async_on_unload(_cancel_motion_probe_tasks)
+    config_entry.async_on_unload(
+        async_dispatcher_connect(
+            hass, SIGNAL_NEW_MOTION_SENSOR.format(gateway.mac), _maybe_probe_motion_illuminance
+        )
+    )
+
+    for ent in reg_entries:
+        if ent.domain != "binary_sensor" or not ent.unique_id:
+            continue
+        classified = classify_binary_sensor_registry_entry(ent, gateway.mac, entry_mac)
+        if classified is None or classified[0] != "1":
+            continue
+        _maybe_probe_motion_illuminance(classified[1])
+
     config_entry.async_on_unload(
         async_dispatcher_connect(hass, f"myhome_message_{gateway.mac}", handle_message)
     )
@@ -1635,6 +1839,11 @@ def _temp_entries(
     registry: er.EntityRegistry, entry_id: str, mac: str, entry_mac: str, marker: str
 ) -> list[tuple[er.RegistryEntry, str]]:
     """Return ``(entry, after_mac_without_marker)`` for temperature sensors of ``entry_id``."""
+    prefixes = tuple(
+        f"{prefix.lower()}-"
+        for m in (mac, entry_mac) if m
+        for prefix in (m, m.replace(":", "").replace("-", ""))
+    )
     return [
         (entry, entry.unique_id[len(prefix) : -len(marker)])
         for entry in er.async_entries_for_config_entry(registry, entry_id)
@@ -1642,7 +1851,7 @@ def _temp_entries(
         and entry.unique_id.endswith(marker)
         and (
             prefix := next(
-                (f"{m}-" for m in (mac, entry_mac) if entry.unique_id.startswith(f"{m}-")),
+                (p for p in prefixes if entry.unique_id.lower().startswith(p)),
                 None,
             )
         )
@@ -1700,9 +1909,15 @@ def _migrate_temperature_unique_ids(
     for entry, where in pass1:
         raw_where = where.removeprefix("4-")
         canon_where = _canonical_temperature_where(raw_where)
-        if not raw_where or "-" in raw_where or (where.startswith("4-") and canon_where == raw_where):
+        target = f"{mac}-4-{canon_where}{marker}"
+        if not raw_where or "-" in raw_where or entry.unique_id == target:
             continue
-        _apply_temp_unique_id_migration(registry, entry, f"{mac}-4-{canon_where}{marker}")
+        # A companion can already have the correct zone but an older MAC spelling.
+        # Leave unrelated, already canonical standalone probes alone.
+        mac_only = where.startswith("4-") and canon_where == raw_where
+        if mac_only and canonical_thermo_zone(raw_where) is None:
+            continue
+        _apply_temp_unique_id_migration(registry, entry, target, carry_customisations=mac_only)
 
     active_yaml_tails: set[str] = {
         Address.from_config(str(cfg_id), cfg).clean_key
@@ -2490,29 +2705,177 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
         )
         self._attr_native_unit_of_measurement = LIGHT_LUX
         self._attr_state_class = SensorStateClass.MEASUREMENT
+        self._attr_should_poll = True
         self._attr_native_value = None
-        self._attr_extra_state_attributes = {
-            "A": where[: len(where) // 2],
-            "PL": where[len(where) // 2 :],
-        }
+        where_base, has_iface, iface = str(where).partition(BUS_ROUTING)
+        self._attr_extra_state_attributes = extra_where_attributes(
+            where_base, iface if has_iface and iface else None, gateway
+        )
+        # Monotonic timestamp of the last addressed (non-anonymous) illuminance reading.
+        # Scenarios-mode sensors push periodically (e.g. every 1-5 min) and suppress
+        # background polling while pushes remain fresh; Stand-alone detectors (such as
+        # K4659 in Stand-alone mode, #1096) never push unsolicited and reply with
+        # anonymous WHERE=0 / 00#4#IF, so they are polled every SCAN_INTERVAL (5 min).
+        self._last_push_at: float | None = None
+        self._readings: int = 0
+        self._fallback_read_refused: bool = False
+        self._fallback_refused_on_connection: int | None = None
+        self._fallback_refused_by: Any = None
+        self._empty_ack_refusal_handles: list[asyncio.TimerHandle] = []
+
+    def _read_gateway(self) -> Any:
+        """The gateway that serves this sensor's read: a delegated secondary or warm standby, else its own."""
+        who1_target = getattr(self._gateway_handler, "_who1_target", None)
+        return who1_target() if callable(who1_target) else self._gateway_handler
+
+    def _fallback_refusal_stands(self) -> bool:
+        """Whether the gateway serving this read is still the same one/session that refused it."""
+        target = self._read_gateway()
+        if getattr(target, "is_connected", False) is not True:
+            return True
+        if target is not self._fallback_refused_by:
+            return False
+        connections = getattr(target, "event_connections", None)
+        return not isinstance(connections, int) or connections == self._fallback_refused_on_connection
+
+    def _push_is_fresh(self) -> bool:
+        """Return True when an addressed bus report arrived within ``ILLUMINANCE_PUSH_FRESH``."""
+        return (
+            self._last_push_at is not None
+            and (time.monotonic() - self._last_push_at) < ILLUMINANCE_PUSH_FRESH
+        )
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         self._register_entity_ref(str(self._attr_device_class))
+        self._poll_on_add = (
+            self._poll_on_add
+            and getattr(self._gateway_handler, "illuminance_request_refused", False) is not True
+        )
         await super().async_added_to_hass()
+
+    def _cancel_empty_ack_refusal_timers(self) -> None:
+        """Cancel any pending post-empty-ACK silence checks."""
+        for handle in self._empty_ack_refusal_handles:
+            handle.cancel()
+        self._empty_ack_refusal_handles.clear()
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity is removed from hass."""
+        self._has_been_removed = True
+        self._cancel_empty_ack_refusal_timers()
         self._unregister_entity_ref(str(self._attr_device_class))
 
-    async def async_update(self) -> None:
-        """Update the entity.
+    @callback
+    def _handle_availability_update(self) -> None:
+        """Retry polling once more after the serving gateway reconnects or fails over."""
+        target = self._read_gateway()
+        if (
+            self._fallback_read_refused
+            and getattr(target, "is_connected", False) is True
+            and not self._fallback_refusal_stands()
+        ):
+            self._fallback_read_refused = False
+            LOGGER.debug(
+                "%s %s: the gateway is available again; illuminance sensor %s will be polled again",
+                self._gateway_handler.log_id,
+                self.entity_id,
+                self._where,
+            )
+        super()._handle_availability_update()
 
-        Only used by the generic entity update service.
-        """
-        await self._gateway_handler.send_status_request(
+    async def async_update(self) -> None:
+        """Poll illuminance unless ZigBee, an addressed bus push arrived recently, or the read was refused."""
+        if self._is_zigbee:
+            return
+        if getattr(self._gateway_handler, "illuminance_request_refused", False) is True:
+            return
+        if self._push_is_fresh():
+            return
+        if self._fallback_read_refused:
+            if self._fallback_refusal_stands():
+                return
+            self._fallback_read_refused = False
+        readings_before = self._readings
+        served_by = self._read_gateway()
+        asked_on = getattr(served_by, "event_connections", None)
+        written = await self._gateway_handler.send_status_request(
             OWNLightingCommand.get_illuminance(self._where)
         )
+        if isinstance(written, asyncio.Future):
+            written.add_done_callback(
+                lambda future: self._poll_read_done(future, readings_before, served_by, asked_on)
+            )
+
+    def _latch_refusal_if_silent(
+        self,
+        written: asyncio.Future[Any],
+        readings_before: int,
+        served_by: Any,
+        asked_on: Any,
+    ) -> None:
+        """Latch refusal when the gateway remained connected on the same session and no reading arrived."""
+        gateway = served_by if served_by is not None else self._gateway_handler
+        if getattr(gateway, "is_connected", False) is not True:
+            return
+        connections = getattr(gateway, "event_connections", None)
+        written_by, written_on = getattr(written, "_written_under", None) or (None, None)
+        if written_by is gateway and isinstance(written_on, int):
+            asked_on = written_on
+        if isinstance(asked_on, int) and connections != asked_on:
+            return
+        if gateway is not self._read_gateway():
+            return
+        if self._readings != readings_before:
+            return
+        self._fallback_read_refused = True
+        self._fallback_refused_by = gateway
+        self._fallback_refused_on_connection = connections
+        LOGGER.debug(
+            "%s %s: illuminance read for %s produced no bus reply; pausing polls until reconnect or report",
+            self._gateway_handler.log_id,
+            self.entity_id,
+            self._where,
+        )
+
+    def _poll_read_done(
+        self,
+        written: asyncio.Future[Any],
+        readings_before: int,
+        served_by: Any = None,
+        asked_on: Any = None,
+    ) -> None:
+        """Latch refusal when a poll NACKed/timed out (or empty-ACKed) with no reading received.
+
+        Stand-alone detectors answer on the event session with ``WHERE=0 / 00 / 00#4#IF`` ~165 ms
+        after TX — either before a ~2 s command-session NACK or shortly after an immediate empty
+        ACK (``_empty_reply=True`` on MH202, MH201, L4686SDK). Responsive standalone sensors
+        increment ``_readings`` within the window and continue polling on schedule, whereas
+        unanswered/offline addresses pause polling until reconnect, failover, or a passive report.
+        """
+        if self._has_been_removed:
+            return
+        if not written.cancelled():
+            if getattr(written, "_empty_reply", False) is True and self._readings == readings_before:
+                handle: asyncio.TimerHandle
+
+                def _on_timeout() -> None:
+                    if handle in self._empty_ack_refusal_handles:
+                        self._empty_ack_refusal_handles.remove(handle)
+                    self._latch_refusal_if_silent(written, readings_before, served_by, asked_on)
+
+                handle = asyncio.get_running_loop().call_later(
+                    RECENT_ACKED_DIMENSION_WINDOW_S + 0.05,
+                    _on_timeout,
+                )
+                self._empty_ack_refusal_handles.append(handle)
+            return
+        if not (
+            getattr(written, "_gateway_nack", False) is True
+            or getattr(written, "_command_timeout", False) is True
+        ):
+            return
+        self._latch_refusal_if_silent(written, readings_before, served_by, asked_on)
 
     @callback
     def handle_event(self, message: OWNLightingEvent) -> None:
@@ -2525,9 +2888,44 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
             self._gateway_handler.log_id,
             message.human_readable_log,
         )
+        self._cancel_empty_ack_refusal_timers()
         self._attr_native_value = message.illuminance
+        self._readings += 1
+        self._bus_state_complete = True
+        self._fallback_read_refused = False
+        if not message_is_broadcast_where(message):
+            self._last_push_at = time.monotonic()
         self._publish_state()
         return None
+
+
+def _rehome_four_zone_master_sensor(
+    sensor: MyHOMEEntity, device_id: str, name: str, manufacturer: str, model: str
+) -> None:
+    """Change the device for a queued or live master sensor without changing its zone UID."""
+    sensor._device_id = device_id
+    sensor._device_name = name
+    sensor._manufacturer = manufacturer
+    sensor._model = model
+    clean_dev_id = str(device_id).removeprefix("4-")
+    identifiers = {(DOMAIN, f"{sensor._gateway_handler.mac}-4-{clean_dev_id}")}
+    via_id = sensor._gateway_handler.device_registry_id
+    sensor._attr_device_info = (
+        DeviceInfo(
+            identifiers=identifiers,
+            name=name,
+            manufacturer=manufacturer,
+            model=model,
+            via_device_id=via_id,
+        )
+        if via_id
+        else DeviceInfo(
+            identifiers=identifiers,
+            name=name,
+            manufacturer=manufacturer,
+            model=model,
+        )
+    )
 
 
 class MyHOMEActuatorOutputSensor(MyHOMEEntity, SensorEntity):
@@ -2627,32 +3025,10 @@ class MyHOMEActuatorOutputSensor(MyHOMEEntity, SensorEntity):
         model: str,
         central_where: str,
     ) -> None:
-        """Attach this actuator output sensor to its unified 4-zone central unit ``#0#N``."""
-        self._device_id = device_id
-        self._device_name = name
-        self._manufacturer = manufacturer
-        self._model = model
+        """Move this output to the 4695 and stop following the 99-zone central unit."""
         self._four_zone_central_where = central_where
         self._unsub_central_mode()
-        clean_dev_id = str(device_id).removeprefix("4-")
-        identifiers = {(DOMAIN, f"{self._gateway_handler.mac}-4-{clean_dev_id}")}
-        via_id = self._gateway_handler.device_registry_id
-        self._attr_device_info = (
-            DeviceInfo(
-                identifiers=identifiers,
-                name=name,
-                manufacturer=manufacturer,
-                model=model,
-                via_device_id=via_id,
-            )
-            if via_id
-            else DeviceInfo(
-                identifiers=identifiers,
-                name=name,
-                manufacturer=manufacturer,
-                model=model,
-            )
-        )
+        _rehome_four_zone_master_sensor(self, device_id, name, manufacturer, model)
 
     @callback
     def _handle_central_mode_update(self, master_mode: HVACMode) -> None:
@@ -2925,6 +3301,18 @@ class MyHOMEClimateTemperatureSensor(_MyHOMEClimateZoneSensor):
             is_superseded=is_superseded,
         )
 
+    def rehome_to_four_zone_central(
+        self,
+        *,
+        device_id: str,
+        name: str,
+        manufacturer: str,
+        model: str,
+        central_where: str,
+    ) -> None:
+        """Keep the original probe subscription when its central unit takes over."""
+        _rehome_four_zone_master_sensor(self, device_id, name, manufacturer, model)
+
     @callback
     def handle_event(self, message: OWNHeatingEvent) -> None:
         """Update temperature from WHO=4 Dimension 0 readings for this zone."""
@@ -2993,3 +3381,77 @@ class MyHOMEClimateHumiditySensor(_MyHOMEClimateZoneSensor):
         if val is not None and not (0.0 <= val <= 100.0):
             return
         self._apply_reading(message, val)
+
+
+@dataclass(frozen=True, kw_only=True)
+class MyHOMEGatewaySensorEntityDescription(SensorEntityDescription):
+    """Describes a gateway-level diagnostic sensor (#1108)."""
+
+    value_fn: Callable[[MyHOMEGatewayHandler], datetime | int | None]
+
+
+GATEWAY_DIAGNOSTIC_SENSORS: tuple[MyHOMEGatewaySensorEntityDescription, ...] = (
+    MyHOMEGatewaySensorEntityDescription(
+        key="connected_since",
+        translation_key="connected_since",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=True,
+        value_fn=lambda gateway: gateway.connected_since,
+    ),
+    MyHOMEGatewaySensorEntityDescription(
+        key="event_connections",
+        translation_key="event_connections",
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        value_fn=lambda gateway: gateway.event_connections,
+    ),
+)
+
+
+class MyHOMEGatewayDiagnosticSensor(SensorEntity):
+    """Diagnostic sensor reporting the connection state of a single MyHOME gateway (#1108)."""
+
+    entity_description: MyHOMEGatewaySensorEntityDescription
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(
+        self,
+        gateway: MyHOMEGatewayHandler,
+        description: MyHOMEGatewaySensorEntityDescription,
+    ) -> None:
+        """Initialize the gateway diagnostic sensor."""
+        self.entity_description = description
+        self._gateway_handler = gateway
+        raw_uid = getattr(gateway, "unique_id", None)
+        gateway_id = raw_uid if isinstance(raw_uid, str) and raw_uid else str(gateway.mac)
+        self._attr_unique_id = f"{gateway_id}-gateway-{description.key}"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, gateway_id)})
+
+    @property
+    def available(self) -> bool:
+        """Follow this gateway's own grace-filtered availability (never standby-masked)."""
+        return bool(self._gateway_handler.own_available)
+
+    @property
+    def native_value(self) -> datetime | int | None:
+        """Return the current diagnostic value from the gateway handler."""
+        return self.entity_description.value_fn(self._gateway_handler)
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to this gateway's own connection state updates."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                self._gateway_handler.connection_state_signal,
+                self._handle_connection_state_update,
+            )
+        )
+
+    @callback
+    def _handle_connection_state_update(self) -> None:
+        """Publish updated state when this gateway's own connection state changes."""
+        self.async_write_ha_state()

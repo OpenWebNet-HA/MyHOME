@@ -1,9 +1,13 @@
 import asyncio
 import inspect
 import math
+import re
 import time
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
 from typing import Any, cast
+from weakref import WeakMethod
 
 from homeassistant.components.climate import (
     ClimateEntity,
@@ -19,13 +23,15 @@ from homeassistant.const import (
     Platform,
     UnitOfTemperature,
 )
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State, callback
+from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.restore_state import ExtraStoredData
+from homeassistant.util.unit_conversion import TemperatureConverter
 from OWNd.message import (
     CLIMATE_MODE_AUTO,
     CLIMATE_MODE_COOL,
@@ -58,11 +64,11 @@ from OWNd.message import (
 from .climate_discovery import (
     ZoneDiscovery,
     _two_digit_interface,
-    _zone_address,
     _zone_route_keys,
     is_local_offset_release,
     is_pump_call,
 )
+from .command_delivery import _consume_future_exception
 from .const import (
     BUS_ROUTING,
     CONF_CENTRAL,
@@ -94,17 +100,28 @@ from .gateway import (
     KNOB_READ_IN_SILENT_ZONE_POLL,
     SILENT_ZONE_GRACE,
     MyHOMEGatewayHandler,
+    Who4Epoch,
+    Who4Session,
+    ZoneOffsetRead,
+    ZoneReadGuard,
+    four_zone_topology,
+    who4_read_turn,
+    who4_session,
+    who4_stopped,
 )
-from .gateway_events import note_central_unit_report
+from .gateway_events import ambiguous_central_report, note_central_unit_report
 from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .poll_health import PollHealth
 from .thermo_switch import load_thermo_switch_subentries
 from .topology import defined_callable
 from .where_grammar import (
     _is_f422_interface,
+    bus_interface_from_message,
     canonical_thermo_zone,
     central_report_zone,
     central_unit_where,
+    controlled_zone_address,
+    controlled_zone_parts,
     four_zone_central_where,
     four_zone_central_zone,
     four_zone_controlled_zone,
@@ -120,6 +137,7 @@ from .where_grammar import (
     thermo_dim20_status,
     thermo_event_actuator,
     thermo_event_interface,
+    thermo_event_zone,
     thermo_zone_sensor_target,
     validate_standalone_zones,
     zone_number,
@@ -177,6 +195,10 @@ _PROTECTION_FRAME_WINDOW = 2.0
 # subordinate zones N+1..N+3 and the trailing *4*110x*#0#N## report (~1.56 s on 3 zones in
 # #994 trace 2 frames 56-65, ~2.1 s on 4 zones).
 _FOUR_ZONE_BURST_WINDOW = 5.0
+# Let a matching command-session response catch up with its event copy.
+_CENTRAL_POLL_GRACE = 0.1
+
+
 _ZONE_CONTEXT_MODES = {"heating": HVACMode.HEAT, "cooling": HVACMode.COOL, "automatic": HVACMode.AUTO}
 _ZONE_STATES_ON = ("setpoint", "comfort", "eco", "manual")
 _ZONE_STATES_OFF = ("protection", "off")
@@ -262,8 +284,7 @@ _CENTRAL_FLAG_WHATS = (22, 23, 24, 30, 31)
 _GENERIC_ZONE_FRAME_HOLD = 0.5
 _CONDITIONING_SEASONS = (SEASON_CONDITIONING, "cooling")
 
-# How long the fan speed poll waits for the one-shot dimension 19 answer (*#4*Z*19##,
-# 0.11 s on the live F461) before asking as it did before.
+# Time after dispatch of *#4*Z*19## before a configured fan may use the YAML fallback.
 FAN_COIL_SIDES_WAIT = 30.0
 
 # Mode digit of a setpoint write (*#4*W*#14*TTTT*M##). Legrand WHO 4 p. 8 and
@@ -273,6 +294,13 @@ FAN_COIL_SIDES_WAIT = 30.0
 # codes (90/91/92 for a zone, C1 12/22/02 for the central unit). Writing generic
 # mode 3 in async_set_temperature keeps the plant's existing season.
 SETPOINT_WRITE_MODE = CLIMATE_MODE_AUTO
+
+# Restrict the measured refusal to plain zone addresses. Fan speed (#11) always
+# uses Z and AUTO (311) always uses #Z, regardless of the standalone argument.
+_PLAIN_ZONE = r"(?:0?[1-9]|[1-9][0-9])"
+_DIRECT_ZONE_OVERRIDE = re.compile(
+    rf"\*#4\*{_PLAIN_ZONE}\*#14\*.+##|\*4\*(?:303|102|202|302|0|1)\*{_PLAIN_ZONE}##"
+)
 
 # How long a zone setpoint written in the ``#Z`` form (``*#4*#Z*#14*T*M##``, zone via the
 # central unit, WHO 4 p. 6) waits for the plant to confirm it, and the direct form after it.
@@ -286,7 +314,7 @@ SETPOINT_WRITE_MODE = CLIMATE_MODE_AUTO
 SETPOINT_CONFIRM_TIMEOUT = 3.0
 # How long the write itself may take to be acknowledged: as LOCK_WRITE_TIMEOUT (lock.py),
 # reopening an idle command session can take OWNd's whole reconnect loop before the frame goes out.
-SETPOINT_DELIVERY_TIMEOUT = 15.0
+SETPOINT_DELIVERY_TIMEOUT = 30.0
 # After the central unit answered for the zone without the written setpoint: how long its
 # setpoint report may still follow before the zone is read (2 ms after the mode frame on an
 # F461, 03:34:22.797 / .799 in standalone_zone_2026_11_18; an F455 does not show it).
@@ -294,11 +322,32 @@ SETPOINT_CENTRAL_REPORT_GRACE = 0.5
 # How long the read ``*#4*Z*14##`` that settles an unconfirmed write may take (a zone answered it
 # in 0.09-0.51 s on the F461 and the F455; a dead zone of a MyHomeServer1 was NACKed after ~6.4 s).
 SETPOINT_READ_TIMEOUT = 10.0
+# A writer may wait through a slow pair. Only independently dispatched
+# replies share the longer window, never unsolicited status bursts.
+LOCAL_OFFSET_RECONCILE_TIMEOUT = 40.0
+# A busy worker may be opening a connection. Only charge the reply budget
+# once its pre-wire guard has committed the request.
+OFFSET_ADMISSION_TIMEOUT = 16.0
+OFFSET_RESPONSE_TIMEOUT = 13.0
+_ACTIVE_OFFSET_PAIR_WINDOW = 4.0
+# Window (anchored at send/ACK) for matching the zone's own Dim 12 write echo so a subsequent
+# sub-second physical dial turn is not misclassified as the Dim 13 tail of that status burst.
+PENDING_DIM12_ECHO_WINDOW = 4.0
+# Short coalesce delay before polling *#4*Z*12## after a changed plain Dim 14 or a Gen A/B/C
+# 1-frame central zone manual report (*4*{110,210,310}*#Z##); cancelled if Dim 12/14 arrives first.
+EXTERNAL_SETPOINT_RECONCILE_DELAY = 0.25
 
 # Core 2026.11 renames the ClimateEntity temperature API to native_* and logs the
 # old names as deprecated (unsupported from 2027.11). Older cores, down to the
 # minimum 2026.8, only read the old names; MyHOMEClimate bridges them while they do.
 _NATIVE_TEMPERATURE_API = hasattr(ClimateEntity, "native_temperature_unit")
+
+
+def _write_read_timeout(session: Who4Session, base: float) -> float:
+    """Budget one paced read per queued writer, capped at a full 99-zone plant."""
+    target = session[0]
+    queued = len(getattr(target, "_who4_urgent", ())) + len(getattr(target, "_write_probes", ()))
+    return base + min(99, max(0, queued - 1)) * (EMPTY_REPLY_SETTLE + 2.0)
 
 
 def _delivered(written: object) -> bool:
@@ -332,10 +381,15 @@ async def async_setup_entry(
         """The entity of one zone or central unit, from its ``myhome.yaml`` entry where it has one."""
         where, interface = ctx.address.where, ctx.address.interface
         clean_where = where.removeprefix("4-")
+        device_id = ctx.key
+        if clean_where == "0":
+            clean_where = "#0"
+            where = "#0"
+            device_id = f"#0{BUS_ROUTING}{interface}" if interface else "#0"
         master_zone = four_zone_central_zone(clean_where)
         zone = master_zone.zfill(2) if master_zone is not None else zone_number(where)
         suffix = f"{zone}I{interface}" if interface else zone
-        is_central = clean_where in ("0", "#0") or is_four_zone_central_where(clean_where) or (
+        is_central = clean_where == "#0" or is_four_zone_central_where(clean_where) or (
             ctx.source != "bus" and bool(cfg.get(CONF_CENTRAL, False))
         )
         # One default name whatever the source: a central unit found on the bus was "Climate
@@ -353,7 +407,7 @@ async def async_setup_entry(
         )
         entity = MyHOMEClimate(
             hass=hass,
-            device_id=ctx.key,
+            device_id=device_id,
             who=ctx.who,
             where=where,
             interface=interface,
@@ -364,7 +418,7 @@ async def async_setup_entry(
             # like autodiscovery, while a central unit has no valve status and supports
             # both seasons by default.
             cooling=cfg.get(CONF_COOLING_SUPPORT, True) if is_central else cfg.get(CONF_COOLING_SUPPORT),
-            fan=cfg.get(CONF_FAN_SUPPORT, False),
+            fan=cfg.get(CONF_FAN_SUPPORT),
             humidity=cfg.get(CONF_HUMIDITY_SUPPORT, False),
             standalone=(
                 True
@@ -379,8 +433,8 @@ async def async_setup_entry(
                 (master := four_zone_central_zone(clean_where)) is not None
                 and not zones._has_separate_master_zone(master, interface)
             ),
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
-            model=cfg.get(CONF_DEVICE_MODEL, default_model),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            model=cfg.get(CONF_DEVICE_MODEL) or default_model,
             gateway=gateway,
         )
         return entity
@@ -392,8 +446,14 @@ async def async_setup_entry(
         for ent in entity_list:
             if not isinstance(ent, MyHOMEClimate) or is_actuator_where(ent._where):
                 continue
+            # A compound entry may have followed its physical zone in YAML.
+            if ent._slave_controller is not None:
+                ent._set_standalone_detected(True)
+                ent._refresh_hvac_modes()
             zkey: str | None = None
             if not ent._central and (c_zone := canonical_thermo_zone(ent._where)) is not None:
+                if controlled_zone_parts(ent._where):
+                    c_zone = ent._where.removeprefix("4-")
                 zkey = f"{c_zone}{BUS_ROUTING}{ent._interface}" if ent._interface else c_zone
             elif ent._central and (master := four_zone_central_zone(ent._where)) is not None:
                 zkey = f"#0#{master}{BUS_ROUTING}{ent._interface}" if ent._interface else f"#0#{master}"
@@ -413,17 +473,26 @@ async def async_setup_entry(
                     return _untrack_climate
 
                 bind_entity_lifecycle(ent, _attach_climate)
+                # The pruner must see the new owner even before HA registers it.
+                if ent._unified_master and (master := four_zone_central_zone(ent._where)) is not None:
+                    zones._prune_superseded_master_zone((master, ent._interface), target=ent)
         async_add_entities(entity_list, *args, **kwargs)
 
     zones = ZoneDiscovery(hass, config_entry, runtime, build)
     zones.correct_saved_central_address()
-    PlatformDiscovery(
+    discovery = PlatformDiscovery(
         hass, config_entry, _add_and_track_climates,
         platform=PLATFORM, who="4", event_type=OWNHeatingEvent, build=zones.build,
         accept=zones.accept, reject_registry_entry=zones.duplicate, known_keys=zones.known_keys,
-        address=_zone_address, route_keys=_zone_route_keys,
+        address=zones.address, route_keys=_zone_route_keys,
         general_is_device=True,  # WHERE=0 frames name their zone in a parameter; _zone_address decides
-    ).start()
+    )
+    zones.replay = discovery.handle_message
+    # start() subscribes the router synchronously. HA can defer async_added_to_hass
+    # until after the sweep has started, so register registry/YAML addresses here.
+    known = discovery.start()
+    if any(isinstance(ent, MyHOMEClimate) and ent._request_where == "#0" for ent in known):
+        gateway.register_known_central_status("#0")
     zones.start_reads()
     return True
 
@@ -442,6 +511,106 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
     return True
 
 
+@dataclass(slots=True)
+class _ZoneModeCheck:
+    """One mode write, including a possible direct retry on the same bus."""
+
+    mode: HVACMode
+    reported: asyncio.Future[None]
+    session: Who4Session
+    echo: str | None = None
+    dim12_at: float | None = None
+
+
+@dataclass(slots=True)
+class _OffsetPair:
+    """One attempt to read a dial's effective and nominal setpoints."""
+
+    session: Who4Session
+    attempt_id: int
+    mode: tuple[HVACMode | None, str | None, str | None]
+    dim12_dispatched_at: float | None = None
+    dim14_dispatched_at: float | None = None
+    dim12_seen_at: float | None = None
+    dim14_seen_at: float | None = None
+    timer: asyncio.TimerHandle | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ScheduleConfirmation:
+    """One exact C0 answer for this entity (one CU and interface)."""
+
+    source: Any
+    session: Who4Epoch
+    season: str | None
+    kind: str
+    number: int
+    raw: str
+    received: float
+
+    @property
+    def current(self) -> bool:
+        return not who4_stopped((self.source, self.session))
+
+
+@dataclass(frozen=True, slots=True)
+class _ClimateExtraStoredData(ExtraStoredData):
+    """Native readings and setpoints, independent of HA's display units."""
+
+    current_temperature: float | None
+    target_temperature: float | None
+    local_target_temperature: float | None
+    nominal_temperature: float | None
+    local_offset: float
+    version: int = 1
+    unit: UnitOfTemperature = UnitOfTemperature.CELSIUS
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _finite_temperature(value: object) -> float | None:
+    """Accept finite numbers and numeric strings from storage."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _program_number(value: object) -> int | None:
+    """Only weekly programs 1 through 16 can be selected."""
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 16:
+        return None
+    return value
+
+
+def _validated_program(message: OWNHeatingEvent, raw_what: str, what_code: str) -> int | None:
+    """Check holiday return programs before trusting OWNd 2.0.3's last two digits."""
+    program = _program_number(getattr(message, "program", None))
+    if program is None:
+        return None
+    if what_code in ("115", "215", "315", "3000") or (
+        len(what_code) == 5
+        and what_code.isascii()
+        and what_code.isdigit()
+        and what_code[:2] in ("13", "23", "33")
+        and 1 <= int(what_code[2:]) <= 255
+    ):
+        param = raw_what.partition("#")[2].partition("#")[0]
+        if not (
+            len(param) == 4
+            and param.isascii()
+            and param.isdigit()
+            and param[:2] in ("11", "21", "31")
+            and 1 <= int(param[2:]) <= 16
+        ):
+            return None
+    return program
+
+
 class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     _unrecorded_attributes = frozenset({"actuator_levels"})
 
@@ -454,7 +623,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         where: str,
         heating: bool,
         cooling: bool | None,
-        fan: bool,
+        fan: bool | None,
         standalone: bool | None,
         central: bool,
         manufacturer: str,
@@ -467,7 +636,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if interface is None and BUS_ROUTING in where:
             base_where, _, inline_interface = where.rpartition(BUS_ROUTING)
             if (
-                base_where
+                base_where.removeprefix("4-")
                 and inline_interface.isascii()
                 and inline_interface.isdigit()
                 and 1 <= len(inline_interface) <= 2
@@ -503,13 +672,23 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._unified_master = unified_master and is_four_zone_central_where(self._where)
         # None: not configured. A zone then follows the plant, see the standalone property.
         self._standalone_config = False if self._central else standalone
+        self._four_zone = four_zone_topology(gateway)
+        self._zone_number = None if self._central or is_actuator_where(where) else canonical_thermo_zone(where)
+        self._compound = controlled_zone_parts(where)
+        if (master := four_zone_central_zone(where)) is not None:
+            self._four_zone.masters.add((self._interface, master))
+        if self._compound and self._standalone_config is not True:
+            self._four_zone.confirm(self._interface, *self._compound)
         # A zone nobody configured, on a plant with a central unit: how it is written comes from
         # the bus. ``_standalone_detected`` once a setpoint the zone did not take through the
         # central unit was taken in the direct form (``_confirm_setpoint_write``), until the
         # central unit reports the zone in the ``#Z`` form again (``_note_central_zone_report``,
         # which sets ``_central_zone_seen``).
-        self._central_zone_seen = False
-        self._standalone_detected = False
+        self._central_zone_seen = (
+            self._interface is None and self._zone_number is not None
+            and self._zone_number in self._four_zone.reported_by_3550
+        )
+        self._standalone_detected = self._slave_controller is not None
         # Whether the zone's own (plain ``Z``) frames last said it is off or in protection; None
         # until one came. Not the mode shown: an F455 turns that to AUTO for a moment with its
         # made-up ``*4*311*#Z##`` (``_asleep``).
@@ -518,6 +697,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # came, and the running check of that season against the central unit's
         # (``_check_season_against_central``).
         self._own_season: str | None = None
+        self._own_season_session: Who4Session | None = None
+        self._central_fan_session: Who4Session | None = None
+        self._temperature_session: Who4Session | None = None
         self._own_season_reported: asyncio.Event | None = None
         self._season_check_task: asyncio.Task[None] | None = None
         # The setpoint write waiting for its confirmation: the nominal written, the value
@@ -551,9 +733,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._attr_native_temperature_unit = UnitOfTemperature.CELSIUS
         self._attr_precision = 0.1
         self._attr_target_temperature_step = 0.5
-        self._attr_min_temp = 5
-        # BTicino 4695 ROM 0x0EA350..0x0EA3AB enforces B6 in 0x0A..0x46 (5.0..35.0 °C) on C1 02/12/22.
-        self._attr_max_temp = 35 if self._is_four_zone_central else 40
 
         # HVACMode.OFF is always available, so climate.turn_off / turn_on must be
         # advertised explicitly (mandatory since core 2025.1).
@@ -571,6 +750,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # Fan mode support (fancoil 3-speed + auto)
         self._fan: bool = False
         self._fan_configured: bool = bool(fan and not self._central)
+        self._discover_fan = fan is None
         self._attr_fan_mode: str | None = None
         self._attr_fan_modes: list[str] | None = None
         self._running_fan_speed: str | None = None
@@ -602,10 +782,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # When the one-shot *#4*Z*19## was asked (a fan coil showed up before dimension 19
         # did): while its answer is pending the fan speed is not polled blindly.
         self._fan_coil_sides_asked_at: float | None = None
-        # The dimension 19 request was queued while a sweep held the zone requests back.
-        self._fan_coil_sides_held = False
-        # True once a one-shot *#4*Z*19## probe has been answered (guards single-side replies).
+        self._sides_session: Who4Session | None = None
+        self._sides_state: str | None = None
+        self._sides_timer: asyncio.TimerHandle | None = None
+        self._sides_guard: ZoneReadGuard | None = None
         self._fan_coil_sides_probed = False
+        self._fan_visit: tuple[Any, Who4Epoch, str] | None = None
+        self._fan_guard: ZoneReadGuard | None = None
+        self._fan_attempts = 0
+        self._fan_mode_session: Who4Session | None = None
         if fan and not self._central:
             self._enable_fan_mode()
 
@@ -620,6 +805,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._season_reported = False
         # Central unit: the protection mode last reported (102 antifreeze, 202 thermal protection).
         self._central_operation: str | None = None
+        self._central_timed_manual: bool = False
+        self._timed_manual_hours: int | None = None
+        self._season_session: Who4Session | None = None
+        self._schedule_confirmation: _ScheduleConfirmation | None = None
+        self._central_ambiguity: tuple[Any, ...] | None = None
+        self._central_poll_task: asyncio.Task[None] | None = None
+        self._central_poll_needed = False
+        self._inconclusive_reply: tuple[Any, ...] | None = None
+        self._last_central_event: tuple[Who4Session, str] | None = None
         # Zone: the operation last reported with its mode (``_ZONE_OPERATION``), None when the
         # zone is off or has not said.
         self._zone_operation: str | None = None
@@ -653,11 +847,16 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # How many reports of its own state the central unit has made in this session: `off` and
         # the program are not shown over a report that came while their delivery was awaited.
         self._central_report_count = 0
-        # Operating-mode reports with an explicit season (idle is True/False, e.g. 102/202/1101/2101;
-        # excludes bare season selectors *4*0/#1*#0## so a late echo cannot wake the cross-season settle).
+        # Only operating-mode reports advance this counter. The latest one can be
+        # seasonless (303/302 or vacation). Selectors, echoes and flags never qualify.
         self._central_mode_report_count = 0
         self._central_mode_reported_season: str | None = None
         self._central_season_report_event = asyncio.Event()
+        self._central_off_seq = 0
+        self._pending_central_off: tuple[int, float] | None = None
+        self._central_status_receipt: asyncio.Future[float] | None = None
+        self._central_manual_verified = False
+        self._central_target_restore_blocked = False
         self._central_unloading = False
         # The gateway's ``central_season_learned_at`` when it learned its season from this entity's
         # own echoed command (the dispatcher stores it before the echo is filtered): that season
@@ -674,7 +873,22 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._target_temperature: float | None = None
         self._local_offset: float = 0
         self._local_offset_reported = False
+        self._local_offset_dim13_numeric = False
+        self._local_offset_numeric_known = False
+        self._local_offset_reconcile_needed = False
+        self._local_offset_reconcile_sent = False
+        self._offset_pair: _OffsetPair | None = None
+        self._offset_attempt_id = 0
+        self._offset_exhausted: _OffsetPair | None = None
+        self._last_non_numeric_dim13: tuple[str, float] | None = None
+        self._local_offset_reconcile_event = asyncio.Event()
+        self._local_offset_reconcile_event.set()
         self._local_offset_read_sent = False
+        self._offset_read: ZoneOffsetRead | None = None
+        self._offset_session: Who4Session | None = None
+        self._command_intent_gen = 0
+        self._intent_changed: asyncio.Future[None] | None = None
+        self._mode_check: _ZoneModeCheck | None = None
         self._zone_status_request_sent = False  # *#4*Z## went out: it asks for the knob too
         self._startup_poll_done = False  # startup _async_send_zone_polls() ran (sent or skipped)
         self._knob_pos: str = "UNKNOWN"
@@ -702,7 +916,17 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._unpaired_dim12_at: float | None = None
         self._paired_burst: tuple[str, float] | None = None
         self._dim14_at: float | None = None
+        self._last_dim14_temperature: float | None = None
         self._written_target_temperature: tuple[float, float] | None = None
+        # Pending own setpoint write awaiting its matching Dim 12 echo:
+        # (on_the_wire_rounded, operation_id, send_monotonic_ts, is_direct).
+        self._dim12_echo: tuple[float, int, float, bool] | None = None
+        self._write_op_seq: int = 0
+        self._external_setpoint_unsub: CALLBACK_TYPE | None = None
+        self._external_setpoint_reads: set[int] = set()
+        self._generic_setpoint_seen = False
+        self._external_setpoint_polled_at: float | None = None
+        self._zone_unloading = False
         self._current_temperature_restored = False
         # True while the setpoint / the mode are what Home Assistant saved, not what the zone
         # said since the restart: the silent-zone poll (#466) does not take them for a report.
@@ -711,6 +935,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._restored_nominal: tuple[float, float] | None = None
         self._hvac_mode_restored = False
         self._humidity_reported = False
+        self._humidity_session: Who4Session | None = None
+        self._humidity_reported_at = 0.0
         self._climate_announced: bool = False
         self._temp_announced: bool = False
         self._humidity_announced: bool = False
@@ -719,6 +945,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._poll_health = PollHealth()
         # BTicino 3550 central unit (#0) diagnostic status flags (WHAT 20..24, 30, 31)
         self._remote_control: str | None = None
+        self._remote_control_session: int | None = None
         self._at_least_one_probe_off: bool = False
         self._at_least_one_probe_antifreeze: bool = False
         self._at_least_one_probe_manual: bool = False
@@ -797,7 +1024,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return "#0"
         if (master := four_zone_central_zone(where)) is not None:
             return f"#0#{master}"
-        return where
+        # Stock OWNd preserves #Z#C even with standalone=True. A 4695 drops
+        # that write, so only the physical probe number goes on the wire.
+        return self._compound[0] if self._compound else where
 
     @property
     def _is_unpollable_non_central_where(self) -> bool:
@@ -811,18 +1040,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     @staticmethod
     def _zone_request_number(where: str) -> str:
         """Plain zone number for status/dimension polls (``#Z`` / ``#Z#C`` / ``4-Z`` -> ``Z``)."""
-        clean = where.removeprefix("4-")
-        if clean.startswith("#") and clean.count("#") == 2:
-            z_part, c_part = clean[1:].split("#", 1)
-            if (
-                z_part.isascii()
-                and z_part.isdigit()
-                and 1 <= int(z_part) <= 99
-                and c_part.isascii()
-                and c_part.isdigit()
-                and 1 <= int(c_part) <= 99
-            ):
-                return str(int(z_part))
+        if parts := controlled_zone_parts(where):
+            return parts[0]
         return zone_number(where)
 
     @property
@@ -854,6 +1073,17 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         return not self._central and getattr(gateway, "zone_temperature_poll_needed", False) is True
 
     @property
+    def _has_bus_interface_routing(self) -> bool:
+        """Whether this entity is routed behind an F422 ``#4#II`` interface (not compound ``#4#C``)."""
+        # Only a controlled address can consume the leading #4# as zone 4.
+        # Bare routing on an explicitly standalone zone and malformed suffixes
+        # must still fail closed instead of targeting the local bus.
+        return self._interface is not None or (
+            BUS_ROUTING in self._full_where
+            and (self._compound is None or self._standalone_config is True)
+        )
+
+    @property
     def _interface_poll_refused(self) -> bool:
         """Whether WHO 4 polls are withheld because the zone sits behind an ``#4#II`` interface.
 
@@ -867,7 +1097,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         gateway = getattr(self, "_gateway_handler", None)
         return (
-            (self._interface is not None or BUS_ROUTING in self._full_where)
+            self._has_bus_interface_routing
             and getattr(gateway, "interface_zone_request_refused", False) is True
         )
 
@@ -1023,10 +1253,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
 
     def _companion_zone_payload(self, *, include_temperature: bool) -> dict[str, Any] | None:
-        """Build companion-sensor metadata for confirmed non-central climate zones (#981)."""
-        if self._central or is_probe(self._where) or is_actuator_where(self._where):
+        """Announce a confirmed zone or the built-in temperature probe of a 4695."""
+        if self._unified_master:
+            zone = four_zone_central_zone(self._where)
+        elif self._central or is_probe(self._where) or is_actuator_where(self._where):
             return None
-        zone = canonical_thermo_zone(self._where)
+        else:
+            zone = canonical_thermo_zone(self._where)
         if zone is None:
             return None
         clean_dev_id = str(self._device_id)
@@ -1039,13 +1272,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             "name": self._device_name,
             "manufacturer": self._manufacturer,
             "model": self._model,
-            "humidity": self._humidity,
+            "humidity": self._humidity and not self._unified_master,
             "current_humidity": (
-                self._attr_current_humidity if self._humidity_reported else None
+                self._attr_current_humidity if self._humidity_reported and not self._unified_master else None
             ),
         }
         if include_temperature:
-            # Never pass restored climate current_temperature (stored in HA display units, e.g. °F):
+            # Never pass a restored climate reading as a live measurement:
             # MyHOMEClimateTemperatureSensor restores its own native °C via RestoreSensor (#907).
             payload["temperature"] = (
                 None
@@ -1056,7 +1289,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     @callback
     def _announce_climate_zone(self) -> None:
-        """Notify the sensor platform that this confirmed non-central zone is live (#981)."""
+        """Notify the sensor platform that this confirmed zone is live (#981)."""
         target_hass = self.hass or self._hass
         if target_hass is None:
             return
@@ -1077,7 +1310,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     @callback
     def _announce_climate_humidity(self) -> None:
         """Notify the sensor platform when a zone reports Dimension 60 humidity (#981)."""
-        if not self._climate_announced or self._humidity_announced:
+        if self._unified_master or not self._climate_announced or self._humidity_announced:
             return
         target_hass = self.hass or self._hass
         if target_hass is None:
@@ -1092,6 +1325,28 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             payload,
         )
 
+    def _nominal_to_store(self) -> float | None:
+        """Keep the commanded setpoint separate from the setpoint in force or protection (#383)."""
+        if self._central and not self._has_four_zone_manual_nominal():
+            return None
+        restored = self._saved_nominal_in_force()
+        return restored if restored is not None else self._target_temperature
+
+    @property
+    def extra_restore_state_data(self) -> _ClimateExtraStoredData:
+        """Store the setpoint in force before HA converts it to the display unit."""
+        return _ClimateExtraStoredData(
+            current_temperature=self._attr_native_current_temperature,
+            target_temperature=self.native_target_temperature,
+            local_target_temperature=self._local_target_temperature,
+            # Keep verified #0 manual evidence in native storage only. The public
+            # nominal_temperature attribute remains specific to zones and #0#N.
+            nominal_temperature=(
+                self._target_temperature if self._central_manual_verified else self._nominal_to_store()
+            ),
+            local_offset=self._local_offset,
+        )
+
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return device specific attributes."""
@@ -1100,28 +1355,22 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             "local_target_temperature": self._local_target_temperature,
             "knob_pos": self._knob_pos,
         }
-        if (
-            not self._central or self._has_four_zone_manual_nominal()
-        ) and self._target_temperature is not None:
-            # The commanded setpoint (dimension 14 for a zone, or manual *4*110#TTTT*#0#N##
-            # / *4*210#TTTT*#0#N## on a 4-zone central unit), without the knob offset.
-            # ``temperature`` is the setpoint in force (dimension 12) and, while off or in
-            # antifreeze / thermal protection, the protection setpoint (#383): this is what
-            # the entity goes back to, and what a restart must not lose (see
-            # ``async_restore_last_state``).
-            restored_nominal = self._saved_nominal_in_force()
-            attrs["nominal_temperature"] = (
-                restored_nominal if restored_nominal is not None else self._target_temperature
-            )
+        if self._local_offset_reconcile_needed:
+            # Codes 7/8 share the initial "UNKNOWN" label. Keep uncertainty across restart.
+            attrs["local_offset_uncertain"] = True
+        if (nominal := self._nominal_to_store()) is not None:
+            attrs["nominal_temperature"] = nominal
         if self._season is not None:
             attrs["season"] = self._season
-        if self._program is not None:
+        confirmed = self._schedule_confirmation
+        current = confirmed is None or confirmed.current
+        if current and self._program is not None:
             attrs["program"] = self._program
         if self._holiday_days is not None:
             attrs["holiday_days"] = self._holiday_days
         if self._daily_holiday:
             attrs["daily_holiday"] = True
-        if self._scenario is not None:
+        if current and self._scenario is not None:
             attrs["scenario"] = self._scenario
         if self._is_four_zone_central and self._central_schedule_what is not None:
             attrs["central_schedule_what"] = self._central_schedule_what
@@ -1153,6 +1402,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # Learned from the bus, not configured: kept across restarts as well.
             attrs["cooling_seen"] = True
         if self._central:
+            if self._central_timed_manual:
+                attrs["timed_manual"] = True
+                if self._timed_manual_hours is not None:
+                    attrs["timed_manual_hours"] = self._timed_manual_hours
             if self._central_operation is not None:
                 attrs["central_operation"] = self._central_operation
             if self._remote_control is not None:
@@ -1168,8 +1421,58 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             attrs.update(self._poll_health.attributes())
         return attrs
 
+    async def _async_restore_temperatures(self, last_state: State) -> _ClimateExtraStoredData:
+        """Prefer a native snapshot even if HA's display unit changed between runs."""
+        try:
+            extra = await self.async_get_last_extra_data()
+            data = extra.as_dict() if extra is not None else None
+        except Exception:  # frenck-ignore: FRENCK-STY-04 - HA restore storage may raise arbitrary deserialization errors
+            data = None
+        if (
+            isinstance(data, dict)
+            and type(data.get("version")) is int
+            and data["version"] == 1
+            and data.get("unit") == UnitOfTemperature.CELSIUS
+        ):
+            attrs = data
+            current = _finite_temperature(attrs.get("current_temperature"))
+            target = _finite_temperature(attrs.get("target_temperature"))
+            nominal = _finite_temperature(attrs.get("nominal_temperature"))
+        else:
+            # Only HA's two standard attributes were stored in display units.
+            attrs = last_state.attributes
+            display_unit = self.hass.config.units.temperature_unit if self.hass is not None else None
+            if display_unit not in TemperatureConverter.VALID_UNITS:
+                display_unit = UnitOfTemperature.CELSIUS
+
+            def from_display(key: str) -> float | None:
+                value = _finite_temperature(attrs.get(key))
+                if value is None:
+                    return None
+                return round(TemperatureConverter.convert(value, display_unit, UnitOfTemperature.CELSIUS), 1)
+
+            current = from_display("current_temperature")
+            target = from_display("temperature")
+            # A legacy #0 display state has no verified manual evidence.
+            nominal = (
+                None if self._central and not self._is_four_zone_central
+                else _finite_temperature(attrs.get("nominal_temperature"))
+            )
+
+        raw_offset = _finite_temperature(attrs.get("local_offset"))
+        return _ClimateExtraStoredData(
+            current_temperature=current,
+            target_temperature=target,
+            local_target_temperature=_finite_temperature(attrs.get("local_target_temperature")),
+            nominal_temperature=nominal,
+            local_offset=int(raw_offset) if raw_offset is not None else 0,
+        )
+
     async def async_restore_last_state(self, last_state: State | None) -> None:
         """Restore climate state from HA storage."""
+        if last_state is not None:
+            # Read storage before checking which frames have already arrived on the bus.
+            temperatures = await self._async_restore_temperatures(last_state)
         if (
             last_state is not None
             and (
@@ -1189,6 +1492,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._mode_inferred = False
             self._generic_central_mode_active = False
             self._zone_operation = None
+            if self._central_fan_session is not None:
+                self._season = self._own_season
+                self._season_reported = self._own_season is not None
+                self._central_fan_session = None
+                self._refresh_fan_mode_feature()
             if self._own_off is True:
                 self._attr_hvac_mode = HVACMode.OFF
                 self._attr_hvac_action = HVACAction.OFF
@@ -1225,7 +1533,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._request_zone_dimension(20, again=True)
         # What the zone or central unit reported before it was added (the frames
         # ``ZoneDiscovery.build`` replays) is live and stays over the saved state.
-        mode_live = self._attr_hvac_mode is not None
+        mode_live = self._attr_hvac_mode is not None or self._central_timed_manual
         setpoint_live = self._local_target_reported or self._target_temperature is not None
         if last_state is not None:
             if not self._central:
@@ -1235,7 +1543,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._zone_operation = str(restored_zone_operation)
             else:
                 self._clear_unresponsive_issue()
-                rc_live = self._remote_control is not None
+                rc_live = self._remote_control_live
                 restored_rc = last_state.attributes.get("remote_control")
                 if not rc_live and restored_rc in ("enabled", "disabled"):
                     self._remote_control = str(restored_rc)
@@ -1283,32 +1591,26 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if not mode_live:
                 self._hvac_mode_restored = True
             saved_season = last_state.attributes.get("season")
-            four_zone_season_mismatch = (
-                self._is_four_zone_central
+            central_season_mismatch = (
+                self._central
                 and isinstance(saved_season, str)
                 and self._season is not None
                 and self._season_side(saved_season) != self._season_side(self._season)
             )
-            target_temp = last_state.attributes.get("temperature")
+            is_99_central = self._central and not self._is_four_zone_central
+            shown = temperatures.target_temperature
+            if shown is None:
+                shown = temperatures.local_target_temperature
             try:
                 saved_running = HVACMode(last_state.state) != HVACMode.OFF
             except (ValueError, TypeError):
                 saved_running = False  # ``unknown`` / ``unavailable``: the zone had said no mode
-            if target_temp is not None and not four_zone_season_mismatch:
-                try:
-                    shown = float(target_temp)
-                except (ValueError, TypeError):
-                    shown = None
-                saved_nominal: float | None = None
-                if shown is not None and (not self._central or self._is_four_zone_central):
-                    try:
-                        raw_nominal = last_state.attributes.get("nominal_temperature")
-                        saved_nominal = float(raw_nominal) if raw_nominal is not None else None
-                    except (ValueError, TypeError):
-                        saved_nominal = None
-                if shown is not None and setpoint_live:
+            if shown is not None and not central_season_mismatch:
+                saved_offset = temperatures.local_offset
+                saved_nominal = temperatures.nominal_temperature
+                if setpoint_live:
                     if not self._central:
-                        self._restore_knob_beside_live_setpoint(last_state)
+                        self._restore_knob_beside_live_setpoint(saved_offset)
                     if (
                         (
                             not self._central
@@ -1325,24 +1627,20 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._target_temperature = round(saved_nominal, 1)
                         self._restored_nominal = (self._target_temperature, self._target_temperature)
                         self._nominal_from_dim12 = False
-                if shown is not None and not setpoint_live:
+                else:
                     # The saved ``nominal_temperature`` is the commanded setpoint (dimension 14,
                     # or central manual setpoint on #0#N); the value shown can be the setpoint
                     # in force or a protection setpoint (#383). A state saved before the
                     # attribute existed keeps the old rules. A knob position the zone reported
                     # before the restore is live.
-                    try:
-                        saved_offset = int(float(last_state.attributes.get("local_offset") or 0))
-                    except (ValueError, TypeError):
-                        saved_offset = 0
                     if not self._local_offset_reported:
                         self._local_offset = saved_offset
                     self._restored_nominal = None
-                    saved_central_protection = self._is_four_zone_central and (
+                    saved_central_protection = self._central and (
                         last_state.attributes.get("central_operation")
                         in ("antifreeze", "thermal_protection")
                     )
-                    saved_central_schedule = self._is_four_zone_central and (
+                    saved_central_schedule = self._central and (
                         last_state.state == HVACMode.AUTO.value
                         or saved_unnumbered_schedule
                         or bool(last_state.attributes.get("daily_holiday"))
@@ -1351,16 +1649,35 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                             for attr in ("program", "scenario", "holiday_days")
                         )
                     )
+                    saved_99_manual = (
+                        is_99_central
+                        and saved_nominal == shown
+                        and saved_season in (SEASON_HEATING, "cooling", "conditioning")
+                    )
+                    # An OFF replay may precede restore. Only the matching native
+                    # manual snapshot survives it, never a legacy UI temperature.
+                    skip_99_non_manual_restore = is_99_central and (
+                        saved_central_protection
+                        or saved_central_schedule
+                        or self._central_target_restore_blocked
+                        or (mode_live and not (saved_99_manual and self._attr_hvac_mode == HVACMode.OFF))
+                    )
                     # Saved off, in 4-zone central protection, or with no mode and no commanded
                     # setpoint at all (``unknown``: a setpoint in force that came before the
                     # mode): the value shown can be a protection or schedule setpoint, so only
                     # a saved commanded setpoint is taken.
+                    # Legacy #0 OFF restore exception (test_climate_setpoint_in_force.py:398):
+                    # a 99-zone central unit saved in plain OFF without schedule/protection
+                    # metadata restores its saved temperature as unverified until a live report.
                     maybe_protection = (not self._central or self._is_four_zone_central) and (
                         last_state.state == HVACMode.OFF.value
                         or saved_central_protection
                         or (not saved_running and saved_nominal is None)
                     )
-                    if not (self._is_four_zone_central and mode_live and self._has_central_schedule):
+                    if (
+                        not (self._is_four_zone_central and mode_live and self._has_central_schedule)
+                        and not skip_99_non_manual_restore
+                    ):
                         if maybe_protection:
                             self._target_temperature = (
                                 round(saved_nominal, 1) if saved_nominal is not None else None
@@ -1413,6 +1730,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._local_target_base = None
                         self._local_target_temperature = shown
                         self._target_temperature_restored = True
+                        self._central_manual_verified = saved_99_manual
                         if (
                             maybe_protection
                             and mode_live
@@ -1427,8 +1745,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if not mode_live:
                 if "program" in last_state.attributes:
                     try:
-                        self._program = int(last_state.attributes["program"])
-                    except (ValueError, TypeError):
+                        saved_program = last_state.attributes["program"]
+                        self._program = _program_number(
+                            int(saved_program) if isinstance(saved_program, str) else saved_program
+                        )
+                    except ValueError:
                         pass
                 if "holiday_days" in last_state.attributes:
                     try:
@@ -1447,15 +1768,23 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._central_schedule_what = saved_schedule_what
                     elif last_state.state == HVACMode.AUTO.value:
                         self._central_schedule_what = "3100"
-            restored_current = last_state.attributes.get("current_temperature")
+                if (
+                    self._central
+                    and last_state.attributes.get("timed_manual") is True
+                    and self._attr_hvac_mode in (HVACMode.HEAT, HVACMode.COOL)
+                    and self._central_operation is None
+                    and not self._has_central_schedule
+                ):
+                    self._central_timed_manual = True
+                    hours = last_state.attributes.get("timed_manual_hours")
+                    if type(hours) is int and hours > 0:
+                        self._timed_manual_hours = hours
+            restored_current = temperatures.current_temperature
             if restored_current is not None and self._attr_native_current_temperature is None:
                 # Shown until the zone reports again, flagged so it is not taken for a reading:
                 # SCS-only gateways may not hear from a standalone thermostat for a long time (#185).
-                try:
-                    self._attr_native_current_temperature = float(restored_current)
-                    self._current_temperature_restored = True
-                except (ValueError, TypeError):
-                    pass
+                self._attr_native_current_temperature = restored_current
+                self._current_temperature_restored = True
             saved_actuators = last_state.attributes.get("actuators")
             if isinstance(saved_actuators, dict):
                 self._remembered_actuators = tuple(
@@ -1475,6 +1804,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 last_state.attributes.get("standalone_detected") is True
                 and not self._central
                 and self._standalone_config is None
+                and not self._central_zone_seen
             ):
                 # What a setpoint write found before the restart; a report of the central unit
                 # for this zone still overrides it (``_note_central_zone_report``).
@@ -1484,10 +1814,17 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if (
                 isinstance(restored_knob, str)
                 and restored_knob
-                and restored_knob != "UNKNOWN"
                 and not self._local_offset_reported
+                and not self._local_offset_numeric_known
             ):
                 self._knob_pos = restored_knob
+                if not self._central and (
+                    restored_knob in ("OFF", "*", "?")
+                    or last_state.attributes.get("local_offset_uncertain") is True
+                ):
+                    self._local_offset_reconcile_needed = True
+                    self._local_offset_reconcile_event.clear()
+                    self._schedule_local_offset_reconcile()
             for side, attr in (("heating", "fan_coil_heating"), ("cooling", "fan_coil_cooling")):
                 if attr in last_state.attributes:
                     self._fan_coil_sides.setdefault(side, bool(last_state.attributes[attr]))
@@ -1517,7 +1854,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # ``async_added_to_hass`` polls the zone, or the poll asks ``*#4*Z*11##`` blindly.
                 self._ask_fan_coil_sides()
 
-    def _restore_knob_beside_live_setpoint(self, last_state: State) -> None:
+    def _restore_knob_beside_live_setpoint(self, saved_offset: float) -> None:
         """The saved knob offset of a zone whose setpoint was reported before the saved state was read.
 
         The setpoint the zone reported stands; its knob was not reported yet, and ``knob_pos`` is
@@ -1527,10 +1864,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         derived from a dimension 12 / 14 pair (``_derive_local_offset``).
         """
         if self._local_offset_reported or self._local_target_base is not None:
-            return
-        try:
-            saved_offset = int(float(last_state.attributes.get("local_offset") or 0))
-        except (ValueError, TypeError):
             return
         if saved_offset == self._local_offset:
             return
@@ -1545,6 +1878,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     async def async_update(self) -> None:
         """Request status update from gateway, unless the zone has stopped answering."""
+        if self._central_address_blocked:
+            return
         # Humidity is asked only where the gateway forwards the request: the emulated firmware
         # of F450, F453, F453AV, F454, H4684, MH200, MH200N and MH202 did not (own-firmware-oracle
         # thermo-zone-requests finding, emulated firmware). Whether those gateways put the probe's
@@ -1589,10 +1924,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # 13 ($0499ZZ3000 / 12 / 0E / 0D in trace-corpus.tsv). The 10 s socket hang of #674 was an F455,
             # not in the oracle, on actuator-only channels (*#4*Z*19*0*0##) where nothing answered. F454
             # (up to 4 command sessions) answers *#4*Z## in ~1.3 s and MH202 in ~160-250 ms with all five
-            # frames on both central units (#629) and standalone thermostats (#866); F460, F461 and
+            # frames on both central units (#629) and standalone thermostats (#866); F461 and
             # MyHomeServer1 expand it onto the SCS bus (trace-corpus.tsv:53: $0499013000 on MyHomeServer1,
-            # $00499013000, one more 0, on F460 and F461) and answer all five frames in
-            # ~1.3-1.9 s (#649, #714, #886): those five keep the poll. Where an SCS-only gateway also drops
+            # $00499013000, one more 0, on F461) and answer all five frames in
+            # ~1.3-1.9 s (#649, #714, #886): those gateways keep the poll. Where an SCS-only gateway also drops
             # the general request *#4*0##, the zone asks for its temperature below (_polls_temperature);
             # everywhere else it waits for the sweep replies or for the thermostat's own reports. What a
             # zone of any gateway has still not reported SILENT_ZONE_GRACE seconds after the sweep, it
@@ -1617,6 +1952,98 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 return True
         return False
 
+    @property
+    def _humidity_swept(self) -> bool:
+        """A local broadcast never covers a routed probe."""
+        covers = defined_callable(self._gateway_handler, "startup_sweep_covers")
+        return covers is not None and covers(self._request_where, 60) is True
+
+    def _humidity_report_fresh(self) -> bool:
+        """Require this probe's own reply for the current session and sweep."""
+        if not self._humidity_reported:
+            return False
+        session = who4_session(self._gateway_handler)
+        if session != self._humidity_session:
+            return False
+        return all(
+            self._humidity_reported_at >= handler.humidity_sweep_started_at
+            for handler in (self._gateway_handler, session[0])
+            if isinstance(handler, MyHOMEGatewayHandler)
+        )
+
+    def _offset_reader(self) -> Callable[..., Any] | None:
+        """Detached entities have no event listener to correlate a read."""
+        if getattr(self, "hass", None) is None:
+            return None
+        target, _ = who4_session(self._gateway_handler)
+        reader = defined_callable(target, "async_read_zone_local_offset")
+        # A legacy inline adapter may replace the command sender and either
+        # the guarded dimension queue or its workers on an otherwise real
+        # handler. The native sender always requires evidence, even offline.
+        if (
+            reader is not None
+            and getattr(target.send, "__func__", None) is not MyHOMEGatewayHandler.send
+            and (
+                "guard" not in inspect.signature(target.request_zone_dimension).parameters
+                or (target.sending_workers and all(worker.done() for worker in target.sending_workers))
+            )
+        ):
+            return None
+        return defined_callable(self._gateway_handler, "async_read_zone_local_offset") if reader else None
+
+    async def _read_zone_offset(
+        self, reader: Callable[..., Any], *, intent: int | None = None
+    ) -> asyncio.Future[float] | None:
+        """Join this zone's current-session attempt without cancelling another waiter."""
+        session = who4_session(self._gateway_handler)
+        reads: dict[str, ZoneOffsetRead] = session[0]._who4_offset_reads
+        where = self._request_where
+        attempt = reads.get(where)
+        if (
+            attempt is None or attempt.session != session or attempt.state == "transient_failed"
+            or (attempt.task.done() and attempt is not self._offset_read and attempt.reported.done())
+        ):
+            attempt = reads[where] = ZoneOffsetRead(session)
+            attempt.task = self.hass.async_create_task(
+                reader(where, attempt, EMPTY_REPLY_SETTLE),
+                name=f"myhome_{self.entity_id}_dial", eager_start=False,
+            )
+        self._offset_read = attempt
+
+        def eligible(require_probe: bool) -> bool:
+            return (
+                not self._zone_unloading and not self._superseded_by_central
+                and session == who4_session(self._gateway_handler)
+                and (not require_probe or self._temperature_reported_in_session())
+            )
+
+        attempt.waiters.add(eligible)
+        try:
+            if intent is None:
+                return await asyncio.shield(attempt.task)
+            attempt.prioritize(1)
+            changed = self._intent_changed
+            assert changed is not None
+            # asyncio.wait leaves the shared task and its signals untouched.
+            signals: list[asyncio.Future[Any]] = [attempt.task, changed]
+            await asyncio.wait(
+                [attempt.started, *signals], timeout=_write_read_timeout(session, OFFSET_ADMISSION_TIMEOUT),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if self._intent_current(intent) and attempt.started.done():
+                await asyncio.wait(
+                    [attempt.reported, *signals], timeout=OFFSET_RESPONSE_TIMEOUT,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            return None
+        finally:
+            if intent is not None:
+                attempt.prioritize(-1)
+            attempt.waiters.discard(eligible)
+            if not attempt.waiters and not attempt.started.done() and not attempt.task.done():
+                attempt.state = "transient_failed"
+                attempt.task.cancel()
+
     async def _send_zone_poll_frame(
         self,
         request: OWNCommand,
@@ -1625,14 +2052,26 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         track_health: bool = False,
     ) -> None:
         """Send one WHO 4 status frame, register poll health if needed, and optionally pace."""
-        frames_before = self._poll_health.frames
-        written = await self._gateway_handler.send_status_request(request)
-        if track_health and isinstance(written, asyncio.Future):
-            written.add_done_callback(lambda future: self._poll_answered(future, frames_before))
-        if pace:
-            pace_write = getattr(self._gateway_handler, "pace_startup_status_write", None)
-            if inspect.iscoroutinefunction(pace_write):
-                await pace_write(written, request)
+        handler = self._gateway_handler
+        if request.dimension == 13 and (reader := self._offset_reader()) is not None:
+            await self._read_zone_offset(reader)
+            return
+        probe = self._request_where if request.dimension == 0 else None
+        async with who4_read_turn(handler, hydration=True, probe=probe) as target:
+            if who4_stopped(who4_session(handler)):
+                return
+            # A direct update can wait behind discovery long enough for this
+            # probe to answer. An ACK alone must not silence a missing probe.
+            if request.dimension == 60 and self._humidity_swept and self._humidity_report_fresh():
+                return
+            frames_before = self._poll_health.frames
+            written = await handler.send_status_request(request)
+            if track_health and isinstance(written, asyncio.Future):
+                written.add_done_callback(lambda future: self._poll_answered(future, frames_before))
+            if pace or isinstance(getattr(target, "_who4_paced_read_lock", None), asyncio.Lock):
+                pace_write = getattr(handler, "pace_startup_status_write", None)
+                if inspect.iscoroutinefunction(pace_write):
+                    await pace_write(written, request)
 
     async def _async_send_zone_polls(
         self,
@@ -1659,6 +2098,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         pace: bool = False,
     ) -> None:
         """Send whichever WHO 4 startup/update queries are still needed for this entity."""
+        if self._central_address_blocked:
+            return
         wants_humidity = (
             self._humidity
             and getattr(self._gateway_handler, "humidity_request_refused", False) is not True
@@ -1669,7 +2110,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         master_zone = four_zone_central_zone(self._where) if self._central else None
         central_asked = (
             self._central
-            and master_zone is None
+            and self._request_where == "#0"
             and getattr(self._gateway_handler, "central_status_just_asked", False) is True
         )
         ask_status = (
@@ -1690,9 +2131,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and (not skip_reported or not self._temperature_reported())
         )
         ask_fan = (
-            self._fan
-            and self._season_has_fan_coil()
-            and (not skip_reported or not self._fan_mode_reported)
+            self._can_request_fan_speed()
+            and not self._fan_report_fresh()
         )
         humidity_where = self._request_where
         if self._central:
@@ -1712,7 +2152,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
             )
             and not humidity_coalesced
-            and (not skip_reported or not self._humidity_reported)
+            and (not skip_reported or not self._humidity_report_fresh())
         )
         ask_offset = self._asks_local_offset and not ask_status
         if skip_reported and not (ask_status or ask_master_temp or ask_temp or ask_fan or ask_humidity or ask_offset):
@@ -1737,11 +2177,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # second trace frames 1..4: *4*110#0160*#0#1##, *4*21*#0#1##, *4*31*#0#1##; oracle
             # plant-cu4695 / Gen B/C/D). Dimension 14 (*#4*#0*14##) is NACKed. The poll is
             # informational: an unanswered one never counts towards the "unresponsive zone" repair.
-            await self._send_zone_poll_frame(
-                OWNHeatingCommand.status(self._request_where),
-                pace=pace,
-                track_health=not self._central,
-            )
+            poll_central = defined_callable(self._gateway_handler, "poll_central_status")
+            if self._central and self._request_where == "#0" and poll_central is not None:
+                await poll_central()
+            else:
+                await self._send_zone_poll_frame(
+                    OWNHeatingCommand.status(self._request_where),
+                    pace=pace,
+                    track_health=not self._central,
+                )
         elif ask_temp:
             # One bus query instead of the four that *#4*Z## expands into: *#4*Z*0## is forwarded on
             # all thirteen oracle images (thermo-ts10.tsv:22) and a populated zone answers it in ~120 ms
@@ -1768,11 +2212,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 OWNHeatingCommand.get_temperature(master_where),
                 pace=pace,
             )
-        if ask_fan and self._season_has_fan_coil():
-            await self._send_zone_poll_frame(
-                cast(OWNCommand, OWNHeatingCommand.parse(f"*#4*{self._request_where}*11##")),
-                pace=pace,
-            )
+        self._ensure_fan_speed_requested()
         if ask_humidity:
             await self._send_zone_poll_frame(
                 cast(OWNCommand, OWNHeatingCommand.parse(f"*#4*{humidity_where}*60##")),
@@ -1825,6 +2265,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and not self._current_temperature_restored
         )
 
+    def _temperature_reported_in_session(self) -> bool:
+        """Only a live report from the current serving session proves an F455 probe."""
+        session = who4_session(self._gateway_handler)
+        return self._temperature_reported() and self._temperature_session == session and not who4_stopped(session)
+
+    def _needs_probe_proof(self) -> bool:
+        return getattr(self._gateway_handler, "knob_read_in_silent_zone_poll", False) is True
+
     def _core_zone_state_reported(self) -> bool:
         """Whether live temperature, operating mode, and setpoint (when running) arrived on the bus."""
         if not self._temperature_reported():
@@ -1849,13 +2297,20 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             core_ok = self._temperature_reported()
         else:
             core_ok = True
-        fan_ok = not (self._fan and self._season_has_fan_coil()) or self._fan_mode_reported
+        fan_ok = not self._can_request_fan_speed() or self._fan_report_fresh()
         wants_humidity = (
             self._humidity
             and getattr(self._gateway_handler, "humidity_request_refused", False) is not True
         )
         hum_ok = not wants_humidity or self._humidity_reported
         self._bus_state_complete = bool(core_ok and fan_ok and hum_ok)
+
+    def _poll_on_add_covered(self) -> bool:
+        """Do not enqueue another local CU poll while the shared request drains."""
+        if not self._central or self._request_where != "#0":
+            return False
+        live = defined_callable(who4_session(self._gateway_handler)[0], "_has_live_central_status_in_flight")
+        return live is not None and live() is True
 
     def _poll_on_add_waits(self) -> bool:
         """Also while actuator-only or candidate-confirmation reads are running.
@@ -1866,10 +2321,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         ``_confirm_candidates``), and an F455 hands a reply to the wrong one of two crossing
         reads. Left to ``_async_poll_after_discovery`` it takes its turn under that lock.
         """
+        idle = getattr(who4_session(self._gateway_handler)[0], "_who4_discovery_idle", None)
         return super()._poll_on_add_waits() or (
             hasattr(self._gateway_handler, "wait_for_initial_discovery")
             and (
-                getattr(self._gateway_handler, "actuator_only_reads_running", False) is True
+                (isinstance(idle, asyncio.Event) and not idle.is_set())
+                or getattr(self._gateway_handler, "actuator_only_reads_running", False) is True
                 or getattr(self._gateway_handler, "candidate_reads_running", False) is True
             )
         )
@@ -1877,7 +2334,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     async def _async_poll_after_discovery(self) -> None:
         """Poll WHO 4 zone state after discovery, coalescing humidity and pacing per-zone reads (#886)."""
         handler = self._gateway_handler
-        startup_lock = getattr(handler, "_who4_startup_poll_lock", None)
+        startup_lock = getattr(who4_session(handler)[0], "_who4_startup_poll_lock", None)
         if (
             (self._central and not self._is_four_zone_central)
             or is_actuator_where(self._where)
@@ -1889,6 +2346,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
 
         await handler.wait_for_initial_discovery()
+        target, _ = who4_session(handler)
+        wait_idle = defined_callable(target, "wait_for_who4_discovery_idle")
+        if wait_idle is not None:
+            await wait_idle()
+        if self._fan and self._sides_session is not None and self._sides_session != who4_session(handler):
+            self._ask_fan_coil_sides()
 
         wants_humidity = (
             self._humidity
@@ -1903,40 +2366,96 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 else (master_zone or "")
             )
         humidity_coalesced = False
-        if wants_humidity and not self._humidity_reported and _ZONE_WHERE.fullmatch(humidity_where):
+        # After a delivered sweep, recover an unanswered probe with a point
+        # read instead of repeating the broadcast for every late YAML add.
+        if (
+            wants_humidity and not self._humidity_report_fresh() and not self._humidity_swept
+            and _ZONE_WHERE.fullmatch(humidity_where)
+        ):
             humidity_coalesced = self._request_zone_dimension(60)
 
-        wait_zone_reqs = getattr(handler, "wait_for_zone_requests", None)
-        if callable(wait_zone_reqs):
+        wait_zone_reqs = defined_callable(handler, "wait_for_zone_bootstrap", "wait_for_zone_requests")
+        if wait_zone_reqs is not None:
             await wait_zone_reqs()
+        self._refresh_bus_state_complete()
+        await self._async_send_zone_polls(
+            skip_reported=True,
+            humidity_coalesced=humidity_coalesced,
+            pace=True,
+        )
+        self._ensure_fan_speed_requested()
 
-        async with startup_lock:
-            self._refresh_bus_state_complete()
-            await self._async_send_zone_polls(
-                skip_reported=True,
-                humidity_coalesced=humidity_coalesced,
-                pace=True,
-            )
+    def _can_request_fan_speed(self) -> bool:
+        """Check the current transmitter again after any earlier poll has yielded."""
+        return (
+            self._fan
+            and self._season_has_fan_coil()
+            and getattr(self._gateway_handler, "fan_speed_request_refused", None) is not True
+        )
+
+    def _fan_side(self) -> str | None:
+        """The visit a speed read belongs to, independent of restored UI state."""
+        sides = self._fan_coil_sides
+        session = who4_session(self._gateway_handler)
+        if who4_stopped(session):
+            return None
+        if sides.get("heating") is True and sides.get("cooling") is True:
+            return "four_pipe"
+        if sides:
+            side = self._season_side(self._own_season) if self._own_season_session == session else None
+            if self._central_fan_session == session and not self._standalone:
+                side = self._season_side(self._season)
+            return side if side and sides.get(side) is True else None
+        if self._fan_configured and self._sides_session == session and self._sides_state == "timed_out":
+            return "configured"
+        return None
 
     def _season_has_fan_coil(self) -> bool:
-        """Whether the fan speed request makes sense right now.
+        """Automatic reads require positive evidence on the live side of a hybrid."""
+        return self._fan_side() is not None
 
-        A zone with a valve on one side and a fan coil on the other (F461 plant: heating valve,
-        cooling fan coil) answers *#4*Z*11## only in the fan coil's season and NACKs it in the
-        other one. Until dimension 19 has told which side is which, or while the season is
-        unknown, ask anyway.
-        """
-        if not self._fan_coil_sides:
-            # Dimension 19 is on its way (asked once a fan coil showed up in dimension 20):
-            # on the live F461 it answers in 0.11 s, while *#4*Z*11## in the valve's season
-            # is NACKed after 2.1 s. Do not ask blindly while the answer is pending.
-            return not self._fan_coil_sides_pending()
-        if self._season is None:
-            return not self._fan_coil_sides_pending()
-        side = "heating" if self._season == SEASON_HEATING else "cooling"
-        if side not in self._fan_coil_sides:
-            return not self._fan_coil_sides_pending()
-        return self._fan_coil_sides[side]
+    def _fan_report_fresh(self) -> bool:
+        return self._fan_mode_reported and self._fan_mode_session == who4_session(self._gateway_handler)
+
+    def _ensure_fan_speed_requested(self) -> None:
+        """Reserve a single read for this side, with at most one retry after loss."""
+        if self._central or self._zone_unloading:
+            return
+        session = who4_session(self._gateway_handler)
+        side = self._fan_side() if self._fan else None
+        visit = (*session, side) if side else None
+        if visit != self._fan_visit:
+            if self._fan_visit is not None and self._fan_visit[:2] == session and visit is None:
+                self._fan_mode_reported = False
+            self._fan_visit = visit
+            self._fan_guard = None
+            self._fan_attempts = 0
+        if (
+            visit is None or self._fan_guard is not None or self._fan_attempts >= 2
+            or self._fan_report_fresh() or not self._can_request_fan_speed()
+        ):
+            return
+
+        def eligible() -> bool:
+            return (
+                self._fan_guard is guard and not self._zone_unloading
+                and session == who4_session(self._gateway_handler)
+                and self._fan_side() == side and self._can_request_fan_speed()
+                and not self._fan_report_fresh()
+            )
+
+        def dispatch() -> None:
+            self._fan_attempts += 1
+
+        def finish(delivered: bool) -> None:
+            if self._fan_guard is guard and not delivered:
+                self._fan_guard = None
+                if guard.dispatched and self._fan_attempts == 1 and not self._zone_unloading:
+                    self._ensure_fan_speed_requested()
+
+        guard = self._fan_guard = ZoneReadGuard(eligible, dispatch, finish)
+        if not self._request_zone_dimension(11, guard=guard):
+            finish(False)
 
     @staticmethod
     def _season_side(season: str | None) -> str | None:
@@ -1946,46 +2465,70 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         return "heating" if season == SEASON_HEATING else "cooling"
 
     def _follow_season_change(self, previous: str | None) -> None:
-        """Ask the fan speed once the season moves to the fan coil's side at runtime.
+        """Only the zone's first live season or a change of side starts a visit."""
+        if self._season_side(previous) != self._season_side(self._own_season):
+            self._ensure_fan_speed_requested()
 
-        A mixed zone (F461 plant: heating valve, cooling fan coil) that booted in the valve's
-        season skipped ``*#4*Z*11##`` (NACKed after 2.1 s there). The entity is not polled
-        afterwards (``should_poll`` is False), so when the season frame (``*4*0*Z##`` /
-        ``*4*1*Z##``) switches the zone to the fan coil's season the one-shot request is
-        queued here, as the dimension 19 / 20 paths do; ``fan_mode`` would otherwise keep
-        the synthetic ``auto`` until a command or a reconnect. The frame repeats with every
-        zone poll and OWNd spells the cooling season ``conditioning`` where a restored
-        state says ``cooling``, so only a change of side counts. The first season after a
-        start (``None`` -> a season) is the poll on add, which asked the speed itself when
-        the sides were known, and dimension 19 asks it once they become known.
-        """
-        side = self._season_side(self._season)
-        if side is None or self._season_side(previous) in (None, side):
-            return
-        if self._fan and self._fan_coil_sides and self._season_has_fan_coil():
-            self._request_zone_dimension(11)
+    def _cancel_sides_timer(self) -> None:
+        if self._sides_timer is not None:
+            self._sides_timer.cancel()
+            self._sides_timer = None
+            if self._sides_session:
+                self._sides_session[0]._who4_session_cleanup.discard(self._cancel_sides_timer)
+
+    def _sides_timeout(self) -> None:
+        """Fallback is only for a configured fan whose actual probe went unanswered."""
+        self._cancel_sides_timer()
+        if self._sides_session == who4_session(self._gateway_handler) and self._sides_state == "in_flight":
+            self._sides_state = "timed_out"
+            self._ensure_fan_speed_requested()
 
     def _ask_fan_coil_sides(self) -> None:
-        """Ask once which side of the zone is the fan coil (``*#4*Z*19##``).
-
-        A fan coil revealed by an actuator report (dimension 20, value 5..8) does not tell its
-        side; without dimension 19 the fan speed poll (``*#4*Z*11##``) would be sent in the
-        valve's season too and NACKed after 2.1 s on the F461. Every gateway firmware of the
-        oracle forwards ``*#4*Z*19##`` (own-firmware-oracle thermo-zone-requests).
-        """
-        has_both_sides = "cooling" in self._fan_coil_sides and "heating" in self._fan_coil_sides
+        """Queue one probe. Its response clock starts at worker dispatch."""
+        session = who4_session(self._gateway_handler)
+        if self._sides_session != session:
+            self._cancel_sides_timer()
+            self._sides_session = session
+            self._sides_state = None
+            self._fan_coil_sides_probed = False
         if (
-            self._central
-            or has_both_sides
-            or self._fan_coil_sides_probed
-            or self._fan_coil_sides_pending()
+            self._central or self._zone_unloading or who4_stopped(session)
+            or {"heating", "cooling"} <= self._fan_coil_sides.keys()
+            or self._fan_coil_sides_probed or self._fan_coil_sides_pending()
+            or (self._needs_probe_proof() and (
+                not self._temperature_reported_in_session() or bool(getattr(session[0], "_silent_probes", 0))
+            ))
         ):
-            return  # not asked for a central unit, as on add and on restore
-        if self._request_zone_dimension(19):
-            self._fan_coil_sides_asked_at = time.monotonic()
-            self._fan_coil_sides_held = self._zone_requests_held()
+            return
 
-    def _request_zone_dimension(self, dimension: int, *, again: bool = False) -> bool:
+        def eligible() -> bool:
+            return (
+                self._sides_guard is guard and self._sides_state == "queued" and not self._zone_unloading
+                and session == who4_session(self._gateway_handler) and not who4_stopped(session)
+                and (not self._needs_probe_proof() or self._temperature_reported_in_session())
+            )
+
+        def dispatch() -> None:
+            self._sides_state = "in_flight"
+            self._fan_coil_sides_asked_at = time.monotonic()
+            if self._fan_configured and not self._fan_coil_sides and self._gateway_handler.fan_speed_request_refused is not True:
+                session[0]._who4_session_cleanup.add(self._cancel_sides_timer)
+                self._sides_timer = asyncio.get_running_loop().call_later(FAN_COIL_SIDES_WAIT, self._sides_timeout)
+
+        def finish(delivered: bool) -> None:
+            if self._sides_guard is guard and not delivered and self._sides_state in ("queued", "in_flight", "timed_out"):
+                self._cancel_sides_timer()
+                self._sides_state = "refused"
+
+        self._sides_state = "queued"
+        self._fan_coil_sides_asked_at = None
+        guard = self._sides_guard = ZoneReadGuard(eligible, dispatch, finish)
+        if not self._request_zone_dimension(19, guard=guard):
+            finish(False)
+
+    def _request_zone_dimension(
+        self, dimension: int, *, again: bool = False, guard: ZoneReadGuard | None = None
+    ) -> bool:
         """Queue ``*#4*Z*DIM##`` through the gateway's paced sender; False on an older handler."""
         if (
             self._interface_poll_refused
@@ -1993,6 +2536,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             or self._is_unpollable_non_central_where
         ):
             return False
+        if dimension == 13 and self._needs_probe_proof():
+            if not self._temperature_reported_in_session():
+                return False
+            guard = ZoneReadGuard(self._temperature_reported_in_session, lambda: None, lambda _: None)
         target_where = self._request_where
         if self._central:
             master_zone = four_zone_central_zone(self._where) if self._unified_master else None
@@ -2008,40 +2555,27 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         request = getattr(self._gateway_handler, "request_zone_dimension", None)
         if not callable(request):
             return False
-        if again:
+        if guard is not None and "guard" in inspect.signature(request).parameters:
+            if again:
+                request(target_where, dimension, again=True, guard=guard)
+            else:
+                request(target_where, dimension, guard=guard)
+        elif again:
             request(target_where, dimension, again=True)
         else:
             request(target_where, dimension)
         return True
 
     def _fan_coil_sides_pending(self) -> bool:
-        """Whether the one-shot dimension 19 request is still waiting for its answer.
-
-        An answer that never comes (request refused, session lost before it was sent) must
-        not disable the fan speed poll for good: after ``FAN_COIL_SIDES_WAIT`` the zone is
-        back to asking as before, and a later fan coil report may ask dimension 19 again.
-        The wait starts once the request can leave the gateway: while the startup sweep (or
-        another paced sweep) holds the zone requests back, nothing has been asked yet, and a
-        request queued during the hold starts its wait at the first check after it.
-        """
-        asked_at = self._fan_coil_sides_asked_at
-        if asked_at is None:
+        """Queueing has no deadline. Non-YAML probes expire lazily on the next report."""
+        if self._sides_session != who4_session(self._gateway_handler):
             return False
-        if self._fan_coil_sides_held:
-            if self._zone_requests_held():
-                return True
-            self._fan_coil_sides_held = False
-            self._fan_coil_sides_asked_at = time.monotonic()
-            return True
-        return time.monotonic() - asked_at < FAN_COIL_SIDES_WAIT
-
-    def _zone_requests_held(self) -> bool:
-        """Whether the gateway is still holding the zone requests back (startup or paced sweep)."""
-        handler = self._gateway_handler
-        return (
-            getattr(handler, "initial_discovery_pending", False) is True
-            or getattr(handler, "sweep_active", False) is True
-        )
+        if (
+            self._sides_state == "in_flight" and self._fan_coil_sides_asked_at is not None
+            and time.monotonic() - self._fan_coil_sides_asked_at >= FAN_COIL_SIDES_WAIT
+        ):
+            self._sides_timeout()
+        return self._sides_state in ("queued", "in_flight")
 
     def _action_by_season_or_mode(self) -> HVACAction | None:
         """What an active actuator is doing when its own frame does not say which side it is on.
@@ -2179,6 +2713,67 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._request_zone_dimension(20, again=True)
 
     @property
+    def _slave_controller(self) -> str | None:
+        """A confirmed 4695 slot, independent of the learned standalone write form."""
+        if self._standalone_config is True or self._zone_number is None:
+            return None
+        if self._compound:
+            return self._compound[1]
+        return self._four_zone.owner(self._interface, self._zone_number)
+
+    async def _wait_for_zone_topology(self) -> None:
+        """Resolve implicit Z versus #Z before choosing any mode or setpoint."""
+        if self._standalone_config is not None or self._slave_controller is not None:
+            return
+        target, _ = who4_session(self._gateway_handler)
+        if getattr(target, "central_discovery_pending", False) is True:
+            if not await target.wait_for_central_discovery():
+                raise HomeAssistantError(
+                    "The gateway is still checking for a central unit",
+                    translation_domain=DOMAIN,
+                    translation_key="central_discovery_pending",
+                )
+
+    @property
+    def _has_local_central(self) -> bool:
+        """A delegated transmitter can receive the report before the owner."""
+        return self._interface is None and (
+            getattr(self._gateway_handler, "has_central_unit", False) is True
+            or getattr(who4_session(self._gateway_handler)[0], "has_central_unit", False) is True
+        )
+
+    def _validate_zone_write(self, mode: HVACMode | None = None) -> None:
+        """Block ignored master writes and avoid turning AUTO into a manual override."""
+        self._check_central_address()
+        zone = self._zone_number
+        if zone is None or self._standalone_config is True:
+            return
+        if (self._interface, zone) in self._four_zone.masters:
+            raise ServiceValidationError(
+                f"{self._display_name} is the integrated master of #0#{zone}. Use the central unit instead.",
+                translation_domain=DOMAIN,
+                translation_key="four_zone_master_write",
+                translation_placeholders={"name": self._display_name, "controller": f"#0#{zone}"},
+            )
+        if mode != HVACMode.AUTO:
+            return
+        if (owner := self._slave_controller) is not None:
+            raise ServiceValidationError(
+                f"{self._display_name} follows #0#{owner}. Select AUTO on the central unit.",
+                translation_domain=DOMAIN,
+                translation_key="four_zone_slave_auto",
+                translation_placeholders={"name": self._display_name, "controller": f"#0#{owner}"},
+            )
+        if not self._central_zone_seen and (candidate := self._four_zone.candidate(self._interface, zone)):
+            raise ServiceValidationError(
+                f"{self._display_name} may belong to #0#{candidate}. Wait for a #Z#C report or configure "
+                "the zone in YAML (#Z#C or standalone: true).",
+                translation_domain=DOMAIN,
+                translation_key="four_zone_candidate_auto",
+                translation_placeholders={"name": self._display_name, "controller": f"#0#{candidate}"},
+            )
+
+    @property
     def _standalone(self) -> bool:
         """Whether setpoints and modes are addressed as ``Z`` (thermostat alone) or ``#Z``.
 
@@ -2197,12 +2792,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         through the central unit and took it directly is written directly
         (``_confirm_setpoint_write``) until the central unit reports it again.
         """
+        if self._slave_controller is not None:
+            return True
         if self._standalone_config is not None:
             return self._standalone_config
-        if (
-            self._interface is not None
-            or getattr(self._gateway_handler, "has_central_unit", False) is not True
-        ):
+        if not self._has_local_central:
             return True
         # Read from the constructor (``_advertised_hvac_modes``) before the field exists.
         return bool(getattr(self, "_standalone_detected", False))
@@ -2232,10 +2826,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         modes = [HVACMode.OFF]
         if self._heating or self._cooling:
-            has_central = (
-                self._interface is None
-                and getattr(self._gateway_handler, "has_central_unit", False) is True
-            )
+            has_central = self._has_local_central
             if self._central or not (self._standalone and has_central):
                 modes.append(HVACMode.AUTO)
             # Called from the constructor before the season fields exist.
@@ -2254,6 +2845,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         current = getattr(self, "_attr_hvac_mode", None)
         if current is not None and current not in modes:
             modes.append(current)
+        if self._slave_controller is not None and HVACMode.AUTO in modes:
+            modes.remove(HVACMode.AUTO)
         return modes
 
     def _refresh_hvac_modes(self) -> bool:
@@ -2263,6 +2856,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._attr_supported_features & ClimateEntityFeature.TARGET_TEMPERATURE
         ):
             self._attr_supported_features |= ClimateEntityFeature.TARGET_TEMPERATURE
+            changed = True
+        if self._slave_controller is not None and self._attr_hvac_mode == HVACMode.AUTO:
+            self._attr_hvac_mode = None
+            self._zone_operation = None
             changed = True
         modes = self._advertised_hvac_modes()
         if modes != self._attr_hvac_modes:
@@ -2278,7 +2875,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         season = getattr(message, "season", None)
         if isinstance(season, str):
-            previous_season = self._season
+            if not self._central and is_central_thermo_where(message) and not self._standalone:
+                self._central_fan_season(season, who4_session(self._gateway_handler, message))
+                self._refresh_hvac_modes()
+                return
             changed = season != self._season or not self._season_reported
             self._season = season
             self._season_reported = True
@@ -2289,7 +2889,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # dropped because ``cool`` was not in a list made for the heating season.
                 self._refresh_hvac_modes()
                 self._refresh_fan_mode_feature()
-                self._follow_season_change(previous_season)
 
     def _raise_unresponsive_issue(self) -> None:
         self._report_fault(FaultKind.UNRESPONSIVE)
@@ -2354,6 +2953,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self.async_on_remove(self._cancel_central_flag_cycle)
                 self.async_on_remove(self._on_central_remove)
             else:
+                self._zone_unloading = False
+                self.async_on_remove(self._on_zone_remove)
                 self.async_on_remove(self._cancel_generic_zone_frame)
                 self.async_on_remove(self._cancel_season_check)
             if not self._central and self._standalone_config is not True:
@@ -2487,7 +3088,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if len(zone) == 2 and zone[0] == "0" and zone[1] in "123456789":
             zone = zone[1]
         routing = f"{BUS_ROUTING}{self._interface}" if self._interface is not None else ""
-        temperature_known = self._attr_native_current_temperature is not None and not self._current_temperature_restored
+        temperature_known = self._temperature_reported_in_session() if self._needs_probe_proof() else self._temperature_reported()
         shown_known = self.native_target_temperature is not None and not self._target_temperature_restored
         setpoint_known = self._commanded_setpoint_known()
         mode_known = (
@@ -2565,7 +3166,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
     def _silent_read_answered(self, frame: str) -> bool:
         """Whether what a read of the silent-zone poll asks for has arrived from the bus by now."""
         if frame.endswith("*0##"):
-            return self._attr_native_current_temperature is not None and not self._current_temperature_restored
+            return self._temperature_reported_in_session() if self._needs_probe_proof() else self._temperature_reported()
         if frame.endswith("*13##"):
             return self._local_offset_reported
         setpoint_known = self.native_target_temperature is not None and not self._target_temperature_restored
@@ -2600,7 +3201,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         (``_silent_zone_reads``), nor for a zone that answered neither of its last two status
         requests (``poll_health``).
 
-        One zone at a time (the gateway's startup poll lock is held for the zone's reads), and
+        On an F455 the temperature pass across the fleet comes first. The remaining reads
+        run one zone at a time, releasing the startup lock for discovery between reads, and
         each read waits for the previous one to be answered and for the bus to be quiet after it
         (``pace_startup_status_write``): the frame a device sends twice then falls into that
         quiet time and not into the next read. A request a zone made on its own in the meantime
@@ -2617,27 +3219,60 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             waiting = wait()
             if inspect.isawaitable(waiting):
                 await waiting
-        await asyncio.sleep(grace)
-        own_poll = self._poll_on_add_task
-        if isinstance(own_poll, asyncio.Task) and not own_poll.done():
-            await asyncio.wait([own_poll])  # its answers are part of what the zone "reported"
-        if getattr(handler, "silent_zone_poll_needed", False) is not True:
-            return  # a passive follower: its zones are another gateway's to ask
-        startup_lock = getattr(handler, "_who4_startup_poll_lock", None)
-        if isinstance(startup_lock, asyncio.Lock):
-            # Fair: every startup poll and every other zone's silent poll queued before this
-            # point has finished when the lock is granted.
-            async with startup_lock:
-                await self._ask_what_is_missing()
-        else:
-            await self._ask_what_is_missing()
+        session = who4_session(handler)
+        target = session[0]
+        staged = self._needs_probe_proof() and isinstance(getattr(target, "_silent_probes_done", None), asyncio.Event)
+        if staged:
+            # Join before the grace period so already-reporting zones cannot
+            # start Pass B while other zones still need their first probe.
+            target._silent_probes += 1
+            target._silent_probes_done.clear()
+        try:
+            await asyncio.sleep(grace)
+            own_poll = self._poll_on_add_task
+            if isinstance(own_poll, asyncio.Task) and not own_poll.done():
+                await asyncio.wait([own_poll])
+            if getattr(handler, "silent_zone_poll_needed", False) is not True:
+                return
+            if self._poll_health.should_skip(time.time()) or who4_stopped(session):
+                return
+            if staged and not self._temperature_reported_in_session():
+                await self._ask_what_is_missing(session, probes_only=True)
+        finally:
+            if staged:
+                target._silent_probes -= 1
+                if not target._silent_probes:
+                    target._silent_probes_done.set()
+        if staged:
+            # Always join the FIFO before the last probe can start its own
+            # follow-ups. A bare ACK, even with other traffic, proves nothing.
+            if target._silent_probes:
+                await target._silent_probes_done.wait()
+            else:
+                await asyncio.sleep(0)
+            if not self._temperature_reported_in_session():
+                return
+        serial = getattr(target, "_silent_zone_lock", None)
+        async with serial if isinstance(serial, asyncio.Lock) else nullcontext():
+            if staged and self._fan:
+                self._ask_fan_coil_sides()
+            await self._ask_what_is_missing(session)
+            # Passive discovery on these gateways has no all-actuator
+            # sweep to reveal a fan coil. First prove a live thermostat.
+            if (
+                self._standalone_config is not False and self._discover_fan and not self._fan
+                and self._temperature_reported_in_session()
+                and getattr(target, "_model_key", None) in {"MH202", "MH200", "H4684"}
+            ):
+                self._ask_fan_coil_sides()
 
-    async def _ask_what_is_missing(self) -> None:
-        """The reads of ``_poll_if_silent``, one after another."""
+    async def _ask_what_is_missing(self, session: Who4Session, *, probes_only: bool = False) -> None:
+        """Keep zones in order, releasing the startup and wire locks after each read."""
         handler = self._gateway_handler
-        if self._poll_health.should_skip(time.time()):
-            return  # no frame and no answer for two restarts: not asked again yet
-        reads = self._silent_zone_reads()
+        async with who4_read_turn(handler, hydration=True):
+            reads = self._silent_zone_reads()
+        if probes_only:
+            reads = [frame for frame in reads if frame.endswith("*0##")]
         if not reads:
             return  # the zone reported its temperature, setpoint, mode and an actuator on its own
         LOGGER.debug("%s %s has not reported since the startup sweep; asking %s", handler.log_id, self._display_name, reads)
@@ -2660,30 +3295,38 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     # goes through the gateway's paced sender, which waits for the same quiet
                     # bus as this poll. It is let through first, with its own quiet time,
                     # instead of being written back to back with the next read.
-                    await own_requests()
-                # The list was made before the first read, and the zone's own requests were let
-                # through just now: a setpoint (and, for ``*12``, the mode) that arrived since is
-                # not asked. The same test as for a read the desync guard dropped, below.
-                if frame.endswith(("*14##", "*12##")) and self._silent_read_answered(frame):
-                    written = None
-                    break
-                try:
-                    written = await handler.send_status_request(request)
-                except Exception:  # a transport error must not end the task silently
-                    LOGGER.exception("%s %s: `%s` could not be sent", handler.log_id, self._display_name, frame)
-                    return
-                if isinstance(written, asyncio.Future):
-                    await asyncio.wait([written], timeout=PACED_READ_TIMEOUT)
-                    if not written.done():
-                        # Still queued or unanswered: withdrawn, so it does not go out next to
-                        # the next zone's read (the sender skips a cancelled frame).
-                        written.cancel()
-                        return  # no reply at all within PACED_READ_TIMEOUT
-                if callable(pace):
-                    # Bus quiet before the next read of any zone opens. On a physical F455
-                    # 1.0.76 plant the state of an actuator came twice, 0.06-0.27 s apart, after
-                    # one read (tests/fixtures/traces/issue_932/README.md).
-                    await pace(written, request)
+                    if "where" in inspect.signature(own_requests).parameters:
+                        await own_requests(where=self._request_where)
+                    else:
+                        await own_requests()
+                if frame.endswith("*13##") and (reader := self._offset_reader()) is not None:
+                    if who4_stopped(session) or session != who4_session(handler) or self._zone_unloading:
+                        return
+                    written = await self._read_zone_offset(reader)
+                else:
+                    probe = self._request_where if frame.endswith("*0##") else None
+                    async with who4_read_turn(handler, hydration=True, probe=probe):
+                        if who4_stopped(session) or session != who4_session(handler) or self._zone_unloading:
+                            return
+                        if frame.endswith(("*0##", "*14##", "*12##")) and self._silent_read_answered(frame):
+                            written = None
+                            break
+                        try:
+                            written = await handler.send_status_request(request)
+                        except Exception:  # frenck-ignore: FRENCK-STY-04 - log send failures in the background zone poll
+                            LOGGER.exception("%s %s: `%s` could not be sent", handler.log_id, self._display_name, frame)
+                            return
+                        if isinstance(written, asyncio.Future):
+                            try:
+                                await asyncio.wait([written], timeout=PACED_READ_TIMEOUT)
+                            finally:
+                                written_timeout = not written.done()
+                                if written_timeout:
+                                    written.cancel()
+                            if written_timeout:
+                                return
+                        if callable(pace):
+                            await pace(written, request)
                 if not (
                     isinstance(written, asyncio.Future)
                     and written.cancelled()
@@ -2713,6 +3356,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                             frame,
                         )
                         return
+            # This reply can itself enqueue a side or speed query, even
+            # when all remaining reads are skipped. Drain just this zone.
+            if not probes_only and callable(own_requests) and "where" in inspect.signature(own_requests).parameters:
+                await own_requests(where=self._request_where)
 
     def _note_central_zone_report(self, message: OWNHeatingEvent) -> None:
         """The central unit reported this zone in the ``#Z`` form: it is running it.
@@ -2727,19 +3374,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         if self._central:
             return
-        if (
-            (controlled_zone := four_zone_controlled_zone(message)) is not None
-            and self._standalone_config is None
-            and not self._central_zone_seen
-            and controlled_zone == canonical_thermo_zone(self._where)
-            and _two_digit_interface(thermo_event_interface(message)) == self._interface
-        ):
+        if self._is_own_four_zone_controlled_report(message):
             if not self._standalone_detected:
                 self._set_standalone_detected(True)
-                self._refresh_hvac_modes()
+            self._refresh_hvac_modes()
             return
         zone = central_report_zone(message)
-        if zone is None or zone != canonical_thermo_zone(self._where):
+        if zone is None or zone != canonical_thermo_zone(self._where) or self._slave_controller is not None:
             return  # #0 / #0#N (the central unit itself), or another zone's frame
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
             return  # the same zone number on another bus
@@ -2817,8 +3458,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         )
 
     def _is_own_four_zone_controlled_report(self, message: OWNHeatingEvent) -> bool:
-        """Whether ``message`` is a 4-zone central unit's ``#Z#C`` report for this unconfigured zone."""
-        if self._central or self._standalone_config is not None:
+        """Match a controlled-zone report on this bus, respecting the standalone override."""
+        if self._central or self._standalone_config is True:
             return False
         zone = canonical_thermo_zone(self._where)
         return (
@@ -2871,25 +3512,75 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         return self._is_off() and self._standalone_config is None and not self._setpoint_check_by_central
 
-    async def _wait_for_setpoint(self, written: object, check: tuple[float, float, asyncio.Event]) -> bool:
-        """Whether the plant confirmed the write behind ``written`` within ``SETPOINT_CONFIRM_TIMEOUT``.
+    def _zone_refused(self, command: Any, *, setpoint: bool = False) -> HomeAssistantError:
+        """Translate an explicit refusal of a zone command."""
+        return HomeAssistantError(
+            f"{self._display_name}: the gateway refused the setpoint write ({command})"
+            if setpoint else f"{self._display_name}: the gateway refused {command}",
+            translation_domain=DOMAIN,
+            translation_key="setpoint_refused" if setpoint else "zone_command_refused",
+            translation_placeholders={"name": self._display_name, "frame": str(command)},
+        )
 
-        The time runs from the gateway's ACK (the delivery future), not from the queueing. A
-        frame the gateway refused or that was never written (the future is cancelled: an F454
-        NACKs the direct form for a zone of its central unit, #697) is not confirmed.
+    async def _wait_zone_delivery(self, command: Any, written: object) -> bool:
+        """Wait for an ACK without confusing a cancelled delivery with caller cancellation.
+
+        A NACK is the only refusal. A timeout can withdraw a queued write, but a
+        worker already sending it must finish, even if the service call goes away.
         """
-        if isinstance(written, asyncio.Future):
-            await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)
-            if not written.done():
-                written.cancel()  # withdrawn: it must not go out after the check has given up
-            if not _delivered(written):
-                return False
+        if not isinstance(written, asyncio.Future):
+            return True
+        in_flight = getattr(self._gateway_handler, "command_in_flight", None)
+        written.add_done_callback(_consume_future_exception)
+        try:
+            await asyncio.wait((written,), timeout=SETPOINT_DELIVERY_TIMEOUT)
+        except asyncio.CancelledError:
+            if not written.done() and not (callable(in_flight) and in_flight(command) is True):
+                written.cancel()
+            raise
+        if not written.done():
+            if callable(in_flight) and in_flight(command) is True:
+                reason = "in transit, delivery uncertain"
+            else:
+                written.cancel()
+                raise HomeAssistantError(
+                    f"{self._display_name}: queue timeout, write withdrawn",
+                    translation_domain=DOMAIN,
+                    translation_key="zone_delivery_timeout",
+                    translation_placeholders={"name": self._display_name},
+                )
+        elif getattr(written, "_gateway_nack", False) is True:
+            return False
+        elif getattr(written, "_no_answer", False) is True:
+            reason = "sent without a reply, delivery uncertain"
+        elif written.cancelled():
+            reason = "delivery cancelled before send" if getattr(written, "_not_written", False) else (
+                "delivery cancelled, connection lost or write unconfirmed"
+            )
+        elif _delivered(written):
+            return True
+        else:
+            reason = f"transport error: {written.exception()}"
+        LOGGER.warning(
+            "%s %s: `%s` was not acknowledged by the gateway (%s)",
+            self._gateway_handler.log_id, self._display_name, command, reason,
+        )
+        return False
+
+    async def _wait_for_setpoint(
+        self,
+        _written: object,
+        check: tuple[float, float, asyncio.Event],
+    ) -> bool:
+        """Wait for the zone report after delivery, counting from the ACK."""
+        if self._setpoint_check is check:
+            self._refresh_pending_dim12_echo_ts(self._write_op_seq)
         deadline = time.monotonic() + SETPOINT_CONFIRM_TIMEOUT
         # Reports of the central unit that came while the frame was still queued (its
         # quarter-hour report, another client's poll) are not answers to it.
         reports_before = self._setpoint_check_central_reports
         central_answered = False
-        while not check[2].is_set() and time.monotonic() < deadline:
+        while self._setpoint_check is check and not check[2].is_set() and time.monotonic() < deadline:
             if self._setpoint_check_central_reports > reports_before and not central_answered:
                 # The central unit answered without the written setpoint. Where it reports the
                 # setpoint, that frame follows its mode frame at once (2 ms on an F461), so the
@@ -2906,17 +3597,28 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         ``check[2]`` for "the zone has the written setpoint".
         """
         handler = self._gateway_handler
+        async with who4_read_turn(handler):
+            return await self._read_setpoint_under_lock(check)
+
+    async def _read_setpoint_under_lock(self, check: tuple[float, float, asyncio.Event]) -> float | None:
+        handler = self._gateway_handler
         self._setpoint_check_reported = None
         frame = f"*#4*{canonical_thermo_zone(self._where) or zone_number(self._where)}*14##"
         try:
-            read = await handler.send_status_request(cast(OWNCommand, OWNHeatingCommand.parse(frame)))
+            request = cast(OWNCommand, OWNHeatingCommand.parse(frame))
+            read = await handler.send_status_request(request)
         except Exception:  # a transport error is not the zone's answer
             LOGGER.exception("%s %s: `%s` could not be sent", handler.log_id, self._display_name, frame)
             return None
         if isinstance(read, asyncio.Future):
-            await asyncio.wait([read], timeout=SETPOINT_READ_TIMEOUT)
-            if not read.done():
-                read.cancel()  # withdrawn, as the write above
+            try:
+                await asyncio.wait([read], timeout=SETPOINT_READ_TIMEOUT)
+            finally:
+                if not read.done():
+                    read.cancel()
+        pace = defined_callable(handler, "pace_startup_status_write")
+        if pace is not None:
+            await pace(read, request)
         if self._setpoint_check_reported is None and not check[2].is_set():
             # The reply is handed to the entity right after the read's future resolves, or
             # comes on the event session a moment later.
@@ -2925,8 +3627,228 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 await asyncio.sleep(0.05)
         return self._setpoint_check_reported
 
+    def _begin_setpoint_check(self, nominal: float) -> tuple[float, float, asyncio.Event]:
+        """Arm the confirmation check BEFORE ``send()`` so early replies are never missed."""
+        check = (nominal, round(nominal + self._local_offset, 1), asyncio.Event())
+        self._setpoint_check = check
+        self._setpoint_check_reported = None
+        self._setpoint_check_before = None
+        self._setpoint_check_by_central = False
+        return check
+
+    @property
+    def _pending_dim12_echo(self) -> tuple[float, int, float, bool] | None:
+        """Expire on access so an idle zone needs no background job for each write."""
+        pending = self._dim12_echo
+        if pending is not None and time.monotonic() - pending[2] > PENDING_DIM12_ECHO_WINDOW:
+            self._clear_pending_dim12_echo(pending[1])
+        return self._dim12_echo
+
+    def _arm_pending_dim12_echo(self, nominal: float, *, direct: bool) -> int:
+        """Pre-arm matching of the zone's own Dim 12 echo BEFORE transmitting a setpoint write."""
+        self._cancel_offset_pair()
+        self._write_op_seq += 1
+        op_id = self._write_op_seq
+        now = time.monotonic()
+        self._cancel_external_setpoint_reconcile()
+        self._external_setpoint_polled_at = None
+        self._local_target_reported = False
+        self._local_target_base = None
+        self._dim12_at = None
+        self._dim13_at = None
+        self._dim14_at = None
+        self._unpaired_dim12_at = None
+        self._paired_burst = None
+        self._dim12_echo = (nominal, op_id, now, direct)
+        self._written_target_temperature = (nominal, now) if direct else None
+        return op_id
+
+    def _refresh_pending_dim12_echo_ts(self, op_id: int) -> None:
+        """Anchor the pending Dim 12 echo window at transmission/ACK if ``op_id`` is still current."""
+        pending = self._dim12_echo
+        if pending is not None and pending[1] == op_id:
+            now = time.monotonic()
+            self._dim12_echo = (pending[0], pending[1], now, pending[3])
+            if self._written_target_temperature is not None:
+                self._written_target_temperature = (pending[0], now)
+
+    def _clear_pending_dim12_echo(self, op_id: int) -> None:
+        """Invalidate the pending Dim 12 echo slot if ``op_id`` is still current."""
+        if self._write_op_seq == op_id:
+            self._dim12_echo = None
+            self._written_target_temperature = None
+
+    @callback
+    def _cancel_external_setpoint_reconcile(self) -> None:
+        """Cancel any pending one-shot Dim 12/14 reconcile timer."""
+        if self._external_setpoint_unsub is not None:
+            self._external_setpoint_unsub()
+            self._external_setpoint_unsub = None
+        self._external_setpoint_reads.clear()
+
+    def _schedule_external_setpoint_reconcile(self, *, need_dim14: bool = False) -> None:
+        """Coalesce a one-shot poll for an external plain Dim 14 or 1-frame C2."""
+        if (
+            not self._climate_announced  # startup polls cover held frames before the zone is live
+            or self._zone_unloading
+            or self._interface_poll_refused
+            or self.hass is None
+        ):
+            return
+        self._external_setpoint_reads.add(12)
+        if need_dim14:
+            self._external_setpoint_reads.add(14)
+        if self._external_setpoint_unsub is None:
+            self._external_setpoint_unsub = async_call_later(
+                self.hass,
+                EXTERNAL_SETPOINT_RECONCILE_DELAY,
+                HassJob(self._poll_external_setpoint, f"myhome setpoint {self._where}", cancel_on_shutdown=True),
+            )
+
+    @callback
+    def _poll_external_setpoint(self, _now: Any) -> None:
+        """Ask only for dimensions still missing after the burst."""
+        self._external_setpoint_unsub = None
+        reads, self._external_setpoint_reads = self._external_setpoint_reads, set()
+        self._external_setpoint_polled_at = time.monotonic()
+        for dimension in sorted(reads):
+            self._request_zone_dimension(dimension, again=True)
+
+    def _offset_mode(self) -> tuple[HVACMode | None, str | None, str | None]:
+        return self._attr_hvac_mode, self._season_side(self._season), self._zone_operation
+
+    def _cancel_offset_pair(self, *, keep_code: bool = False) -> None:
+        """Withdraw queued guards and prevent evidence crossing attempts or sessions."""
+        pair, self._offset_pair = self._offset_pair, None
+        self._offset_exhausted = None
+        self._local_offset_reconcile_sent = False
+        if pair is not None:
+            if pair.timer is not None:
+                pair.timer.cancel()
+            if (cleanup := getattr(pair.session[0], "_who4_session_cleanup", None)) is not None:
+                cleanup.discard(self._cancel_offset_pair)
+            self._dim12_at = self._dim14_at = None
+            if not keep_code:
+                self._last_non_numeric_dim13 = None
+
+    def _current_offset_pair(self) -> _OffsetPair | None:
+        pair = self._offset_pair or self._offset_exhausted
+        if pair is not None and (
+            pair.session != who4_session(self._gateway_handler)
+            or who4_stopped(pair.session)
+            or pair.mode != self._offset_mode()
+        ):
+            self._cancel_offset_pair()
+        return self._offset_pair
+
+    def _offset_read_guard(self, pair: _OffsetPair, dimension: int, retry: bool) -> ZoneReadGuard:
+        """Anchor each dimension at the sender's final pre-wire check."""
+        def eligible() -> bool:
+            return self._current_offset_pair() is pair
+
+        def expire() -> None:
+            if eligible():
+                self._cancel_offset_pair(keep_code=True)
+                if retry:
+                    self._offset_exhausted = pair
+                else:
+                    self._schedule_local_offset_reconcile(retry=True)
+
+        def dispatch() -> None:
+            if dimension == 12:
+                pair.dim12_dispatched_at = time.monotonic()
+            else:
+                # The sender drains Dim 12 before Dim 14. Bus quiet time
+                # between them is not part of the second reply window.
+                pair.dim14_dispatched_at = time.monotonic()
+                pair.timer = asyncio.get_running_loop().call_later(_ACTIVE_OFFSET_PAIR_WINDOW, expire)
+
+        def finish(delivered: bool) -> None:
+            if not delivered and eligible():
+                self._cancel_offset_pair()
+
+        return ZoneReadGuard(eligible, dispatch, finish)
+
+    def _offset_reply(self, message: OWNHeatingEvent, now: float) -> bool:
+        """Allow a slow pair only when both reports followed their own dispatch."""
+        pair = self._current_offset_pair()
+        if pair is None:
+            return False
+        matches = (
+            who4_session(self._gateway_handler, message) == pair.session
+            and not self._is_central_setpoint_zone(message)
+        )
+        local = message.dimension == 12
+        dispatched = pair.dim12_dispatched_at if local else pair.dim14_dispatched_at
+        seen = now if matches and dispatched is not None and now >= dispatched else None
+        if local:
+            pair.dim12_seen_at = seen
+        else:
+            pair.dim14_seen_at = seen
+        return (
+            pair.dim12_dispatched_at is not None
+            and pair.dim14_dispatched_at is not None
+            and now - pair.dim14_dispatched_at <= _ACTIVE_OFFSET_PAIR_WINDOW
+            and pair.dim12_seen_at is not None
+            and pair.dim14_seen_at is not None
+        )
+
+    def _schedule_local_offset_reconcile(self, *, retry: bool = False, release: bool = False) -> None:
+        """Request a fresh Dim 12 + Dim 14 pair after a non-numeric Dim 13."""
+        self._current_offset_pair()
+        if (
+            self._central
+            or self._zone_unloading
+            or not self._local_offset_reconcile_needed
+            or self._local_offset_numeric_known
+            or self._local_offset_reconcile_sent
+            or self._offset_exhausted is not None
+            or (
+                not release
+                and (
+                    self._zone_operation in (*_ZONE_PROTECTION_OPERATIONS, "comfort", "eco")
+                    or self._attr_hvac_mode in (None, HVACMode.OFF)
+                    or self._central_operation is not None
+                )
+            )
+        ):
+            return
+        session = who4_session(self._gateway_handler)
+        if who4_stopped(session):
+            return
+        self._offset_attempt_id += 1
+        pair = self._offset_pair = _OffsetPair(session, self._offset_attempt_id, self._offset_mode())
+        if (cleanup := getattr(session[0], "_who4_session_cleanup", None)) is not None:
+            cleanup.add(self._cancel_offset_pair)
+        if self._request_zone_dimension(12, again=True, guard=self._offset_read_guard(pair, 12, retry)):
+            self._cancel_external_setpoint_reconcile()
+            self._local_offset_reconcile_sent = True
+            self._request_zone_dimension(14, again=True, guard=self._offset_read_guard(pair, 14, retry))
+        else:
+            self._cancel_offset_pair()
+
+    @callback
+    def _on_zone_remove(self) -> None:
+        """Clean up pending zone write echo, reconcile timers, and offset waiters on unload."""
+        self._zone_unloading = True
+        self._begin_zone_intent()
+        self._cancel_offset_pair()
+        self._cancel_sides_timer()
+        self._sides_guard = self._fan_guard = None
+        self._sides_session = self._fan_visit = self._fan_mode_session = None
+        self._cancel_external_setpoint_reconcile()
+        self._local_offset_reconcile_event.set()
+
     async def _confirm_setpoint_write(
-        self, written: object, frame: str, nominal: float, *, allow_direct: bool = True
+        self,
+        written: object,
+        frame: str,
+        nominal: float,
+        *,
+        allow_direct: bool = True,
+        check: tuple[float, float, asyncio.Event],
+        echo_op_id: int,
+        valid: Callable[[], bool],
     ) -> None:
         """Make sure a setpoint written in the ``#Z`` form (through the central unit) reached the zone.
 
@@ -2953,156 +3875,141 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         taken through the central unit.
         """
         handler = self._gateway_handler
-        check = (nominal, round(nominal + self._local_offset, 1), asyncio.Event())
-        self._setpoint_check = check
-        self._setpoint_check_reported = None
-        self._setpoint_check_before = None
-        self._setpoint_check_by_central = False
-        try:
-            if await self._wait_for_setpoint(written, check) or self._setpoint_check is not check:
-                return  # confirmed, or a newer write took over and its own check decides
-            if not _delivered(written):
-                # Not known to have reached the plant: nothing says the central unit ignored it,
-                # so no read-back and no direct write follow.
-                self._setpoint_not_delivered(written, frame)
+        if await self._wait_for_setpoint(written, check) or self._setpoint_check is not check:
+            return  # confirmed, or a newer write took over and its own check decides
+        reported = await self._read_back_setpoint(check)
+        if self._setpoint_check is not check:
+            return
+        if check[2].is_set():
+            return
+        holds_it = reported is not None and abs(reported - nominal) < 0.05
+        if holds_it and not (allow_direct and self._asleep()):
+            # A zone that is running, answered for by the central unit or configured; or
+            # one whose direct form the gateway has just refused: it holds the setpoint
+            # and there is no other form to try.
+            return
+        if reported is None:
+            self._clear_pending_dim12_echo(echo_op_id)
+            LOGGER.warning(
+                "%s %s did not confirm `%s` and did not answer a read of its setpoint",
+                handler.log_id,
+                self._display_name,
+                frame,
+            )
+            return
+        if self._standalone_config is not None or self._setpoint_check_by_central or not allow_direct:
+            # Configured as a zone of the central unit, or the central unit answered for it:
+            # the direct form would leave it on a setpoint the central unit does not know.
+            # Or the gateway has just refused that form for this zone.
+            self._clear_pending_dim12_echo(echo_op_id)
+            raise self._not_taken_via_central(frame, nominal, reported)
+        if getattr(handler, "direct_zone_write_refused", None) is True:
+            self._clear_pending_dim12_echo(echo_op_id)
+            if holds_it:
+                return  # A sleeping thermostat already holds the requested target.
+            raise self._direct_zone_write_unsupported()
+        direct_command = OWNHeatingCommand.set_temperature(
+            where=self._bus_where, temperature=nominal, mode=SETPOINT_WRITE_MODE, standalone=True
+        )
+        LOGGER.debug(
+            "%s %s still reports %.1f °C after `%s`; writing the thermostat directly (`%s`)",
+            handler.log_id,
+            self._display_name,
+            reported,
+            frame,
+            direct_command,
+        )
+        if not valid():
+            return
+        direct_op_id = echo_op_id
+
+        def dispatch() -> None:
+            nonlocal direct_op_id
+            check[2].clear()
+            self._setpoint_check_before = None if holds_it else reported
+            direct_op_id = self._arm_pending_dim12_echo(nominal, direct=True)
+
+        direct = await self._send_zone_command(direct_command, valid, dispatch)
+        if self._setpoint_check is not check:
+            return
+        delivered = await self._wait_zone_delivery(direct_command, direct)
+        if self._setpoint_check is not check:
+            return
+        taken = delivered and await self._wait_for_setpoint(direct, check)
+        if self._setpoint_check is not check:
+            return
+        if not delivered:
+            self._clear_pending_dim12_echo(direct_op_id)
+            if holds_it:
+                # The zone holds the requested setpoint after the write through the central
+                # unit, and the direct form did not get through (an F454 refuses it for a
+                # zone of its central unit, #697). Nothing is left undone, and nothing
+                # shows a standalone thermostat: no error for a write that arrived.
+                LOGGER.debug(
+                    "%s %s holds %.1f °C after `%s`; `%s` was not taken by the gateway and is not needed",
+                    handler.log_id,
+                    self._display_name,
+                    nominal,
+                    frame,
+                    direct_command,
+                )
                 return
+            if getattr(direct, "_gateway_nack", False) is True:
+                # The zone still reports another setpoint after the write through the
+                # central unit, and the gateway refuses the direct form for it: the write
+                # that failed is the one that was asked for, as when the direct form was
+                # refused first (``allow_direct``). Not "the gateway refused" a frame
+                # nobody asked for.
+                LOGGER.debug(
+                    "%s %s: the gateway refused `%s` after `%s` was not taken",
+                    handler.log_id,
+                    self._display_name,
+                    direct_command,
+                    frame,
+                )
+                raise self._not_taken_via_central(frame, nominal, reported)
+            return
+        if not taken:
             reported = await self._read_back_setpoint(check)
             if self._setpoint_check is not check:
                 return
-            if check[2].is_set():
-                return
-            holds_it = reported is not None and abs(reported - nominal) < 0.05
-            if holds_it and not (allow_direct and self._asleep()):
-                # A zone that is running, answered for by the central unit or configured; or
-                # one whose direct form the gateway has just refused: it holds the setpoint
-                # and there is no other form to try.
-                return
-            if reported is None:
-                LOGGER.warning(
-                    "%s %s did not confirm `%s` and did not answer a read of its setpoint",
-                    handler.log_id,
-                    self._display_name,
-                    frame,
-                )
-                return
-            if self._standalone_config is not None or self._setpoint_check_by_central or not allow_direct:
-                # Configured as a zone of the central unit, or the central unit answered for it:
-                # the direct form would leave it on a setpoint the central unit does not know.
-                # Or the gateway has just refused that form for this zone.
-                raise self._not_taken_via_central(frame, nominal, reported)
-            direct_command = OWNHeatingCommand.set_temperature(
-                where=self._bus_where, temperature=nominal, mode=SETPOINT_WRITE_MODE, standalone=True
+            taken = check[2].is_set()
+        if taken:
+            if not self._setpoint_check_by_central:  # the thermostat's own report, not the central unit's
+                self._mark_standalone_detected()
+            return
+        self._clear_pending_dim12_echo(direct_op_id)
+        if reported is None:
+            LOGGER.warning(
+                "%s %s did not confirm `%s` and did not answer a read of its setpoint",
+                handler.log_id,
+                self._display_name,
+                direct_command,
             )
+            return
+        if abs(reported - nominal) < 0.05:
+            # Off, and holding the requested setpoint before and after both writes: there
+            # is nothing to report as refused, and nothing that tells which form it takes.
             LOGGER.debug(
-                "%s %s still reports %.1f °C after `%s`; writing the thermostat directly (`%s`)",
+                "%s %s is off and holds %.1f °C; neither `%s` nor `%s` changed what it reports",
                 handler.log_id,
                 self._display_name,
                 reported,
                 frame,
                 direct_command,
             )
-            check[2].clear()  # only a report that follows the direct write counts
-            # A zone that is off holds its setpoint, so its report of the requested value proves
-            # nothing while that is what it held (``_asleep``). After a read that gave another
-            # value it does: only the write that follows can have changed it, also on a zone
-            # whose mode is not known yet or that sends no mode frame with its setpoint.
-            self._setpoint_check_before = None if holds_it else reported
-            self._arm_setpoint_echo(nominal)
-            direct = await handler.send(direct_command)
-            taken = await self._wait_for_setpoint(direct, check)
-            if self._setpoint_check is not check:
-                return
-            if not _delivered(direct):
-                if holds_it:
-                    # The zone holds the requested setpoint after the write through the central
-                    # unit, and the direct form did not get through (an F454 refuses it for a
-                    # zone of its central unit, #697). Nothing is left undone, and nothing
-                    # shows a standalone thermostat: no error for a write that arrived.
-                    LOGGER.debug(
-                        "%s %s holds %.1f °C after `%s`; `%s` was not taken by the gateway and is not needed",
-                        handler.log_id,
-                        self._display_name,
-                        nominal,
-                        frame,
-                        direct_command,
-                    )
-                    return
-                if getattr(direct, "_gateway_nack", False) is True:
-                    # The zone still reports another setpoint after the write through the
-                    # central unit, and the gateway refuses the direct form for it: the write
-                    # that failed is the one that was asked for, as when the direct form was
-                    # refused first (``allow_direct``). Not "the gateway refused" a frame
-                    # nobody asked for.
-                    LOGGER.debug(
-                        "%s %s: the gateway refused `%s` after `%s` was not taken",
-                        handler.log_id,
-                        self._display_name,
-                        direct_command,
-                        frame,
-                    )
-                    raise self._not_taken_via_central(frame, nominal, reported)
-                self._setpoint_not_delivered(direct, str(direct_command))
-                return
-            if not taken:
-                reported = await self._read_back_setpoint(check)
-                if self._setpoint_check is not check:
-                    return
-                taken = check[2].is_set()
-            if taken:
-                if not self._setpoint_check_by_central:  # the thermostat's own report, not the central unit's
-                    self._mark_standalone_detected()
-                return
-            if reported is None:
-                LOGGER.warning(
-                    "%s %s did not confirm `%s` and did not answer a read of its setpoint",
-                    handler.log_id,
-                    self._display_name,
-                    direct_command,
-                )
-                return
-            if abs(reported - nominal) < 0.05:
-                # Off, and holding the requested setpoint before and after both writes: there
-                # is nothing to report as refused, and nothing that tells which form it takes.
-                LOGGER.debug(
-                    "%s %s is off and holds %.1f °C; neither `%s` nor `%s` changed what it reports",
-                    handler.log_id,
-                    self._display_name,
-                    reported,
-                    frame,
-                    direct_command,
-                )
-                return
-            raise HomeAssistantError(
-                f"{self._display_name} did not take the setpoint {nominal:.1f} °C ({frame}, {direct_command}): "
-                f"it still reports {reported:.1f} °C",
-                translation_domain=DOMAIN,
-                translation_key="setpoint_not_taken",
-                translation_placeholders={
-                    "name": self._display_name,
-                    "temperature": f"{nominal:.1f}",
-                    "reported": f"{reported:.1f}",
-                },
-            )
-        finally:
-            if self._setpoint_check is check:
-                self._setpoint_check = None
-                self._setpoint_check_before = None
-
-    def _arm_setpoint_echo(self, nominal: float) -> None:
-        """Forget what the previous write and its read-back left, before the direct write.
-
-        The read-back's dimension 14 (the old setpoint) would otherwise be paired with the
-        dimension 12 the direct write brings, and read as a knob offset: with a knob that had
-        not reported yet, 21.0 after 20.0 gave an offset of +1 and the next 20.0 would have
-        been written as 19.0.
-        """
-        self._local_target_reported = False
-        self._local_target_base = None
-        self._dim13_at = None
-        self._dim14_at = None
-        self._unpaired_dim12_at = None
-        self._paired_burst = None
-        self._written_target_temperature = (nominal, time.monotonic())
+            return
+        raise HomeAssistantError(
+            f"{self._display_name} did not take the setpoint {nominal:.1f} °C ({frame}, {direct_command}): "
+            f"it still reports {reported:.1f} °C",
+            translation_domain=DOMAIN,
+            translation_key="setpoint_not_taken",
+            translation_placeholders={
+                "name": self._display_name,
+                "temperature": f"{nominal:.1f}",
+                "reported": f"{reported:.1f}",
+            },
+        )
 
     def _not_taken_via_central(self, frame: str, nominal: float, reported: float) -> HomeAssistantError:
         """The error for a zone that still reports ``reported`` after ``frame`` (the ``#Z`` form)."""
@@ -3119,26 +4026,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             },
         )
 
-    def _setpoint_not_delivered(self, written: object, frame: str) -> None:
-        """A setpoint write that is not known to have reached the plant.
-
-        Refused by the gateway (a NACK): an error. Anything else (no reply in time, a reply
-        out of step, a transport error): a warning, since the frame may still have arrived.
-        """
-        if getattr(written, "_gateway_nack", False) is True:
-            raise HomeAssistantError(
-                f"{self._display_name}: the gateway refused the setpoint write ({frame})",
-                translation_domain=DOMAIN,
-                translation_key="setpoint_refused",
-                translation_placeholders={"name": self._display_name, "frame": frame},
-            )
-        LOGGER.warning(
-            "%s %s: `%s` was not acknowledged by the gateway; the setpoint is not known to have arrived",
-            self._gateway_handler.log_id,
-            self._display_name,
-            frame,
-        )
-
     def _drop_refused_standalone_finding(self, written: object, frame: str) -> bool:
         """Whether the gateway refused the direct form for a zone that was only found standalone.
 
@@ -3151,18 +4038,21 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         the next setpoint write (``_confirm_setpoint_write``). A configured zone keeps its form,
         and so does any zone after a frame that was merely not acknowledged in time.
         """
+        return getattr(written, "_gateway_nack", False) is True and self._retry_via_central(frame)
+
+    def _retry_via_central(self, frame: str) -> bool:
+        """Drop a learned address only when the local 3550 can take over."""
         if (
             not self._standalone_detected
+            or self._slave_controller is not None
             or self._standalone_config is not None
             or self._interface is not None
             or getattr(self._gateway_handler, "has_central_unit", False) is not True
         ):
             return False
-        if getattr(written, "_gateway_nack", False) is not True:
-            return False
         self._set_standalone_detected(False)
         LOGGER.info(
-            "%s %s: the gateway refused `%s`; the zone is written through the central unit again",
+            "%s %s: the gateway cannot write `%s`; the zone is written through the central unit again",
             self._gateway_handler.log_id,
             self._display_name,
             frame,
@@ -3192,7 +4082,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
         else:
             LOGGER.info(
-                "%s %s took its setpoint as `*#4*%s*#14*...` and not through the central unit: it is "
+                "%s %s accepted a direct command at zone %s and not through the central unit: it is "
                 "handled as a standalone thermostat (list it under \"Standalone thermostats\" in the "
                 "gateway options to make that permanent)",
                 self._gateway_handler.log_id,
@@ -3252,11 +4142,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
             return  # the same zone number on another bus
-        self._record_own_season(season)
+        self._record_own_season(season, message)
 
-    def _record_own_season(self, season: str) -> None:
+    def _record_own_season(self, season: str, message: OWNHeatingEvent) -> None:
         """Record a plain-Z season report and check whether it disagrees with the central unit."""
+        session = who4_session(self._gateway_handler, message)
+        previous = self._own_season if self._own_season_session == session else None
         self._own_season = season
+        self._own_season_session = session
+        self._follow_season_change(previous)
         if self._own_season_reported is not None:
             self._own_season_reported.set()
         self._check_season_against_central()
@@ -3382,7 +4276,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         declared ``supports_interface_zone_requests`` (none does today) the polls would go to
         ``3#4#01`` and the writes to zone 3 of the local bus, which is what #816 set out to stop.
         """
-        if self._interface is None and BUS_ROUTING not in self._full_where:
+        if not self._has_bus_interface_routing:
             return False
         iface = self._interface or self._full_where.rpartition(BUS_ROUTING)[2]
         if self._interface_poll_refused:
@@ -3529,6 +4423,19 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             shared.discard((zone, self._interface))
 
     @callback
+    def _central_fan_season(self, season: str, session: Who4Session) -> None:
+        """A central season change starts a new fan visit even on four pipes."""
+        previous = self._season_side(self._season)
+        self._central_fan_session = session
+        self._season = season
+        self._season_reported = True
+        if previous is not None and previous != self._season_side(season):
+            self._fan_mode_reported = False
+            self._fan_visit = None
+        self._refresh_fan_mode_feature()
+        self._ensure_fan_speed_requested()
+
+    @callback
     def _handle_central_mode_update(self, master_mode: HVACMode) -> None:
         """Take over what the central unit reports for all its zones: off, or the season.
 
@@ -3539,7 +4446,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         0.15 s on the instance that sent the command and never on the instance of the other
         gateway.
         """
-        if self._standalone_detected:
+        if self._standalone_detected or (self._standalone_config is True and master_mode in (HVACMode.HEAT, HVACMode.COOL)):
             return  # found not to be run by the central unit: its own frames say what it does
         self._check_season_against_central()
         prev_mode = self._attr_hvac_mode
@@ -3551,6 +4458,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         )
         unconfirmed_topology = not self._central_zone_seen and self._standalone_config is None
         if master_mode == HVACMode.OFF:
+            self._cancel_external_setpoint_reconcile()
+            self._cancel_offset_pair()
             self._attr_hvac_mode = HVACMode.OFF
             self._generic_central_mode_active = False
             if mode_was_unconfirmed or (
@@ -3565,6 +4474,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._mark_actuators_off()
             self._actuators_off_by_central = True
         elif master_mode in (HVACMode.HEAT, HVACMode.COOL):
+            season = SEASON_HEATING if master_mode == HVACMode.HEAT else SEASON_CONDITIONING
+            self._central_fan_season(season, who4_session(self._gateway_handler))
             if self._attr_hvac_mode != HVACMode.OFF:
                 self._attr_hvac_mode = master_mode
                 self._generic_central_mode_active = False
@@ -3574,6 +4485,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._mode_inferred = True
                 self._seasonless_auto = False
         self._hydrate_nominal_from_local(prev_mode)
+        self._schedule_local_offset_reconcile()
         self._refresh_hvac_modes()
         if self.hass is not None:
             self.async_write_ha_state()
@@ -3622,13 +4534,36 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     ),
                     translation_placeholders={"name": self._display_name},
                 )
+            if getattr(self._gateway_handler, "fan_speed_write_refused", None) is True:
+                raise ServiceValidationError(
+                    f"The gateway cannot set the fan speed for {self._display_name}",
+                    translation_domain=DOMAIN,
+                    translation_key="gateway_fan_speed_write_unsupported",
+                    translation_placeholders={"name": self._display_name},
+                )
             written: Any = await self._gateway_handler.send(command)
-            if isinstance(written, asyncio.Future):
-                await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)
-                self._raise_if_zone_command_refused(written, str(command))
+            if not await self._wait_zone_delivery(command, written):
+                if getattr(written, "_gateway_nack", False) is True:
+                    raise self._zone_refused(command)
+                return
             self._attr_fan_mode = fan_mode
             if self.hass is not None:
                 self.async_write_ha_state()
+
+    @property
+    def min_temp(self) -> float:
+        """Minimum displayable target temperature in native °C, widening for negative 4692 dial offsets."""
+        if self._central:
+            return 5.0
+        return min(5, round(5.0 + self._applied_local_offset, 1))
+
+    @property
+    def max_temp(self) -> float:
+        """Maximum displayable target temperature in native °C, widening for positive 4692 dial offsets."""
+        if self._central:
+            # BTicino 4695 ROM 0x0EA350..0x0EA3AB enforces B6 in 0x0A..0x46 (5.0..35.0 °C) on C1 02/12/22.
+            return 35.0 if self._is_four_zone_central else 40.0
+        return max(40, round(40.0 + self._applied_local_offset, 1))
 
     @property
     def native_target_temperature(self) -> float | None:
@@ -3667,6 +4602,160 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             or self._central_schedule_what is not None
         )
 
+    def _clear_central_mode_evidence(self) -> None:
+        """A mode or season exit ends the timer and the validity of any C0 number."""
+        self._central_timed_manual = False
+        self._timed_manual_hours = None
+        self._central_ambiguity = None
+        self._last_central_event = None
+        if self._schedule_confirmation is not None:
+            self._schedule_confirmation = None
+            self._program = self._scenario = None
+
+    def _is_central_poll_reply(self, message: OWNHeatingEvent) -> bool:
+        return (
+            getattr(message, "_from_status_request", False) is True
+            and getattr(message, "_status_request_frame", None) == f"*#4*{self._request_where}##"
+        )
+
+    def _request_central_confirmation(self, key: tuple[Any, ...], *, polled: bool) -> None:
+        """One read per unresolved transition. An inconclusive reply never polls itself."""
+        if polled:
+            self._central_poll_needed = False
+            # A poll may itself return an unnumbered schedule. Preserve the
+            # original ambiguity so another copy cannot start a poll loop.
+            self._inconclusive_reply = key
+            if self._central_ambiguity is None:
+                self._central_ambiguity = key
+            return
+        if self._central_ambiguity is not None and key in (self._central_ambiguity, self._inconclusive_reply):
+            return
+        if not self._has_live_central_event_session():
+            return
+        self._inconclusive_reply = None
+        self._central_ambiguity = key
+        self._central_poll_needed = True
+        if self._central_poll_task is None or self._central_poll_task.done():
+            coro = self._poll_ambiguous_central()
+            target_hass = self.hass or self._hass
+            name = f"myhome_central_poll_{self._request_where}"
+            # Discovery can replay a report before async_added_to_hass registers cleanup.
+            entry = getattr(self._gateway_handler, "config_entry", None)
+            create_entry_task = getattr(entry, "async_create_background_task", None)
+            create_hass_task = getattr(target_hass, "async_create_background_task", None)
+            if target_hass is not None and callable(create_entry_task):
+                self._central_poll_task = create_entry_task(target_hass, coro, name=name)
+            elif callable(create_hass_task):
+                self._central_poll_task = create_hass_task(coro, name=name)
+            else:
+                self._central_poll_task = asyncio.create_task(  # frenck-ignore: FRENCK-STY-07 - unit double without HA task factory
+                    coro
+                )
+
+    async def _poll_ambiguous_central(self) -> None:
+        """Coalesce a burst, including an event copy just ahead of a C0 reply."""
+        await asyncio.sleep(_CENTRAL_POLL_GRACE)
+        async with self._central_command_lock:
+            if (
+                not self._central_poll_needed
+                or self._central_ambiguity is None
+                or self._central_unloading
+                or self._central_address_blocked
+                or self._interface_poll_refused
+                or not self._has_live_central_event_session()
+            ):
+                return
+            self._central_poll_needed = False
+            try:
+                await self._send_zone_poll_frame(OWNHeatingCommand.status(self._request_where))
+            except Exception:  # frenck-ignore: FRENCK-STY-04 - best-effort background confirmation poll
+                LOGGER.debug("Could not confirm central status at %s", self._request_where, exc_info=True)
+
+    def _watch_central_poll(self, session: Who4Session, message: OWNHeatingEvent) -> None:
+        """Accept late provenance only for this exact event, receiver and session."""
+        self._last_central_event = (session, str(message))
+        request = f"*#4*{self._request_where}##"
+        four_zone_topology(session[0]).poll_listeners[request] = WeakMethod(self.handle_event)
+
+    def _note_timed_manual(self, message: OWNHeatingEvent) -> None:
+        """C1 includes the duration, C0 can omit it for the same manual target."""
+        same = self._central_timed_manual and self._target_temperature == message.set_temperature
+        self._central_timed_manual = True
+        self._schedule_confirmation = None
+        self._last_central_event = None
+        params = message.what_param
+        if len(params) > 1:
+            hours = str(params[1])
+            self._timed_manual_hours = int(hours) if hours.isdecimal() and int(hours) > 0 else None
+        elif not same:
+            self._timed_manual_hours = None
+        if str(message.what) == "312" and self._own_live_central_season() is None:
+            session = who4_session(self._gateway_handler, message)
+            polled = self._is_central_poll_reply(message)
+            if not polled:
+                self._watch_central_poll(session, message)
+            self._request_central_confirmation(
+                (*session, "312", message.set_temperature),
+                polled=polled,
+            )
+        else:
+            self._central_ambiguity = None
+
+    def _is_offset_schedule(self, message: OWNHeatingEvent) -> bool:
+        """Only verified 4695 program and scenario reports can have QUIRK-10."""
+        source = getattr(message, "_source_gateway", None) or self._gateway_handler
+        what = str(getattr(message, "what", None))
+        return (
+            self._is_four_zone_central
+            and getattr(source, "has_four_zone_c1_program_offset_quirk", None) is True
+            and len(what) == 4 and what[:2] in ("11", "21", "31", "12", "22", "32")
+        )
+
+    def _correlate_schedule(self, message: OWNHeatingEvent, what: str) -> None:
+        """QUIRK-10: only an addressed C0 poll gives an exact schedule number.
+
+        A C1 report may encode N-1, including zero. WHAT 20/21 also occur
+        outside polls and convey no transaction identity. Routing has already
+        matched this entity's CU and interface.
+        """
+        confirmed = self._schedule_confirmation
+        self._schedule_confirmation = None
+        self._last_central_event = None
+        if not self._is_offset_schedule(message):
+            self._central_ambiguity = None
+            return
+        source, session = who4_session(self._gateway_handler, message)
+        live = self._own_live_central_season() if self._season_session == (source, session) else None
+        season = self._season_side(message.season or live)
+        kind = what[1]
+        number = self._program if kind == "1" else self._scenario
+        polled = self._is_central_poll_reply(message)
+        if polled and number is not None:
+            self._central_ambiguity = None
+            self._schedule_confirmation = _ScheduleConfirmation(
+                source, session, season, kind, number, str(message),
+                getattr(message, "_status_request_at", time.monotonic()),
+            )
+            return
+        if not polled:
+            self._watch_central_poll((source, session), message)
+            if (
+                confirmed is not None and confirmed.source is source and confirmed.session == session and confirmed.current
+                and confirmed.kind == kind and confirmed.season == season
+                and (
+                    (season is not None and int(what[-2:]) == confirmed.number - 1)
+                    or (str(message) == confirmed.raw and time.monotonic() - confirmed.received <= _FOUR_ZONE_BURST_WINDOW)
+                )
+            ):
+                self._schedule_confirmation = confirmed
+                self._program = confirmed.number if kind == "1" else None
+                self._scenario = confirmed.number if kind == "2" else None
+                self._central_schedule_what = None
+                return
+        self._program = self._scenario = None
+        self._central_schedule_what = what[:2] + "00"
+        self._request_central_confirmation((source, session, season, what), polled=polled)
+
     def _has_four_zone_manual_nominal(self) -> bool:
         """Whether a 4-zone central unit holds an authoritative central manual setpoint."""
         return (
@@ -3676,33 +4765,52 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and not self._has_central_schedule
         )
 
-    def _clear_four_zone_nominal_on_season_change(self, previous_season: str | None) -> None:
-        """Clear a 4-zone central unit's cached manual setpoint when the plant switches season."""
+    def _clear_99_central_target(self, *, plain_off: bool = False) -> None:
+        """Clear cached manual setpoint and restore metadata on a 99-zone central unit (#0)."""
+        self._target_temperature = None
+        self._local_target_temperature = None
+        self._local_target_reported = False
+        self._local_target_base = None
+        self._nominal_from_dim12 = False
+        self._nominal_before_dim12 = None
+        self._restored_nominal = None
+        self._target_temperature_restored = False
+        self._central_manual_verified = False
+        if not plain_off:
+            self._central_target_restore_blocked = True
+
+    def _clear_central_nominal_on_season_change(self, previous_season: str | None) -> None:
+        """Clear a central unit's cached manual setpoint when the plant switches season."""
         if (
-            self._is_four_zone_central
-            and previous_season is not None
-            and self._season is not None
-            and self._season_side(previous_season) != self._season_side(self._season)
+            not self._central
+            or previous_season is None
+            or self._season is None
+            or self._season_side(previous_season) == self._season_side(self._season)
         ):
-            self._target_temperature = None
-            self._restored_nominal = None
-            self._nominal_before_dim12 = None
-            self._nominal_from_dim12 = False
-            self._target_temperature_restored = False
-            self._central_schedule_what = None
-            now = time.monotonic()
-            fresh_new_season_master = (
-                self._local_target_reported
-                and self._master_dim12_at is not None
-                and now - self._master_dim12_at <= _FOUR_ZONE_BURST_WINDOW
-                and self._master_season_active_at is not None
-                and now - self._master_season_active_at <= _FOUR_ZONE_BURST_WINDOW
-                and self._master_season_active_side == self._season_side(self._season)
-            )
-            if not fresh_new_season_master:
-                self._local_target_temperature = None
-                self._local_target_reported = False
-                self._local_target_base = None
+            return
+        self._clear_central_mode_evidence()
+        if not self._is_four_zone_central:
+            self._clear_99_central_target()
+            return
+        self._target_temperature = None
+        self._restored_nominal = None
+        self._nominal_before_dim12 = None
+        self._nominal_from_dim12 = False
+        self._target_temperature_restored = False
+        self._central_schedule_what = None
+        now = time.monotonic()
+        fresh_new_season_master = (
+            self._local_target_reported
+            and self._master_dim12_at is not None
+            and now - self._master_dim12_at <= _FOUR_ZONE_BURST_WINDOW
+            and self._master_season_active_at is not None
+            and now - self._master_season_active_at <= _FOUR_ZONE_BURST_WINDOW
+            and self._master_season_active_side == self._season_side(self._season)
+        )
+        if not fresh_new_season_master:
+            self._local_target_temperature = None
+            self._local_target_reported = False
+            self._local_target_base = None
 
     def _clear_master_dim12_pairing(self) -> None:
         """Reset pending master-zone Dim 12 pairing state on a 4-zone central unit."""
@@ -3813,8 +4921,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # A 4695 in a weekly program may not emit a fresh master-zone Dim 12
             # (e.g. *#4*#0#N## poll in plant-cu4695.tsv:17, #5d matching manual+offset,
             # or schedule transition without Dim 12 in the burst window). Ask *#4*N*12##
-            # (forwarded by 13/13 oracle gateways, trace-corpus.tsv:57) without again=True
-            # (which is keyed on WHERE only and would bypass Dim 20 ALL_ACTUATORS_SWEEP_FRESH).
+            # (forwarded by 13/13 oracle gateways, trace-corpus.tsv:57). A normal read
+            # suffices. Forced refreshes are tracked per (WHERE, dimension).
             if (
                 self._unified_master
                 and self.hass is not None
@@ -3867,10 +4975,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         return None
 
     def _derive_local_offset(self, local_target: float | None, nominal_target: float | None) -> bool:
-        """Derive the knob offset from a paired Dimension 12 and Dimension 14 when Dimension 13 is absent (#466)."""
+        """Derive the knob offset from a paired Dimension 12 and Dimension 14 when no numeric Dimension 13 is known (#466)."""
         if (
-            self._local_offset_reported
+            self._local_offset_dim13_numeric
             or self._attr_hvac_mode in (None, HVACMode.OFF)
+            or self._zone_operation in (*_ZONE_PROTECTION_OPERATIONS, "comfort", "eco")
             or local_target is None
             or nominal_target is None
         ):
@@ -3880,28 +4989,47 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return False
         offset = int(diff)
         self._local_target_base = round(local_target - offset, 1)
+        self._local_offset_numeric_known = True
+        self._offset_session = who4_session(self._gateway_handler)
+        self._local_offset_reconcile_needed = False
+        self._cancel_offset_pair()
+        self._local_offset_reconcile_event.set()
+        if offset == 0 and self._local_offset_reported:
+            self._knob_pos = "0"
         if offset == 0 and self._local_offset == 0:
             return False
         self._local_offset = offset
         self._knob_pos = "0" if offset == 0 else f"{offset:+d}"
         return True
 
-    def _reconcile_local_target(self) -> bool:
+    def _reconcile_local_target(self, *, matched_pending_echo: bool = False, active_pair: bool = False) -> bool:
         """Update nominal setpoint and derived knob offset from a Dimension 12 report (#466).
 
         Returns True when this Dimension 12 reconciled Home Assistant's own manual write echo.
         """
         now = time.monotonic()
         written = self._written_target_temperature
+        from_write_echo = matched_pending_echo or (
+            not self._local_offset_numeric_known and self._is_own_write_echo(now)
+        )
         self._written_target_temperature = None
-        from_write_echo = written is not None and now - written[1] <= _PROTECTION_FRAME_WINDOW
-        if from_write_echo and written is not None:
-            self._derive_local_offset(self._local_target_temperature, written[0])
+        if from_write_echo:
+            if written is not None and not self._local_offset_reconcile_needed and not self._local_offset_numeric_known:
+                self._derive_local_offset(self._local_target_temperature, written[0])
             self._dim12_at = None
             self._unpaired_dim12_at = None
             self._dim14_at = None
-        elif self._dim14_at is not None and now - self._dim14_at <= _PROTECTION_FRAME_WINDOW:
-            self._derive_local_offset(self._local_target_temperature, self._target_temperature)
+        elif (
+            self._attr_hvac_mode is not None
+            and self._pending_dim12_echo is None
+            and self._dim12_at is not None
+            and self._dim14_at is not None
+            and (active_pair or now - min(self._dim12_at, self._dim14_at) <= _PROTECTION_FRAME_WINDOW)
+        ):
+            reconciling = self._local_offset_reconcile_needed
+            self._derive_local_offset(self._local_target_temperature, self._last_dim14_temperature)
+            if reconciling and self._local_offset_numeric_known:
+                self._unpaired_dim12_at = None
             self._dim12_at = None
             self._dim14_at = None
         offset = self._local_offset if self._is_four_zone_central else self._applied_local_offset
@@ -3912,7 +5040,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         )
         self._target_temperature = base
         self._nominal_from_dim12 = base is not None
-        if self._local_offset_reported or self._local_target_base is not None:
+        if (
+            from_write_echo
+            or self._local_offset_numeric_known
+            or self._local_offset_reported
+            or self._local_target_base is not None
+        ):
             self._local_target_base = base
         return from_write_echo
 
@@ -3923,12 +5056,16 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if self._local_target_temperature is not None and self._local_target_reported:
             if (
                 self._written_target_temperature is None
-                and self._target_temperature is not None
+                and self._last_dim14_temperature is not None
+                and self._dim12_at is not None
+                and time.monotonic() - self._dim12_at <= _PROTECTION_FRAME_WINDOW
                 and self._dim14_at is not None
                 and time.monotonic() - self._dim14_at <= _PROTECTION_FRAME_WINDOW
             ):
+                self._target_temperature = self._last_dim14_temperature
+                self._nominal_from_dim12 = False
                 self._derive_local_offset(self._local_target_temperature, self._target_temperature)
-                if self._local_offset_reported:
+                if self._local_offset_numeric_known or self._local_offset_reported:
                     self._local_target_base = round(
                         self._local_target_temperature - self._local_offset, 1
                     )
@@ -4002,12 +5139,283 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     @callback
     def _on_central_remove(self) -> None:
-        """Abort any in-flight cross-season settle wait when the entity is removed/unloaded."""
+        """Abort any in-flight central waits when the entity is removed/unloaded."""
         self._central_unloading = True
+        if self._central_poll_task is not None:
+            self._central_poll_task.cancel()
+        self._pending_central_off = None
+        if self._central_status_receipt is not None:
+            self._central_status_receipt.cancel()
         self._central_season_report_event.set()
+
+    @property
+    def _remote_control_live(self) -> bool:
+        """A reconnect invalidates diagnostics from the previous event session."""
+        return self._remote_control_session is not None and (
+            self._remote_control_session == getattr(self._gateway_handler, "event_connections", 0)
+        )
+
+    @property
+    def _central_address_blocked(self) -> bool:
+        """Block flattened #0#N requests and ambiguous #0 on the same bus."""
+        return (
+            self._central
+            and getattr(self._gateway_handler, "supports_four_zone_central", None) is False
+            and (self._is_four_zone_central or any(bus == self._interface for bus, _ in self._four_zone.masters))
+        )
+
+    def _check_central_address(self) -> None:
+        if self._central_address_blocked:
+            raise ServiceValidationError(
+                f"{self._display_name} cannot be addressed safely. This gateway rewrites #0#N to #0 on the SCS bus.",
+                translation_domain=DOMAIN,
+                translation_key="central_address_collapsed",
+                translation_placeholders={"name": self._display_name},
+            )
+
+    def _check_central_remote_control_enabled(self) -> None:
+        """Recheck routing and remote control immediately before each central write."""
+        self._check_central_address()
+        if (
+            self._central
+            and not self._is_four_zone_central
+            and self._remote_control_live
+            and self._remote_control == "disabled"
+        ):
+            raise ServiceValidationError(
+                f"{self._display_name}: remote control (Telegestione) is disabled on the central unit; "
+                "enable remote control on the physical unit before sending commands",
+                translation_domain=DOMAIN,
+                translation_key="central_remote_control_disabled",
+                translation_placeholders={"name": self._display_name},
+            )
+
+    def _can_start_central_command(self) -> bool:
+        """Check lifecycle and live remote control after acquiring the command lock."""
+        if self._central_unloading:
+            return False
+        self._check_central_remote_control_enabled()
+        return True
+
+    def _is_central_actively_running(self) -> bool:
+        """Whether this central unit is already active (protection and reported idle count as idle)."""
+        return (
+            self._attr_hvac_mode in (HVACMode.HEAT, HVACMode.COOL, HVACMode.AUTO)
+            and self._central_operation is None
+            and self._central_reported_idle is not True
+        )
+
+    def _own_live_central_season(self) -> str | None:
+        """Latest live season reported for this central unit alone (never restored, never another CU)."""
+        if self._is_four_zone_central or self._interface is not None:
+            return self._central_reported_season
+        return self._effective_central_reported_season()
+
+    def _four_zone_owner_live_season(self, owner: str) -> str | None:
+        """Live season of this slave zone's own 4-zone central unit (#0#N), ignoring other CUs and restore."""
+        owner_key = f"#0#{owner}{BUS_ROUTING}{self._interface}" if self._interface else f"#0#{owner}"
+        entry = getattr(self._gateway_handler, "config_entry", None)
+        runtime = get_runtime_data(entry) if entry is not None else None
+        climates = runtime.entities.get(PLATFORM, {}) if runtime is not None else {}
+        owner_entity = climates.get(owner_key)
+        if isinstance(owner_entity, MyHOMEClimate):
+            return owner_entity._central_reported_season
+        return None
+
+    async def _query_central_live_status_under_lock(self) -> None:
+        """Poll ``*#4*#0[#N]##`` under ``_central_command_lock`` to resolve an unknown live season."""
+        if self._central_address_blocked or self._interface_poll_refused or not self._has_live_central_event_session():
+            return
+        async with who4_read_turn(self._gateway_handler):
+            reports_before = self._central_mode_report_count
+            if not await self._read_central_season():
+                return
+        # A bare season can lead a burst. Wait for the operating mode outside the wire lock.
+        await self._await_central_season_report(None, reports_before)
+
+    async def _read_central_season(self) -> bool:
+        """Send and drain the central status request, returning whether it reached the gateway."""
+        try:
+            written: Any = await self._gateway_handler.send_status_request(
+                OWNHeatingCommand.status(self._request_where)
+            )
+        except Exception:  # frenck-ignore: FRENCK-STY-04 - transport error handled as unconfirmed season
+            LOGGER.debug(
+                "%s %s: status query for turn_on could not be sent",
+                self._gateway_handler.log_id,
+                self._display_name,
+                exc_info=True,
+            )
+            return False
+        if isinstance(written, asyncio.Future):
+            self._central_status_receipt = written
+            try:
+                if not self._central_unloading:
+                    await asyncio.wait((written,), timeout=SETPOINT_DELIVERY_TIMEOUT)
+            finally:
+                self._central_status_receipt = None
+                if not written.done():
+                    written.cancel()
+            pace = defined_callable(self._gateway_handler, "pace_startup_status_write")
+            if pace is not None:
+                await pace(written, OWNHeatingCommand.status(self._request_where))
+            return _delivered(written)
+        return True
+
+    def _turn_on_season_mode(self, season: str) -> HVACMode:
+        """Validate explicit season settings, allowing autodiscovered cooling support."""
+        heat = season == SEASON_HEATING
+        if (heat and not self._heating) or (
+            not heat and self._cooling_configured and not self._cooling
+        ):
+            raise ServiceValidationError(
+                f"{self._display_name} is in the {season} season, which is disabled in its configuration",
+                translation_domain=DOMAIN,
+                translation_key="central_turn_on_season_conflict",
+                translation_placeholders={"name": self._display_name, "season": season},
+            )
+        return HVACMode.HEAT if heat else HVACMode.COOL
+
+    def _begin_zone_intent(self) -> int:
+        """Supersede outstanding zone commands before any discovery or dial wait."""
+        if not self._central:
+            self._command_intent_gen += 1
+            if self._intent_changed is not None:
+                self._intent_changed.set_result(None)
+            self._intent_changed = asyncio.get_running_loop().create_future()
+            self._clear_pending_dim12_echo(self._write_op_seq)
+            self._setpoint_check = None
+            self._setpoint_check_before = None
+        return self._command_intent_gen
+
+    def _intent_current(self, intent: int) -> bool:
+        return intent == self._command_intent_gen and not self._zone_unloading and not self._superseded_by_central
+
+    async def _send_zone_command(
+        self, command: OWNCommand, valid: Callable[[], bool], dispatch: Callable[[], None]
+    ) -> object:
+        """Arm checks at dispatch, including on an inline sender without a worker."""
+        guarded = defined_callable(self._gateway_handler, "send_guarded_zone_command")
+        if guarded is not None:
+            return await guarded(command, ZoneReadGuard(valid, dispatch, lambda _: None))
+        dispatch()
+        return await self._gateway_handler.send(command)
+
+    async def async_turn_on(self) -> None:
+        """Turn the central unit or zone on without switching the plant's active season."""
+        intent = self._begin_zone_intent()
+        await self._wait_for_zone_topology()
+        if not self._intent_current(intent):
+            return
+        self._validate_zone_write()
+        if self._refuse_interface_write():
+            return
+        if not (self._heating or self._cooling):
+            return
+        if self._central:
+            async with self._central_command_lock:
+                if not self._can_start_central_command():
+                    return
+                unresolved_off = False
+                if not self._is_four_zone_central:
+                    unresolved_off = await self._await_pending_central_off()
+                    if self._central_unloading:
+                        return
+                    if getattr(self._gateway_handler, "supports_central_season_commands", None) is False:
+                        await self._resume_fixed_season(None, unresolved_off)
+                        return
+                if self._is_central_actively_running():
+                    return
+                live_season = self._own_live_central_season()
+                if live_season is None:
+                    before_query = self._central_mode_report_count
+                    await self._query_central_live_status_under_lock()
+                    if not self._can_start_central_command():
+                        return
+                    # A selector alone may change the displayed mode. It is
+                    # insufficient evidence that the unit is now running.
+                    if self._central_mode_report_count > before_query and self._is_central_actively_running():
+                        return
+                    live_season = self._own_live_central_season()
+                if live_season is not None:
+                    target_mode = self._turn_on_season_mode(live_season)
+                elif self._heating != self._cooling:
+                    target_mode = HVACMode.HEAT if self._heating else HVACMode.COOL
+                elif self._central_reported_idle is True:
+                    target_mode = HVACMode.AUTO
+                else:
+                    raise HomeAssistantError(
+                        f"{self._display_name}: the active season is unknown and the central unit "
+                        "did not answer a status query. Select Heat or Cool explicitly",
+                        translation_domain=DOMAIN,
+                        translation_key="central_turn_on_season_unknown",
+                        translation_placeholders={"name": self._display_name},
+                    )
+                if self._is_four_zone_central and target_mode != HVACMode.AUTO:
+                    await self._write_four_zone_central_season(
+                        target_mode, target_mode.value, use_restored_season=False
+                    )
+                else:
+                    await self._set_central_unit_mode(
+                        target_mode, target_mode.value, unresolved_off=unresolved_off
+                    )
+            return
+
+        # Zone entity: no-op if already actively running (not OFF, not in protection).
+        if (
+            self._attr_hvac_mode in (HVACMode.HEAT, HVACMode.COOL, HVACMode.AUTO)
+            and self._zone_operation not in _ZONE_PROTECTION_OPERATIONS
+            and self._own_off is not True
+        ):
+            return
+
+        nominal = self._effective_nominal_temperature()
+        owner = self._slave_controller
+        if not self._standalone:
+            # A local zone's own season can lag the 3550. Only its controller
+            # can select the season. AUTO returns the zone to that controller.
+            season = getattr(self._gateway_handler, "central_season", None)
+            if nominal is None or not isinstance(season, str):
+                self._validate_zone_write(HVACMode.AUTO)
+                await self._send_in_zone_form(
+                    lambda direct: OWNHeatingCommand.set_mode(
+                        where=self._bus_where, mode=CLIMATE_MODE_AUTO, standalone=direct
+                    )
+                )
+                return
+        elif owner is not None:
+            # AUTO on a 4695 slave becomes a local manual override (WHAT 24).
+            season = self._four_zone_owner_live_season(owner)
+            if season is None and nominal is not None:
+                raise ServiceValidationError(
+                    f"{self._display_name} follows the 4-zone central unit #0#{owner}, "
+                    "whose active season is unknown. Select Heat or Cool explicitly "
+                    "or wait for the central unit to report",
+                    translation_domain=DOMAIN,
+                    translation_key="slave_turn_on_season_unknown",
+                    translation_placeholders={"name": self._display_name, "controller": f"#0#{owner}"},
+                )
+        else:
+            # A standalone thermostat beside a 3550 has no AUTO program.
+            # Generic setpoint mode 3 preserves an unknown local season.
+            season = self._own_season
+        if nominal is None:
+            raise ServiceValidationError(
+                f"{self._display_name} has not reported a setpoint yet: set a temperature first",
+                translation_domain=DOMAIN,
+                translation_key="zone_no_setpoint_known",
+                translation_placeholders={"name": self._display_name},
+            )
+        write_mode = self._turn_on_season_mode(season).value if season else SETPOINT_WRITE_MODE
+        await self._send_zone_mode_setpoint(intent, nominal, write_mode)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new target hvac mode."""
+        intent = self._begin_zone_intent()
+        await self._wait_for_zone_topology()
+        if not self._intent_current(intent):
+            return
+        self._validate_zone_write(hvac_mode)
         if self._refuse_interface_write():
             return
         if self._central:
@@ -4022,6 +5430,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # The season frame and its restore are one operation: a later command of this
                 # entity is written after both, on both 99-zone (#0) and 4-zone (#0#N) units.
                 async with self._central_command_lock:
+                    if not self._can_start_central_command():
+                        return
                     if self._is_four_zone_central and cmd_mode in ("heat", "cool"):
                         await self._write_four_zone_central_season(hvac_mode, cmd_mode)
                     else:
@@ -4030,21 +5440,19 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
         if hvac_mode == HVACMode.OFF:
             await self._send_in_zone_form(
-                lambda direct: OWNHeatingCommand.set_mode(where=self._bus_where, mode=CLIMATE_MODE_OFF, standalone=direct)
+                lambda direct: OWNHeatingCommand.set_mode(where=self._bus_where, mode=CLIMATE_MODE_OFF, standalone=direct),
+                confirm_mode=hvac_mode,
             )
         elif hvac_mode == HVACMode.AUTO:
-            has_central = (
-                self._interface is None
-                and getattr(self._gateway_handler, "has_central_unit", False) is True
-            )
+            has_central = self._has_local_central
             if self._standalone and not has_central:
                 # Automatic is the central unit's program. On a plant without one the
                 # gateway ACKs *4*311*#Z## and nobody acts on it, and *4*311*Z## is
                 # NACKed (F461 2.0.11, tests/fixtures/traces/f461_live_2026-10-15). The
                 # only frame that takes a standalone thermostat out of OFF or protection
                 # is a setpoint write; mode 3 keeps the thermostat's own season.
-                nominal = self._effective_nominal_temperature()
-                if nominal is None and self._attr_hvac_mode == HVACMode.OFF:
+                auto_nominal = self._effective_nominal_temperature()
+                if auto_nominal is None and self._attr_hvac_mode == HVACMode.OFF:
                     # Seen off or in protection without a setpoint: there is nothing to write,
                     # as for `heat` / `cool`.
                     raise ServiceValidationError(
@@ -4053,7 +5461,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         translation_key="zone_no_setpoint_known",
                         translation_placeholders={"name": self._display_name},
                     )
-                if nominal is None:
+                if auto_nominal is None:
                     LOGGER.warning(
                         "%s %s has no central unit and no known setpoint, cannot switch it on",
                         self._gateway_handler.log_id,
@@ -4065,14 +5473,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._gateway_handler.log_id,
                     self._display_name,
                 )
-                await self._gateway_handler.send(
-                    OWNHeatingCommand.set_temperature(
-                        where=self._bus_where,
-                        temperature=nominal,
-                        mode=SETPOINT_WRITE_MODE,
-                        standalone=True,
-                    )
-                )
+                await self._send_zone_mode_setpoint(intent, auto_nominal, SETPOINT_WRITE_MODE)
                 return
             if self._standalone:
                 # *4*311*#Z## asks the central unit to put zone Z on its program (WHO 4
@@ -4084,25 +5485,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     translation_key="auto_standalone_zone",
                     translation_placeholders={"name": self._display_name},
                 )
-            cmd = OWNHeatingCommand.set_mode(
-                where=self._bus_where,
-                mode=CLIMATE_MODE_AUTO,
-                standalone=self._standalone,
+            await self._send_in_zone_form(
+                lambda direct: OWNHeatingCommand.set_mode(
+                    where=self._bus_where, mode=CLIMATE_MODE_AUTO, standalone=direct
+                )
             )
-            if cmd is not None:
-                # Written through the central unit (the standalone cases returned or raised
-                # above): a refusal is raised like the one of `off`.
-                written: Any = await self._gateway_handler.send(cmd)
-                if isinstance(written, asyncio.Future):
-                    await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)
-                    self._raise_if_zone_command_refused(written, str(cmd))
         elif hvac_mode in (HVACMode.HEAT, HVACMode.COOL):
             heat = hvac_mode == HVACMode.HEAT
-            under_central = (
-                not self._standalone
-                and self._interface is None
-                and getattr(self._gateway_handler, "has_central_unit", False) is True
-            )
+            under_central = not self._standalone and self._has_local_central
             if under_central and self._season_reported and self._season is not None and (
                 self._season in _CONDITIONING_SEASONS if heat else self._season == SEASON_HEATING
             ):
@@ -4128,65 +5518,195 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     translation_placeholders={"name": self._display_name},
                 )
             season_mode = CLIMATE_MODE_HEAT if heat else CLIMATE_MODE_COOL
-            await self._send_in_zone_form(
-                lambda direct: OWNHeatingCommand.set_temperature(
-                    where=self._bus_where, temperature=nominal, mode=season_mode, standalone=direct
+            await self._send_zone_mode_setpoint(intent, nominal, season_mode, confirm_mode=hvac_mode)
+
+    async def _send_zone_mode_setpoint(
+        self, intent: int, nominal: float, mode: str, *, confirm_mode: HVACMode | None = None,
+    ) -> None:
+        """A mode reuses a reported nominal, but a Dim 12 alone still needs compensation."""
+        effective = self._local_target_temperature
+        from_local = (
+            effective is not None and (self._nominal_from_dim12 or self._target_temperature is None)
+            and self._saved_nominal_in_force() is None and self._offset_reader() is not None
+        )
+        if from_local and effective is not None:
+            await self._prepare_write_offset(intent, effective)
+            if not self._intent_current(intent):
+                return
+            nominal = round(effective - self._applied_local_offset, 1)
+        await self._send_in_zone_form(
+            lambda direct: OWNHeatingCommand.set_temperature(
+                where=self._bus_where, temperature=nominal, mode=mode, standalone=direct
+            ),
+            setpoint_nominal=nominal, uses_offset=from_local, confirm_mode=confirm_mode,
+        )
+
+    def _direct_zone_write_unsupported(self) -> HomeAssistantError:
+        """Explain why the selected gateway cannot address this thermostat directly."""
+        return HomeAssistantError(
+            f"The gateway cannot write directly to {self._display_name}",
+            translation_domain=DOMAIN,
+            translation_key="gateway_direct_zone_write_unsupported",
+            translation_placeholders={"name": self._display_name},
+        )
+
+    async def _send_in_zone_form(
+        self,
+        build: Callable[[bool], Any],
+        *,
+        setpoint_nominal: float | None = None,
+        confirm_temperature: bool = False,
+        confirm_mode: HVACMode | None = None,
+        uses_offset: bool = False,
+    ) -> None:
+        """Write Z or #Z, retrying a refused learned standalone address through the central unit.
+
+        Every setpoint, including a mode with a temperature, owns its check and echo before
+        send. Mode changes wait for a live mode or central-zone report.
+        """
+        intent = self._command_intent_gen
+        session = who4_session(self._gateway_handler)
+        offset = self._applied_local_offset
+
+        def valid() -> bool:
+            return self._intent_current(intent) and (
+                not (confirm_temperature or uses_offset) or (
+                    session == who4_session(self._gateway_handler) and not who4_stopped(session)
+                    and offset == self._applied_local_offset and not self._local_offset_reconcile_needed
                 )
             )
 
-    async def _send_in_zone_form(self, build: Callable[[bool], Any]) -> None:
-        """Send a mode command in the form this zone is written in: ``Z``, or ``#Z`` through the central unit.
-
-        ``build(direct)`` makes the frame. For a zone that was only found standalone, a
-        refusal of the direct form by the gateway drops the finding and the same command
-        goes through the central unit, as for a setpoint (``_drop_refused_standalone_finding``):
-        the F454 of #697 refused ``*4*303*3##`` ("Could not send message") and took
-        ``*4*303*#3##``, answered by ``*4*303*3##`` and ``*4*103*#3##``. A refusal by the
-        gateway of a frame written through the central unit is raised; a write nothing
-        answered in time is not waited for further. A configured standalone zone's direct
-        frame is written once and not waited for, as before.
-        """
         direct = self._standalone
-        command = build(direct)
-        if command is None:
-            return
-        written = await self._gateway_handler.send(command)
-        if not (
-            direct
-            and self._standalone_detected
-            and self._standalone_config is None
-            and isinstance(written, asyncio.Future)
-        ):
-            if not direct and isinstance(written, asyncio.Future):
-                await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)
-                self._raise_if_zone_command_refused(written, str(command))
-            return
-        await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)
-        if not self._drop_refused_standalone_finding(written, str(command)):
-            return
-        command = build(False)
-        if command is not None:
-            written = await self._gateway_handler.send(command)
-            if isinstance(written, asyncio.Future):
-                await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)
-                self._raise_if_zone_command_refused(written, str(command))
+        allow_direct = not direct
+        while (command := build(direct)) is not None:
+            if (
+                direct
+                and _DIRECT_ZONE_OVERRIDE.fullmatch(str(command))
+                and getattr(self._gateway_handler, "direct_zone_write_refused", None) is True
+            ):
+                if self._retry_via_central(str(command)):
+                    direct = False
+                    continue
+                raise self._direct_zone_write_unsupported()
+            check: tuple[float, float, asyncio.Event] | None = None
+            op_id = self._write_op_seq
+            mode_check = None
 
-    def _raise_if_zone_command_refused(self, written: object, frame: str) -> None:
-        """Raise when the gateway refused ``frame`` (a NACK); a lost socket or a timeout is not raised."""
-        if (
-            isinstance(written, asyncio.Future)
-            and written.done()
-            and written.cancelled()
-            and getattr(written, "_gateway_nack", False) is True
-        ):
-            raise HomeAssistantError(
-                f"{self._display_name}: the gateway refused {frame}",
-                translation_domain=DOMAIN,
-                translation_key="zone_command_refused",
-                translation_placeholders={"name": self._display_name, "frame": frame},
+            def dispatch() -> None:
+                nonlocal check, op_id, mode_check
+                if (
+                    confirm_mode is not None and not direct and allow_direct
+                    and self._standalone_config is None and not self._central_zone_seen
+                    and self._has_local_central and self._zone_number is not None
+                    and getattr(self._gateway_handler, "direct_zone_write_refused", None) is not True
+                ):
+                    mode_check = self._mode_check = _ZoneModeCheck(
+                        confirm_mode, asyncio.get_running_loop().create_future(), session
+                    )
+                self._cancel_external_setpoint_reconcile()
+                self._cancel_generic_zone_frame()
+                if setpoint_nominal is not None:
+                    nominal = min(40.0, max(5.0, round(setpoint_nominal * 2) / 2))
+                    check = self._begin_setpoint_check(nominal)
+                    op_id = self._arm_pending_dim12_echo(nominal, direct=direct)
+                else:
+                    self._cancel_offset_pair()
+                    self._write_op_seq += 1
+                    op_id = self._write_op_seq
+
+            try:
+                written = await self._send_zone_command(command, valid, dispatch)
+                if not self._intent_current(intent) or self._write_op_seq != op_id:
+                    return
+                if not isinstance(written, asyncio.Future):
+                    # Legacy handlers provide no ACK. Preserve initial knob learning from
+                    # their first 12, but never re-arm after an early report in send().
+                    if check is not None and self._pending_dim12_echo is not None:
+                        if confirm_temperature and not direct and self._attr_hvac_mode is None:
+                            self._written_target_temperature = (check[0], time.monotonic())
+                        self._refresh_pending_dim12_echo_ts(op_id)
+                    return
+                delivered = await self._wait_zone_delivery(command, written)
+                if not self._intent_current(intent) or self._write_op_seq != op_id:
+                    return
+                if delivered:
+                    if mode_check is not None:
+                        await self._confirm_zone_mode(mode_check, intent)
+                    elif (
+                        confirm_temperature and check is not None and not direct
+                        and not is_actuator_where(self._where) and self._interface is None
+                    ):
+                        await self._confirm_setpoint_write(
+                            written, str(command), check[0], allow_direct=allow_direct, check=check, echo_op_id=op_id, valid=valid
+                        )
+                    else:
+                        self._refresh_pending_dim12_echo_ts(op_id)
+                    return
+                self._clear_pending_dim12_echo(op_id)
+                if not valid():
+                    raise self._offset_uncertain()
+                if getattr(written, "_gateway_nack", False) is not True:
+                    return
+                if direct and self._drop_refused_standalone_finding(written, str(command)):
+                    direct = False
+                    continue
+                raise self._zone_refused(command, setpoint=confirm_temperature)
+            except BaseException:
+                if self._setpoint_check is check and check is not None:
+                    self._clear_pending_dim12_echo(self._write_op_seq)
+                raise
+            finally:
+                if self._mode_check is mode_check:
+                    self._mode_check = None
+                if check is not None and self._setpoint_check is check:
+                    self._setpoint_check = None
+                    self._setpoint_check_before = None
+
+    async def _confirm_zone_mode(self, check: _ZoneModeCheck, intent: int) -> None:
+        """Retry one ignored central command on an unclassified local thermostat."""
+        mode, reported, session = check.mode, check.reported, check.session
+        changed = self._intent_changed
+        assert changed is not None
+        await asyncio.wait((reported, changed), timeout=SETPOINT_CONFIRM_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+
+        def eligible() -> bool:
+            return (
+                self._intent_current(intent) and not self._central_zone_seen
+                and session == who4_session(self._gateway_handler) and not who4_stopped(session)
+                and getattr(self._gateway_handler, "direct_zone_write_refused", None) is not True
             )
 
-    async def _write_four_zone_central_season(self, hvac_mode: HVACMode, cmd_mode: str) -> None:
+        if reported.done() or not eligible():
+            return
+        what = {HVACMode.OFF: 303, HVACMode.HEAT: 1, HVACMode.COOL: 0}[mode]
+        command = OWNHeatingCommand(f"*4*{what}*{self._bus_where}##")
+
+        def dispatch() -> None:
+            self._clear_pending_dim12_echo(self._write_op_seq)
+            # F455 010102 echoes all three commands even on a silent bus.
+            if getattr(session[0], "_model_key", None) == "F455":
+                check.echo = str(command)
+
+        written = await self._send_zone_command(command, lambda: eligible() and not reported.done(), dispatch)
+        if not isinstance(written, asyncio.Future) or not eligible():
+            return
+        if not await self._wait_zone_delivery(command, written):
+            if getattr(written, "_gateway_nack", False) is True:
+                raise self._zone_refused(command)
+            return
+        if check.echo and not reported.done() and eligible():
+            # DIM 12 returns the effective setpoint followed by the mode,
+            # without the F455's nine-second full status request (issue_466).
+            self._request_zone_dimension(12, again=True, guard=ZoneReadGuard(
+                lambda: self._mode_check is check and eligible() and not reported.done(), lambda: None, lambda _: None
+            ))
+        await asyncio.wait((reported, changed), timeout=SETPOINT_CONFIRM_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+        if eligible() and reported.done():
+            self._mark_standalone_detected()
+
+    async def _write_four_zone_central_season(
+        self, hvac_mode: HVACMode, cmd_mode: str, *, use_restored_season: bool = True
+    ) -> None:
         """Write `heat` / `cool` of a 4-zone central unit (``#0#N``).
 
         Per BTicino 4695 firmware disassembly (``LH4695_AM5875_010103.fwz``) and oracle plant
@@ -4200,7 +5720,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
           when a nominal setpoint is known, or ``*4*3100*#0#N##`` (``C1 01 FF``) to wake from
           OFF/protection/program when no setpoint has been reported yet.
         """
-        season = self._central_reported_season or self._season
+        season = self._central_reported_season or (self._season if use_restored_season else None)
         if isinstance(season, str) and (season == SEASON_HEATING) != (hvac_mode == HVACMode.HEAT):
             season_cmd = OWNHeatingCommand.set_central_mode(where=self._bus_where, mode=cmd_mode)
             mode_reports_before = self._central_mode_report_count
@@ -4247,6 +5767,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             or self._holiday_days is not None
             or self._daily_holiday
         )
+        self._clear_central_mode_evidence()
         self._central_operation = None
         if use_manual:
             self._show_nominal()
@@ -4279,8 +5800,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         they do not match its active season.
         """
         if self._is_four_zone_central:
+            # Manual #14 sets the whole plant. A scheduled master Dim 12 may
+            # include its dial offset, which is not subtracted on this write.
+            # See "Central units" in configuration/runtime_behaviour.md.
             # 4695 ROM 0x0EA350..0x0EA3AB enforces B6 in 0x0A..0x46 (5.0..35.0 °C).
             target_temperature = min(35.0, max(5.0, target_temperature))
+        self._check_central_remote_control_enabled()
         setpoint = OWNHeatingCommand.set_central_temperature(
             where=self._bus_where,
             temperature=target_temperature,
@@ -4306,80 +5831,181 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return False
         return True
 
+    def _offset_uncertain(self) -> HomeAssistantError:
+        return HomeAssistantError(
+            f"{self._display_name}: the local dial offset is unconfirmed. "
+            "Wait for the zone to report its setpoint and retry",
+            translation_domain=DOMAIN,
+            translation_key="local_offset_uncertain",
+            translation_placeholders={"name": self._display_name},
+        )
+
+    async def _prove_zone_temperature(self, intent: int, session: Who4Session) -> None:
+        """A bare ACK cannot establish that the zone has a live probe."""
+        try:
+            timeout = _write_read_timeout(session, OFFSET_ADMISSION_TIMEOUT)
+            async with asyncio.timeout(timeout):
+                await self._gateway_handler.probe_for_zone_write(self._request_where, timeout=timeout)
+                if not self._temperature_reported_in_session():
+                    await asyncio.sleep(EMPTY_REPLY_SETTLE)
+        except (OSError, RuntimeError, ValueError):
+            LOGGER.debug("Could not verify the probe for %s", self._request_where, exc_info=True)
+        if self._intent_current(intent) and (
+            session != who4_session(self._gateway_handler) or not self._temperature_reported_in_session()
+        ):
+            raise self._offset_uncertain()
+
+    async def _verify_write_offset(self, intent: int, reader: Callable[..., Any]) -> None:
+        """Require current dial evidence or a clean refusal on a proven probe."""
+        session = who4_session(self._gateway_handler)
+        if who4_stopped(session):
+            raise self._offset_uncertain()
+        if self._needs_probe_proof() and not self._temperature_reported_in_session():
+            await self._prove_zone_temperature(intent, session)
+            if not self._intent_current(intent):
+                return
+        if self._offset_session == session and (
+            self._local_offset_numeric_known or self._local_offset_reconcile_needed
+        ):
+            return
+        await self._read_zone_offset(reader, intent=intent)
+        if not self._intent_current(intent):
+            return
+        attempt = self._offset_read
+        if (
+            attempt is not None and attempt.clean_absence and attempt.session == session
+            and session == who4_session(self._gateway_handler) and not self._temperature_reported_in_session()
+        ):
+            await self._prove_zone_temperature(intent, session)
+            if not self._intent_current(intent):
+                return
+            attempt.state = "confirmed_unsupported"
+        if (
+            session != who4_session(self._gateway_handler) or who4_stopped(session)
+            or attempt is None or attempt.session != session
+            or not (
+                (attempt.state == "confirmed_unsupported" and self._temperature_reported_in_session())
+                or (
+                    attempt.reported.done() and self._offset_session == session
+                    and (self._local_offset_numeric_known or self._local_offset_reconcile_needed)
+                )
+            )
+        ):
+            raise self._offset_uncertain()
+
+    async def _prepare_write_offset(self, intent: int, parsed_temperature: float) -> None:
+        """Resolve the dial only for a valid effective-temperature command."""
+        session = who4_session(self._gateway_handler)
+        if (
+            not self._central and self._zone_number is not None and not is_probe(self._where)
+            and 2 <= round(parsed_temperature * 2) / 2 <= 43
+            and (reader := self._offset_reader()) is not None
+        ):
+            # Reject an invalid address or a prohibited direct command before
+            # spending a bus slot. Rebuild with the verified offset below.
+            candidate = OWNHeatingCommand.set_temperature(
+                where=self._bus_where, temperature=parsed_temperature, mode=SETPOINT_WRITE_MODE,
+                standalone=self._standalone,
+            )
+            if (
+                self._standalone and _DIRECT_ZONE_OVERRIDE.fullmatch(str(candidate))
+                and getattr(self._gateway_handler, "direct_zone_write_refused", None) is True
+                and not self._retry_via_central(str(candidate))
+            ):
+                raise self._direct_zone_write_unsupported()
+            await self._verify_write_offset(intent, reader)
+            if not self._intent_current(intent):
+                return
+            self._validate_zone_write()
+        if (
+            not self._central
+            and self._local_offset_reconcile_needed
+            and not self._local_offset_numeric_known
+        ):
+            self._offset_exhausted = None
+            self._schedule_local_offset_reconcile()
+            try:
+                async with asyncio.timeout(_write_read_timeout(session, LOCAL_OFFSET_RECONCILE_TIMEOUT)):
+                    promote = defined_callable(self._gateway_handler, "promote_offset_pair")
+                    if promote and self._offset_pair is not None:
+                        await promote(self._request_where)
+                    await self._local_offset_reconcile_event.wait()
+            except TimeoutError:
+                pass
+            if not self._intent_current(intent):
+                return
+            if session != who4_session(self._gateway_handler) or (
+                self._local_offset_reconcile_needed and not self._local_offset_numeric_known
+            ):
+                raise self._offset_uncertain()
+
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature."""
+        intent = self._begin_zone_intent()
+        await self._wait_for_zone_topology()
+        if not self._intent_current(intent):
+            return
+        self._validate_zone_write()
         if self._refuse_interface_write():
             return
         raw_temperature = kwargs.get("temperature", self._local_target_temperature)
         if raw_temperature is None:
             return
-        target_temperature = round(
-            float(raw_temperature) - self._applied_local_offset,
-            1,
-        )
+        parsed_temperature = _finite_temperature(raw_temperature)
+        if parsed_temperature is None or not math.isfinite(parsed_temperature * 2):
+            raise ServiceValidationError(
+                f"{self._display_name}: target temperature must be a finite number",
+                translation_domain=DOMAIN,
+                translation_key="invalid_temperature",
+                translation_placeholders={"name": self._display_name},
+            )
+        await self._prepare_write_offset(intent, parsed_temperature)
+        if not self._intent_current(intent):
+            return
+        offset = self._applied_local_offset
+        target_temperature = round(parsed_temperature - offset, 1)
         if self._central:
             # Serialized with mode/season commands so a setpoint write never lands between a
             # season frame and its ``*4*3100*...##`` restore.
             async with self._central_command_lock:
+                if not self._can_start_central_command():
+                    return
+                if not self._is_four_zone_central:
+                    await self._await_pending_central_off()
+                    if self._central_unloading:
+                        return
                 await self._write_central_setpoint(target_temperature)
             # State follows the central unit's own bus report (``*4*110#TTTT*#0##`` /
             # ``*4*110#TTTT*#0#N##``), not an optimistic write: when Remote Control
             # (Telegestione) is disabled the gateway still ACKs while the central unit ignores it.
             return
-        direct = self._standalone
-        command = OWNHeatingCommand.set_temperature(
-            where=self._bus_where,
-            temperature=target_temperature,
-            mode=SETPOINT_WRITE_MODE,
-            standalone=direct,
-        )
-        written_before = self._written_target_temperature
-        written = await self._gateway_handler.send(command)
-        # The write's echo decides what is shown next: dimension 12 where the gateway reports
-        # the setpoint in force (F461, MyHomeServer1), else the commanded dimension 14.
-        self._local_target_reported = False
-        self._local_target_base = None
-        self._dim13_at = None
-        self._unpaired_dim12_at = None
-        self._paired_burst = None
-        on_the_wire = min(40.0, max(5.0, round(target_temperature * 2) / 2))  # as OWNd writes it
-        checked = isinstance(written, asyncio.Future) and not is_actuator_where(self._where) and self._interface is None
-        if direct or not checked:
-            self._written_target_temperature = (on_the_wire, time.monotonic())
-        # else: written through the central unit and about to be checked. Until the plant
-        # confirms it, a setpoint in force that comes back is not this write's echo: another
-        # client's status answer 0.72 s after an ignored ``*#4*#2*#14*0210*3##`` was read as a
-        # knob at -1, and the next 20.0 went out as 21.0.
-        if not isinstance(written, asyncio.Future) or is_actuator_where(self._where) or self._interface is not None:
-            # No delivery information; or an address whose setpoint is not read back as
-            # ``*#4*Z*14##``: one actuator or split (``Z#N``), a zone behind an interface.
-            return
-        if direct:
-            # A gateway that refuses the direct form says so with a NACK (an F454 for a zone of
-            # its central unit, #697; the emulated F453, F453AV, H4684, MH200 and MH200N for any
-            # zone, own-firmware-oracle trace-corpus.tsv:55, not yet seen on a real one).
-            await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)
-            if not written.done():
-                written.cancel()  # withdrawn: it must not go out after the call has returned
-            if _delivered(written):
-                return
-            if not self._drop_refused_standalone_finding(written, str(command)):
-                self._setpoint_not_delivered(written, str(command))
-                return
-            # Found standalone, and the gateway refuses the direct form for it: the same
-            # setpoint goes through the central unit, checked like any write in that form.
-            command = OWNHeatingCommand.set_temperature(
-                where=self._bus_where,
-                temperature=target_temperature,
-                mode=SETPOINT_WRITE_MODE,
-                standalone=False,
+        quantized_nominal = round(target_temperature * 2) / 2
+        if quantized_nominal < 5.0 or quantized_nominal > 40.0:
+            min_reachable = round(5.0 + offset, 1)
+            max_reachable = round(40.0 + offset, 1)
+            raise ServiceValidationError(
+                f"{self._display_name}: target {parsed_temperature:.1f} °C with local dial offset "
+                f"{offset:+.0f} °C requires nominal {quantized_nominal:.1f} °C outside the 5.0–40.0 °C "
+                f"bus range (reachable effective range: {min_reachable:.1f}–{max_reachable:.1f} °C; "
+                "physical hardware regulation beyond 5.0–40.0 °C is unverified)",
+                translation_domain=DOMAIN,
+                translation_key="setpoint_out_of_offset_range",
+                translation_placeholders={
+                    "name": self._display_name,
+                    "requested": f"{parsed_temperature:.1f}",
+                    "offset": f"{offset:+.0f}",
+                    "nominal": f"{quantized_nominal:.1f}",
+                    "min_reachable": f"{min_reachable:.1f}",
+                    "max_reachable": f"{max_reachable:.1f}",
+                },
             )
-            self._written_target_temperature = written_before  # as before a write in that form
-            written = await self._gateway_handler.send(command)
-        # Written through the central unit: a thermostat it is not running ignores that form
-        # and both gateways still acknowledge it. Returns as soon as the plant confirms. The
-        # value checked is the one on the wire (0.5 steps, 5.0 to 40.0).
-        await self._confirm_setpoint_write(written, str(command), on_the_wire, allow_direct=not direct)
+        await self._send_in_zone_form(
+            lambda direct: OWNHeatingCommand.set_temperature(
+                where=self._bus_where, temperature=target_temperature, mode=SETPOINT_WRITE_MODE, standalone=direct
+            ),
+            setpoint_nominal=target_temperature,
+            confirm_temperature=True,
+        )
 
     def _dimension_3_is_protection(self, message: OWNHeatingEvent) -> bool:
         """Whether a dimension 12/14 frame may be a protection setpoint rather than the nominal one.
@@ -4432,6 +6058,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._unpaired_dim12_at = None
         self._paired_burst = None
         self._dim14_at = None
+        self._cancel_offset_pair()
         window = _FOUR_ZONE_BURST_WINDOW if self._is_four_zone_central else _PROTECTION_FRAME_WINDOW
         if remembered is not None and time.monotonic() - remembered[2] <= window:
             self._target_temperature = remembered[0]
@@ -4472,7 +6099,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         zone_context = getattr(message, "zone_context", None) or ""
         if state in _ZONE_STATES_OFF or state in _ZONE_STATES_ON:
             if zone_context in ("heating", "cooling") and not self._central:
-                previous_season = self._season
                 new_season = SEASON_HEATING if zone_context == "heating" else SEASON_CONDITIONING
                 cooling_learned = (
                     zone_context == "cooling"
@@ -4484,13 +6110,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 season_changed = new_season != self._season or not self._season_reported
                 self._season = new_season
                 self._season_reported = True
-                if not is_central_thermo_where(message):
-                    self._record_own_season(new_season)
+                if (
+                    not is_central_thermo_where(message) or self._is_own_four_zone_controlled_report(message)
+                    or self._is_own_four_zone_central_report(message)
+                ):
+                    self._record_own_season(new_season, message)
                 if season_changed or cooling_learned:
                     self._refresh_hvac_modes()
                 if season_changed:
                     self._refresh_fan_mode_feature()
-                    self._follow_season_change(previous_season)
             # Dimension 7 state 2 is antifreeze in the heating context and thermal protection
             # in the cooling one (the zone also reports *4*102*Z## / *4*202*Z##); comfort, eco,
             # and manual align with *4*107/108/207/208/110/210*Z## so whichever frame arrives
@@ -4577,6 +6205,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._seasonless_auto = seasonless_fallback
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
+        if state == "setpoint" and message.set_temperature is not None:
+            self._cancel_offset_pair()
+        if not self._central:
+            self._schedule_local_offset_reconcile()
         temperature = message.set_temperature if state == "setpoint" else None
         if temperature is not None:
             self._target_temperature = temperature
@@ -4590,13 +6222,97 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         ):
             self._show_nominal()
 
-    async def _set_central_unit_mode(self, hvac_mode: HVACMode, cmd_mode: str) -> None:
+    async def _await_pending_central_off(self) -> bool:
+        """Wait for a live idle report. Return True if OFF is still unresolved."""
+        pending = self._pending_central_off
+        if pending is None:
+            return False
+        _, sent_at = pending
+        deadline = sent_at + _CENTRAL_SEASON_REPORT_TIMEOUT
+        while self._pending_central_off == pending and self._has_live_central_event_session():
+            self._check_central_remote_control_enabled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._central_season_report_event.clear()
+            try:
+                await asyncio.wait_for(self._central_season_report_event.wait(), timeout=remaining)
+            except TimeoutError:
+                break
+        if self._pending_central_off != pending:
+            return False  # confirmed or unloaded
+        self._pending_central_off = None
+        return True
+
+    async def _resume_fixed_season(self, requested: HVACMode | None, unresolved_off: bool) -> None:
+        """Gen A can resume the current season, but refuses both season selectors."""
+        if self._season_session is not None and who4_stopped(self._season_session):
+            self._central_reported_season = None
+            self._central_reported_idle = None
+        season = self._own_live_central_season()
+        same_season = season is not None and (
+            requested is None or (season == SEASON_HEATING) == (requested == HVACMode.HEAT)
+        )
+        if season is None or (same_season and (self._central_reported_idle is None or unresolved_off)):
+            before = self._central_mode_report_count
+            await self._query_central_live_status_under_lock()
+            if not self._can_start_central_command():
+                return
+            season = self._own_live_central_season()
+            unresolved_off = unresolved_off and self._central_mode_report_count == before
+        if season is not None:
+            if requested is None:
+                self._turn_on_season_mode(season)
+            elif (season == SEASON_HEATING) != (requested == HVACMode.HEAT):
+                raise ServiceValidationError(
+                    f"{self._display_name} cannot switch seasons through this gateway. Change the season on the physical central unit.",
+                    translation_domain=DOMAIN,
+                    translation_key="central_season_unsupported",
+                    translation_placeholders={"name": self._display_name},
+                )
+        if season is None or self._central_reported_idle is None or unresolved_off:
+            raise ServiceValidationError(
+                f"{self._display_name} could not confirm the central unit's season and operating mode.",
+                translation_domain=DOMAIN,
+                translation_key="central_state_unconfirmed",
+                translation_placeholders={"name": self._display_name},
+            )
+        if self._central_reported_idle or self._central_operation is not None:
+            await self._resume_99_program()
+
+    async def _resume_99_program(self) -> None:
+        """Wake a 3550 without retaining the previous manual target."""
+        restore = OWNHeatingCommand.set_central_mode(where=self._bus_where, mode="auto")
+        before_restore = self._central_mode_report_count
+        await self._send_central_command(restore, "_central_restore_echo", written_required=True)
+        if self._central_mode_report_count == before_restore and self._target_temperature is not None:
+            self._clear_99_central_target()
+            self._publish_state()
+
+    async def _set_central_unit_mode(
+        self,
+        hvac_mode: HVACMode,
+        cmd_mode: str,
+        *,
+        unresolved_off: bool | None = None,
+    ) -> None:
         """Send the central unit command for ``hvac_mode`` (``cmd_mode`` is OWNd's name of it)."""
+        if (
+            hvac_mode != HVACMode.OFF
+            and not self._is_four_zone_central
+            and unresolved_off is None
+        ):
+            unresolved_off = await self._await_pending_central_off()
+            if self._central_unloading:
+                return
         command = OWNHeatingCommand.set_central_mode(
             where=self._bus_where,
             mode=cmd_mode,
         )
         if hvac_mode in (HVACMode.HEAT, HVACMode.COOL):
+            if getattr(self._gateway_handler, "supports_central_season_commands", None) is False:
+                await self._resume_fixed_season(hvac_mode, bool(unresolved_off))
+                return
             # *4*1*#0## / *4*0*#0## only change the season (WHO 4 p. 5). The 3550
             # answers with the operating mode it is in, e.g. *4*102*#0## antifreeze,
             # or nothing when the season does not change (live F461 and F455,
@@ -4604,31 +6320,42 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # of a 4-zone central unit (#0#N, N=1..96) do not come here: they are
             # handled by `_write_four_zone_central_season`.
             # Decided before the season frame goes out, on what the central unit reported.
+            season_before = self._effective_central_reported_season()
             season_changes = self._season_command_changes_season(hvac_mode)
-            leaves_idle = self._central_reported_idle is True or season_changes
+            cold_or_unresolved = (
+                self._central_reported_idle is None
+                or season_before is None
+                or unresolved_off
+            )
             mode_reports_before = self._central_mode_report_count
             # The restore follows only a season frame that was written: the frame is awaited.
             await self._send_central_command(command, "_central_echo", written_required=True)
             # On cross-season switches, wait for the central unit's own protection/season report
             # (*4*102/*4*202) before sending *4*3100*#0## so a fast gateway (F455, 4 ms ACK) does
             # not push *4*3100*#0## while the 3550 is still processing the season change.
+            # On cold start or after an unresolved OFF, also await a fresh C0 report after ACK
+            # so *4*103*#0## / *4*202*#0## unlocks *4*3100*#0## without stranding the plant.
             if season_changes:
                 await self._await_central_season_report(hvac_mode, mode_reports_before)
-            # Decision of 2026-11-18: the season frame alone leaves a 3550 in protection
-            # or off; the last weekly program right behind it starts the program of that
-            # season (live 3550 through F461 and F455, 2026-11-18).
-            # The decision is taken again after the season frame settled: on cross-season
-            # switches only a fresh operating-mode report confirming a running target-season
-            # mode skips *4*3100*#0## (bare echoes and zone season flips cannot suppress it);
-            # same-season wakes still honour live wall vacation (*4*33003*#0##).
-            still_needs_restore = not self._central_unloading and (
-                not self._central_confirmed_running_in_season(hvac_mode, mode_reports_before)
-                if season_changes
-                else self._season_command_leaves_central_idle(hvac_mode)
+            elif cold_or_unresolved:
+                await self._await_central_season_report(
+                    hvac_mode, mode_reports_before, allow_seasonless_idle=True
+                )
+            # Re-evaluate after ACK and settle. A delayed old-season C0 reveals
+            # a cross-season switch even on a cold start. A zone or a selector
+            # alone cannot establish that, or cancel a confirmed manual wake.
+            fresh_mode = self._central_mode_report_count > mode_reports_before
+            mode_season = self._central_mode_reported_season
+            season_changes = season_changes or (
+                fresh_mode and mode_season is not None
+                and (mode_season == SEASON_HEATING) != (hvac_mode == HVACMode.HEAT)
+            )
+            leaves_idle = self._central_reported_idle is True or season_changes
+            still_needs_restore = not self._central_unloading and not (
+                self._central_confirmed_running_in_season(hvac_mode, mode_reports_before)
             )
             if leaves_idle and still_needs_restore:
-                restore = OWNHeatingCommand.set_central_mode(where=self._bus_where, mode="auto")
-                await self._send_central_command(restore, "_central_restore_echo", written_required=True)
+                await self._resume_99_program()
             return
         # `off` and the program are shown, and sent on to the zones, once the gateway has answered
         # the frame (or after ``SETPOINT_DELIVERY_TIMEOUT`` without an answer, or at once when the
@@ -4636,16 +6363,31 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # nothing is shown. A report of the central unit that came
         # while the delivery was awaited is newer than the command: it stays what is shown.
         reports_before = self._central_report_count
-        delivered = await self._send_central_command(command, "_central_echo", refusal_raises=True)
+        is_off = hvac_mode == HVACMode.OFF and not self._is_four_zone_central
+        if is_off:
+            # Arm before send: the idle report can even precede the ACK.
+            self._central_off_seq += 1
+            self._pending_central_off = (self._central_off_seq, time.monotonic())
+        try:
+            delivered = await self._send_central_command(command, "_central_echo", refusal_raises=True)
+        except BaseException:
+            if is_off:
+                self._pending_central_off = None
+            raise
+        if is_off and self._pending_central_off is not None and delivered:
+            # Bound the next command's wait from the ACK, not the queue time.
+            self._pending_central_off = (self._central_off_seq, time.monotonic())
         if (
             self._central_report_count != reports_before
-            or self._remote_control == "disabled"
+            or (self._remote_control == "disabled" and (self._is_four_zone_central or self._remote_control_live))
             or (self._is_four_zone_central and not delivered)
         ):
             return
         was_idle = self._attr_hvac_mode == HVACMode.OFF or self._central_operation is not None
+        was_protection = self._central_operation is not None
         was_holiday = self._holiday_days is not None or self._daily_holiday
         had_manual = self._has_four_zone_manual_nominal()
+        self._clear_central_mode_evidence()
         self._central_operation = None
         if hvac_mode == HVACMode.OFF:
             self._attr_hvac_action = HVACAction.OFF
@@ -4654,6 +6396,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._central_schedule_what = None
             if self._is_four_zone_central:
                 self._clear_master_dim12_pairing()
+            elif not self._central_manual_verified or was_protection:
+                self._clear_99_central_target(plain_off=not was_protection)
         else:
             if self._is_four_zone_central and (was_idle or was_holiday or had_manual):
                 self._holiday_days = None
@@ -4668,6 +6412,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._local_target_temperature = None
                     self._local_target_reported = False
                     self._local_target_base = None
+            elif not self._is_four_zone_central:
+                self._holiday_days = None
+                self._daily_holiday = False
+                self._clear_99_central_target()
             if self._attr_hvac_action == HVACAction.OFF:
                 self._attr_hvac_action = HVACAction.IDLE
         self._attr_hvac_mode = hvac_mode
@@ -4747,29 +6495,30 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         )
 
     async def _await_central_season_report(
-        self, hvac_mode: HVACMode, mode_reports_before: int
+        self,
+        hvac_mode: HVACMode | None,
+        mode_reports_before: int,
+        *,
+        allow_seasonless_idle: bool = False,
     ) -> None:
-        """Wait briefly for the central unit's target-season mode report before ``*4*3100*...##``.
+        """Wait for this unit's fresh operating mode after a query or a season change.
 
-        Skipped when no live event session is connected (disconnected without a WHO=4 warm
-        standby, or unit-test gateway doubles without a live event stream). Returns as soon as
-        a fresh operating-mode report from the central unit confirms the target season (ignoring
-        bare season echoes), on entity removal/unload, or after ``_CENTRAL_SEASON_REPORT_TIMEOUT``.
+        A query accepts either season. A cross-season write needs the target season.
+        On cold start a seasonless OFF or protection report also proves idle.
         """
         if not self._has_live_central_event_session():
             return
-        target_heating = hvac_mode == HVACMode.HEAT
         deadline = time.monotonic() + _CENTRAL_SEASON_REPORT_TIMEOUT
-        while True:
-            if self._central_unloading:
-                return
-            season = self._central_mode_reported_season
-            if (
-                self._central_mode_report_count > mode_reports_before
-                and season is not None
-                and (season == SEASON_HEATING) == target_heating
-            ):
-                return
+        while not self._central_unloading:
+            self._check_central_remote_control_enabled()
+            if self._central_mode_report_count > mode_reports_before:
+                season = self._central_mode_reported_season
+                if (
+                    hvac_mode is None
+                    or (season is not None and (season == SEASON_HEATING) == (hvac_mode == HVACMode.HEAT))
+                    or (allow_seasonless_idle and season is None and self._central_reported_idle)
+                ):
+                    return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
@@ -4778,21 +6527,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 await asyncio.wait_for(self._central_season_report_event.wait(), timeout=remaining)
             except TimeoutError:
                 return
-
-    def _season_command_leaves_central_idle(self, hvac_mode: HVACMode) -> bool:
-        """Whether the season frame for ``hvac_mode`` alone would leave the 99-zone central unit idle.
-
-        Decided on what the central unit itself REPORTED in this session, never on what is shown
-        (an ``off`` asked for but not reported) or what was saved before a restart. True when it
-        reported protection or off, or a season other than the one requested: a 3550 then stays
-        in (or falls into) protection, so the last weekly program must follow. False when nothing
-        is known from the central unit (no report yet, or only the restored state) or when it
-        reported running in the requested season: the restore would replace a manual setpoint
-        by the program.
-        """
-        if self._central_reported_idle is True:
-            return True
-        return self._season_command_changes_season(hvac_mode)
 
     def _note_central_reported_state(self, message: OWNHeatingEvent, idle: bool | None) -> None:
         """Keep what a report of the central unit itself says: ``idle`` (None: unchanged) and its season."""
@@ -4803,16 +6537,18 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         elif str(getattr(message, "where", "") or "").strip().removeprefix("4-") != "#0":
             return
         self._central_report_count += 1
-        if idle is not None:
-            self._central_reported_idle = idle
         season = getattr(message, "season", None)
         if isinstance(season, str):
+            self._season_session = who4_session(self._gateway_handler, message)
             self._central_reported_season = season
             self._central_reported_season_at = time.monotonic()
-            if idle is not None:
-                self._central_mode_report_count += 1
-                self._central_mode_reported_season = season
-                self._central_season_report_event.set()
+        if idle is not None:
+            self._central_reported_idle = idle
+            self._central_mode_report_count += 1
+            self._central_mode_reported_season = season if isinstance(season, str) else None
+            if idle:
+                self._pending_central_off = None
+            self._central_season_report_event.set()
 
     async def _send_central_command(
         self, command: Any, slot: str, *, written_required: bool = False, refusal_raises: bool = False
@@ -4834,6 +6570,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # waits in the command pool or while send() is still awaited. The window starts
         # when the frame is written (the ``written`` future's result), not now, so a busy
         # CommandWorkerPool does not push the echo out of it.
+        self._check_central_remote_control_enabled()
         frame = str(command)
         armed_at = time.monotonic()
         setattr(self, slot, (frame, None, armed_at))
@@ -5057,6 +6794,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if self.hass is None or self.platform is None or not self.entity_id:
             return False
         self._cancel_generic_zone_frame()
+        self._generic_setpoint_seen = False
         LOGGER.debug(
             "%s %s: generic mode frame for %s via the central unit; waiting for its seasonal status",
             self._gateway_handler.log_id,
@@ -5087,10 +6825,22 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         teaches the knob offset it is shown with (a knob at +1 that had not reported: 21.0
         written, ``*#4*2*12*0220*3##`` back).
         """
-        if self._superseded_by_central:
+        if self._superseded_by_central or ambiguous_central_report(self._gateway_handler, message):
             return
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
             return
+        if message.message_type == MESSAGE_TYPE_LOCAL_OFFSET and not self._central and (
+            who4_stopped(who4_session(self._gateway_handler, message))
+            or (getattr(message, "dimension", None) == 13 and thermo_event_zone(message) != self._zone_number)
+        ):
+            return
+        if self._local_offset_reconcile_needed and message.message_type in (
+            MESSAGE_TYPE_TARGET_TEMPERATURE, MESSAGE_TYPE_LOCAL_TARGET_TEMPERATURE, MESSAGE_TYPE_LOCAL_OFFSET,
+        ):
+            # A collected command reply can be delivered after a reconnect.
+            self._current_offset_pair()
+            if who4_stopped(who4_session(self._gateway_handler, message)):
+                return
         if (
             self._where.removeprefix("4-") in ("#0", "0") and central_unit_where(message) is None
         ) or (
@@ -5104,11 +6854,72 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # status with WHERE ``#0`` or ``#0#N`` is no report of a central unit (#944, #994);
             # it reaches this entity through the sensor platform's router too.
             return
+        if (
+            not self._central and not is_actuator_where(self._where)
+            and message.message_type in (MESSAGE_TYPE_TARGET_TEMPERATURE, MESSAGE_TYPE_LOCAL_TARGET_TEMPERATURE)
+            and getattr(message, "dimension", None) in (12, 14)
+            and not self._is_central_setpoint_zone(message)
+            and not (
+                not is_central_thermo_where(message)
+                and thermo_event_zone(message) == canonical_thermo_zone(self._where)
+                and bus_interface_from_message(message)[0]
+            )
+        ):
+            return
+        if self._compound and (compound := controlled_zone_address(message)) is not None:
+            if controlled_zone_parts(compound) != self._compound:
+                return
+        if self._central and getattr(message, "_from_status_request", False) is True:
+            source = getattr(message, "_source_gateway", None) or self._gateway_handler
+            session = getattr(source, "event_connections", 0)
+            if getattr(message, "_status_request_session", session) != session or who4_stopped(
+                who4_session(self._gateway_handler, message)
+            ):
+                return
+            if getattr(message, "_status_request_duplicate", False) is True and (
+                self._central_unloading
+                or self._last_central_event != (who4_session(self._gateway_handler, message), str(message))
+                or not self._is_central_poll_reply(message)
+            ):
+                return
+        check = self._mode_check
+        if check is not None and who4_session(self._gateway_handler, message) != check.session:
+            check = None
+        if check is not None and check.echo:
+            # F455 can repeat the bare command. Only the copy trailing a
+            # fresh local target belongs to the thermostat's status burst
+            # (zone_short_off_2026_11_19, f455_zone2_off_2s_asked).
+            if (
+                message.message_type == MESSAGE_TYPE_LOCAL_TARGET_TEMPERATURE
+                and isinstance(message.local_set_temperature, (float, int))
+                and not is_central_thermo_where(message) and thermo_event_zone(message) == self._zone_number
+                and getattr(message, "is_dimension_writing", False) is not True
+            ):
+                check.dim12_at = time.monotonic()
+            elif message.message_type in (MESSAGE_TYPE_MODE, MESSAGE_TYPE_SEASON):
+                paired_at, check.dim12_at = check.dim12_at, None
+                if str(message) == check.echo and (
+                    paired_at is None or time.monotonic() - paired_at > _PROTECTION_FRAME_WINDOW
+                ):
+                    return
         self._note_conditioning_report(message)  # first: the frame is then read as a cooling zone's
         try:
             self._handle_event(message)
         finally:
-            self._note_setpoint_report(message)
+            if getattr(message, "is_dimension_writing", False) is not True:
+                self._note_setpoint_report(message)
+                if check is not None:
+                    mode, reported = check.mode, check.reported
+                    if not reported.done() and (
+                        self._central_zone_seen or (
+                            not is_central_thermo_where(message) and thermo_event_zone(message) == self._zone_number
+                            and (getattr(message, "mode", None) == mode or (
+                                mode in (HVACMode.HEAT, HVACMode.COOL)
+                                and str(message) == f"*4*{int(mode == HVACMode.HEAT)}*{self._bus_where}##"
+                            ))
+                        )
+                    ):
+                        reported.set_result(None)
 
     def _matches_zone_sensor_event(self, message: OWNHeatingEvent) -> bool:
         """Whether ``message`` carries a valid zone temperature/humidity report for this entity."""
@@ -5121,9 +6932,24 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             == (target_zone or canonical_thermo_zone(self._where), self._interface)
         )
 
+    def _is_central_setpoint_zone(self, message: OWNHeatingEvent) -> bool:
+        """Match #Z and #Z#C, including generic 310 which does not establish a 3550."""
+        zone = canonical_thermo_zone(self._where)
+        if zone is None or not is_central_thermo_where(message):
+            return False
+        if four_zone_controlled_zone(message) == zone:
+            return True
+        return (
+            four_zone_central_where(message) is None
+            and thermo_event_zone(message) == zone
+            and bus_interface_from_message(message)[0]
+        )
+
     def _handle_event(self, message: OWNHeatingEvent) -> None:
         """Take what the frame says about this zone or central unit."""
         if is_pump_call(message):
+            if self._poll_health.frame_seen():
+                self._clear_unresponsive_issue()
             LOGGER.debug(
                 "%s %s",
                 self._gateway_handler.log_id,
@@ -5135,7 +6961,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
         # A central unit's own report first: on a zero-config plant its *4*111*#1## makes zone 1
         # a zone of the central before the standalone check below looks at it.
-        if is_central_unit_report(message):
+        if is_central_unit_report(message) and getattr(message, "is_dimension_writing", False) is not True:
             # Also here: a reply collected on the command session reaches the entity without
             # passing the event session's bookkeeping (``gateway_events``), which tells the
             # other zones when this is news.
@@ -5164,6 +6990,17 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         was_mode_inferred = getattr(self, "_mode_inferred", False)
         was_generic_central_mode = getattr(self, "_generic_central_mode_active", False)
         generic_central_applied = False
+        if message.message_type in (MESSAGE_TYPE_MODE, MESSAGE_TYPE_MODE_TARGET, MESSAGE_TYPE_ZONE_STATE):
+            self._cancel_external_setpoint_reconcile()
+            if (
+                message.message_type == MESSAGE_TYPE_MODE
+                and message is not self._generic_zone_frame_release
+                and self._is_central_setpoint_zone(message)
+                and str(message.what) in ("110", "210", "310")
+                and not self._local_offset_reconcile_needed
+            ):
+                # A following Dim 12 must not derive a knob from the previous manual target.
+                self._dim14_at = None
         if message is self._generic_zone_frame_release:
             self._generic_zone_frame_release = None
             generic_central_applied = True
@@ -5195,8 +7032,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
                 self._attr_native_current_temperature = message.main_temperature
                 self._current_temperature_restored = False
-                self._dim12_at = None
-                self._dim14_at = None
+                self._temperature_session = who4_session(self._gateway_handler, message)
+                if self._fan and self._needs_probe_proof():
+                    self._ask_fan_coil_sides()
+                if not self._local_offset_reconcile_needed:
+                    self._dim12_at = None
+                    self._dim14_at = None
                 if self._climate_announced and not self._temp_announced:
                     self._announce_climate_zone()
         elif message.message_type == MESSAGE_TYPE_MAIN_HUMIDITY:
@@ -5220,6 +7061,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._enable_humidity()
                 self._attr_current_humidity = message.main_humidity if is_99_central else hum_val
                 self._humidity_reported = True
+                self._humidity_session = who4_session(self._gateway_handler, message)
+                self._humidity_reported_at = time.monotonic()
                 self._announce_climate_humidity()
         elif message.message_type == MESSAGE_TYPE_TARGET_TEMPERATURE:
             if self._is_four_zone_central:
@@ -5234,7 +7077,25 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._gateway_handler.log_id,
                 message.human_readable_log,
             )
-            self._target_temperature = message.set_temperature
+            new_dim14 = message.set_temperature
+            if getattr(message, "is_dimension_writing", False) is True:
+                # A gateway can replay the write itself. Keep legacy initial display,
+                # but it is neither a fresh nominal report nor proof of delivery.
+                self._cancel_offset_pair()
+                if self._target_temperature is None and not self._local_target_reported:
+                    self._target_temperature = new_dim14
+                    self._show_nominal()
+                    self._publish_state()
+                return
+            prev_dim14 = self._last_dim14_temperature
+            self._last_dim14_temperature = new_dim14
+            self._generic_setpoint_seen = True
+            is_central_zone_dim14 = self._is_central_setpoint_zone(message)
+            if is_central_zone_dim14:
+                self._cancel_external_setpoint_reconcile()
+            else:
+                self._external_setpoint_reads.discard(14)
+            self._target_temperature = new_dim14
             self._nominal_from_dim12 = False
             self._target_temperature_restored = False
             self._restored_nominal = None  # the zone reported its commanded setpoint
@@ -5245,13 +7106,63 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._nominal_before_dim12 = None
             now = time.monotonic()
             is_protection_or_off = self._dimension_3_is_protection(message)
+            in_preset_or_protection = (
+                is_protection_or_off
+                or self._attr_hvac_mode in (None, HVACMode.OFF)
+                or self._central_operation is not None
+                or self._zone_operation in (*_ZONE_PROTECTION_OPERATIONS, "comfort", "eco")
+            )
+            dim14_differs_from_shown = (
+                new_dim14 is not None
+                and (
+                    self._local_target_temperature is None
+                    or abs(
+                        round(new_dim14 + self._applied_local_offset, 1)
+                        - self._local_target_temperature
+                    )
+                    >= 0.05
+                )
+            )
+            dim14_changed_from_prev = (
+                new_dim14 is not None
+                and prev_dim14 is not None
+                and abs(new_dim14 - prev_dim14) >= 0.05
+            )
+            pending_echo = self._pending_dim12_echo
+            active_pair = self._offset_reply(message, now)
+            recent_dim12_burst = (
+                self._dim12_at is not None
+                and (pending_echo is None or pending_echo[3])
+                and (active_pair or now - self._dim12_at <= _PROTECTION_FRAME_WINDOW)
+            )
+            reconciling = self._local_offset_reconcile_needed
+            central_dim14_updated_ui = False
             if (
-                not is_protection_or_off
-                and self._dim12_at is not None
-                and now - self._dim12_at <= _PROTECTION_FRAME_WINDOW
+                is_central_zone_dim14
+                and not in_preset_or_protection
+                and not self._local_offset_reconcile_needed
+                and self._local_target_reported
+                and new_dim14 is not None
+                and (dim14_changed_from_prev or dim14_differs_from_shown)
+            ):
+                # Central-unit zone Dim 14 (#Z or #Z#C, Gen D / MH202 C2 2-frame): update UI
+                # directly without wiping pairing state or misderiving an offset against an older Dim 12.
+                self._local_target_temperature = round(new_dim14 + self._applied_local_offset, 1)
+                self._local_target_reported = False
+                if self._local_offset_numeric_known or self._local_offset_reported:
+                    self._local_target_base = new_dim14
+                self._dim12_at = None
+                self._dim14_at = now
+                central_dim14_updated_ui = True
+            elif (
+                not in_preset_or_protection
+                and recent_dim12_burst
+                and (self._local_offset_reconcile_needed or not dim14_changed_from_prev)
             ):
                 self._derive_local_offset(self._local_target_temperature, self._target_temperature)
-                if self._unpaired_dim12_at is not None:
+                if reconciling and self._local_offset_numeric_known:
+                    self._unpaired_dim12_at = None
+                elif self._unpaired_dim12_at is not None:
                     self._unpaired_dim12_at = now
                 self._dim12_at = None
                 self._dim14_at = None
@@ -5262,13 +7173,45 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     else None
                 )
             # Dimension 14 is the commanded setpoint. The thermostat can regulate to another one
-            # (F461: 14 = 21.0 while 12 = 23.5), so a dimension 12 report stays what is shown.
-            if not is_protection_or_off and not self._local_target_reported:
+            # (F461: 14 = 21.0 while 12 = 23.5), so a dimension 12 report stays what is shown;
+            # on a changed plain Dim 14 we schedule a coalesced Dim 12 poll (D1) instead of
+            # auto-promoting Dim 14, preserving KW4691 presets and #809.
+            # The first plain Dim 14 may just have established the dial offset
+            # (including a confirmed zero). Compare again with that evidence.
+            if prev_dim14 is None and self._local_offset_numeric_known and new_dim14 is not None:
+                dim14_differs_from_shown = (
+                    self._local_target_temperature is None
+                    or abs(
+                        round(new_dim14 + self._applied_local_offset, 1)
+                        - round(self._local_target_temperature, 1)
+                    ) > 0.05
+                )
+            if not is_protection_or_off and not self._local_target_reported and not central_dim14_updated_ui:
                 self._local_target_temperature = (
                     round(self._target_temperature + self._applied_local_offset, 1)
                     if self._target_temperature is not None
                     else None
                 )
+            elif (
+                not central_dim14_updated_ui
+                and not is_central_zone_dim14
+                and not self._central
+                and not in_preset_or_protection
+                and not reconciling
+                and self._local_target_reported
+                and dim14_differs_from_shown
+                and new_dim14 is not None
+                and (
+                    dim14_changed_from_prev
+                    or (
+                        prev_dim14 is None and self._local_offset_numeric_known
+                    )
+                )
+            ):
+                # Neither a duplicate on the other session nor the earlier Dim 12
+                # should cancel this poll or derive a knob from the old value.
+                self._dim12_at = None
+                self._schedule_external_setpoint_reconcile()
         elif message.message_type == MESSAGE_TYPE_LOCAL_OFFSET:
             LOGGER.debug(
                 "%s %s",
@@ -5293,14 +7236,65 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
             self._unpaired_dim12_at = None
             previous_offset = self._local_offset
-            self._local_offset = message.local_offset if message.local_offset is not None else 0
-            self._local_offset_reported = True
-            self._dim12_at = None
-            self._dim14_at = None
+            is_local_off_or_prot = message.local_control_state in (
+                LOCAL_CONTROL_OFF,
+                LOCAL_CONTROL_PROTECTION,
+            )
+            is_non_numeric_state = message.local_control_state in (
+                LOCAL_CONTROL_OFF,
+                LOCAL_CONTROL_PROTECTION,
+                LOCAL_CONTROL_OVERRIDE,
+                LOCAL_CONTROL_UNKNOWN,
+            )
+            has_numeric_payload = (
+                isinstance(message.local_offset, (int, float))
+                and not isinstance(message.local_offset, bool)
+            )
             is_numeric_offset = message.local_control_state in (
                 LOCAL_CONTROL_OFFSET,
                 LOCAL_CONTROL_NORMAL,
-            )
+            ) or (has_numeric_payload and not is_non_numeric_state)
+            self._offset_session = who4_session(self._gateway_handler, message)
+            attempt = self._offset_read
+            if attempt is not None and attempt.session == self._offset_session and message.dimension == 13:
+                attempt.report(is_numeric_offset)
+            report_key = f"{message.local_control_state}:{raw_msg}"
+            if (
+                not is_numeric_offset
+                and self._last_non_numeric_dim13 is not None
+                and self._last_non_numeric_dim13[0] == report_key
+                and (
+                    self._offset_pair is not None
+                    or self._offset_exhausted is not None
+                    or now - self._last_non_numeric_dim13[1] <= _PROTECTION_FRAME_WINDOW
+                )
+                and self._local_offset_reconcile_needed
+            ):
+                return
+            self._cancel_offset_pair()
+            self._last_non_numeric_dim13 = None if is_numeric_offset else (report_key, now)
+            self._local_offset_reported = True
+            if is_numeric_offset:
+                self._local_offset = message.local_offset if message.local_offset is not None else 0
+                self._local_offset_dim13_numeric = True
+                self._local_offset_numeric_known = True
+                self._local_offset_reconcile_needed = False
+                self._local_offset_reconcile_event.set()
+            else:
+                self._local_offset_dim13_numeric = False
+                self._local_offset_numeric_known = False
+                if is_local_off_or_prot:
+                    # Codes 4/5 (local OFF / protection): show 0 while active while keeping
+                    # _local_target_base intact for transient knob turns.
+                    self._local_offset = 0
+                # Codes 6/7/8/unknown: treat offset as unconfirmed without wiping the last
+                # numeric offset to 0; schedule one fresh Dim 12 + Dim 14 reconciliation.
+                if not self._central:
+                    self._local_offset_reconcile_needed = True
+                    self._local_offset_reconcile_event.clear()
+                    self._clear_pending_dim12_echo(self._write_op_seq)
+            self._dim12_at = None
+            self._dim14_at = None
             if is_numeric_offset and self._local_offset != previous_offset:
                 # A knob that moved explains the dimension 12 before it. One that did not move
                 # explains nothing: if the frame that turns the zone off follows, that
@@ -5347,6 +7341,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._local_target_temperature = round(
                             prev_base + self._local_offset, 1
                         )
+                if not is_numeric_offset:
+                    self._schedule_local_offset_reconcile()
             elif (
                 self._is_four_zone_central
                 and self._attr_hvac_mode != HVACMode.OFF
@@ -5376,6 +7372,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
             now = time.monotonic()
             raw_msg = str(message)
+            self._generic_setpoint_seen = True
+            self._external_setpoint_reads.discard(12)
+            if not self._external_setpoint_reads:
+                self._cancel_external_setpoint_reconcile()
             is_protection_or_off = self._dimension_3_is_protection(message)
             if self._has_four_zone_manual_nominal() and not is_protection_or_off:
                 # Central manual setpoint (*4*110#TTTT*#0#N## / *4*210#TTTT*#0#N##) is
@@ -5439,6 +7439,23 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # setpoint, so the setpoint stays "restored" and the silent-zone poll still asks
                 # for dimension 14, the value HEAT / COOL will write.
                 self._target_temperature_restored = False
+            pending_matched = False
+            pending = self._pending_dim12_echo
+            if (
+                pending is not None
+                and not self._central
+                and not is_protection_or_off
+                and self._local_target_temperature is not None
+            ):
+                expected = round(pending[0] + self._local_offset, 1)
+                pending_matched = abs(self._local_target_temperature - expected) < 0.05
+                if pending[3] and not self._local_offset_numeric_known and not self._local_offset_reconcile_needed:
+                    delta = round(self._local_target_temperature - pending[0], 1)
+                    pending_matched = -3.0 <= delta <= 3.0 and float(delta).is_integer()
+                    if pending_matched:
+                        self._derive_local_offset(self._local_target_temperature, pending[0])
+                if pending_matched:
+                    self._dim12_echo = None
             paired_with_dim13 = (
                 self._dim13_at is not None
                 and now - self._dim13_at <= _PROTECTION_FRAME_WINDOW
@@ -5447,7 +7464,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 and self._paired_burst[0] == raw_msg
                 and now - self._paired_burst[1] <= _PROTECTION_FRAME_WINDOW
             )
-            if paired_with_dim13:
+            if paired_with_dim13 or pending_matched:
                 self._dim13_at = None
                 self._unpaired_dim12_at = None
                 self._paired_burst = (raw_msg, now)
@@ -5457,7 +7474,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._unpaired_dim12_at = self._dim12_at
             if not is_protection_or_off:
                 self._remember_nominal(saved_nominal)
-                if self._reconcile_local_target():
+                if self._reconcile_local_target(
+                    matched_pending_echo=pending_matched, active_pair=self._offset_reply(message, now)
+                ):
                     self._paired_burst = (raw_msg, now)
         elif message.message_type == MESSAGE_TYPE_SEASON:
             if (
@@ -5541,13 +7560,25 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
             )
             previous_season = self._season
+            # A 312 report can precede the first live season. Replacing a
+            # restored season then resolves that timer, rather than ending it.
+            if self._central_timed_manual and self._central_reported_season is None:
+                previous_season = None
             self._season = message.season
             self._season_reported = True
-            self._clear_four_zone_nominal_on_season_change(previous_season)
+            self._clear_central_nominal_on_season_change(previous_season)
             self._restored_mode_unknown = False
             if self._central:
                 # The season only: neither protection nor off, and a reported off stays.
                 self._note_central_reported_state(message, None)
+                if self._central_timed_manual:
+                    self._central_ambiguity = None
+                if not self._is_four_zone_central and self._attr_hvac_mode == HVACMode.OFF:
+                    # A selector alone does not wake a 3550. Keep OFF and never
+                    # re-display an unverified legacy target as a running setpoint.
+                    self._refresh_hvac_modes()
+                    self._publish_state()
+                    return
             self._note_own_season(message)
             self._refresh_hvac_modes()
             self._refresh_fan_mode_feature()
@@ -5635,6 +7666,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._attr_hvac_mode,
                 )
             self._hydrate_nominal_from_local(prev_mode)
+            if not self._central:
+                self._schedule_local_offset_reconcile()
             if (
                 prev_mode == HVACMode.OFF
                 and self._attr_hvac_mode != HVACMode.OFF
@@ -5653,8 +7686,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     central_mode_signal(self._gateway_handler.mac, self._interface),
                     self._attr_hvac_mode,
                 )
-            self._follow_season_change(previous_season)
-        elif message.message_type == MESSAGE_TYPE_MODE:
+        elif message.message_type == MESSAGE_TYPE_MODE or (
+            self._central
+            and message.message_type == MESSAGE_TYPE_MODE_TARGET
+            # OWNd treats any parameter as a temperature, even 1101#10
+            # (weekly program), protection and OFF. Only manual modes have one.
+            and message.what not in (110, 210, 310, 112, 212, 312)
+        ):
             if self._is_four_zone_central and four_zone_central_where(message) is None:
                 # Plain master-zone mode frames (*4*303*N##, *4*102*N##, *4*202*N##) accompany
                 # #0#N reports: keep #0#N authoritative, clearing active-master Dim 12 pairing
@@ -5678,6 +7716,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._unpaired_dim12_at = None
             prev_mode = self._attr_hvac_mode
             prev_central_op = self._central_operation
+            awaiting_schedule = self._central_ambiguity is not None and self._central_schedule_what is not None
             prev_schedule = (
                 self._program,
                 self._scenario,
@@ -5688,21 +7727,24 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             had_manual_before = self._has_four_zone_manual_nominal()
             previous_season = self._season
             self._remember_season(message)
-            self._clear_four_zone_nominal_on_season_change(previous_season)
+            self._clear_central_nominal_on_season_change(previous_season)
             self._note_own_season(message)
             # OWNd releases without MESSAGE_TYPE_SEASON decode the zone operation mode
             # frame *4*1*Z## / *4*0*Z## as a plain heat / cool mode; it still tells the
             # season the thermostat runs in, which the fan coil poll needs.
             raw_what = str(message).split("*")[2] if str(message).startswith("*4*") else ""
             if raw_what in ("0", "1") and not self._central:
-                before_legacy = self._season
                 self._season = SEASON_HEATING if raw_what == "1" else "cooling"
                 self._season_reported = True
                 self._refresh_hvac_modes()
                 self._refresh_fan_mode_feature()
-                self._follow_season_change(before_legacy)
+                if not is_central_thermo_where(message):
+                    self._record_own_season(self._season, message)
             what_code = raw_what.split("#", 1)[0]
-            self._program = getattr(message, "program", None)
+            if self._central:
+                self._central_timed_manual = False
+                self._timed_manual_hours = None
+            self._program = _validated_program(message, raw_what, what_code)
             self._holiday_days = getattr(message, "holiday_days", None)
             self._daily_holiday = what_code in ("115", "215", "315")
             self._scenario = getattr(message, "scenario", None)
@@ -5714,15 +7756,18 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 and self._scenario is None
                 else None
             )
-            protection = _CENTRAL_PROTECTION.get(raw_what) if self._central else None
-            if self._central and raw_what in _CENTRAL_GENERIC_PROTECTION and self._season is not None:
+            if self._central:
+                self._correlate_schedule(message, what_code)
+            protection = _CENTRAL_PROTECTION.get(what_code) if self._central else None
+            if self._central and what_code in _CENTRAL_GENERIC_PROTECTION and self._season is not None:
                 protection = _CENTRAL_PROTECTION["102" if self._season == SEASON_HEATING else "202"]
             if self._central:
                 self._central_operation = protection[0] if protection is not None else None
                 # Protection or off is idle; a program or a mode only with its season
                 # (``*4*1101*#0##``): a seasonless ``*4*311*#0##`` is also another client's
                 # command, which a 3550 did not act on (central_restore_3100_live_2026-11-12).
-                if protection is not None or message.mode == CLIMATE_MODE_OFF:
+                is_protection = protection is not None or what_code in _CENTRAL_GENERIC_PROTECTION
+                if is_protection or message.mode == CLIMATE_MODE_OFF:
                     reported_idle: bool | None = True
                 elif isinstance(getattr(message, "season", None), str):
                     reported_idle = False
@@ -5733,6 +7778,16 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 else:
                     reported_idle = None
                 self._note_central_reported_state(message, reported_idle)
+                if not self._is_four_zone_central:
+                    # On a 99-zone central unit (#0), clear cached manual setpoint on protection,
+                    # any schedule/AUTO/program/scenario/holiday, or OFF without verified manual
+                    # (D3 preserves only a verified manual setpoint across same-season OFF).
+                    if is_protection or (
+                        message.mode != CLIMATE_MODE_OFF and what_code not in ("110", "210", "112", "212")
+                    ):
+                        self._clear_99_central_target()
+                    elif message.mode == CLIMATE_MODE_OFF and not self._central_manual_verified:
+                        self._clear_99_central_target(plain_off=True)
             elif raw_what not in ("0", "1"):
                 # Off (103 / 203 / 303) and anything not in the table clear it.
                 self._zone_operation = _ZONE_OPERATION.get(raw_what)
@@ -5845,6 +7900,27 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._hvac_mode_restored = False
                 self._restored_mode_unknown = False
             self._hydrate_nominal_from_local(prev_mode)
+            if not self._central:
+                self._schedule_local_offset_reconcile()
+                if (
+                    what_code in ("110", "210", "310")
+                    and self._is_central_setpoint_zone(message)
+                    and not (generic_central_applied and self._generic_setpoint_seen)
+                    and not self._local_offset_reconcile_needed
+                    # A status burst returned by our own poll can end in another 110/210.
+                    and not (
+                        self._external_setpoint_polled_at is not None
+                        and time.monotonic() - self._external_setpoint_polled_at <= _PROTECTION_FRAME_WINDOW
+                    )
+                ):
+                    # Gen A/B/C C2 manual zone reports emit 1 frame (*4*{110,210,310}*#Z[#C]##)
+                    # without the trailing Dim 14 that Gen D and MH202 emit. Schedule a short
+                    # coalesced Dim 12 poll (plus Dim 14 when the base is missing); on Gen D /
+                    # MH202 the trailing Dim 14 arrives immediately and cancels it.
+                    need_dim14 = self._last_dim14_temperature is None and (
+                        self._target_temperature is None or not self._local_offset_numeric_known
+                    )
+                    self._schedule_external_setpoint_reconcile(need_dim14=need_dim14)
             if self._attr_hvac_mode != HVACMode.OFF and self._central_operation is None:
                 leaving_idle = prev_mode == HVACMode.OFF or prev_central_op is not None
                 season_changed = (
@@ -5853,18 +7929,24 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     and self._season_side(previous_season) != self._season_side(self._season)
                 )
                 if self._is_four_zone_central and self._has_central_schedule:
+                    # Resolving an unnumbered report within the same schedule
+                    # must not discard a master Dim 12 received while waiting.
+                    confirmed = self._schedule_confirmation
+                    resolved = (
+                        awaiting_schedule and confirmed is not None
+                        and prev_schedule[4] is not None and prev_schedule[4][1] == confirmed.kind
+                    )
+                    schedule = (
+                        self._program,
+                        self._scenario,
+                        self._holiday_days,
+                        self._daily_holiday,
+                        self._central_schedule_what,
+                    )
                     self._apply_four_zone_schedule_setpoint(
                         leaving_idle=leaving_idle,
                         had_manual=had_manual_before,
-                        schedule_changed=season_changed
-                        or prev_schedule
-                        != (
-                            self._program,
-                            self._scenario,
-                            self._holiday_days,
-                            self._daily_holiday,
-                            self._central_schedule_what,
-                        ),
+                        schedule_changed=season_changed or (not resolved and prev_schedule != schedule),
                         initial_report=prev_mode is None
                         and prev_schedule == (None, None, None, False, None),
                     )
@@ -5883,6 +7965,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._attr_hvac_mode,
                 )
         elif message.message_type == MESSAGE_TYPE_MODE_TARGET:
+            self._cancel_offset_pair()
             if self._is_four_zone_central and four_zone_central_where(message) is None:
                 # On a unified 4-zone central unit (#0#N), only #0#N carries the central
                 # manual target; non-#0#N WHAT#PARAM frames routed under master zone N
@@ -5890,25 +7973,26 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 return
             if not self._central and is_central_thermo_where(message):
                 self._unpaired_dim12_at = None
+            timed = self._central and str(message.what) in ("112", "212", "312")
             if self._central:
                 self._central_operation = None
-                # A manual setpoint (``*4*110#0180*#0##``) runs; off is idle.
-                if message.mode == CLIMATE_MODE_OFF:
-                    self._note_central_reported_state(message, True)
-                else:
-                    self._note_central_reported_state(
-                        message, False if isinstance(getattr(message, "season", None), str) else None
-                    )
+                self._note_central_reported_state(
+                    message, False if timed or isinstance(getattr(message, "season", None), str) else None
+                )
             prev_mode = self._attr_hvac_mode
             previous_season = self._season
             self._remember_season(message)
-            self._clear_four_zone_nominal_on_season_change(previous_season)
+            self._clear_central_nominal_on_season_change(previous_season)
             self._note_own_season(message)
-            self._program = getattr(message, "program", None)
+            self._program = _program_number(getattr(message, "program", None))
             self._holiday_days = getattr(message, "holiday_days", None)
             self._daily_holiday = False
             self._scenario = getattr(message, "scenario", None)
             self._central_schedule_what = None
+            if timed:
+                self._note_timed_manual(message)
+            elif self._central:
+                self._clear_central_mode_evidence()
             if not self._central:
                 # As in the mode branch: manual (110 / 210 / 310) with its setpoint; anything not
                 # in the table clears it.
@@ -5917,7 +8001,19 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._dim7_automatic_preset = False
                 self._seasonless_manual = False
             mode_applied = False
-            if message.mode == CLIMATE_MODE_AUTO and HVACMode.AUTO in self._attr_hvac_modes:
+            if timed and str(message.what) == "312":
+                season = self._own_live_central_season()
+                if self._attr_hvac_mode in (HVACMode.AUTO, HVACMode.OFF):
+                    self._attr_hvac_mode = None
+                if season is not None:
+                    active = HVACMode.HEAT if season == SEASON_HEATING else HVACMode.COOL
+                    if active in self._attr_hvac_modes:
+                        self._attr_hvac_mode = active
+                        mode_applied = True
+                self._seasonless_auto = False
+                if self._attr_hvac_action == HVACAction.OFF:
+                    self._attr_hvac_action = HVACAction.IDLE
+            elif message.mode == CLIMATE_MODE_AUTO and HVACMode.AUTO in self._attr_hvac_modes:
                 LOGGER.debug(
                     "%s %s",
                     self._gateway_handler.log_id,
@@ -5975,11 +8071,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._nominal_before_dim12 = None
                 self._target_temperature_restored = False
                 self._restored_nominal = None  # the zone reported its commanded setpoint
+                if self._central and not self._is_four_zone_central:
+                    self._central_manual_verified = message.mode != CLIMATE_MODE_OFF
                 if self._is_four_zone_central:
                     self._local_target_base = None
                 self._show_nominal()
             else:
                 self._hydrate_nominal_from_local(prev_mode)
+            if not self._central:
+                self._schedule_local_offset_reconcile()
             if (
                 self._central
                 and self.hass is not None
@@ -6011,7 +8111,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 message.human_readable_log,
             )
             dimension = getattr(message, "dimension", None)
-            sides_resolved = False
             dim19_both_sides_populated = False
             cooling_active: bool = False
             heating_active: bool = False
@@ -6044,20 +8143,20 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     msg_fan_on = False
                 else:
                     msg_fan_on = None
-                had_both_sides = (
-                    "cooling" in self._fan_coil_sides and "heating" in self._fan_coil_sides
-                )
+                if self._sides_state in ("queued", "in_flight"):
+                    self._fan_coil_sides_probed = True
+                self._cancel_sides_timer()
+                self._sides_session = who4_session(self._gateway_handler, message)
+                self._sides_state = "resolved"
+                self._fan_coil_sides_asked_at = None
                 dim19_both_sides_populated = (
                     raw_cooling_active is not None and raw_heating_active is not None
                 )
                 if dim19_both_sides_populated:
-                    sides_resolved = not had_both_sides
                     self._fan_coil_sides = {
                         "cooling": isinstance(cooling_fan_on, bool),
                         "heating": isinstance(heating_fan_on, bool),
                     }
-                    self._fan_coil_sides_asked_at = None
-                    self._fan_coil_sides_held = False
                     if self._has_no_fan_coil_sides() and not self._fan_configured:
                         # Pure-valve actuator channels can report value 5 on dimension 20 (issue #466 H/L4684
                         # zones 11..88) while dimension 19 carries 0..4 on both sides once _ask_fan_coil_sides()
@@ -6070,7 +8169,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     # Single-side empty field (bt_termo D2 04 13 unmapped SCS byte):
                     # record only the populated side and never retract fan_mode until
                     # both sides are known.
-                    prev_had_fan = any(self._fan_coil_sides.values())
                     updated_sides = dict(self._fan_coil_sides)
                     if raw_cooling_active is not None:
                         updated_sides["cooling"] = isinstance(cooling_fan_on, bool)
@@ -6080,14 +8178,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     now_has_both = (
                         "cooling" in self._fan_coil_sides and "heating" in self._fan_coil_sides
                     )
-                    now_has_fan = any(self._fan_coil_sides.values())
-                    sides_resolved = (not had_both_sides and now_has_both) or (
-                        not prev_had_fan and now_has_fan
-                    )
-                    if self._fan_coil_sides_asked_at is not None:
-                        self._fan_coil_sides_probed = True
-                    self._fan_coil_sides_asked_at = None
-                    self._fan_coil_sides_held = False
                     if now_has_both and self._has_no_fan_coil_sides() and not self._fan_configured:
                         self._disable_fan_mode()
                     else:
@@ -6110,33 +8200,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             is_fan = (
                 isinstance(msg_fan_speed, int) or isinstance(msg_fan_on, bool)
             ) and not (self._has_no_fan_coil_sides() and not self._fan_configured)
-            fan_enabled_now = is_fan and not self._fan
             if is_fan:
                 self._enable_fan_mode()
                 if dimension == 20:
                     # The actuator report revealed a fan coil; ask which side it is on.
                     self._ask_fan_coil_sides()
-            mixed_season_pending_poll = (
-                self._season is None
-                and self._gateway_supports_zone_status
-                and not self._startup_poll_done
-                and not self._core_zone_state_reported()
-                and False in self._fan_coil_sides.values()
-            )
-            if (
-                (sides_resolved or (fan_enabled_now and self._fan_coil_sides))
-                and self._fan
-                and self._season_has_fan_coil()
-                and not mixed_season_pending_poll
-            ):
-                # The entity is not polled after add (``should_poll`` is False) and the poll on
-                # add skipped ``*#4*Z*11##`` while the side was unknown or pending, or the fan
-                # coil showed up (dimension 20) once the side was already known: ask for the
-                # configured speed now, or ``fan_mode`` keeps the synthetic ``auto`` (dimension 20
-                # value 5, fan off, carries no speed). When a mixed valve/fan-coil zone still awaits
-                # its initial ``*#4*Z##`` status poll (season unknown), defer DIM 11 until that poll
-                # reveals the season so valve-season zones do not emit a 2.1 s NACKed ``*#4*Z*11##``.
-                self._request_zone_dimension(11)
+            if dimension == 19 or is_fan:
+                self._ensure_fan_speed_requested()
             # Single-side empty Dimension 19 where the populated side is off (is_active is None):
             # skip only the actuator / hvac_action mutations while still falling through to
             # _refresh_hvac_modes() and _publish_state() so _fan_coil_sides / _fan / _cooling
@@ -6272,6 +8342,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
             self._enable_fan_mode()
             self._fan_mode_reported = True
+            self._fan_mode_session = who4_session(self._gateway_handler, message)
             speed = getattr(message, "fan_speed", None)
             if (speed in (0, 1, 2, 3) or getattr(message, "fan_on", None) is True) and self._fan_off_reported:
                 # A speed again: the "off" of dimension 11 is over; what the fan runs at is not
@@ -6312,12 +8383,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 getattr(message, "human_readable_log", str(message)),
             )
             if diag_what in (20, 21):
+                self._remote_control_session = getattr(self._gateway_handler, "event_connections", 0)
                 self._begin_central_flag_cycle()
             elif diag_what in _CENTRAL_FLAG_WHATS:
                 self._central_flags_seen.add(diag_what)
             if diag_what == 20:
                 self._remote_control = "disabled"
                 self._report_fault(FaultKind.CENTRAL_REMOTE_CONTROL_DISABLED, code="20")
+                self._central_season_report_event.set()
             elif diag_what == 21:
                 self._remote_control = "enabled"
                 self._clear_fault(FaultKind.CENTRAL_REMOTE_CONTROL_DISABLED)
@@ -6341,10 +8414,16 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if (not self._central or self._unified_master) and (
                 self._local_offset != 0
                 or not self._local_offset_reported
+                or not self._local_offset_numeric_known
                 or self._knob_pos not in (None, "0")
             ):
-                self._request_zone_dimension(13)
-                self._request_zone_dimension(12)
+                self._request_zone_dimension(13, again=True)
+                if not self._central and self._local_offset_reconcile_needed:
+                    self._cancel_offset_pair(keep_code=True)
+                    self._dim12_at = self._dim14_at = None
+                    self._schedule_local_offset_reconcile(release=True)
+                else:
+                    self._request_zone_dimension(12, again=True)
 
         self._settle_action_of_active_actuators()
         self._ask_actuators_assumed_off()

@@ -28,6 +28,12 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": {"properties": {"mcp_valid": {"type": "null"}}},
+      "then": {"properties": {"source": {"const": "firmware-oracle"}}}
+    }
+  ],
   "properties": {
     "id": {
       "type": "string",
@@ -73,8 +79,8 @@
     },
     "scope": {
       "type": "string",
-      "enum": ["general", "area", "group", "point"],
-      "description": "WHO 1/2 addressing class of WHERE (OWNd is_general / is_area / is_group); a scope command ends with frames from the objects it moved, never one for the scope itself (WHO_2.pdf 3.0.1)."
+      "enum": ["general", "area", "group", "broadcast", "point"],
+      "description": "WHO 1/2 addressing class of WHERE (OWNd is_general / is_area / is_group / ZigBee unit broadcast); a scope command ends with frames from the objects it moved, never one for the scope itself (WHO_2.pdf 3.0.1)."
     },
     "interface": {
       "type": ["string", "null"],
@@ -109,6 +115,7 @@
         "legrand-spec",
         "encyclopedia",
         "openwebnet4j",
+        "firmware-oracle",
         "mcp-draft",
         "conflict",
         "community-plant-capture"
@@ -116,8 +123,8 @@
       "description": "Authority or provenance of this test frame."
     },
     "mcp_valid": {
-      "type": "boolean",
-      "description": "Whether openwebnet-mcp accepted this frame's grammar. Not evidence of its meaning; see Provenance in README.md."
+      "type": ["boolean", "null"],
+      "description": "Whether openwebnet-mcp accepted this frame's grammar. Null means no MCP verdict for a firmware-oracle output."
     },
     "mcp_notes": {
       "type": "string",
@@ -149,6 +156,11 @@
         }
       },
       "additionalProperties": false
+    },
+    "context": {
+      "type": "string",
+      "enum": ["scs", "zigbee"],
+      "description": "Optional addressing context when parsing the frame (defaults to 'scs')."
     }
   },
   "additionalProperties": false

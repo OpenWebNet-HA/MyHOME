@@ -402,8 +402,16 @@ def _resolve_templates_for_schema(
                 "transition",
             }:
                 return 20.0
-            if field_key in {"min_motor_pulse"}:
+            if field_key in {"min_motor_pulse", "volume"}:
                 return 0.5
+            if field_key == "lead_in_ms":
+                return 500
+            if field_key == "timeout":
+                return 60.0
+            if field_key == "restore":
+                return True
+            if field_key == "tts_entity":
+                return "tts.sample_tts"
             if field_key == "frequency":
                 return 98.5
             if field_key in {"hours"}:
@@ -1043,10 +1051,12 @@ def test_runtime_discovery_triggers_and_events_contract() -> None:
         ("binary_sensor", "9"): False,
         ("binary_sensor", "1"): True,
         ("binary_sensor", "4"): False,
+        ("binary_sensor", "18"): True,
         ("sensor", "18"): True,
         ("sensor", "1"): True,
         ("sensor", "4"): True,
         ("media_player", "16"): True,
+        ("media_player", "22"): True,
         ("alarm_control_panel", "5"): True,
         ("lock", "6"): False,
     }
@@ -1163,7 +1173,10 @@ def test_gate5_bus_monitor_and_ws_docs_catches_drift(
     orig_js = (
         REPO_ROOT / "custom_components" / "myhome" / "frontend" / "myhome-bus-card.js"
     ).read_text(encoding="utf-8")
-    extracted_btns = sync_doc._extract_bus_card_toolbar_buttons(orig_js)
+    extracted_btns = sync_doc._extract_bus_card_toolbar_buttons(
+        sync_doc.BUS_VIEW_JS.read_text(encoding="utf-8"),
+        sync_doc.BUS_TRANSLATIONS_JS.read_text(encoding="utf-8"),
+    )
     assert extracted_btns == [
         "🔴 Start Trace",
         "🧹 Sweep Bus",
@@ -1203,6 +1216,24 @@ def test_gate5_bus_monitor_and_ws_docs_catches_drift(
     assert sync_doc.check_bus_monitor_and_ws_docs()[0] is False
 
 
+def test_monitor_docs_follow_shared_view_and_translated_labels(tmp_path, monkeypatch):
+    """A drift in the panel's actual labels/catalog cannot hide behind the adapter."""
+    translations = tmp_path / "panel-bus-translations.js"
+    translations.write_text(sync_doc.BUS_TRANSLATIONS_JS.read_text(encoding="utf-8").replace(
+        '"stopTrace": "⏹ Stop Trace"', '"stopTrace": "Finish capture"'), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(sync_doc, "BUS_TRANSLATIONS_JS", translations)
+        ok, messages = sync_doc.check_bus_monitor_and_ws_docs()
+        assert not ok
+        assert any("Finish capture" in item for item in messages)
+
+    view = tmp_path / "panel-bus-monitor-view.js"
+    view.write_text(sync_doc.BUS_VIEW_JS.read_text(encoding="utf-8").replace(
+        'name: "Auxiliary", short: "Auxiliary"', 'name: "Power", short: "Power"'), encoding="utf-8")
+    monkeypatch.setattr(sync_doc, "BUS_VIEW_JS", view)
+    assert sync_doc.check_who_labels_parity()[0] is False
+
+
 def test_gate6_blueprints_and_stable_version_branch_transition(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1218,9 +1249,15 @@ def test_gate6_blueprints_and_stable_version_branch_transition(
 
     fake_docs = tmp_path / "docs"
     (fake_docs / "guides").mkdir(parents=True)
+    (fake_docs / "configuration").mkdir(parents=True)
     hw_guide = fake_docs / "guides" / "hardware-coupled-sensors.md"
     hw_guide.write_text(
         (DOCS_DIR / "guides" / "hardware-coupled-sensors.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    intercom_guide = fake_docs / "configuration" / "intercom.md"
+    intercom_guide.write_text(
+        (DOCS_DIR / "configuration" / "intercom.md").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     mkdocs_main = tmp_path / "mkdocs.yml"
@@ -1255,12 +1292,13 @@ def test_gate6_blueprints_and_stable_version_branch_transition(
 
     # 2. Verify bidirectional branch transitions (beta <-> stable) regardless of
     #    whether the live repo is currently on a pre-release or stable version:
-    #    a) Put sandbox into beta ("2.0.0b18" -> v2-phase1-architecture)
+    #    a) Put sandbox into legacy v2.0 beta ("2.0.0b18" -> v2-phase1-architecture)
+    orig_ver, _ = sync_doc.extract_manifest_version_info()
     fake_manifest.write_text(
         re.sub(r'"version":\s*"[^"]+"', '"version": "2.0.0b18"', orig_manifest),
         encoding="utf-8",
     )
-    if not re.search(r'"version":\s*"[^"]*(?:a|b|rc)', orig_manifest):
+    if sync_doc._expected_repo_branch(orig_ver)[0] != "v2-phase1-architecture":
         assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is False
     assert sync_doc.sync_blueprints_and_branch_urls(update=True)[0] is True
     assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is True
@@ -1283,6 +1321,150 @@ def test_gate6_blueprints_and_stable_version_branch_transition(
     assert "edit_uri: edit/master/docs/" in mkdocs_main.read_text(encoding="utf-8")
     assert "edit_uri: edit/master/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
     assert "v2-phase1-architecture" not in hw_guide.read_text(encoding="utf-8")
+    assert "v2-phase1-architecture" not in intercom_guide.read_text(encoding="utf-8")
+    assert "blob%2Fmaster%2Fblueprints%2F" in intercom_guide.read_text(encoding="utf-8")
+
+    #    c) Transition sandbox from stable to v2.1 pre-release ("2.1.0b1" -> chore/release-2.1.0):
+    #       - check mode must FAIL while URLs point to master
+    #       - update mode must rewrite all target groups to chore/release-2.1.0
+    #         (using percent-encoded chore%2Frelease-2.1.0 in hardware-coupled-sensors.md & intercom.md)
+    #       - subsequent check mode must PASS
+    assert sync_doc._expected_repo_branch("2.1.0b1") == ("chore/release-2.1.0", "master")
+    fake_manifest.write_text(
+        re.sub(r'"version":\s*"[^"]+"', '"version": "2.1.0b1"', orig_manifest),
+        encoding="utf-8",
+    )
+    assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is False
+    assert sync_doc.sync_blueprints_and_branch_urls(update=True)[0] is True
+    assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is True
+
+    assert "/blob/chore/release-2.1.0/blueprints/" in door_bp.read_text(encoding="utf-8")
+    assert "edit_uri: edit/chore/release-2.1.0/docs/" in mkdocs_main.read_text(encoding="utf-8")
+    assert "edit_uri: edit/master/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
+    hw_text_beta = hw_guide.read_text(encoding="utf-8")
+    assert "blob%2Fchore%2Frelease-2.1.0%2Fblueprints%2F" in hw_text_beta
+    assert "blob%2Fchore/release-2.1.0%2Fblueprints%2F" not in hw_text_beta
+    intercom_text_beta = intercom_guide.read_text(encoding="utf-8")
+    assert "blob%2Fchore%2Frelease-2.1.0%2Fblueprints%2F" in intercom_text_beta
+    assert "blob%2Fchore/release-2.1.0%2Fblueprints%2F" not in intercom_text_beta
+    assert "doorbell_intercom_notification.yaml" in intercom_text_beta
+    assert "doorbell_audio_announcement.yaml" in intercom_text_beta
+
+    #    d) Transition sandbox from v2.1 pre-release back to stable ("2.1.0" -> master):
+    assert sync_doc._expected_repo_branch("2.1.0") == ("master", "v2-phase1-architecture")
+    fake_manifest.write_text(
+        re.sub(r'"version":\s*"[^"]+"', '"version": "2.1.0"', orig_manifest),
+        encoding="utf-8",
+    )
+    assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is False
+    assert sync_doc.sync_blueprints_and_branch_urls(update=True)[0] is True
+    assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is True
+
+    assert "chore/release-2.1.0" not in door_bp.read_text(encoding="utf-8")
+    assert "/blob/master/blueprints/" in door_bp.read_text(encoding="utf-8")
+    assert "edit_uri: edit/master/docs/" in mkdocs_main.read_text(encoding="utf-8")
+    assert "edit_uri: edit/master/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
+    hw_text_stable = hw_guide.read_text(encoding="utf-8")
+    assert "chore%2Frelease-2.1.0" not in hw_text_stable
+    assert "blob%2Fmaster%2Fblueprints%2F" in hw_text_stable
+    intercom_text_stable = intercom_guide.read_text(encoding="utf-8")
+    assert "chore%2Frelease-2.1.0" not in intercom_text_stable
+    assert "blob%2Fmaster%2Fblueprints%2F" in intercom_text_stable
+
+
+def test_intercom_and_openzigbee_nav_and_intercom_blueprint_url_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify intercom.md and openzigbee.md stay in mkdocs.yml nav and intercom.md blueprint URLs auto-sync."""
+    from urllib.parse import quote
+
+    mkdocs_data = sync_doc._load_mkdocs_yaml(REPO_ROOT / "mkdocs.yml")
+    nav_paths = sync_doc._collect_nav_paths(mkdocs_data.get("nav", []))
+    assert "configuration/intercom.md" in nav_paths
+    assert "configuration/openzigbee.md" in nav_paths
+    assert "sidepanel.md" in nav_paths
+    assert len(nav_paths) == len(set(nav_paths)), "Duplicate entries in mkdocs.yml nav"
+
+    diag_section = next(
+        (
+            entry["Diagnostics & Monitoring"]
+            for entry in mkdocs_data.get("nav", [])
+            if isinstance(entry, dict) and "Diagnostics & Monitoring" in entry
+        ),
+        None,
+    )
+    assert diag_section is not None
+    assert "sidepanel.md" in sync_doc._collect_nav_paths(diag_section)
+
+    assert (DOCS_DIR / "configuration" / "intercom.md").is_file()
+    assert (DOCS_DIR / "configuration" / "openzigbee.md").is_file()
+
+    # Verify live intercom.md carries both blueprint import badges targeting the active manifest branch
+    manifest_ver, _ = sync_doc.extract_manifest_version_info()
+    expected_branch, _ = sync_doc._expected_repo_branch(manifest_ver)
+    expected_branch_enc = quote(expected_branch, safe="")
+    live_intercom = (DOCS_DIR / "configuration" / "intercom.md").read_text(encoding="utf-8")
+    for bp_name in (
+        "doorbell_intercom_notification.yaml",
+        "doorbell_audio_announcement.yaml",
+    ):
+        assert (
+            f"blob%2F{expected_branch_enc}%2Fblueprints%2Fautomation%2Fmyhome%2F{bp_name}"
+            in live_intercom
+        )
+
+    # Sandbox drift test: drift ONLY intercom.md while blueprints/mkdocs/hardware-coupled-sensors stay synced
+    bp_dir = tmp_path / "blueprints" / "automation" / "myhome"
+    bp_dir.mkdir(parents=True)
+    for src_bp in (REPO_ROOT / "blueprints" / "automation" / "myhome").glob("*.yaml"):
+        (bp_dir / src_bp.name).write_text(src_bp.read_text(encoding="utf-8"), encoding="utf-8")
+
+    fake_docs = tmp_path / "docs"
+    (fake_docs / "guides").mkdir(parents=True)
+    (fake_docs / "configuration").mkdir(parents=True)
+    (fake_docs / "guides" / "hardware-coupled-sensors.md").write_text(
+        (DOCS_DIR / "guides" / "hardware-coupled-sensors.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    drifted_intercom = fake_docs / "configuration" / "intercom.md"
+    stale_branch_enc = "master" if expected_branch != "master" else "chore%2Frelease-2.1.0"
+    drifted_intercom.write_text(
+        live_intercom.replace(
+            f"blob%2F{expected_branch_enc}%2Fblueprints%2F",
+            f"blob%2F{stale_branch_enc}%2Fblueprints%2F",
+        ),
+        encoding="utf-8",
+    )
+
+    mkdocs_main = tmp_path / "mkdocs.yml"
+    mkdocs_main.write_text((REPO_ROOT / "mkdocs.yml").read_text(encoding="utf-8"), encoding="utf-8")
+    mkdocs_v09 = tmp_path / "mkdocs-v0.9.yml"
+    mkdocs_v09.write_text(
+        (REPO_ROOT / "mkdocs-v0.9.yml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    fake_manifest = tmp_path / "manifest.json"
+    fake_manifest.write_text(
+        (REPO_ROOT / "custom_components" / "myhome" / "manifest.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(sync_doc, "BLUEPRINTS_DIR", bp_dir)
+    monkeypatch.setattr(sync_doc, "DOCS_DIR", fake_docs)
+    monkeypatch.setattr(sync_doc, "MKDOCS_YML", mkdocs_main)
+    monkeypatch.setattr(sync_doc, "MKDOCS_V09_YML", mkdocs_v09)
+    monkeypatch.setattr(sync_doc, "MANIFEST_JSON", fake_manifest)
+
+    ok_before, msgs_before = sync_doc.sync_blueprints_and_branch_urls(update=False)
+    assert ok_before is False
+    assert any("intercom.md" in m for m in msgs_before)
+
+    ok_upd, _ = sync_doc.sync_blueprints_and_branch_urls(update=True)
+    assert ok_upd is True
+    assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is True
+    healed = drifted_intercom.read_text(encoding="utf-8")
+    assert f"blob%2F{stale_branch_enc}%2Fblueprints%2F" not in healed
+    assert healed.count(f"blob%2F{expected_branch_enc}%2Fblueprints%2F") >= 2
 
 
 def test_gate7_packaging_metadata_drift_and_autofix(
@@ -1327,3 +1509,405 @@ def test_gate7_packaging_metadata_drift_and_autofix(
     checker2 = verify_ha.StandardsChecker()
     verify_ha.check_packaging_metadata_rule(checker2, root_dir=tmp_path)
     assert checker2.errors == []
+
+
+async def test_announce_blueprint_recipe8_templates_and_doc_anchors(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Render doorbell blueprint + Recipe 8 Jinja templates against live myhome.announce schema & verify anchors."""
+    from homeassistant.helpers.template import Template
+
+    entry = await _setup_entry_with_services(hass, tmp_path)
+    try:
+        announce_schema = hass.services._services[DOMAIN]["announce"].schema
+        assert announce_schema is not None
+
+        # 1. Render doorbell_audio_announcement.yaml across TTS, cleared/empty box inputs, and media modes
+        bp_path = REPO_ROOT / "blueprints" / "automation" / "myhome" / "doorbell_audio_announcement.yaml"
+        bp_doc = yaml.load(bp_path.read_text(encoding="utf-8"), Loader=_DocYamlLoader)
+        variables_def = bp_doc["variables"]
+        data_tpl = bp_doc["actions"][0]["data"]
+
+        def _render_bp(**overrides: Any) -> dict[str, Any]:
+            inputs: dict[str, Any] = {
+                "entrance_where": "",
+                "announcement_mode": "tts",
+                "tts_entity": "",
+                "language": "en",
+                "tts_language": "",
+                "custom_message": "",
+                "pre_announce_url": "",
+                "media_content_id": "",
+                "volume": 0.65,
+                "lead_in_ms": 500,
+                "restore": True,
+                "timeout": 60,
+            }
+            inputs.update(overrides)
+            ctx: dict[str, Any] = {
+                "entrance_filter": inputs["entrance_where"],
+                "mode_val": inputs["announcement_mode"],
+                "tts_entity_val": inputs["tts_entity"],
+                "lang": inputs["language"],
+                "tts_language_val": inputs["tts_language"],
+                "custom_message_val": inputs["custom_message"],
+                "pre_announce_val": inputs["pre_announce_url"],
+                "media_id_val": inputs["media_content_id"],
+                "volume_val": inputs["volume"],
+                "lead_in_ms_val": inputs["lead_in_ms"],
+                "restore_val": inputs["restore"],
+                "timeout_val": inputs["timeout"],
+                "i18n": variables_def["i18n"],
+            }
+            ctx["resolved_message"] = Template(
+                variables_def["resolved_message"], hass
+            ).async_render(ctx, parse_result=False)
+            rendered = Template(data_tpl, hass).async_render(ctx, parse_result=True)
+            assert isinstance(rendered, dict)
+            validated = announce_schema(
+                {"entity_id": "media_player.living_room_sound", **rendered}
+            )
+            assert isinstance(validated, dict)
+            return rendered
+
+        # Default TTS mode (nl) + optional fields
+        tts_out = _render_bp(
+            language="nl",
+            tts_entity="tts.piper",
+            tts_language="nl-NL",
+            pre_announce_url="/local/chime.mp3",
+        )
+        assert tts_out["message"] == "Er staat iemand aan de voordeur."
+        assert tts_out["tts_entity"] == "tts.piper"
+        assert tts_out["language"] == "nl-NL"
+        assert tts_out["pre_announce_url"] == "/local/chime.mp3"
+
+        # Cleared/empty/None box inputs must NOT raise TemplateError and must fall back cleanly
+        cleared_out = _render_bp(volume="", lead_in_ms="", restore=None, timeout="")
+        assert cleared_out["volume"] == 0.65
+        assert cleared_out["lead_in_ms"] == 500
+        assert cleared_out["restore"] is True
+        assert cleared_out["timeout"] == 60
+
+        # Media-only mode must omit message, tts_entity, language, AND pre_announce_url
+        media_out = _render_bp(
+            announcement_mode="media",
+            media_content_id=" /local/doorbell.mp3 ",
+            tts_entity="tts.piper",
+            tts_language="en-US",
+            pre_announce_url="/local/chime.mp3",
+        )
+        assert media_out["media_content_id"] == "/local/doorbell.mp3"
+        assert "message" not in media_out
+        assert "tts_entity" not in media_out
+        assert "language" not in media_out
+        assert "pre_announce_url" not in media_out
+
+        # 2. Render Lovelace Recipe 8 (send_house_announcement) from docs/configuration/lovelace_recipes.md
+        recipes_md = (REPO_ROOT / "docs" / "configuration" / "lovelace_recipes.md").read_text(
+            encoding="utf-8"
+        )
+        recipe8_blocks = [
+            doc
+            for loc, _, doc in _extract_yaml_documents()
+            if "lovelace_recipes.md" in loc
+            and isinstance(doc, dict)
+            and "send_house_announcement" in doc
+        ]
+        assert len(recipe8_blocks) == 1
+        seq = recipe8_blocks[0]["send_house_announcement"]["sequence"]
+        r8_vars = seq[0]["variables"]
+        r8_action = seq[2]
+
+        hass.states.async_set("input_text.intercom_message", "Dinner is ready")
+        hass.states.async_set("input_number.intercom_volume", "unknown")
+        hass.states.async_set("input_boolean.intercom_living_room", "on")
+        hass.states.async_set("input_boolean.intercom_kitchen", "on")
+        hass.states.async_set("input_boolean.intercom_hallway", "off")
+
+        r8_ctx: dict[str, Any] = {}
+        r8_ctx["text"] = Template(r8_vars["text"], hass).async_render(r8_ctx, parse_result=False)
+        r8_ctx["targets"] = Template(r8_vars["targets"], hass).async_render(
+            r8_ctx, parse_result=True
+        )
+        r8_payload: dict[str, Any] = {
+            "entity_id": Template(r8_action["target"]["entity_id"], hass).async_render(
+                r8_ctx, parse_result=True
+            ),
+        }
+        for k, v in r8_action["data"].items():
+            r8_payload[k] = (
+                Template(v, hass).async_render(r8_ctx, parse_result=True)
+                if isinstance(v, str) and "{{" in v
+                else v
+            )
+        validated_r8 = announce_schema(r8_payload)
+        assert validated_r8["volume"] == 0.65
+        assert validated_r8["message"] == "Dinner is ready"
+
+        # 3. Verify explicit GitHub anchors referenced by media_player.md exist in target docs
+        media_md = (REPO_ROOT / "docs" / "configuration" / "media_player.md").read_text(
+            encoding="utf-8"
+        )
+        known_md = (REPO_ROOT / "docs" / "configuration" / "known_limitations.md").read_text(
+            encoding="utf-8"
+        )
+        assert "(lovelace_recipes.md#recipe-8-house-intercom-panel)" in media_md
+        assert '<a id="recipe-8-house-intercom-panel"></a>' in recipes_md
+        assert "(#who-22-room-amplifier-zones-myhomeserver1-f461-3488)" in media_md
+        assert '<a id="who-22-room-amplifier-zones-myhomeserver1-f461-3488"></a>' in media_md
+        assert "(media_player.md#who-22-room-amplifier-zones-myhomeserver1-f461-3488)" in known_md
+        assert '<a id="sound-system-who-16-who-22"></a>' in known_md
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+def test_media_player_who22_yaml_doc_example_validates() -> None:
+    """The WHO=22 ``media_player:`` example in docs/configuration/media_player.md matches config_schema."""
+    from custom_components.myhome.const import CONF_OUTPUT_AREA, CONF_PLATFORMS
+    from custom_components.myhome.validate import config_schema
+
+    doc_text = (REPO_ROOT / "docs" / "configuration" / "media_player.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```yaml\s*\n(.*?)```", doc_text, re.DOTALL)
+    who22_blocks = [b for b in blocks if "media_player:" in b and "output_area:" in b]
+    assert len(who22_blocks) == 1, "Expected one WHO=22 media_player output_area YAML example in media_player.md"
+
+    parsed = yaml.safe_load(who22_blocks[0])
+    validated = config_schema(parsed)
+    mac_cfg = next(iter(validated.values()))
+    mp_cfg = mac_cfg[CONF_PLATFORMS]["media_player"]["22-75"]
+    assert mp_cfg["who"] == "22"
+    assert mp_cfg["where"] == "75"
+    assert mp_cfg["name"] == "Living Room Sound"
+    assert mp_cfg[CONF_OUTPUT_AREA] == 1
+
+
+def _workflow_path_matches(rel_path: str, patterns: list[str]) -> bool:
+    """Return True if a repo-relative POSIX path matches any GitHub Actions path glob."""
+    for pat in patterns:
+        regex = re.escape(pat)
+        regex = regex.replace(r"/\*\*", r"(?:/.*)?").replace(r"\*\*", r".*").replace(r"\*", r"[^/]*")
+        if re.fullmatch(regex, rel_path):
+            return True
+    return False
+
+
+def _extract_frontend_external_file_refs(frontend_files: dict[str, str]) -> set[str]:
+    """Return repo-relative non-frontend file paths read by tests/frontend/*.*js.
+
+    Python files scanned by calibration-hygiene.test.mjs are excluded because
+    tests/test_frontend_card.py::test_calibration_hygiene_node_suite executes
+    calibration-hygiene.test.mjs on every PR under pytest without needing jsdom.
+    """
+    frontend_dir = REPO_ROOT / "tests" / "frontend"
+    card_path = REPO_ROOT / "custom_components" / "myhome" / "frontend" / "myhome-bus-card.js"
+    external_refs: set[str] = set()
+    literal_re = re.compile(
+        r"""['"`]((?:\.\./)+[^'"`$]+|custom_components/[^'"`$]+|docs/[^'"`$]+|tests/[^'"`$]+)['"`]"""
+    )
+    for filename, content in frontend_files.items():
+        for match in literal_re.finditer(content):
+            raw = match.group(1)
+            candidate: Path | None = None
+            if raw.startswith("../"):
+                for base in (frontend_dir, card_path, card_path.parent):
+                    resolved = (base / raw).resolve()
+                    try:
+                        resolved.relative_to(REPO_ROOT)
+                    except ValueError:
+                        continue
+                    if resolved.is_file():
+                        candidate = resolved
+                        break
+            else:
+                resolved = (REPO_ROOT / raw).resolve()
+                if resolved.is_file():
+                    candidate = resolved
+            if candidate is None:
+                continue
+            rel = candidate.relative_to(REPO_ROOT).as_posix()
+            if rel.startswith(("custom_components/myhome/frontend/", "tests/frontend/")):
+                continue
+            if filename == "calibration-hygiene.test.mjs" and rel.endswith(".py"):
+                continue
+            external_refs.add(rel)
+    return external_refs
+
+
+def _assert_panel_calibration_doc_and_ci_contract(
+    *,
+    tab_source: str,
+    doc_text: str,
+    shell_test_text: str,
+    panel_wf_text: str,
+    frontend_files: dict[str, str],
+    frontend_card_test_text: str,
+) -> None:
+    """Validate 3-way CalibrationTab.requestCover parity and panel-tests.yml path coverage."""
+    matches = re.findall(r"^[ \t]+(requestCover\([^()]*\))\s*\{", tab_source, re.MULTILINE)
+    assert len(matches) == 1, (
+        f"Expected 1 CalibrationTab.requestCover declaration in panel-calibration-tab.js, found {matches!r}"
+    )
+    signature = " ".join(matches[0].split())
+
+    assert f"calibrationTab.{signature}" in " ".join(doc_text.split()), (
+        "docs/panel-calibration-open-cover.md is out of sync with panel-calibration-tab.js: "
+        f"expected 'calibrationTab.{signature}'"
+    )
+
+    assert f'"{signature}"' in shell_test_text or f"'{signature}'" in shell_test_text, (
+        "tests/frontend/calibration-shell.test.mjs is out of sync with panel-calibration-tab.js: "
+        f"expected {signature!r}"
+    )
+
+    assert "calibration-hygiene.test.mjs" in frontend_card_test_text, (
+        "tests/test_frontend_card.py must execute calibration-hygiene.test.mjs on every PR"
+    )
+
+    panel_wf = yaml.safe_load(panel_wf_text)
+    on_block = panel_wf.get("on", panel_wf.get(True, {}))
+    required_paths = {
+        "custom_components/myhome/frontend/**",
+        "custom_components/myhome/manifest.json",
+        "custom_components/myhome/strings.json",
+        "custom_components/myhome/translations/*.json",
+        "docs/cover-travel-scaling.md",
+        "docs/panel-calibration-open-cover.md",
+        "tests/frontend/**",
+        "package*.json",
+        ".github/workflows/panel-tests.yml",
+    }
+    external_refs = _extract_frontend_external_file_refs(frontend_files)
+    assert external_refs >= {
+        "custom_components/myhome/manifest.json",
+        "custom_components/myhome/strings.json",
+        "docs/cover-travel-scaling.md",
+        "docs/panel-calibration-open-cover.md",
+    }, f"Dynamic external file scan unexpectedly missed known refs: {sorted(external_refs)}"
+
+    for trigger in ("push", "pull_request"):
+        patterns = list(on_block[trigger]["paths"])
+        configured = set(patterns)
+        missing_entries = sorted(required_paths - configured)
+        assert not missing_entries, (
+            f".github/workflows/panel-tests.yml {trigger}.paths missing {missing_entries}"
+        )
+        uncovered = sorted(
+            rel for rel in external_refs if not _workflow_path_matches(rel, patterns)
+        )
+        assert not uncovered, (
+            f".github/workflows/panel-tests.yml {trigger}.paths does not cover external files "
+            f"read by tests/frontend/*: {uncovered}"
+        )
+
+
+def test_panel_calibration_open_cover_doc_signature_matches_source() -> None:
+    """Keep CalibrationTab.requestCover synced across JS source, docs, panel tests, and CI paths."""
+    tab_source = (
+        REPO_ROOT
+        / "custom_components"
+        / "myhome"
+        / "frontend"
+        / "panel"
+        / "panel-calibration-tab.js"
+    ).read_text(encoding="utf-8")
+    doc_text = (DOCS_DIR / "panel-calibration-open-cover.md").read_text(encoding="utf-8")
+    shell_test_text = (
+        REPO_ROOT / "tests" / "frontend" / "calibration-shell.test.mjs"
+    ).read_text(encoding="utf-8")
+    panel_wf_text = (REPO_ROOT / ".github" / "workflows" / "panel-tests.yml").read_text(
+        encoding="utf-8"
+    )
+    frontend_card_test_text = (REPO_ROOT / "tests" / "test_frontend_card.py").read_text(
+        encoding="utf-8"
+    )
+    frontend_files = {
+        p.name: p.read_text(encoding="utf-8")
+        for p in sorted((REPO_ROOT / "tests" / "frontend").glob("*.*js"))
+    }
+
+    # Positive check against the live repository
+    _assert_panel_calibration_doc_and_ci_contract(
+        tab_source=tab_source,
+        doc_text=doc_text,
+        shell_test_text=shell_test_text,
+        panel_wf_text=panel_wf_text,
+        frontend_files=frontend_files,
+        frontend_card_test_text=frontend_card_test_text,
+    )
+
+    # Negative mutation 1: JS source signature drifts from docs/tests
+    with pytest.raises(AssertionError, match=r"docs/panel-calibration-open-cover\.md"):
+        _assert_panel_calibration_doc_and_ci_contract(
+            tab_source=tab_source.replace(
+                "requestCover(entryId, entityId, { returnTo = null, replace = false } = {})",
+                "requestCover(entryId, entityId, { returnTo = null, replace = false, focus = true } = {})",
+                1,
+            ),
+            doc_text=doc_text,
+            shell_test_text=shell_test_text,
+            panel_wf_text=panel_wf_text,
+            frontend_files=frontend_files,
+            frontend_card_test_text=frontend_card_test_text,
+        )
+
+    # Negative mutation 2: docs/panel-calibration-open-cover.md drifts from JS source
+    with pytest.raises(AssertionError, match=r"docs/panel-calibration-open-cover\.md"):
+        _assert_panel_calibration_doc_and_ci_contract(
+            tab_source=tab_source,
+            doc_text=doc_text.replace(
+                "{ returnTo = null, replace = false } = {}",
+                "{ returnTo } = {}",
+                1,
+            ),
+            shell_test_text=shell_test_text,
+            panel_wf_text=panel_wf_text,
+            frontend_files=frontend_files,
+            frontend_card_test_text=frontend_card_test_text,
+        )
+
+    # Negative mutation 3: calibration-shell.test.mjs asserts stale signature (job 153550379036)
+    with pytest.raises(AssertionError, match=r"calibration-shell\.test\.mjs"):
+        _assert_panel_calibration_doc_and_ci_contract(
+            tab_source=tab_source,
+            doc_text=doc_text,
+            shell_test_text=shell_test_text.replace(
+                "{ returnTo = null, replace = false } = {}",
+                "{ returnTo } = {}",
+                1,
+            ),
+            panel_wf_text=panel_wf_text,
+            frontend_files=frontend_files,
+            frontend_card_test_text=frontend_card_test_text,
+        )
+
+    # Negative mutation 4: panel-tests.yml drops docs/panel-calibration-open-cover.md trigger
+    with pytest.raises(AssertionError, match=r"panel-tests\.yml .*missing"):
+        _assert_panel_calibration_doc_and_ci_contract(
+            tab_source=tab_source,
+            doc_text=doc_text,
+            shell_test_text=shell_test_text,
+            panel_wf_text=panel_wf_text.replace(
+                '      - "docs/panel-calibration-open-cover.md"\n',
+                "",
+                1,
+            ),
+            frontend_files=frontend_files,
+            frontend_card_test_text=frontend_card_test_text,
+        )
+
+    # Negative mutation 5: a frontend test reads a new uncovered non-frontend file
+    with pytest.raises(AssertionError, match=r"docs/sidepanel\.md"):
+        _assert_panel_calibration_doc_and_ci_contract(
+            tab_source=tab_source,
+            doc_text=doc_text,
+            shell_test_text=shell_test_text,
+            panel_wf_text=panel_wf_text,
+            frontend_files={
+                **frontend_files,
+                "future-check.test.mjs": 'readFileSync(new URL("../../docs/sidepanel.md", import.meta.url));',
+            },
+            frontend_card_test_text=frontend_card_test_text,
+        )

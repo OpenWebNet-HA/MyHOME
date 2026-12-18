@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from homeassistant.components.climate import HVACAction, HVACMode
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from OWNd.message import OWNEvent, OWNHeatingEvent, OWNMessage
@@ -783,9 +784,7 @@ async def test_four_zone_central_protection_dim12_preserves_nominal_setpoint() -
 async def test_four_zone_central_upgrade_prunes_companions_empty_device_and_attaches_0_10v_actuator(
     hass: HomeAssistant,
 ) -> None:
-    """[N-P1-1] Upgrade/restart prunes Climate Zone 1 + #981 companions + empty device,
-    and 1#A 0-10V proportional actuator sensors attach to Central Unit 01 (#0#1).
-    """
+    """Upgrade moves the probe and actuator outputs to the 4695 and removes the old zone."""
     from homeassistant.components.sensor import SensorDeviceClass
     from homeassistant.helpers import device_registry as dr
 
@@ -838,25 +837,38 @@ async def test_four_zone_central_upgrade_prunes_companions_empty_device_and_atta
     runtime.platforms["climate"] = {}
     runtime.platforms["sensor"] = {}
 
+    from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+
     # Run sensor setup FIRST (worst-case concurrent startup order) then climate setup.
     sensors: list = []
     climates: list[MyHOMEClimate] = []
-    await sensor_setup_entry(hass, entry, sensors.extend)
+    await sensor_setup_entry(
+        hass,
+        entry,
+        lambda ents: sensors.extend(
+            e for e in ents if not isinstance(e, MyHOMEGatewayDiagnosticSensor)
+        ),
+    )
     await async_setup_entry(hass, entry, climates.extend)
     await hass.async_block_till_done()
 
     assert [c._where for c in climates] == ["#0#1"]
-    assert sensors == []
+    assert [s.unique_id for s in sensors] == [temp_ent.unique_id]
+    assert sensors[0]._device_id == "#0#1"
     assert ent_reg.async_get(zone1_ent.entity_id) is None
-    assert ent_reg.async_get(temp_ent.entity_id) is None
+    moved = ent_reg.async_get(temp_ent.entity_id)
+    assert moved.unique_id == temp_ent.unique_id and moved.device_id == cu_dev.id
     assert ent_reg.async_get(hum_ent.entity_id) is None
     assert dev_reg.async_get(zone1_dev.id) is None
+    async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse("*#4*1*0*0225##"))
+    await hass.async_block_till_done()
+    assert sensors[0].native_value == 22.5
 
     # 0-10V proportional actuator output on master Zone 1 (1#1) attaches to Central Unit 01 (#0#1).
     async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse("*#4*1#1*20*150##"))
     await hass.async_block_till_done()
-    assert len(sensors) == 1
-    out_sensor = sensors[0]
+    assert len(sensors) == 2
+    out_sensor = sensors[1]
     assert isinstance(out_sensor, MyHOMEActuatorOutputSensor)
     assert out_sensor._device_id == "#0#1"
     assert out_sensor._device_name == "Central Unit 01"
@@ -2115,10 +2127,10 @@ async def test_live_actuator_output_rehome_and_dual_central_isolation(
     assert "4-1#1-output-level" not in runtime.entities["sensor"]
 
 
-async def test_superseded_master_companion_sensors_pruned_inflight_and_live(
+async def test_master_probe_preserved_and_humidity_pruned_inflight_and_live(
     hass: HomeAssistant,
 ) -> None:
-    """Bug #4: companion temp/humidity sensors on master Zone N are pruned both in-flight and live."""
+    """The master probe stays live on the 4695, even during queued entity adds."""
     import logging
     from datetime import timedelta
 
@@ -2207,14 +2219,19 @@ async def test_superseded_master_companion_sensors_pruned_inflight_and_live(
 
     assert ent_reg.async_get_entity_id("climate", DOMAIN, f"{mac}-4-#0#1") is not None
     assert ent_reg.async_get_entity_id("climate", DOMAIN, f"{mac}-4-1") is None
-    assert ent_reg.async_get_entity_id("sensor", DOMAIN, f"{mac}-4-1-temperature") is None
+    temp1 = runtime.entities["sensor"]["4-1-temperature"]
+    assert temp1.unique_id == f"{mac}-4-1-temperature"
+    assert ent_reg.async_get(temp1.entity_id).device_id == _dev_by_ident(f"{mac}-4-#0#1").id
     assert ent_reg.async_get_entity_id("sensor", DOMAIN, f"{mac}-4-1-humidity") is None
     assert _dev_by_ident(f"{mac}-4-1") is None
-    assert hass.states.get("sensor.climate_zone_1_temperature") is None
+    async_dispatcher_send(hass, f"myhome_message_{mac}", OWNEvent.parse("*#4*1*0*0230##"))
+    await hass.async_block_till_done()
+    assert temp1.native_value == 23.0
+    assert ent_reg.async_get_entity_id("sensor", DOMAIN, temp1.unique_id) == temp1.entity_id
     assert hass.states.get("sensor.climate_zone_1_humidity") is None
 
     # Case B: Already-committed — Zone 2 climate + companion temp & humidity finish adding first,
-    # then #0#2 arrives later and prunes all three plus the orphan Climate Zone 2 device.
+    # then #0#2 arrives later and keeps just the probe.
     for frame in ("*#4*2*0*0205##", "*#4*2*60*48##", "*4*1*2##"):
         async_dispatcher_send(hass, f"myhome_message_{mac}", OWNEvent.parse(frame))
     await hass.async_block_till_done()
@@ -2222,16 +2239,19 @@ async def test_superseded_master_companion_sensors_pruned_inflight_and_live(
     assert ent_reg.async_get_entity_id("sensor", DOMAIN, f"{mac}-4-2-humidity") is not None
 
     comp_temp2 = runtime.entities["sensor"]["4-2-temperature"]
+    original_id = comp_temp2.entity_id
     async_dispatcher_send(hass, f"myhome_message_{mac}", OWNEvent.parse("*4*110#0190*#0#2##"))
     await hass.async_block_till_done()
     assert ent_reg.async_get_entity_id("climate", DOMAIN, f"{mac}-4-#0#2") is not None
     assert ent_reg.async_get_entity_id("climate", DOMAIN, f"{mac}-4-2") is None
-    assert ent_reg.async_get_entity_id("sensor", DOMAIN, f"{mac}-4-2-temperature") is None
+    assert ent_reg.async_get_entity_id("sensor", DOMAIN, f"{mac}-4-2-temperature") == original_id
+    assert ent_reg.async_get(original_id).device_id == _dev_by_ident(f"{mac}-4-#0#2").id
     assert ent_reg.async_get_entity_id("sensor", DOMAIN, f"{mac}-4-2-humidity") is None
     assert _dev_by_ident(f"{mac}-4-2") is None
-    # Superseded companion ignores subsequent readings.
-    comp_temp2.handle_event(OWNHeatingEvent("*#4*2*0*0240##"))
-    assert comp_temp2.native_value != 24.0
+    async_dispatcher_send(hass, f"myhome_message_{mac}", OWNEvent.parse("*#4*2*0*0240##"))
+    await hass.async_block_till_done()
+    assert comp_temp2.native_value == 24.0
+    assert runtime.entities["sensor"]["4-2-temperature"] is comp_temp2
 
     # Case C: Direct is_superseded callback check when sensor is added via EntityPlatform.
     late_temp = MyHOMEClimateTemperatureSensor(
@@ -2363,10 +2383,14 @@ async def test_four_zone_auto_schedule_delivery_knob_and_burst_window(
     await cu3.async_set_hvac_mode(HVACMode.AUTO)
     assert cu3.hvac_mode == HVACMode.HEAT
 
-    cu99 = _climate(_gateway(has_central_unit=True), "#0", standalone=None, central=True)
+    # On a 3550 (#0), live remote_control == "disabled" (*4*20*#0##) refuses writes under lock (F-17(3)).
+    gw99 = _gateway(has_central_unit=True)
+    cu99 = _climate(gw99, "#0", standalone=None, central=True)
     cu99.handle_event(OWNHeatingEvent("*4*1101*#0##"))
     cu99.handle_event(OWNHeatingEvent("*4*20*#0##"))
-    await cu99.async_set_hvac_mode(HVACMode.OFF)
+    with pytest.raises(ServiceValidationError):
+        await cu99.async_set_hvac_mode(HVACMode.OFF)
+    gw99.send.assert_not_awaited()
     assert cu99.hvac_mode == HVACMode.HEAT
 
     # #5d: Delayed master Dim 12 matching manual + local_offset must NOT be stashed in pending.

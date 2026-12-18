@@ -608,7 +608,9 @@ async def test_frames_still_queued_when_the_check_gives_up_are_withdrawn(monkeyp
     plant = _Plant()
     plant.pending.add("*#4*#2*#14*0210*3##")
     zone2 = _zone(plant, "2")
-    await zone2.async_set_temperature(temperature=21.0)
+    with pytest.raises(HomeAssistantError) as err:
+        await zone2.async_set_temperature(temperature=21.0)
+    assert err.value.translation_key == "zone_delivery_timeout"
     assert [future.cancelled() for future in plant.futures] == [True]
 
     plant = _Plant()
@@ -734,7 +736,9 @@ async def test_a_direct_write_still_queued_is_withdrawn(monkeypatch: pytest.Monk
     plant = _Plant()
     plant.pending.add("*#4*2*#14*0210*3##")
     zone2 = _zone(plant, "2", standalone=True)
-    await zone2.async_set_temperature(temperature=21.0)
+    with pytest.raises(HomeAssistantError) as err:
+        await zone2.async_set_temperature(temperature=21.0)
+    assert err.value.translation_key == "zone_delivery_timeout"
     assert [future.cancelled() for future in plant.futures] == [True]
 
 

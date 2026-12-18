@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
 from homeassistant.components.media_player.const import MediaPlayerState
 from homeassistant.exceptions import HomeAssistantError
-from OWNd.message import OWNSoundCommand
+from OWNd.message import OWNSoundCommand, OWNSoundDiffusionCommand
 
 from .const import (
     CONF_SOURCE_DEFAULTS,
@@ -17,13 +18,26 @@ from .const import (
     LOGGER,
     SOURCE_UNCONFIGURED_SUFFIX,
 )
-from .media_player_routing import routing_address, zone_environment
+from .media_player_routing import (
+    async_send_who22_route,
+    routing_address,
+    zone_environment,
+)
 from .media_player_zone import ZoneBase
 
 # Music Assistant turns on and joins the rooms of a group one call at a time. A routing
-# frame is not sent again while the previous copy is younger than this (seconds); a
-# skipped repeat refreshes the stamp, so a burst with gaps shorter than this stays merged.
+# frame is not sent again while the previous copy is younger than this (seconds).
 _ROUTE_REPEAT_WINDOW = 8.0
+
+
+def _rollback_frame_stamp(
+    recent: dict[str, float],
+    frame: str,
+    stamped_at: float,
+) -> None:
+    """Drop ``recent[frame]`` only if no newer concurrent task overwrote it."""
+    if recent.get(frame) == stamped_at:
+        recent.pop(frame, None)
 
 
 class ZoneSourceLayer(ZoneBase):
@@ -118,10 +132,13 @@ class ZoneSourceLayer(ZoneBase):
         routing alone", which is the default.
         """
         defaults = self._options().get(CONF_SOURCE_DEFAULTS) or {}
-        environment = zone_environment(self._where)
-        if not isinstance(defaults, dict) or environment is None:
+        if not isinstance(defaults, dict):
             return None
-        value = defaults.get(environment)
+        matrix_env = self._matrix_environment()
+        zone_env = zone_environment(self._where)
+        value = defaults.get(matrix_env) if matrix_env is not None else None
+        if value is None and zone_env is not None and zone_env != matrix_env:
+            value = defaults.get(zone_env)
         try:
             source = int(value)  # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -144,13 +161,92 @@ class ZoneSourceLayer(ZoneBase):
         ``None`` when no valid pair exists: the source is outside S1-S4 (for
         instance a decoder slot saved as ``0`` by an older options form), or
         the zone has no routing address (see :func:`routing_address`).
+
+        On WHO=22-only gateways, emits the two immediate-ACK matrix frames
+        (``*22*0#4#<env>*6##`` followed by ``*22*1#4#<env>*2#<S>##``), matching
+        the exact two SCS telegrams produced by ``*16*3*1ES##`` without
+        triggering ``bt_multi``'s ``WHAT 35`` 750 ms passive-AUX NACK.
         """
-        if not 1 <= source_num <= CONF_SOURCE_SLOTS:
+        if isinstance(source_num, bool) or not 1 <= source_num <= CONF_SOURCE_SLOTS:
             return None
+        if self._uses_who22_commands():
+            env = self._matrix_environment()
+            if env is None or env == "0":
+                return None
+            return [
+                str(OWNSoundDiffusionCommand.turn_off_area("6", int(env))),
+                str(
+                    OWNSoundDiffusionCommand.turn_on_with_source(
+                        OWNSoundDiffusionCommand.source_address(source_num), int(env)
+                    )
+                ),
+            ]
         route = routing_address(self._where, source_num)
         if route is None:
             return None
         return [f"*16*3*{100 + source_num}##", f"*16*3*{route}##"]
+
+    def _evict_env_routing_recent(
+        self, environment: str, keep_source: int | None = None
+    ) -> None:
+        """Drop stale routing stamps for ``environment`` targeting other sources."""
+        if self._runtime_data is None or environment == "0":
+            return
+        recent = self._runtime_data.routing_recent
+        for slot in range(1, CONF_SOURCE_SLOTS + 1):
+            if slot != keep_source:
+                recent.pop(f"*16*3*1{environment}{slot}##", None)
+                recent.pop(f"*22*1#4#{environment}*2#{slot}##", None)
+
+    def _confirm_env_hw_source(self, env: str | None, source_num: int) -> None:
+        """Update ``_confirmed_hw_source`` and source label on this zone and co-environment siblings."""
+        is_on = self._attr_state == MediaPlayerState.ON
+        if is_on:
+            self._confirmed_hw_source = source_num
+        elif self._confirmed_hw_source != source_num:
+            self._confirmed_hw_source = None
+        if self._runtime_data is not None and env is not None:
+            for other in list(self._runtime_data.media_players.values()):
+                if (
+                    other is not self
+                    and isinstance(other, ZoneSourceLayer)
+                    and other._matrix_environment() == env
+                ):
+                    if (
+                        other._attr_state == MediaPlayerState.ON
+                        or other._selected_source_while_off != source_num
+                    ):
+                        other._selected_source_while_off = None
+                    new_label = other._source_label(source_num)
+                    source_changed = other._attr_source != new_label
+                    other._attr_source = new_label
+                    if other._confirmed_hw_source != source_num:
+                        other._confirmed_hw_source = (
+                            source_num
+                            if is_on and other._attr_state == MediaPlayerState.ON
+                            else None
+                        )
+                    if source_changed and other.hass is not None and other.entity_id:
+                        other.async_schedule_update_ha_state()
+
+    def _rollback_env_hw_source(
+        self, env: str | None, source_num: int | None
+    ) -> None:
+        """Clear ``_confirmed_hw_source`` on this zone and co-environment siblings."""
+        if source_num is None or self._confirmed_hw_source == source_num:
+            self._confirmed_hw_source = None
+        if self._runtime_data is not None and env is not None:
+            for other in list(self._runtime_data.media_players.values()):
+                if (
+                    other is not self
+                    and isinstance(other, ZoneSourceLayer)
+                    and other._matrix_environment() == env
+                    and (
+                        source_num is None
+                        or other._confirmed_hw_source == source_num
+                    )
+                ):
+                    other._confirmed_hw_source = None
 
     async def _route_to(
         self, source_num: int, sent: set[str] | None = None, *, coalesce: bool = False
@@ -173,26 +269,111 @@ class ZoneSourceLayer(ZoneBase):
                 source_num,
             )
             return False
+        env = self._matrix_environment()
+        if self._uses_who22_commands() and env is not None:
+            route_frame = frames[1]
+            if sent is not None:
+                if route_frame in sent:
+                    self._attr_source = self._source_label(source_num)
+                    self._confirm_env_hw_source(env, source_num)
+                    return True
+                sent.add(route_frame)
+            runtime = self._runtime_data
+            sent_count = 0
+
+            async def _send_who22_cmd(cmd: Any) -> Any:
+                nonlocal sent_count
+                written = await self._gateway_handler.send(cmd)
+                sent_count += 1
+                return written
+
+            try:
+                await async_send_who22_route(
+                    _send_who22_cmd,
+                    env,
+                    source_num,
+                    routing_recent=(
+                        runtime.routing_recent if runtime is not None else None
+                    ),
+                    who22_disconnect_echoes=(
+                        runtime.who22_disconnect_echoes
+                        if runtime is not None
+                        else None
+                    ),
+                    coalesce_window=(
+                        _ROUTE_REPEAT_WINDOW
+                        if (coalesce or sent is not None)
+                        else None
+                    ),
+                    on_route_failed=lambda: self._rollback_env_hw_source(
+                        env, source_num
+                    ),
+                )
+            except BaseException:
+                if sent_count > 0:
+                    self._rollback_env_hw_source(env, None)
+                raise
+            self._attr_source = self._source_label(source_num)
+            self._confirm_env_hw_source(env, source_num)
+            return True
         for frame in frames:
             if sent is not None:
                 if frame in sent:
                     continue
                 sent.add(frame)
-            if (coalesce or sent is not None) and self._runtime_data is not None:
+            if env is not None and frame == frames[-1]:
+                self._evict_env_routing_recent(env, keep_source=source_num)
+            recent: dict[str, float] | None = None
+            prev_ts: float | None = None
+            now = 0.0
+            if self._runtime_data is not None:
                 recent = self._runtime_data.routing_recent
                 now = time.monotonic()
-                last = recent.get(frame)
-                recent[frame] = now
-                if last is not None and now - last < _ROUTE_REPEAT_WINDOW:
+                prev_ts = recent.get(frame)
+                if (
+                    (coalesce or sent is not None)
+                    and prev_ts is not None
+                    and now - prev_ts < _ROUTE_REPEAT_WINDOW
+                ):
                     continue
-            await self._gateway_handler.send(OWNSoundCommand(frame))
+                recent[frame] = now
+            try:
+                written = await self._gateway_handler.send(OWNSoundCommand(frame))
+            except BaseException:
+                if recent is not None:
+                    _rollback_frame_stamp(recent, frame, now)
+                raise
+            if isinstance(written, asyncio.Future) and recent is not None:
+
+                def _on_route_written(
+                    fut: asyncio.Future[float],
+                    *,
+                    _recent: dict[str, float] = recent,
+                    _frame: str = frame,
+                    _stamped_at: float = now,
+                    _source_num: int = source_num,
+                    _env: str | None = env,
+                ) -> None:
+                    if (
+                        fut.cancelled()
+                        or fut.exception() is not None
+                        or getattr(fut, "_not_written", False)
+                        or getattr(fut, "_gateway_nack", False)
+                        or getattr(fut, "_no_answer", False)
+                    ):
+                        if _recent.get(_frame) == _stamped_at:
+                            self._rollback_env_hw_source(_env, _source_num)
+                        _rollback_frame_stamp(_recent, _frame, _stamped_at)
+
+                written.add_done_callback(_on_route_written)
         self._attr_source = self._source_label(source_num)
+        self._confirm_env_hw_source(env, source_num)
         return True
 
     def _environment_streamer(self) -> str | None:
         """Return another zone that streams from a decoder in this environment."""
         pool = self._get_pool()
-        environment = zone_environment(self._where)
+        environment = self._matrix_environment()
         if pool is None or environment is None:
             return None
         return pool.environment_owner(environment, exclude=self.entity_id)
@@ -215,7 +396,12 @@ class ZoneSourceLayer(ZoneBase):
                 label(entity_id)
                 for entity_id, zone in (runtime.media_players.items() if runtime else ())
                 if entity_id not in (self.entity_id, owner)
-                and zone_environment(getattr(zone, "_where", "")) == environment
+                and (
+                    zone._matrix_environment()
+                    if hasattr(zone, "_matrix_environment")
+                    else zone_environment(getattr(zone, "_where", ""))
+                )
+                == environment
             }
         )
         rooms = ", ".join(sharing) if sharing else "no other room"
@@ -227,7 +413,6 @@ class ZoneSourceLayer(ZoneBase):
             translation_key="environment_busy",
             translation_placeholders={
                 "entity_id": str(self.entity_id),
-                "owner": owner,
                 "owner_name": label(owner),
                 "environment": environment,
                 "rooms": rooms,
@@ -294,6 +479,8 @@ class ZoneSourceLayer(ZoneBase):
                 zone has no routing address (environment 0, or not a two-digit
                 amplifier), or another zone of the environment is streaming.
         """
+        if self._announcing:
+            return
         source_num = self._source_number(source)
         if source_num is None:
             raise HomeAssistantError(
@@ -317,11 +504,13 @@ class ZoneSourceLayer(ZoneBase):
             )
         streamer = self._environment_streamer()
         if streamer is not None:
-            environment = str(zone_environment(self._where))
+            environment = str(self._matrix_environment())
             raise self._environment_busy_error(streamer, environment)
 
         self._selected_source_while_off = (
             source_num if self._attr_state != MediaPlayerState.ON else None
         )
-        await self._route_to(source_num)
+        if self._selected_source_while_off is not None:
+            self._confirmed_hw_source = None
+        await self._route_to(source_num, coalesce=True)
         self.async_schedule_update_ha_state()

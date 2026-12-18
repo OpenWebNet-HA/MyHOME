@@ -1270,7 +1270,7 @@ async def test_climate_discovery_rejects_zone0_pump_call_and_live_climate_ignore
     assert added == []
     assert gw.has_central_unit is False
 
-    # Live zone 5 climate entity must ignore WHAT 4001/4002 (no _poll_health bump, no state write)
+    # Live zone 5 climate entity counts WHAT 4001/4002 as traffic without inferring an actuator state
     async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*#4*5*0*0215##"))
     async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*4*1*5##"))
     assert [c._where for c in added] == ["5"]
@@ -1279,7 +1279,7 @@ async def test_climate_discovery_rejects_zone0_pump_call_and_live_climate_ignore
     z5.async_write_ha_state.reset_mock()
     for raw in ("*4*4001#5*0#1##", "*4*4002#5*0#1##", "*4*4002*5##"):
         async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent(raw))
-    assert z5._poll_health.frames == frames_before
+    assert z5._poll_health.frames == frames_before + 3
     z5.async_write_ha_state.assert_not_called()
 
 

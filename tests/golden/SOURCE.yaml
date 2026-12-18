@@ -132,6 +132,10 @@ authorities:
 
   firmware_oracle:
     name: "OpenWebNet Firmware Translation Oracle"
+    local_replays:
+      - archive: "who4-phase0-2026-12-15"
+        outputs: ["F461/phase0-3d.tsv", "MH202/phase0-2d.tsv"]
+        role: "WHO 4 central unit events from F461 020011 and MH202 010024, separate from the pinned verdict index."
     repository: "https://github.com/OpenWebNet-HA/own-firmware-oracle"
     snapshot_file: "tests/golden/firmware_oracle.json"
     schema_version: "1.2.0"

@@ -86,7 +86,7 @@ def validate_corpus(check_only: bool = False) -> int:
     total_frames = 0
     errors: list[str] = []
     seen_ids: dict[str, str] = {}
-    seen_frames: dict[str, str] = {}
+    seen_frames: dict[tuple[str, str], str] = {}
     all_valid_records: list[dict[str, Any]] = []
 
     for yf in yaml_files:
@@ -129,13 +129,15 @@ def validate_corpus(check_only: bool = False) -> int:
                 seen_ids[rec_id] = str(rel_path)
 
             if raw_frame:
-                if raw_frame in seen_frames:
+                frame_ctx = str(rec.get("context") or "scs")
+                frame_key = (raw_frame, frame_ctx)
+                if frame_key in seen_frames:
                     errors.append(
                         f"{rel_path} [{rec_id}]: Duplicate raw frame '{raw_frame}' "
-                        f"already defined in {seen_frames[raw_frame]}"
+                        f"(context={frame_ctx!r}) already defined in {seen_frames[frame_key]}"
                     )
                 else:
-                    seen_frames[raw_frame] = f"{rel_path} [{rec_id}]"
+                    seen_frames[frame_key] = f"{rel_path} [{rec_id}]"
 
             rec_str = json.dumps(rec)
             if PRIVATE_IP.search(rec_str):

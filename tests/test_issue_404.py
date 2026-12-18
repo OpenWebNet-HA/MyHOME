@@ -476,10 +476,12 @@ async def test_async_update_queries_dimension_11_when_fan_enabled(hass: HomeAssi
         gateway=mock_gateway,
     )
     await climate.async_update()
-    assert mock_gateway.send_status_request.call_count == 2
-    calls = [str(call[0][0]) for call in mock_gateway.send_status_request.call_args_list]
-    assert "*#4*6##" in calls
-    assert "*#4*6*11##" in calls
+    assert mock_gateway.send_status_request.call_count == 1
+    assert str(mock_gateway.send_status_request.call_args.args[0]) == "*#4*6##"
+    mock_gateway.request_zone_dimension.assert_not_called()
+    climate._fan_coil_sides = {"heating": True, "cooling": True}
+    await climate.async_update()
+    mock_gateway.request_zone_dimension.assert_called_once_with("6", 11)
 
     # Fan disabled
     mock_gateway.send_status_request.reset_mock()

@@ -1509,6 +1509,8 @@ async def test_f422_scope_fan_out_and_local_venetian_pulse_exclude_locked_member
         assert loc21._tilt_follows is None
         assert loc22._is_tilting is True
         assert loc22._tilt_follows is area_2
+        area_2._tilt_start_time = fut_w.result() + 0.55
+        area_2._pulse_started()
         area_2._motor_started.set()
         if area_2._stop_task is not None:
             await area_2._stop_task

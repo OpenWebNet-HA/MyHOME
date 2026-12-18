@@ -1146,12 +1146,19 @@ def test_internal_parsing_handler_and_classifier_edge_cases(monkeypatch: pytest.
         assert v_fallback_bad.blocked is True
         assert v_fallback_bad.rule_id == "invalid_frame_format"
 
-    # Unemulated known model (F455) gets unknown_gateway_model_specific warning on model-specific rule
-    v_f455 = evaluate_frame_safety(_make_handler("F455"), "*#13**10##")
-    assert v_f455.valid is True
-    assert v_f455.blocked is False
-    assert v_f455.severity == "warning"
-    assert v_f455.rule_id == "unknown_gateway_model_specific"
+    # Bare-metal F455 and MH201 are emulated in ALL_EMULATED_GATEWAYS (no unknown-model warning)
+    for bare_metal in ("F455", "MH201"):
+        v_bm = evaluate_frame_safety(_make_handler(bare_metal), "*#13**10##")
+        assert v_bm.valid is True
+        assert v_bm.blocked is False
+        assert v_bm.severity is None
+
+    # Unemulated known model (F452) gets unknown_gateway_model_specific warning on model-specific rule
+    v_f452 = evaluate_frame_safety(_make_handler("F452"), "*#13**10##")
+    assert v_f452.valid is True
+    assert v_f452.blocked is False
+    assert v_f452.severity == "warning"
+    assert v_f452.rule_id == "unknown_gateway_model_specific"
 
 
 def test_active_gateway_protections_delegated_and_standby_peers() -> None:
@@ -2303,19 +2310,72 @@ def test_review_6113446797_m2_m5_a6_gen_c_hyphens_and_polish() -> None:
 
 
 def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
-    """L4686SDK *#13*0*0## / *#13*0*1## (and leading-zero forms) are hard-blocked per-gateway."""
-    from custom_components.myhome.frame_safety import active_gateway_protections
+    """WHO 13 clock-reset rules: canonical local empty-WHERE on L4686SDK; leading-zero & WHERE=0 on F455 & L4686SDK."""
+    from custom_components.myhome.frame_safety import (
+        ALL_EMULATED_GATEWAYS,
+        active_gateway_protections,
+    )
+
+    assert len(ALL_EMULATED_GATEWAYS) == 16
+    assert {"F455", "MH201", "L4686SDK"}.issubset(ALL_EMULATED_GATEWAYS)
+
+    # Canonical empty-WHERE local-dimension forms stay local on F455 (WHO is matched numerically,
+    # while DIMENSION requires exact canonical digit count) and are blocked on L4686SDK only.
+    empty_where_frames = (
+        "*#13**0##",
+        "*#13**1##",
+        "*#013**0##",
+        "*#013**1##",
+        "*#13**0*12*30*00*001##",
+        "*#13**1*04*25*12*2025##",
+        "*#13**15*200##",
+        "*#13**15*##",
+    )
+    where0_frames = (
+        "*#13*0*0##",
+        "*#13*0*1##",
+        "*#013*00*00##",
+        "*#013*0*01##",
+        "*#13*0*0#1##",
+        "*#13*0*1#1##",
+        "*#13*#0*0##",
+        "*#13*#00*0##",
+        "*#13*#0*1##",
+        "*#13*4294967296*0##",
+        "*#13*#4294967296*0##",
+        "*#13*4294967296*1##",
+        "*#13*4294967296*15*200##",
+        "*#13*0*0*12*30*00*001##",
+        "*#13*0*1*04*25*12*2025##",
+        "*#13*0*15*200##",
+        "*#13*#0*15*200##",
+        "*#13*0*15*##",
+        # Leading-zero DIMENSION tokens exit F455 local 0x08010f78 into Bus/EZ 0x08026ff4
+        # and broadcast 00:00:00 / 00/00/0000 on both F455 and L4686SDK.
+        "*#13**00##",
+        "*#13**000##",
+        "*#013**00##",
+        "*#0013**00##",
+        "*#13**01##",
+        "*#13**001##",
+        "*#013**01##",
+        "*#0013**01##",
+        "*#13**00*12*30*00*001##",
+        "*#13**01*04*25*12*2025##",
+        "*#13**010*200##",
+        "*#13**011*200##",
+        "*#13**012*200##",
+        "*#13**015*200##",
+        "*#13**016*1##",
+        "*#13**019*0##",
+        "*#13**027*0##",
+        "*#13**010*##",
+        "*#13**015*##",
+    )
 
     for alias in ("L4686SDK", "3559", "03559", "003559", "088230", "N4686SDK", "0 882 30", "0 035 59"):
         h = _make_handler(alias, mac="00:03:50:10:86:01")
-        for frame in (
-            "*#13*0*0##",
-            "*#13*0*1##",
-            "*#013*00*00##",
-            "*#013*0*01##",
-            "*#13*0*0#1##",
-            "*#13*0*1#1##",
-        ):
+        for frame in empty_where_frames:
             v = evaluate_frame_safety(h, frame)
             assert v.blocked is True, (alias, frame)
             assert v.severity == "crash", (alias, frame)
@@ -2325,34 +2385,105 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
             assert v.affected_models == ("L4686SDK",), (alias, frame)
             assert v.oracle_ref == "own-firmware-oracle/4686SDK_012001", (alias, frame)
 
+        for frame in where0_frames:
+            v = evaluate_frame_safety(h, frame)
+            assert v.blocked is True, (alias, frame)
+            assert v.severity == "crash", (alias, frame)
+            assert v.scope == "gateway", (alias, frame)
+            assert v.rule_id == "who13_where0_clock_reset", (alias, frame)
+            assert v.target_model == "L4686SDK", (alias, frame)
+            assert v.affected_models == ("F455", "L4686SDK"), (alias, frame)
+            assert v.oracle_ref == "own-firmware-oracle/ownd-audit-frames", (alias, frame)
+
         # Malformed truncated clock writes/reads remain blocked as invalid_frame_format
-        for malformed in ("*#13*0*#0##", "*#13*0*#1##", "*#13*0*0*##"):
+        for malformed in ("*#13*0*#0##", "*#13*0*#1##", "*#13*0*0*##", "*#13**#0##", "*#13**#1##"):
             v_bad = evaluate_frame_safety(h, malformed)
             assert v_bad.blocked is True, (alias, malformed)
             assert v_bad.severity == "invalid", (alias, malformed)
 
-        # Explicit writes, non-clock reads, empty-WHERE reads, and clock reports remain allowed
+        # Explicit writes, non-clock reads (including leading-zero bare reads outside 00/01),
+        # non-zero uint32 WHERE (256/65536), and 2-subfield 0#0 WHERE remain allowed
         for safe_frame in (
             "*#13*0*#0*12*30*00*001##",
+            "*#13*#0*#0*12*30*00*001##",
+            "*#13**#0*12*30*00*001##",
             "*#13*0*#1*00*01*01*2026##",
+            "*#13*#0*#1*00*01*01*2026##",
+            "*#13**#1*00*01*01*2026##",
             "*#13*0*16##",
-            "*#13**0##",
-            "*#13**1##",
-            "*#13*0*0*12*30*00*001##",
+            "*#13*#0*16##",
+            "*#13*0#0*0##",
+            "*#13*256*0##",
+            "*#13*65536*0##",
+            "*#13**15##",
+            "*#13**16##",
+            "*#13**015##",
+            "*#13**016##",
         ):
             v_safe = evaluate_frame_safety(h, safe_frame)
             assert v_safe.blocked is False, (alias, safe_frame)
             assert v_safe.rule_id is None, (alias, safe_frame)
 
-    # Active protections summary advertises the rule for L4686SDK
+    # OpenZigBee 3578 product-info query (*#13**66*0##) remains allowed with no warning on 3578,
+    # while blocked on both F455 (falls through local 0x08010f78 to Bus/EZ 0x08026ff4) and
+    # L4686SDK (0xA8D4) where non-local empty-WHERE non-'#' value-bearing frames broadcast 00:00:00.
+    v_zb = evaluate_frame_safety(_make_handler("3578"), "*#13**66*0##")
+    assert v_zb.blocked is False
+    assert v_zb.severity is None
+    for bm_model in ("F455", "L4686SDK"):
+        v_bm_66 = evaluate_frame_safety(_make_handler(bm_model), "*#13**66*0##")
+        assert v_bm_66.blocked is True, bm_model
+        assert v_bm_66.severity == "crash", bm_model
+        assert v_bm_66.rule_id == "who13_where0_clock_reset", bm_model
+        assert v_bm_66.affected_models == ("F455", "L4686SDK"), bm_model
+
+    # F455: explicit WHERE=0/#0 (mod 2^32) and leading-zero empty-WHERE frames are hard-blocked
+    # (bus write 00:00:00 / 00/00/0000), while canonical empty-WHERE local RTC reads/reports
+    # (*#13**0##, *#13**1##, *#013**0##, *#013**1##) remain safe with no warning.
+    f455 = _make_handler("F455")
+    for frame in where0_frames:
+        v_f455_bad = evaluate_frame_safety(f455, frame)
+        assert v_f455_bad.blocked is True, frame
+        assert v_f455_bad.severity == "crash", frame
+        assert v_f455_bad.rule_id == "who13_where0_clock_reset", frame
+        assert v_f455_bad.target_model == "F455", frame
+        assert v_f455_bad.affected_models == ("F455", "L4686SDK"), frame
+    for frame in empty_where_frames:
+        v_f455_ok = evaluate_frame_safety(f455, frame)
+        assert v_f455_ok.blocked is False, frame
+        assert v_f455_ok.severity is None, frame
+    for frame in ("*#13*256*0##", "*#13*65536*0##", "*#13**015##", "*#13**016##"):
+        v_f455_safe = evaluate_frame_safety(f455, frame)
+        assert v_f455_safe.blocked is False, frame
+        assert v_f455_safe.severity is None, frame
+
+    # Leading-zero DIM 10/11/12 empty-WHERE reports remain blocked on H4684/MH200 too
+    for model in WHO13_10_11_12_CRASH_MODELS:
+        v_net_lz = evaluate_frame_safety(_make_handler(model), "*#13**010*200##")
+        assert v_net_lz.blocked is True and v_net_lz.rule_id == "who13_network_dims_10_11_12", model
+
+    # MH201: safe on both empty-WHERE (local RTC) and WHERE=0 / leading-zero (clean NACK) with no warning
+    mh201 = _make_handler("MH201")
+    for frame in (*empty_where_frames, *where0_frames):
+        v_mh201 = evaluate_frame_safety(mh201, frame)
+        assert v_mh201.blocked is False, frame
+        assert v_mh201.severity is None, frame
+
+    # Active protections summary advertises the exact per-gateway WHO 13 rules
     prot = active_gateway_protections(_make_handler("L4686SDK"))
     assert prot["model_key"] == "L4686SDK"
     assert prot["model_known"] is True
-    assert [r["rule_id"] for r in prot["gateway_rules"]] == ["l4686sdk_who13_clock_reset"]
+    assert [r["rule_id"] for r in prot["gateway_rules"]] == [
+        "l4686sdk_who13_clock_reset",
+        "who13_where0_clock_reset",
+    ]
+    prot_f455 = active_gateway_protections(f455)
+    assert [r["rule_id"] for r in prot_f455["gateway_rules"]] == ["who13_where0_clock_reset"]
+    assert active_gateway_protections(mh201)["gateway_rules"] == []
 
     # Emulated Linux gateways are unaffected (not blocked, no warning)
     f461 = _make_handler("F461")
-    for frame in ("*#13*0*0##", "*#13*0*1##"):
+    for frame in ("*#13**0##", "*#13**1##", "*#13*0*0##", "*#13*0*1##"):
         v_f461 = evaluate_frame_safety(f461, frame)
         assert v_f461.blocked is False
         assert v_f461.severity is None
@@ -2365,7 +2496,7 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
         delegated=lambda _msg: l4686_sec,
         failover=lambda _msg: l4686_sec,
     )
-    v_local_f461 = evaluate_frame_safety(f461_with_l4686, "*#13*0*0##")
+    v_local_f461 = evaluate_frame_safety(f461_with_l4686, "*#13**0##")
     assert v_local_f461.blocked is False
     assert v_local_f461.target_model == "F461"
     assert v_local_f461.delegated_from is None
@@ -2376,19 +2507,28 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
         delegated=lambda _msg: f461,
         failover=lambda _msg: f461,
     )
-    v_local_sdk = evaluate_frame_safety(l4686_with_f461, "*#13*0*0##")
-    assert v_local_sdk.blocked is True
-    assert v_local_sdk.rule_id == "l4686sdk_who13_clock_reset"
-    assert v_local_sdk.target_model == "L4686SDK"
-    assert v_local_sdk.delegated_from is None
+    for frame, expected_rule in (
+        ("*#13**0##", "l4686sdk_who13_clock_reset"),
+        ("*#13*0*0##", "who13_where0_clock_reset"),
+    ):
+        v_local_sdk = evaluate_frame_safety(l4686_with_f461, frame)
+        assert v_local_sdk.blocked is True
+        assert v_local_sdk.rule_id == expected_rule
+        assert v_local_sdk.target_model == "L4686SDK"
+        assert v_local_sdk.delegated_from is None
 
     # Unemulated / unknown gateways receive non-blocking amber caution
     unknown = _make_handler("")
-    v_unk = evaluate_frame_safety(unknown, "*#13*0*0##")
-    assert v_unk.blocked is False
-    assert v_unk.severity == "warning"
-    assert v_unk.rule_id == "unknown_gateway_model_specific"
-    assert v_unk.affected_models == ("L4686SDK",)
+    for frame, expected_models in (
+        ("*#13**0##", ("L4686SDK",)),
+        ("*#13**1##", ("L4686SDK",)),
+        ("*#13*0*0##", ("F455", "L4686SDK")),
+    ):
+        v_unk = evaluate_frame_safety(unknown, frame)
+        assert v_unk.blocked is False
+        assert v_unk.severity == "warning"
+        assert v_unk.rule_id == "unknown_gateway_model_specific"
+        assert v_unk.affected_models == expected_models
 
 
 def test_topology_tx_only_routing_parity_and_trigger_ownd_hook(
@@ -2482,3 +2622,365 @@ def test_topology_tx_only_routing_parity_and_trigger_ownd_hook(
         match=r"Refusing OpenWebNet trigger command \*1\*1\*11##: synthetic OWNd destructive reason",
     ):
         validate_thermo_trigger_command("*1*1*11##")
+
+
+def test_baremetal_who_gt_255_mod256_who13_aliasing_in_frame_safety() -> None:
+    """F455 (0x080176bc uxtb) and L4686SDK (0x6E3C) truncate non-diagnostic WHO > 255 mod 256."""
+    from custom_components.myhome.frame_safety import (
+        _BAREMETAL_DIAGNOSTIC_WHOS,
+        _GATEWAY_RULE_CATALOG,
+        _is_baremetal_mod256_who_alias,
+        _is_truncated_who13_clock_write,
+        _is_who13_zero_where,
+    )
+
+    # Unit checks for helper predicates across diagnostic, canonical, and wrapped WHO IDs
+    assert _is_baremetal_mod256_who_alias(None, 13) is False
+    assert _is_baremetal_mod256_who_alias(13, 13) is False
+    assert _is_baremetal_mod256_who_alias(255, 255) is False
+    assert _is_baremetal_mod256_who_alias(269, 13) is True
+    assert _is_baremetal_mod256_who_alias(525, 13) is True
+    assert _is_baremetal_mod256_who_alias(1037, 13) is True
+    assert _is_baremetal_mod256_who_alias(65549, 13) is True
+    assert _is_baremetal_mod256_who_alias(270, 13) is False
+    for diag_who in _BAREMETAL_DIAGNOSTIC_WHOS:
+        assert _is_baremetal_mod256_who_alias(diag_who, diag_who & 0xFF) is False
+
+    assert _is_who13_zero_where("0") is True
+    assert _is_who13_zero_where("00") is True
+    assert _is_who13_zero_where("#0") is True
+    assert _is_who13_zero_where("#00") is True
+    assert _is_who13_zero_where("4294967296") is True
+    assert _is_who13_zero_where("#4294967296") is True
+    assert _is_who13_zero_where("8589934592") is True
+    assert _is_who13_zero_where("") is False
+    assert _is_who13_zero_where("#") is False
+    assert _is_who13_zero_where("##0") is False
+    assert _is_who13_zero_where("0#0") is False
+    assert _is_who13_zero_where("#0#0") is False
+    assert _is_who13_zero_where("1") is False
+    assert _is_who13_zero_where("#1") is False
+    assert _is_who13_zero_where("256") is False
+    assert _is_who13_zero_where("65536") is False
+    assert _is_who13_zero_where("4294967295") is False
+
+    assert _is_truncated_who13_clock_write("0", 0, ()) is False
+    assert _is_truncated_who13_clock_write("#0", None, ("",)) is False
+    assert _is_truncated_who13_clock_write("#15", 15, ("",)) is False
+    assert _is_truncated_who13_clock_write("#258", 258, ("",)) is False
+    assert _is_truncated_who13_clock_write("#0", 0, ("",)) is True
+    assert _is_truncated_who13_clock_write("#0", 0, ("12", "30")) is True
+    assert _is_truncated_who13_clock_write("#0", 0, ("", "", "", "")) is True
+    assert _is_truncated_who13_clock_write("#0", 0, ("12", "30", "00")) is False
+    assert _is_truncated_who13_clock_write("#0", 0, ("12", "30", "00", "")) is False
+    assert _is_truncated_who13_clock_write("#1", 1, ("04", "25", "12")) is True
+    assert _is_truncated_who13_clock_write("#1", 1, ("", "", "", "")) is True
+    assert _is_truncated_who13_clock_write("#1", 1, ("04", "25", "12", "2025")) is False
+    assert _is_truncated_who13_clock_write("#256", 256, ("",)) is True
+    assert _is_truncated_who13_clock_write("#256", 256, ("0",)) is True
+    assert _is_truncated_who13_clock_write("#256", 256, ("12", "30")) is True
+    assert _is_truncated_who13_clock_write("#256", 256, ("12", "30", "00")) is False
+    assert _is_truncated_who13_clock_write("#257", 257, ("",)) is True
+    assert _is_truncated_who13_clock_write("#257", 257, ("04", "25", "12")) is True
+    assert _is_truncated_who13_clock_write("#257", 257, ("04", "25", "12", "2025")) is False
+    assert _is_truncated_who13_clock_write("#65536", 65536, ("",)) is True
+    assert _is_truncated_who13_clock_write("#65537", 65537, ("04", "25", "12")) is True
+
+    aliased_clock_reads = (
+        "*#269**0##",
+        "*#269**1##",
+        "*#0269**00##",
+        "*#269**0#1##",
+        "*#269**0*##",
+        "*#269**0*0##",
+        "*#269**0*12*30*00*001##",
+        "*#269**1*04*25*12*2025##",
+        "*#269**15*200##",
+        "*#269*0*0##",
+        "*#269*0*1##",
+        "*#0269*00*00##",
+        "*#269*0*0#1##",
+        "*#269*0*0*##",
+        "*#269*0*0*0##",
+        "*#269*0*0*12*30*00*001##",
+        "*#269*0*1*04*25*12*2025##",
+        "*#269*0*15*200##",
+        "*#269*#0*0##",
+        "*#269*#00*0##",
+        "*#269*#0*1##",
+        "*#269*#0*0*12*30*00*001##",
+        "*#269*#0*15*200##",
+        "*#269*4294967296*0##",
+        "*#269*#4294967296*0##",
+        "*#269**#0*##",
+        "*#269**#0*0##",
+        "*#269**#0*12*30##",
+        "*#269**#0****##",
+        "*#269*0*#0*0##",
+        "*#269*#0*#0*0##",
+        "*#269**#1*##",
+        "*#269**#1*0##",
+        "*#269**#1*04*25*12##",
+        "*#269**#1*****##",
+        "*#269**256##",
+        "*#269**257##",
+        "*#269*0*256##",
+        "*#269*#0*257##",
+        "*#269**#256*##",
+        "*#269**#257*##",
+        "*#269**#65536*##",
+        "*#269*0*#256*##",
+        "*#525**0##",
+        "*#1037*0*1##",
+        "*#65549**0##",
+        "*#65549*0*0##",
+    )
+
+    # F455 (256..65535 and WHERE=0/#0 bypass local 0x08010f78, then 0x080176bc: uxtb -> 13 ->
+    # Bus/EZ 0x08026ff4; *#65549**0## wraps to 13 at 0x08010e70: uxth on F455 while broadcasting
+    # midnight on L4686SDK 32-bit 0x6E3C, and is defensively blocked on both) and L4686SDK
+    # hard-block all mod-256 WHO 13 clock-resetting reads, non-'#' value-bearing frames, and
+    # truncated aliased #0/#1 writes.
+    for model_alias, expected_target in (
+        ("F455", "F455"),
+        ("L4686SDK", "L4686SDK"),
+        ("3559", "L4686SDK"),
+        ("088230", "L4686SDK"),
+    ):
+        handler = _make_handler(model_alias)
+        for frame in aliased_clock_reads:
+            verdict = evaluate_frame_safety(handler, frame)
+            assert verdict.valid is True, (model_alias, frame)
+            assert verdict.blocked is True, (model_alias, frame)
+            assert verdict.severity == "crash", (model_alias, frame)
+            assert verdict.scope == "gateway", (model_alias, frame)
+            assert verdict.rule_id == "who13_where0_clock_reset", (model_alias, frame)
+            assert verdict.target_model == expected_target, (model_alias, frame)
+            assert verdict.affected_models == ("F455", "L4686SDK"), (model_alias, frame)
+            assert "aliases WHO 13 mod 256" in (verdict.reason or ""), (model_alias, frame)
+
+        # Complete explicit writes, non-zero/multi-subfield WHERE, non-clock single reads, and diagnostic WHOs stay unblocked
+        for safe_frame in (
+            "*#269**#0*12*30*00*001##",
+            "*#269**#0*12*30*00*##",
+            "*#269**#0*12*30*00##",
+            "*#269*0*#0*12*30*00*001##",
+            "*#269*#0*#0*12*30*00*001##",
+            "*#269**#1*00*01*01*2026##",
+            "*#269*0*#1*00*01*01*2026##",
+            "*#269*#0*#1*00*01*01*2026##",
+            "*#269**#15*##",
+            "*#269*1*0##",
+            "*#269*#1*0##",
+            "*#269*0#0*0##",
+            "*#269**15##",
+            "*#269*0*16##",
+            "*#269*#0*16##",
+            "*#1013**0##",
+            "*#1013*0*0##",
+            "*#1001**0##",
+        ):
+            v_safe = evaluate_frame_safety(handler, safe_frame)
+            assert v_safe.blocked is False, (model_alias, safe_frame)
+            assert v_safe.rule_id is None, (model_alias, safe_frame)
+
+        # Malformed truncated writes remain invalid_frame_format
+        for malformed in ("*#269**#0##", "*#269*0*#0##", "*#269**#1##", "*#269*0*#1##"):
+            v_bad = evaluate_frame_safety(handler, malformed)
+            assert v_bad.blocked is True, (model_alias, malformed)
+            assert v_bad.severity == "invalid", (model_alias, malformed)
+
+    # MH201 and all 13 Linux gateways compare full WHO and are unaffected
+    for unaffected in ("MH201", *ALL_13_MODELS):
+        h_ok = _make_handler(unaffected)
+        for frame in ("*#269**0##", "*#269*0*0##", "*#525**1##"):
+            v_ok = evaluate_frame_safety(h_ok, frame)
+            assert v_ok.blocked is False, (unaffected, frame)
+            assert v_ok.severity is None, (unaffected, frame)
+
+    # Unknown / unemulated models emit non-blocking amber caution naming F455 and L4686SDK
+    for unk_model in ("", "F452"):
+        h_unk = _make_handler(unk_model)
+        for frame in ("*#269**0##", "*#269*0*0##"):
+            v_unk = evaluate_frame_safety(h_unk, frame)
+            assert v_unk.blocked is False, (unk_model, frame)
+            assert v_unk.severity == "warning", (unk_model, frame)
+            assert v_unk.rule_id == "unknown_gateway_model_specific", (unk_model, frame)
+            assert v_unk.affected_models == ("F455", "L4686SDK"), (unk_model, frame)
+
+    summaries = {r.rule_id: r.summary for r in _GATEWAY_RULE_CATALOG}
+    assert "local-dimension" in summaries["l4686sdk_who13_clock_reset"]
+    assert "*#13**00##" in summaries["who13_where0_clock_reset"]
+    assert "*#269**0##" in summaries["who13_where0_clock_reset"]
+    assert gateway_crash_frame_reason(_make_handler("F455"), "*#269**0##") is not None
+    assert gateway_crash_frame_reason(_make_handler("F461"), "*#269**0##") is None
+
+
+def test_who13_multi_rule_non_local_fallthrough_and_dim_mod256_in_frame_safety() -> None:
+    """PR #1132 Round 2: multi-rule WHO 13 DIM 10/11/12/50, F455 non-local fallthrough, and DIM mod-256."""
+    # 1. Multi-rule evaluation: WHO 13 DIM 10/11/12 and DIM 50 non-'#' value-bearing frames must
+    #    not be shadowed for F455 / L4686SDK while keeping H4684/MH200 and F453/F453AV/MH200N blocked.
+    dim10_12_empty_where = ("*#13**10*200##", "*#13**11*200##", "*#13**10*##")
+    for frame in dim10_12_empty_where:
+        for model in WHO13_10_11_12_CRASH_MODELS:
+            v = evaluate_frame_safety(_make_handler(model), frame)
+            assert v.blocked is True and v.rule_id == "who13_network_dims_10_11_12", (model, frame)
+        v_sdk = evaluate_frame_safety(_make_handler("L4686SDK"), frame)
+        assert v_sdk.blocked is True and v_sdk.rule_id == "l4686sdk_who13_clock_reset", frame
+        assert v_sdk.affected_models == ("L4686SDK",), frame
+        # F455 handles empty-WHERE DIM 10/11/12 locally without SCS bus output
+        v_f455 = evaluate_frame_safety(_make_handler("F455"), frame)
+        assert v_f455.blocked is False and v_f455.severity is None, frame
+        v_mh201 = evaluate_frame_safety(_make_handler("MH201"), frame)
+        assert v_mh201.blocked is False and v_mh201.severity is None, frame
+        v_unk = evaluate_frame_safety(_make_handler(""), frame)
+        assert v_unk.blocked is False and v_unk.severity == "warning", frame
+        assert v_unk.rule_id == "unknown_gateway_model_specific", frame
+        assert v_unk.affected_models == ("H4684", "MH200", "L4686SDK"), frame
+
+    dim10_12_where0 = (
+        "*#13*0*10*200##",
+        "*#13*#0*10*200##",
+        "*#13*0*12*200##",
+        "*#13*0*10*##",
+    )
+    for frame in dim10_12_where0:
+        for model in WHO13_10_11_12_CRASH_MODELS:
+            v = evaluate_frame_safety(_make_handler(model), frame)
+            assert v.blocked is True and v.rule_id == "who13_network_dims_10_11_12", (model, frame)
+        for model in ("F455", "L4686SDK"):
+            v = evaluate_frame_safety(_make_handler(model), frame)
+            assert v.blocked is True and v.rule_id == "who13_where0_clock_reset", (model, frame)
+            assert v.affected_models == ("F455", "L4686SDK"), (model, frame)
+        v_unk = evaluate_frame_safety(_make_handler("F452"), frame)
+        assert v_unk.blocked is False and v_unk.severity == "warning", frame
+        assert v_unk.affected_models == ("H4684", "MH200", "F455", "L4686SDK"), frame
+
+    dim50_value_bearing = (
+        "*#13**50*200##",
+        "*#13**50*##",
+        "*#13*0*50*200##",
+        "*#13*#0*50*200##",
+        "*#13*0*50*##",
+    )
+    for frame in dim50_value_bearing:
+        for model in WHO13_DIM50_CRASH_MODELS:
+            v = evaluate_frame_safety(_make_handler(model), frame)
+            assert v.blocked is True and v.rule_id == "who13_dim50", (model, frame)
+        for model in ("F455", "L4686SDK"):
+            v = evaluate_frame_safety(_make_handler(model), frame)
+            assert v.blocked is True and v.rule_id == "who13_where0_clock_reset", (model, frame)
+            assert v.affected_models == ("F455", "L4686SDK"), (model, frame)
+        v_mh201 = evaluate_frame_safety(_make_handler("MH201"), frame)
+        assert v_mh201.blocked is False and v_mh201.severity is None, frame
+        v_unk = evaluate_frame_safety(_make_handler(""), frame)
+        assert v_unk.blocked is False and v_unk.severity == "warning", frame
+        assert v_unk.affected_models == ("F453", "F453AV", "MH200N", "F455", "L4686SDK"), frame
+
+    # Bare DIM 10/11/12/50 reads without values stay unblocked on F455 and L4686SDK
+    for bare in ("*#13**10##", "*#13**11##", "*#13**12##", "*#13**50##"):
+        for model in ("F455", "L4686SDK"):
+            v = evaluate_frame_safety(_make_handler(model), bare)
+            assert v.blocked is False and v.severity is None, (model, bare)
+
+    # 2. Empty-WHERE canonical WHO 13 non-'#' value-bearing frames outside F455's exact
+    #    canonical local-safe token set {"0", "1", "10", "11", "12", "15", "16", "17",
+    #    "19", "22", "27"} fall through 0x08010f78 into Bus/EZ 0x08026ff4 and broadcast
+    #    00:00:00 on both F455 and L4686SDK (e.g. *#13**66*0##, *#13**18*0*0##, *#13**2*0##);
+    #    non-canonical '#'-subparam forms (*#13**0#1##, which emits 01:00:00 on L4686SDK
+    #    while staying local on F455, and *#13**15#1*200##, local on both) are also
+    #    defensively blocked under the same exact-token guard.
+    f455_non_local_empty_where = (
+        "*#13**66*0##",
+        "*#13**18*0##",
+        "*#13**18*0*0##",
+        "*#13**18*##",
+        "*#13**2*0##",
+        "*#13**2*##",
+        "*#13**13*0##",
+        "*#13**217*0##",
+        "*#13**255*0##",
+        "*#13**0#1##",
+        "*#13**15#1*200##",
+    )
+    for frame in f455_non_local_empty_where:
+        for model in ("F455", "L4686SDK"):
+            v = evaluate_frame_safety(_make_handler(model), frame)
+            assert v.valid is True and v.blocked is True, (model, frame)
+            assert v.severity == "crash", (model, frame)
+            assert v.rule_id == "who13_where0_clock_reset", (model, frame)
+            assert v.affected_models == ("F455", "L4686SDK"), (model, frame)
+        for safe_model in ("MH201", "F461", "3578"):
+            v_ok = evaluate_frame_safety(_make_handler(safe_model), frame)
+            assert v_ok.blocked is False and v_ok.severity is None, (safe_model, frame)
+
+    # All 11 F455 local-safe empty-WHERE dimensions remain unblocked on F455 (blocked on L4686SDK)
+    f455_local_safe_reports = (
+        "*#13**0*12*30*00*001##",
+        "*#13**1*04*25*12*2025##",
+        "*#13**10*192*168*1*35##",
+        "*#13**11*255*255*255*0##",
+        "*#13**12*0*3*80*1*2*3##",
+        "*#13**15*200##",
+        "*#13**16*1*1*2##",
+        "*#13**17*1*0*0##",
+        "*#13**19*0*0*0*0##",
+        "*#13**22*12*30*00*001*04*25*12*2025##",
+        "*#13**27*70#52#53#53##",
+    )
+    for frame in f455_local_safe_reports:
+        v_f455 = evaluate_frame_safety(_make_handler("F455"), frame)
+        assert v_f455.blocked is False and v_f455.severity is None, frame
+        v_sdk = evaluate_frame_safety(_make_handler("L4686SDK"), frame)
+        assert v_sdk.blocked is True and v_sdk.rule_id == "l4686sdk_who13_clock_reset", frame
+
+    # 3. Bare-metal DIMENSION mod-256 truncation (F455 0x08027056 uxtb / L4686SDK 0xE910):
+    #    bare reads and truncated #DIM writes with dim > 255 and (dim & 0xFF) in (0, 1)
+    #    broadcast 00:00:00 / 00/00/0000 on both F455 and L4686SDK.
+    dim_mod256_clock_resets = (
+        "*#13**256##",
+        "*#13**257##",
+        "*#13**512##",
+        "*#13**65536##",
+        "*#13**65537##",
+        "*#13*0*256##",
+        "*#13*0*257##",
+        "*#13*#0*256##",
+        "*#13**#256*##",
+        "*#13**#257*##",
+        "*#13*0*#256*##",
+        "*#13*0*#257*##",
+        "*#13*#0*#256*##",
+        "*#13**#256*0##",
+        "*#13**#65536*##",
+        "*#13**#1**25*12*2025##",
+    )
+    for frame in dim_mod256_clock_resets:
+        for model in ("F455", "L4686SDK"):
+            v = evaluate_frame_safety(_make_handler(model), frame)
+            assert v.valid is True and v.blocked is True, (model, frame)
+            assert v.severity == "crash", (model, frame)
+            assert v.rule_id == "who13_where0_clock_reset", (model, frame)
+            assert v.affected_models == ("F455", "L4686SDK"), (model, frame)
+        for safe_model in ("MH201", *ALL_13_MODELS):
+            v_ok = evaluate_frame_safety(_make_handler(safe_model), frame)
+            assert v_ok.blocked is False and v_ok.severity is None, (safe_model, frame)
+        v_unk = evaluate_frame_safety(_make_handler(""), frame)
+        assert v_unk.blocked is False and v_unk.severity == "warning", frame
+        assert v_unk.rule_id == "unknown_gateway_model_specific", frame
+        assert v_unk.affected_models == ("F455", "L4686SDK"), frame
+
+    # Non-clock dim > 255 reads, complete #256/#257 writes, and non-zero WHERE stay unblocked
+    for safe_frame in (
+        "*#13**258##",
+        "*#13**271##",
+        "*#13**#256*12*30*00*001##",
+        "*#13**#257*04*25*12*2025##",
+        "*#13*1*256##",
+        "*#13*1*#256*##",
+        "*#269**271##",
+        "*#269**#256*12*30*00*001##",
+    ):
+        for model in ("F455", "L4686SDK"):
+            v_safe = evaluate_frame_safety(_make_handler(model), safe_frame)
+            assert v_safe.blocked is False and v_safe.severity is None, (model, safe_frame)

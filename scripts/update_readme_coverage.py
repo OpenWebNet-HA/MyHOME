@@ -21,13 +21,34 @@ START_MARKER = "<!-- START_COVERAGE_TABLE -->"
 END_MARKER = "<!-- END_COVERAGE_TABLE -->"
 
 COMPONENT_NOTES = {
+    "custom_components/myhome/cover_calibration_automatic.py": "Automatic open/close/open measurement within an owned panel calibration session",
+    "custom_components/myhome/cover_calibration_batch.py": "Sequential multi-cover measurement with a reviewed atomic profile save",
+    "custom_components/myhome/cover_calibration_check.py": "Measured-height verification runs using the active cover motion model",
+    "custom_components/myhome/cover_calibration_fit.py": "Slat and roll geometry fitting from timed travel and tape measurements",
+    "custom_components/myhome/cover_calibration_geometry.py": "Guided slat and roll measurement phases and geometry review",
+    "custom_components/myhome/cover_calibration_recovery.py": "Live calibration recovery across panel tabs and connection changes",
+    "custom_components/myhome/cover_calibration_reservation.py": "Gateway calibration ownership independent of client connection lifetime",
+    "custom_components/myhome/cover_calibration_save.py": "Reviewed measurement persistence into local values or shared profiles",
+    "custom_components/myhome/cover_geometry.py": "Validated profile geometry and nonlinear motion model resolution",
+    "custom_components/myhome/cover_motion_runtime.py": "Motor-anchored nonlinear position tracking and remaining travel calculation",
+    "custom_components/myhome/cover_profile_assignment.py": "Atomic multi-cover profile assignment with revision-bound previews",
+    "custom_components/myhome/cover_profile_catalogue.py": "Gateway-scoped profile catalogue management without motor commands",
+    "custom_components/myhome/cover_profile_export.py": "Versioned export of committed profiles and per-cover settings",
+    "custom_components/myhome/cover_profile_mutations.py": "Per-cover overrides and confirmed shared-profile changes",
+    "custom_components/myhome/cover_profile_provenance.py": "Backend-owned provenance and measurement evidence for cover settings",
+    "custom_components/myhome/cover_profiles.py": "Gateway-scoped profile storage, atomic transactions and runtime snapshots",
+    "custom_components/myhome/cover_settings.py": "Per-key resolution of native timings, profiles, overrides and geometry",
+    "custom_components/myhome/cover_settings_api.py": "Registry-backed gateway overview for cover positioning settings",
+    "custom_components/myhome/cover_translation.py": "Delayed movement fallback for command translations without a bus status",
+    "custom_components/myhome/panel.py": "Native MyHOME administration panel registration, assets and sidebar settings",
     "custom_components/myhome/__init__.py": "Setup/unload lifecycle, static Lovelace card registration & cleanup, and migrations",
     "custom_components/myhome/access_policy.py": "Human-in-the-loop approval, pre-warning, and watchdog policy for impulse gates/doors",
     "custom_components/myhome/actuator_lock.py": "Bidirectional WHO=14 and WHO=2 Dimension 10 actuator lock state tracker with scope resolution",
     "custom_components/myhome/alarm_control_panel.py": "Read-only WHO=5 burglar alarm central unit status (3485/3486) and broadcast sync",
-    "custom_components/myhome/binary_sensor.py": "WHO=1 PIR motion, WHO=9 AUX channels, and WHO=25 dry contacts with state inversion",
+    "custom_components/myhome/binary_sensor.py": "WHO=1 PIR motion, WHO=4 pumps, WHO=9 AUX, WHO=18 load-control actuators, and WHO=25 dry contacts",
     "custom_components/myhome/bus_monitor.py": "In-band 500-frame circular ring buffer tap (0 extra gateway sockets)",
-    "custom_components/myhome/button.py": "WHO=14 actuator lock/unlock, WHO=2 cover calibration, and WHO=16/22 FM tuner seek",
+    "custom_components/myhome/button.py": "WHO=14 actuator lock/unlock, WHO=18 load-control commands, and WHO=16/22 FM tuner seek",
+    "custom_components/myhome/capability_probe.py": "Read-only gateway capability checks, command outcomes and advisory diagnostics for sweep_bus",
     "custom_components/myhome/climate.py": "WHO=4 zone thermostats, 4-pipe/fancoil controls, and Central Unit 3550/4695 sync",
     "custom_components/myhome/climate_discovery.py": "WHO=4 zone discovery: registry, myhome.yaml and bus frames, held actuator-only frames (#785), and the thermostat reads at start",
     "custom_components/myhome/command_delivery.py": "Delivery confirmation for entity actions: translated errors on gateway NACK, lost or unconfirmed commands",
@@ -63,6 +84,7 @@ COMPONENT_NOTES = {
     "custom_components/myhome/gateway_confirm.py": "Point-to-point WHO=1 status read-back when a light's status does not follow an acknowledged command",
     "custom_components/myhome/gateway_events.py": "Inbound OpenWebNet frame classification, event bus emission, and doorbell routing",
     "custom_components/myhome/gateway_resync.py": "Debounced lighting status resync sweeps after group, area, and general broadcasts",
+    "custom_components/myhome/gateway_serial.py": "Shared AsyncSerialTransport runtime and refcounted serial event/command adapters",
     "custom_components/myhome/gateway_sessions.py": "Persistent event session watchdog, priority command queue, and paced worker pool",
     "custom_components/myhome/identity.py": "Multi-source gateway model and firmware resolution (SSDP, WHO=13, WHO=1013)",
     "custom_components/myhome/ignored.py": "WHO/WHERE address parser and filter silencing discovery, entities, and fault alerts",
@@ -71,8 +93,11 @@ COMPONENT_NOTES = {
     "custom_components/myhome/light_dali.py": "DALI DT8 feature-lock and Home Assistant colour-mode mutual exclusion helpers",
     "custom_components/myhome/light_fade.py": "Software-stepped dimmer brightness fade interpolation and cancellation engine",
     "custom_components/myhome/light_group.py": "Declared physical SCS lighting group entities (WHO=1, WHERE=#G) with member rollup",
+    "custom_components/myhome/lighting_discovery.py": "WHO=1 per-area lighting discovery follow-up recovering actuators dropped by *#1*0##",
+    "custom_components/myhome/load_control.py": "WHO=18 load-control actuator (F522/F523) addressing, Dimension 71 parser, and command builders",
     "custom_components/myhome/lock.py": "WHO=6 video door-entry electric strikes with constant-time PIN verification",
-    "custom_components/myhome/media_player.py": "WHO=16 F441/F441M audio zones, WHO=16/22 FM RDS tuners, and dynamic streaming proxy",
+    "custom_components/myhome/media_player.py": "WHO=16 / WHO=22 F441/F441M audio zones, WHO=16/22 FM RDS tuners, and dynamic streaming proxy",
+    "custom_components/myhome/media_player_announce.py": "Native MEDIA_ANNOUNCE & myhome.announce coordinator, optional ffmpeg merger, ephemeral HTTP audio view, and MA sync_group pause/resume",
     "custom_components/myhome/media_player_decoder.py": "Upstream streaming decoder mirroring, fixed pre-gain feed trim, and anti-hiss auto-off",
     "custom_components/myhome/media_player_group.py": "Multi-room audio zone join/unjoin, master hand-over, parking, and group wake",
     "custom_components/myhome/media_player_pool.py": "Gateway options-to-DecoderPool builder and live pool reconfiguration helpers",
@@ -82,7 +107,7 @@ COMPONENT_NOTES = {
     "custom_components/myhome/media_player_zone.py": "Shared state, volume/mute primitives, and DecoderPool access for audio zone mixins",
     "custom_components/myhome/migrate.py": "Config-entry version upgrades and zero-friction entity/device registry migrations",
     "custom_components/myhome/myhome_device.py": "Base entity class, DeviceInfo registry linkage, and availability lifecycle",
-    "custom_components/myhome/number.py": "Direct FM radio frequency number entities (87.50–108.00 MHz) for F500/F500N tuners",
+    "custom_components/myhome/number.py": "Native WHO=2 cover minimum_position_step (1–5 %) and WHO=16/22 FM radio frequency (87.50–108.00 MHz) number entities",
     "custom_components/myhome/poll_health.py": "Adaptive suppression of non-answering bus addresses during background status polls",
     "custom_components/myhome/repairs.py": "Home Assistant Repair issue builders, interactive fix flows, and cleanup helpers",
     "custom_components/myhome/router.py": "O(1) WHO/WHERE frame router dispatching bus telegrams to registered entities",
@@ -98,6 +123,7 @@ COMPONENT_NOTES = {
     "custom_components/myhome/validate.py": "Voluptuous schemas for myhome.yaml devices, canonical WHERE rules, and access policies",
     "custom_components/myhome/websocket.py": "WebSocket API for real-time bus monitor streaming, frame history, and diagnostics",
     "custom_components/myhome/where_grammar.py": "Canonical OpenWebNet APL, F422 #4#bus, and WHO=4 zone/actuator WHERE grammar",
+    "custom_components/myhome/zigbee_inventory.py": "Cached OpenZigBee product inventory, yield-aware scanner, and diagnostic probe runner",
 }
 
 
@@ -274,9 +300,16 @@ def update_readme_and_svg():
     # ── 2. Generate updated coverage.svg ─────────────────────────────────────
     color = "#4c1" if rate_round >= 80 else ("#dfb317" if rate_round >= 60 else "#e05d44")
     svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="98" height="20"><linearGradient id="b" x2="0" y2="100%"><stop offset="0" stop-color="#bbb" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient><mask id="a"><rect width="98" height="20" rx="3" fill="#fff"/></mask><g mask="url(#a)"><path fill="#555" d="M0 0h61v20H0z"/><path fill="{color}" d="M61 0h37v20H61z"/><path fill="url(#b)" d="M0 0h98v20H0z"/></g><g fill="#fff" text-anchor="middle" font-family="DejaVu Sans,Verdana,Geneva,sans-serif" font-size="11"><text x="30.5" y="15" fill="#010101" fill-opacity=".3">coverage</text><text x="30.5" y="14">coverage</text><text x="79.5" y="15" fill="#010101" fill-opacity=".3">{rate_round}%</text><text x="79.5" y="14">{rate_round}%</text></g></svg>'''
-    with open(COVERAGE_SVG, "w", encoding="utf-8") as f:
-        f.write(svg)
-    print(f"Updated {COVERAGE_SVG} -> {rate_round}% ({color})")
+    existing_svg = None
+    if os.path.exists(COVERAGE_SVG):
+        with open(COVERAGE_SVG, "r", encoding="utf-8") as f:
+            existing_svg = f.read()
+    if existing_svg != svg:
+        with open(COVERAGE_SVG, "w", encoding="utf-8") as f:
+            f.write(svg)
+        print(f"Updated {COVERAGE_SVG} -> {rate_round}% ({color})")
+    else:
+        print(f"Verified {COVERAGE_SVG} already up to date -> {rate_round}% ({color})")
 
     # Sort files: 100% files first (by note order), then descending coverage
     def sort_key(item):

@@ -5,11 +5,13 @@ and registers CEN/CEN+ scenario pushbuttons in the device registry.
 """
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any, cast
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util.async_ import create_eager_task
 from OWNd.message import (
     OWNActuatorLockEvent,
     OWNAlarmEvent,
@@ -45,15 +47,22 @@ from .const import (
     CONF_SHORT_RELEASE,
     DOMAIN,
     LOGGER,
+    redact_serial_port_for_log,
 )
+from .cover_translation import movement_translation
 from .gateway_confirm import echo_watchdog_of
-from .topology import peer_handles_who
+from .myhome_device import gateway_address_family
+from .topology import defined_callable, peer_handles_who
 from .where_grammar import (
     central_report_zone,
     central_unit_season,
+    central_unit_where,
+    controlled_zone_address,
+    controlled_zone_parts,
+    effective_message_where,
     four_zone_central_where,
+    four_zone_central_zone,
     is_central_unit_report,
-    is_four_zone_controlled_zone_where,
     is_probe,
     thermo_event_interface,
     where_param,
@@ -64,6 +73,22 @@ if TYPE_CHECKING:
 
 # WHO 8 call kinds of the entrance panels PE1..PE4 (6: handset to handset, 14: pager).
 ENTRANCE_PANEL_KINDS = frozenset({1, 2, 3, 4})
+
+
+def ambiguous_central_report(handler: Any, message: Any) -> bool:
+    """Gen A flattens a known 4695 to #0. Never infer a 3550 from that address."""
+    if central_unit_where(message) is None:
+        return False
+    source = getattr(message, "_source_gateway", None) or handler
+    from .gateway import (  # frenck-ignore: FRENCK-STY-04 - breaks circular import with gateway.py
+        four_zone_topology,
+        who4_capability,
+    )
+
+    if who4_capability(source, "supports_four_zone_central") is not False:
+        return False
+    interface = thermo_event_interface(message)
+    return any(bus == interface for bus, _ in four_zone_topology(handler).masters)
 
 
 def note_central_unit_report(handler: Any, message: Any) -> tuple[bool, bool]:
@@ -88,15 +113,35 @@ def note_central_unit_report(handler: Any, message: Any) -> tuple[bool, bool]:
     (``GatewayEventDispatcher.note_central_unit``), and by the entity for a frame handed to
     it directly (``climate._handle_event``).
     """
-    if (
-        thermo_event_interface(message) is not None
-        or four_zone_central_where(message) is not None
-        or is_four_zone_controlled_zone_where(message)
-    ):
+    # Both sessions can deliver evidence before climate discovery has created
+    # the zone. Keep it on the gateway, separate from the local 3550 flag.
+    from .gateway import (  # frenck-ignore: FRENCK-STY-04 - breaks circular import with gateway.py
+        four_zone_topology,
+    )
+
+    if ambiguous_central_report(handler, message):
+        LOGGER.debug("Ignoring ambiguous #0 report: gateway collapses configured #0#N to #0")
+        return False, False
+    interface = thermo_event_interface(message)
+    if (central := four_zone_central_where(message)) is not None:
+        if getattr(message, "dimension", None) is None and (master := four_zone_central_zone(central)):
+            four_zone_topology(handler).masters.add((interface, master))
+        return False, False
+    if (compound := controlled_zone_address(message)) is not None:
+        if getattr(message, "is_dimension_writing", False) is not True and (parts := controlled_zone_parts(compound)):
+            four_zone_topology(handler).confirm(interface, *parts)
+        return False, False
+    if interface is not None:
         return False, False
     news = getattr(handler, "has_central_unit", False) is not True
-    found_by_zone = news and central_report_zone(message) is not None
+    zone = central_report_zone(message)
+    if zone is not None and getattr(message, "is_dimension_writing", False) is not True:
+        four_zone_topology(handler).reported_by_3550.add(zone)
+    found_by_zone = news and zone is not None
     handler.has_central_unit = True
+    resolved = getattr(handler, "central_unit_reported", None)
+    if callable(resolved):
+        resolved()
     season = central_unit_season(message)
     if season is not None:
         news = news or getattr(handler, "central_season", None) != season
@@ -114,6 +159,7 @@ class GatewayEventDispatcher:
     ) -> None:
         """Initialize the event dispatcher."""
         self.handler = handler
+        self._zone_status_tasks: dict[str, asyncio.Task[Any]] = {}
         self._cen_devices: set[tuple[int, Any]] = (
             cen_devices if cen_devices is not None else set()
         )
@@ -133,6 +179,35 @@ class GatewayEventDispatcher:
     def cen_devices(self) -> set[tuple[int, Any]]:
         """Return the registered CEN device set."""
         return self._cen_devices
+
+    def _request_zone_status(self, where: str) -> None:
+        """Never hold the event reader while the paced read waits for events."""
+        pending = self._zone_status_tasks.get(where)
+        if pending is not None and not pending.done() and not pending.cancelling():
+            return
+        route = defined_callable(self.handler, "_who4_target")
+        target = route() if route else self.handler
+        task = create_eager_task(
+            self.handler.send_status_request(OWNHeatingCommand.status(where)),
+            name=f"myhome_zone_status_{where}",
+        )
+        self._zone_status_tasks[where] = task
+        cleanups = [
+            hooks for gateway in dict.fromkeys((self.handler, target))
+            if isinstance(hooks := getattr(gateway, "_who4_session_cleanup", None), set)
+        ]
+        for hooks in cleanups:
+            hooks.add(task.cancel)
+
+        def finish(done: asyncio.Task[Any]) -> None:
+            for hooks in cleanups:
+                hooks.discard(done.cancel)
+            if self._zone_status_tasks.get(where) is done:
+                del self._zone_status_tasks[where]
+            if not done.cancelled() and (exc := done.exception()) is not None:
+                self._logger.debug("%s Zone %s status request failed", self.handler.log_id, where, exc_info=exc)
+
+        task.add_done_callback(finish)
 
     def ensure_cen_device(
         self,
@@ -405,18 +480,31 @@ class GatewayEventDispatcher:
         who_int = int(msg_who) if msg_who is not None and str(msg_who).isdigit() else None
 
         if getattr(self.handler, "generate_events", False) and self._is_active_for_who(who_int):
+            raw_host = getattr(self.handler.gateway, "host", None)
+            raw_serial = getattr(self.handler, "serial_port", None)
+            gw_label = str(
+                raw_host
+                if raw_host
+                else (
+                    redact_serial_port_for_log(raw_serial)
+                    if isinstance(raw_serial, str) and raw_serial
+                    else getattr(self.handler, "model", "")
+                )
+            )
             if isinstance(message, OWNMessage):
-                event_content = {"gateway": str(self.handler.gateway.host)}
+                event_content = {"gateway": gw_label}
                 event_content.update(message.event_content)
                 self.hass.bus.async_fire("myhome_message_event", event_content)
             else:
                 self.hass.bus.async_fire(
                     "myhome_message_event",
-                    {"gateway": str(self.handler.gateway.host), "message": str(message)},
+                    {"gateway": gw_label, "message": str(message)},
                 )
 
         # Before the entities see the frame: the central unit's entity hands its mode to its
         # zones while it handles it, and they compare their season with this one.
+        if isinstance(message, OWNMessage) and getattr(message, "_source_gateway", None) is None:
+            setattr(message, "_source_gateway", self.handler)
         central = self.note_central_unit(message)
         if isinstance(message, OWNMessage):
             dispatcher_send(self.hass, f"myhome_message_{self.handler.mac}", message)
@@ -446,27 +534,58 @@ class GatewayEventDispatcher:
         ):
             if not message.is_translation:
                 if isinstance(message, OWNLightingEvent) and self._is_active_for_who(1):
+                    what_val = getattr(message, "what", None)
+                    is_toggle = (
+                        getattr(message, "is_toggle", False) is True
+                        or what_val == 32
+                    )
+                    is_zb_bcast = (
+                        getattr(message, "is_zigbee", False) is True
+                        and str(getattr(message, "where", "")) == "0"
+                    )
                     if (
                         not getattr(message, "is_group", False)
                         and not getattr(message, "is_area", False)
                         and not getattr(message, "is_general", False)
+                        and not is_zb_bcast
                         and message.is_on is not None
                         and message.dimension is None
-                        and getattr(message, "what", None) not in (30, 31)
+                        and what_val not in (30, 31, 32, 34, 39)
+                        and not is_toggle
                     ):
                         # Only an actuator's own on/off status is a member echo: motion
-                        # frames, illuminance / PIR dimension pushes and WHAT 30/31 dim
-                        # steps (relative commands, "on" only to OWNd 2.0.0b11) must not
-                        # cancel or count towards a resync sweep (#367).
+                        # frames, illuminance / PIR dimension pushes, WHAT 30/31 dim
+                        # steps, and ZigBee WHAT 32/34/39 events must not cancel or
+                        # count towards a resync sweep (#367, ownkb:record:r000288).
                         self.handler._resync_manager.handle_ptp_echo(message)
 
                     dim = getattr(message, "dimension", None)
                     is_not_dimension = not (isinstance(dim, int) and not isinstance(dim, bool))
 
+                    if is_toggle and is_not_dimension:
+                        event_data: dict[str, Any] = {
+                            "message": str(message),
+                            "where": effective_message_where(
+                                message,
+                                address_family=gateway_address_family(self.handler),
+                            ),
+                            "event": "toggle",
+                            "gateway_mac": self.handler.mac,
+                        }
+                        entry_id = getattr(
+                            getattr(self.handler, "config_entry", None), "entry_id", None
+                        )
+                        if isinstance(entry_id, str) and entry_id:
+                            event_data["entry_id"] = entry_id
+                        self.hass.bus.async_fire(
+                            "myhome_zigbee_light_event",
+                            event_data,
+                        )
+
                     # A dim step (WHAT 30/31) says the light changed, not that it is on (#367).
                     # It fires no on/off event but still resyncs its members, whether OWNd
                     # reports its `is_on` as True (2.0.0b11) or None.
-                    is_dim_step = getattr(message, "what", None) in (30, 31)
+                    is_dim_step = what_val in (30, 31)
 
                     if (message.is_on is not None or is_dim_step) and is_not_dimension:
                         event = "on" if message.is_on else "off"
@@ -499,6 +618,7 @@ class GatewayEventDispatcher:
                             getattr(message, "is_general", False)
                             or getattr(message, "is_area", False)
                             or getattr(message, "is_group", False)
+                            or is_zb_bcast
                         ):
                             self.handler._schedule_resync(message)
                 elif (
@@ -526,8 +646,13 @@ class GatewayEventDispatcher:
                     else:
                         event = "stop"
 
-                    where_raw = getattr(message, "where", None)
-                    where_val = str(where_raw) if (isinstance(where_raw, (str, int)) and not isinstance(where_raw, bool)) else "0"
+                    where_val = (
+                        effective_message_where(
+                            message,
+                            address_family=gateway_address_family(self.handler),
+                        )
+                        or "0"
+                    )
 
                     auto_payload: dict[str, Any] = {
                         "message": str(message),
@@ -573,6 +698,14 @@ class GatewayEventDispatcher:
                             f"myhome_group_automation_event_{self.handler.mac}",
                             group_payload,
                         )
+            elif (movement := movement_translation(message)) is not None:
+                # Covers hold it and take it as the movement when no status follows (cover_translation).
+                self._logger.debug(
+                    "%s Holding command translation `%s` in case no status follows: %s",
+                    self.handler.log_id,
+                    message,
+                    movement.human_readable_log,
+                )
             else:
                 self._logger.debug(
                     "%s Ignoring translation message `%s`",
@@ -638,18 +771,18 @@ class GatewayEventDispatcher:
                         self.handler.log_id,
                         where,
                     )
-                    from OWNd.message import OWNHeatingCommand as OWNHCmd
-
-                    await self.handler.send_status_request(OWNHCmd.status(where))
+                    self._request_zone_status(where)
                 elif callable(getattr(self.handler, "request_zone_dimension", None)):
                     # Gateways where *#4*Z## is unsupported or stalls ~9 s (e.g. F455, #674)
-                    # still answer single-dimension *#4*Z*14## in ~0.1 s (issue_466).
+                    # still answer single-dimension *#4*Z*14## and *#4*Z*12## in ~0.1 s:
+                    # requesting both updates the commanded setpoint and the setpoint in force.
                     self._logger.debug(
-                        "%s Received heating setpoint write echo, requesting dimension 14 for zone %s",
+                        "%s Received heating setpoint write echo, requesting dimensions 14 and 12 for zone %s",
                         self.handler.log_id,
                         where,
                     )
                     self.handler.request_zone_dimension(where, 14)
+                    self.handler.request_zone_dimension(where, 12)
                 else:
                     self._log_heating_command(message)
             elif message.dimension == 11:

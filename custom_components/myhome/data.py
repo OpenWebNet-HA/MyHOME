@@ -7,6 +7,7 @@ read it from there. ``hass.data[DOMAIN]`` only holds integration-wide singletons
 """
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
     from .decoder_pool import DecoderPool
     from .expose import ExposeManager
     from .gateway import MyHOMEGatewayHandler
+    from .media_player_announce import AnnouncementCoordinator
+    from .media_player_routing import PendingWho22Echo
     from .trace_recorder import BusTraceRecorder
 
 
@@ -36,10 +39,18 @@ class MyHOMERuntimeData:
     entities: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Shared multi-room audio decoder pool (media_player), rebuilt on options update.
     decoder_pool: DecoderPool | None = None
+    # Per-gateway native audio announcement coordinator (MEDIA_ANNOUNCE / myhome.announce).
+    announcement_coordinator: AnnouncementCoordinator | None = None
     # When each routing frame of a group was last sent (frame -> monotonic seconds), so
     # calls that arrive one after another (Music Assistant joins rooms one by one) do not
     # repeat frames a slow gateway is still working through. Cleared when a group stops.
     routing_recent: dict[str, float] = field(default_factory=dict)
+    # In-flight WHO=22 all-sources disconnect (*22*0#4#<env>*6##) self-echo queues
+    # keyed by output environment digit ("1".."9"). Isolated from routing_recent so
+    # clearing routing_recent never wipes live self-echo tracking.
+    who22_disconnect_echoes: dict[str, deque[PendingWho22Echo]] = field(
+        default_factory=dict
+    )
     # Media player entity instances registered by entity_id
     media_players: dict[str, Any] = field(default_factory=dict)
     # Declared tuner sound-source entities keyed by bus WHERE ("101".."109")

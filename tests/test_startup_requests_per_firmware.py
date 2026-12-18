@@ -1,13 +1,13 @@
 """Startup requests the firmware forwards, per gateway (own-firmware-oracle verdicts, #185, #257, #674).
 
-- ``*#4*0##`` is refused or misrouted by all thirteen emulated gateway firmwares
-  (``3488``, ``F450``, ``F453``, ``F453AV``, ``F454``, ``F459``, ``F460``, ``F461``,
+- ``*#4*0##`` is refused or misrouted by these emulated gateway firmwares
+  (``3488``, ``F450``, ``F453``, ``F453AV``, ``F454``, ``F459``, ``F461``,
   ``H4684``, ``MH200``, ``MH200N``, ``MH202`` and ``MyHomeServer1``; Gen B
   ``F453``/``F453AV``/``MH200N`` misroute ``*#4*0##`` to non-existent zone 0 per
   QUIRK-15 and stall with 0 replies). The MH201 is catalogued (not emulated): a
   physical MH201 3.3.6 answered ``*#4*0##`` with no zone frame (``issue_466`` sweep trace). Where it is refused, an SCS-only
-  gateway's zones ask for their temperature one by one (``*#4*Z*0##``), which every
-  emulated gateway forwards.
+  gateway's zones ask for their temperature one by one (``*#4*Z*0##``), which the
+  supported models forward.
 - ``*#16*0*5##`` is refused by 3488, F450, F455, F460, F461, MH201 and MyHomeServer1
   (``results/<P>/<V>/oracle/full/sound-who16-source.tsv``, own-firmware-oracle#102;
   MH202 and F459 ship & route ``bt_difson``).
@@ -29,17 +29,30 @@ import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
 from homeassistant.core import State
+from homeassistant.helpers import entity_registry as er
 from OWNd.message import OWNHeatingEvent
 
+from custom_components.myhome.binary_sensor import MyHOMELoadControlBinarySensor
+from custom_components.myhome.button import (
+    LoadControlEnableButtonEntity,
+    prune_who18_actuator_buttons,
+)
 from custom_components.myhome.climate import MyHOMEClimate
-from custom_components.myhome.const import CONF_FIRMWARE
+from custom_components.myhome.const import (
+    CONF_FIRMWARE,
+    DOMAIN,
+    ROLE_SECONDARY,
+    ROLE_STANDBY,
+    TOPOLOGY_SHARED,
+)
 from custom_components.myhome.discovery import message_has_state
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
+from tests.test_multi_gateway import _create_mock_gateway
 
 MAC = "00:03:50:00:01:85"
 TRACES = Path(__file__).resolve().parent / "fixtures" / "traces"
@@ -84,7 +97,7 @@ def _zone(hass, handler, where="3", fan=False, **kwargs) -> MyHOMEClimate:
     [
         ("F461", False, False), ("MyHomeServer1", False, False), ("3488", False, False),
         ("F460", False, False), ("F450", False, False), ("MH201", False, False),
-        ("MH202", False, True), ("F459", False, True),
+        ("MH202", False, True), ("F459", False, True), ("L4686SDK", False, True),
         ("F454", False, True), ("MH200", False, True),
         ("H4684", False, True), ("HL4684", False, True), ("H/L4684", False, True),
         ("F453", False, True), ("F453AV", False, True), ("MH200N", False, True), ("Generic", True, True),
@@ -95,17 +108,36 @@ def test_sweep_skips_requests_the_gateway_refuses(hass, model, zone_sweep, sound
     assert ("*#4*0##" in frames) is zone_sweep
     assert ("*#16*0*5##" in frames) is sound
     if model == "F450":
-        assert frames == ["*#4*0#0*20##"]
+        assert frames == ["*#4*#0##", "*#4*0#0*20##"]
     elif model == "F460":
-        # Remote LAN TCP hits cfg/openserver BlockWho=0,1,2,9,4,14,15,18,22,29;
-        # loopback (127.0.0.1 / SSH tunnel) bypasses BlockWho and runs the full sweep.
+        # BlockWho rejects every discovery subsystem over LAN.
         assert frames == []
-        local_frames = _handler(hass, model, host="127.0.0.1")._discovery_frames()
-        assert local_frames == [
-            "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##", "*#18*51*51##", "*#18*51*113##",
-        ]
     else:
         assert frames[:2] == ["*#1*0##", "*#2*0##"]
+
+
+def test_f460_is_recognized_but_excluded_from_functional_gateway_tables(hass):
+    """F460 identification must trigger the LAN warning without enabling any sweep."""
+    from custom_components.myhome import gateway
+    from custom_components.myhome.const import SUPPORTED_GATEWAY_MODELS, WHO1013_OBJECT_MODELS
+
+    assert "F460" in gateway.KNOWN_GATEWAY_MODELS
+    assert "F460" in SUPPORTED_GATEWAY_MODELS
+    assert WHO1013_OBJECT_MODELS["132"] == ("F460",)
+    assert gateway._resolve_model_key("BTicino F460") == "F460"
+    assert "F460" in gateway.GENERAL_ZONE_REQUEST_REFUSED
+    assert "F460" in gateway.SOUND_STATUS_REQUEST_REFUSED
+    for table in (
+        gateway.ALL_ZONE_REQUESTS,
+        gateway.STARTUP_ALL_ACTUATORS_REQUEST,
+        gateway.UNANSWERED_ZONE_READ_CHEAP,
+        gateway.STARTUP_CENTRAL_STATUS_REQUEST,
+        gateway._DIRECT_ZONE_SUPPORTED,
+        gateway.COVER_PRE_MOVE_STOP_EMITTED,
+        gateway.WHO2_DIM10_REQUEST_SUPPORTED,
+    ):
+        assert "F460" not in table
+    assert _handler(hass, "F460")._discovery_frames() == []
 
 
 def test_hardware_compatibility_table_matches_the_sweep(hass):
@@ -117,31 +149,50 @@ def test_hardware_compatibility_table_matches_the_sweep(hass):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
     import update_gateway_profiles as ugp
 
-    from custom_components.myhome.gateway import DISCOVERY_REQUESTS
+    from custom_components.myhome.gateway import (
+        ALL_ACTUATORS_REQUEST,
+        CENTRAL_STATUS_REQUEST,
+        DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST,
+        DISCOVERY_REQUESTS,
+    )
 
-    assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 16
+    assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 18
     for row in ugp.calibrate_discovery_with_ownd():
-        # F460's shipped translator table corresponds to loopback (127.0.0.1), where
-        # openserver skips BlockWho; non-localhost LAN sweeps are explicitly tested above.
-        host = "127.0.0.1" if str(row["profile_name"]) == "F460" else "192.0.2.185"
-        frames = _handler(hass, str(row["profile_name"]), host=host)._discovery_frames()
+        handler = _handler(hass, str(row["profile_name"]))
+        frames = handler._discovery_frames()
+        if not row["queried_whos"]:
+            assert frames == [], row["model"]
+        deferred = [
+            frame for frame in frames
+            if (frame == CENTRAL_STATUS_REQUEST and handler._defer_central_status)
+            or (frame == ALL_ACTUATORS_REQUEST and handler._model_key in DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST)
+        ]
+        assert deferred == row.get("sweep_deferred", []), row["model"]
         omitted = [frame for who, frame in DISCOVERY_REQUESTS if who in row["queried_whos"] and frame not in frames]
         assert omitted == list(row["sweep_omits"]), row["model"]
         assert sorted({who for who, frame in DISCOVERY_REQUESTS if frame in frames}) == ugp.sweep_whos(row), row["model"]
 
 
 def test_f461_sweep_in_full(hass):
-    """In the place of the dropped ``*#4*0##``: the central unit's status and the all-actuator request."""
+    """In the place of the dropped ``*#4*0##``: the central unit's status, actuators, humidity, and WHO=22 zones."""
     assert _handler(hass, "F461")._discovery_frames() == [
-        "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##", "*#18*51*51##", "*#18*51*113##",
+        "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##", "*#4*0*60##",
+        "*#18*51*51##", "*#18*51*113##", "*#22*5#3#0#0*12##",
     ]
 
 
 @pytest.mark.parametrize(
     ("force", "general"),
     [
-        (False, ["*#1*0##", "*#2*0##"]),  # the F461 firmware drops *#4*0## and *#16*0*5##, no WHO 5 in the profile
-        (True, ["*#1*0##", "*#2*0##", "*#4*0##", "*#5*0##", "*#16*0*5##"]),
+        # F461 drops *#4*0## and *#16*0*5## (no WHO 5 in profile), and queries WHO=22 speaker zones.
+        (False, ["*#1*0##", "*#2*0##", "*#22*5#3#0#0*12##", "*#22*5#3#0#0*1##"]),
+        (
+            True,
+            [
+                "*#1*0##", "*#2*0##", "*#4*0##", "*#5*0##", "*#16*0*5##",
+                "*#22*5#3#0#0*12##", "*#22*5#3#0#0*1##",
+            ],
+        ),
     ],
 )
 async def test_sweep_bus_leaves_out_the_refused_requests_unless_forced(hass, attach_gateway, force, general):
@@ -157,6 +208,135 @@ async def test_sweep_bus_leaves_out_the_refused_requests_unless_forced(hass, att
     await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: MAC, "force": force}, blocking=True)
     handler.send_paced.assert_awaited_once_with(general)
 
+
+# ------------------------------------------------------------------ slow WHO 18 scan (F455)
+
+@pytest.mark.parametrize(
+    ("model", "slow"),
+    [
+        ("F455", True), ("BTicino F455", True),
+        ("F461", False), ("F454", False), ("MH201", False), ("3488", False), ("MyHomeServer1", False),
+        ("MH202", False), ("F459", False), ("F453AV", False), ("L4686SDK", False),
+    ],
+)
+def test_only_the_f455_is_slow_to_scan_for_energy_meters(hass, model, slow):
+    """The F455 holds a WHO 18 read of an empty address for 10 s; no other gateway holds it that long."""
+    assert _handler(hass, model).slow_energy_scan is slow
+
+
+@pytest.mark.parametrize(("primary", "secondary", "slow"), [("F461", "F455", True), ("F455", "F461", False)])
+def test_slow_energy_scan_is_the_one_of_the_gateway_who_18_is_delegated_to(hass, primary, secondary, slow):
+    """The reads go out on the secondary while it is connected, and back on the primary when it is not."""
+    _, gw_primary = _create_mock_gateway(hass, "00:03:50:aa:bb:01", name=primary, topology=TOPOLOGY_SHARED)
+    _, gw_secondary = _create_mock_gateway(
+        hass, "00:03:50:aa:bb:02", name=secondary, topology=TOPOLOGY_SHARED, role=ROLE_SECONDARY,
+        primary_gateway="00:03:50:aa:bb:01", delegated_whos=[18],
+    )
+    gw_primary.is_connected = gw_secondary.is_connected = True
+    with patch("custom_components.myhome.topology.LOGGER.debug") as send_log:
+        assert gw_primary._who18_target() is gw_secondary
+        assert gw_primary.slow_energy_scan is slow
+    send_log.assert_not_called()
+
+    gw_secondary.is_connected = False
+    assert gw_primary._who18_target() is gw_primary
+    assert gw_primary.slow_energy_scan is not slow
+
+
+def test_slow_energy_scan_is_the_one_of_the_standby_while_the_primary_is_down(hass):
+    _, gw_primary = _create_mock_gateway(hass, "00:03:50:aa:bb:01", name="F461", topology=TOPOLOGY_SHARED)
+    _, gw_standby = _create_mock_gateway(
+        hass, "00:03:50:aa:bb:02", name="F455", topology=TOPOLOGY_SHARED, role=ROLE_STANDBY,
+        primary_gateway="00:03:50:aa:bb:01",
+    )
+    gw_primary.is_connected = gw_standby.is_connected = True
+    assert gw_primary.slow_energy_scan is False
+
+    gw_primary.is_connected = False
+    with (
+        patch("custom_components.myhome.topology.LOGGER.debug") as send_log,
+        patch.object(gw_primary, "_evaluate_failover") as evaluate_failover,
+    ):
+        assert gw_primary._who18_target() is gw_standby
+        assert gw_primary.slow_energy_scan is True
+    send_log.assert_not_called()
+    evaluate_failover.assert_not_called()
+
+
+@pytest.mark.parametrize("role", [ROLE_STANDBY, ROLE_SECONDARY])
+def test_who18_actuator_support_follows_the_connected_gateway(hass, role):
+    """The Gen 1A F453 refuses DIM 71 while serving an F461's WHO 18 requests."""
+    _, primary = _create_mock_gateway(hass, MAC, name="F461", topology=TOPOLOGY_SHARED)
+    _, peer = _create_mock_gateway(
+        hass, "00:03:50:aa:bb:02", name="F453", topology=TOPOLOGY_SHARED, role=role,
+        primary_gateway=MAC, delegated_whos=[18] if role == ROLE_SECONDARY else None,
+    )
+    primary.is_connected = True
+    peer.is_connected = False
+    assert primary.supports_who18_actuator_commands is (role == ROLE_STANDBY)
+    assert primary.live_supports_who18_actuator_commands is True
+
+    peer.is_connected = True
+    if role == ROLE_STANDBY:
+        assert primary.live_supports_who18_actuator_commands is True
+        primary.is_connected = False
+    assert primary.supports_who18_actuator_commands is (role == ROLE_STANDBY)
+    assert primary.live_supports_who18_actuator_commands is False
+    peer.is_connected = False
+    assert primary.live_supports_who18_actuator_commands is True
+
+
+@pytest.mark.parametrize("role", [ROLE_STANDBY, ROLE_SECONDARY])
+async def test_who18_buttons_survive_a_disconnected_f461(hass, role):
+    """Keep the registered button while only an F453 can take the request."""
+    delegated = role == ROLE_SECONDARY
+    entry, primary = _create_mock_gateway(
+        hass, MAC, name="F453" if delegated else "F461", topology=TOPOLOGY_SHARED
+    )
+    _, peer = _create_mock_gateway(
+        hass, "00:03:50:aa:bb:02", name="F461" if delegated else "F453", topology=TOPOLOGY_SHARED,
+        role=role, primary_gateway=MAC, delegated_whos=[18] if delegated else None,
+    )
+    f461, f453 = (peer, primary) if delegated else (primary, peer)
+    f453.is_connected = f453._available = True
+    f461.is_connected = f461._available = False
+    primary.send_status_request = AsyncMock()
+    registry = er.async_get(hass)
+    button = registry.async_get_or_create("button", DOMAIN, f"{MAC}-18-72-enable", config_entry=entry)
+    assert prune_who18_actuator_buttons(hass, entry, primary) == 0
+    assert registry.async_get(button.entity_id) is button
+    assert primary.supports_who18_actuator_commands is True
+    assert primary.live_supports_who18_actuator_commands is False
+    assert primary.is_who_available(18)
+    enable = LoadControlEnableButtonEntity(
+        hass=hass, name="Oven", device_id="72", where="72", manufacturer="BTicino", model="F523", gateway=primary
+    )
+    sensor = MyHOMELoadControlBinarySensor(
+        hass=hass, name="Oven", entity_name=None, device_id="72", where="72",
+        manufacturer="BTicino", model="F523", gateway=primary,
+    )
+    assert sensor._poll_on_add is True
+    assert enable.available is False
+    await sensor.async_update()
+    primary.send_status_request.assert_not_awaited()
+
+    f461.is_connected = f461._available = True
+    assert primary.live_supports_who18_actuator_commands is True
+    assert enable.available is True
+    await sensor.async_update()
+    primary.send_status_request.assert_awaited_once()
+    assert str(primary.send_status_request.await_args.args[0]) == "*#18*72#0*71##"
+
+
+def test_who18_target_is_the_gateway_itself_without_a_frame_to_route(hass, monkeypatch):
+    """``OWNCommand.parse`` is typed to return ``None``; the gateway then answers for itself."""
+    handler = _handler(hass, "F455")
+    monkeypatch.setattr("custom_components.myhome.gateway.OWNCommand.parse", lambda _frame: None)
+    assert handler._who18_target() is handler
+    assert handler.slow_energy_scan is True
+
+
+# ------------------------------------------------------------------ model strings and profile flags
 
 @pytest.mark.parametrize(
     ("model", "profile_model", "zone_status", "temp_poll"),
@@ -226,18 +406,18 @@ def test_profile_without_who_16_skips_the_sound_request(hass):
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
-        ("MH201", True), ("F450", True), ("MH200", True), ("H4684", True),
+        ("L4686SDK", True), ("MH201", True), ("F450", True), ("MH200", True), ("H4684", True),
         ("HL4684", True), ("H/L4684", True), ("F459", True),
         ("F453", True), ("F453AV", True), ("MH200N", True),
         ("F455", False),  # F455 defers to silent-zone poll
-        ("3488", False), ("F454", False), ("MH202", False), ("F460", False), ("F461", False), ("MyHomeServer1", False), ("Generic", False),  # polled with *#4*Z##
+        ("3488", False), ("F454", False), ("MH202", False), ("F461", False), ("MyHomeServer1", False), ("Generic", False),  # polled with *#4*Z##
     ],
 )
 def test_which_gateways_need_a_zone_temperature_poll(hass, model, expected):
     assert _handler(hass, model).zone_temperature_poll_needed is expected
 
 
-@pytest.mark.parametrize("model", ["MH201", "MH200"])
+@pytest.mark.parametrize("model", ["MH201", "MH200", "L4686SDK"])
 async def test_scs_only_zone_asks_for_its_temperature(hass, model):
     handler = _handler(hass, model)
     handler.send_status_request = AsyncMock()
@@ -379,6 +559,7 @@ async def test_a_malformed_restored_temperature_is_ignored(hass):
     ("model", "flag", "expected"),
     [
         ("MH200", True, False),  # listed in the fallback table, but the profile says the sweep is answered
+        ("L4686SDK", True, False),
         ("MH201", True, False),  # the #185 field-report entry yields to a stated profile flag too
         ("F452", False, True),  # not in the table; the profile says the sweep is refused
         ("F461", False, False),  # polled with *#4*Z##: never a temperature poll

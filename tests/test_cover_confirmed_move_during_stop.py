@@ -774,6 +774,10 @@ async def test_failed_stop_write_during_unconfirmed_move_rearms_probe_not_wall_s
     monkeypatch.setattr("custom_components.myhome.cover.async_call_later", _capture_call_later)
 
     gw = _make_f461_gateway(with_lock_tracking=True)
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    gw.config_entry = MockConfigEntry(domain="myhome", data={})
+    gw.config_entry.add_to_hass(hass)
     gw.send_status_request = AsyncMock(side_effect=_send_status_req)
     cov = _make_cover(hass, gw, where="06", travel_time=10.0, pos=0)
     cov.hass = hass

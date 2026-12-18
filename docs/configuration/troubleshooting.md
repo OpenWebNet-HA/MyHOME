@@ -27,11 +27,18 @@ Log at setup: `Gateway rejected the OpenWebNet password (password_error|password
 
 Log while Home Assistant runs: `The gateway refused the OpenWebNet password (password_error|password_required) on the event|command session. Both sessions are stopped so that it is not presented again; enter the password in the re-authentication prompt.` Every entity of the gateway is then unavailable and no command is sent until the password is entered and the entry reloads.
 
-Home Assistant opens the reauth flow itself; enter the OpenWebNet password configured on the gateway (not the web-UI password). `MH200`, `MH200N`, `MH201`, `F452`, `F453`, `F453AV`, `H4684`, and `AM4890` / `H4890` only support the legacy numeric OPEN password; SHA-256 HMAC (alphanumeric) is supported on `F454`, `F455`, `F461`, `MH202`, and `MyHomeServer1`. If the gateway has no password, leave the field empty and make sure its IP-range whitelist includes Home Assistant.
+Home Assistant opens the reauth flow itself; enter the OpenWebNet password configured on the gateway (not the web-UI password). `MH200`, `MH200N`, `MH201`, `F450`, `F452`, `F453`, `F453AV`, `H4684`, `AM4890` / `H4890`, and `L4686SDK` only support the legacy numeric OPEN password; `F455` supports `HMAC-SHA1` (or numeric OPEN); and `HMAC-SHA256` (alphanumeric) is supported on `F454`, `F459`, `F461`, `3488`, `MH202`, and `MyHomeServer1`. If the gateway has no password, leave the field empty and make sure its IP-range whitelist includes Home Assistant.
 
 ### The gateway was discovered with the wrong model, or a repair issue says the model was corrected
 
 The model decides pacing and which subsystems are queried. See [How the gateway model is identified](gateway-identification.md): SSDP is authoritative, a manual choice is corrected when the WHO 13 device type contradicts it with an official code, and a repair issue asks you to confirm otherwise. Open **Configure** (Options Flow) on the integration card to set the hardware `model` explicitly (**⋮ → Reconfigure** updates `host`, `port`, and `password`). If the diagnostics show an unknown `who13_code`, please attach the download to an issue so the code can be documented.
+
+### BTicino F460 connects and authenticates, but discovers no lights, shutters, or climate entities
+
+Log: ``Gateway model `F460` blocks remote LAN OpenWebNet traffic (BlockWho: 0, 1, 2, 4, 9, 14, 15, 18, 22, 29)`` and/or `Gateway rejected status request *#1*0## (NACK, 0 response(s))`; Repair issue: `unsupported_gateway_remote_blocked`.
+
+- **Cause**: BTicino's **F460** is exclusively for the **Home + Control** app and does **not** support OpenWebNet over LAN ([#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). Even though TCP port `20000`, HMAC-SHA256 authentication, and gateway identification (`WHO=1013` `OBJECT_MODEL = 132`, firmware `2.0.12` / `2.0.18`) succeed, stock F460 firmware blocks `WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29` (`BlockWho`) for every non-localhost client, so the gateway rejects status queries with `*#*0##` and suppresses bus events.
+- **Resolution**: There is no software setting or profile change that enables LAN OpenWebNet on a stock F460. For Home Assistant, replace the F460 with a **BTicino F461** (the dedicated third-party OpenWebNet server — note that per BTicino `ST-00002702`, **F460 and F461 cannot coexist on the same installation**) or use another supported OpenWebNet gateway (`F454`, `F455`, `F459`, `MyHomeServer1`, `MH202`, etc.). See [Hardware Compatibility](../getting-started/hardware-compatibility.md).
 
 ### `No module named 'custom_components.myhome.backup'`
 
@@ -56,7 +63,7 @@ Lighting states are queried at startup via `*#1*0##`. If a specific light remain
 
 ### Entities go unavailable for about a minute, then recover
 
-Log: `Event connection lost, reconnecting...` (OWNd) followed by a reconnect. This is normal on gateways that close idle event sockets (MH200 / MH201); the 60 s grace period keeps entities available across short drops. If it happens every few minutes, check the network path (Wi-Fi bridge, DHCP lease renewals, a second client stealing the session).
+Log: `Event connection lost, reconnecting...` (OWNd) followed by a reconnect. This is normal on gateways that close idle event sockets (MH200 / MH201); the 60 s grace period keeps entities available across short drops. Check the gateway device's **`Connected since`** diagnostic sensor (`sensor.<gateway>_connected_since`) to see when the last reconnect occurred (it updates even on brief `< 60 s` and in-band reconnects), or enable its disabled-by-default **`Event connections`** diagnostic counter (`sensor.<gateway>_event_connections`) to track reconnect frequency over time (see [Gateway Diagnostic Sensors](gateways.md#gateway-diagnostic-sensors)). If reconnects happen every few minutes, check the network path (Wi-Fi bridge, DHCP lease renewals, a second client stealing the session).
 
 ### A wall switch turned a light on, but Home Assistant still shows it off
 
@@ -74,6 +81,10 @@ Watch the card: if the actuator's own status frame (`*1*1*<where>##`) is missing
 - **Resolution**:
     - Reassign the `M = CEN` control (or the actuator) to a free `A`/`PL` address not used by any actuator, or remove/update the scenario trigger in **TiMH200N / MyHOME_Suite / MyHome_Up**. See [Scenario Controls & Pushbuttons](cen_cenplus.md#native-home-assistant-device-triggers).
     - As a temporary software-only workaround until the plant configuration is updated, add the colliding address (e.g. `1:61`) to **Settings → Devices & Services → MyHOME → Configure → Ignored addresses** so Home Assistant does not address it.
+
+### Changes to `myhome.yaml` have no effect
+
+Check **Settings → System → Repairs** for a [Legacy YAML Load Error](../diagnostics/repair-issues.md#legacy-yaml-load-error). One unsupported option can prevent the entire file from loading while existing devices keep their last imported settings. Check the file path in the warning, correct the error and reload the affected MyHOME gateway.
 
 ### A light or cover shows up twice, or as the wrong platform
 
@@ -95,9 +106,16 @@ Log: `Could not send message *#4*<ZPP>*15##`. An external probe (`N00`, e.g. a 3
     - **Resolution**: Delete the phantom entity in **Settings → Devices & services → Entities**. Removing the entity deletes its entry from Home Assistant's Entity Registry; Home Assistant then invokes `async_will_remove_from_hass()`, which confirms the registry entry is gone and permanently clears the repair issue from the Issue Registry. Because physical 3550 traffic is addressed to `#0`, bus sweeps will never resurrect or invent Zone 99. (If an installation physically contains a 99th zone thermostat, genuine traffic addressed to zone 99 will discover and manage it normally).
     - **YAML & Bus Coalescing**: When configured in `myhome.yaml` (e.g. `zone: "#0"` named `Centrale termoregolazione`), the YAML device and bus discovery coalesce cleanly on address `#0`, routing all broadcast traffic to the configured entity without creating a duplicate `Central Unit 0` entity (the default name of a central unit found on the bus; older versions called it `Climate Zone 0` until the first restart, and an entity created then keeps the id `climate.climate_zone_0`).
 
+### Thermostat setpoint reverts to a weekly schedule (or resets every Monday) on Home + Control (`MyHomeServer1` / `F460`)
+
+- **Cause**: On plants configured with the **Home + Control** app (`MyHomeServer1` or `F460`), weekly thermostat schedules are **managed by the Legrand / Netatmo Home + Control cloud**, not by OpenWebNet `WHO = 4`. Calling `climate.set_temperature` writes `*#4*Z*#14*TTTT*M##` to the SCS thermostat, which stays active only until Home + Control's scheduler pushes its next scheduled slot or weekly reset. OpenWebNet `WHO = 4` has no command to switch Home + Control zones into *"Manual until changed"* or to write/edit weekly schedules.
+- **Resolution**:
+    - **Recommended**: Keep a safe fallback weekly schedule in **Home + Control** and send temporary overrides from Home Assistant (if Home Assistant goes offline, the plant still follows the weekly schedule instead of freezing at the last manual setpoint).
+    - **Permanent manual control**: Switch each thermostat individually to *"Manual until changed"* in the **Home + Control** app, or manage schedule/manual state through the **Legrand / Netatmo Home + Control cloud API**. See [Home + Control Weekly Schedules](climate.md#home-control-weekly-schedules).
+
 ### Cover position is wrong
 
-- **Timed covers (`F411/2`, `F411/4`, `F411U2`, standard `F401`)**: Timed covers estimate position from the travel time. Calibrate it (`myhome.calibrate_cover` or the device's **Calibrate travel time** button) or measure it with a stopwatch and save it with `myhome.set_cover_travel_time`. A full open or close resynchronises the estimate.
+- **Timed covers (`F411/2`, `F411/4`, `F411U2`, standard `F401`)**: Timed covers estimate position from the travel time. Calibrate it in the **MyHOME** panel (**Covers · WHO 2 → Calibration**, reachable directly from the timed cover device's configuration link), run `myhome.calibrate_cover`, or measure it with a stopwatch and save it with `myhome.set_cover_travel_time`. A full open or close resynchronises the estimate.
 - **Cover stuck at `50%`, no `travel_time_down` / `travel_time_up` attributes, and calibration fails with `"{name} reports its position"`**: The cover has `advanced: true` (or `advanced_shutter: true` / `strategy: native`) set in `/config/myhome.yaml` on a standard actuator (such as an `F411/2` or `F411/4`) that does not support OpenWebNet Dimension 10 position reporting (`*#2*<WHERE>*10##` times out at startup). Remove `advanced: true` / `advanced_shutter: true` from `/config/myhome.yaml` and reload the MyHOME integration so the cover uses the timed position engine and accepts travel-time calibration ([#761](https://github.com/OpenWebNet-HA/MyHOME/issues/761)).
 - **Position-reporting actuators (Dimension 10)**: Actuators that natively report calibrated position (`67557`, `H4661M2`, `LN4661M2`, `F401` in advanced mode) auto-promote to `native` (`advanced: true`) as soon as they emit a calibrated `Dimension 10` frame (`0..100`) and persist across restarts. If yours remains in timed mode, check whether it reports `LEVEL = 255` (uncalibrated end-stops — run the actuator's physical end-stop learning procedure) or whether `myhome.yaml` / saved `cover_travel_times` calibration is pinning it to timed mode; you can also set `advanced: true` (`advanced_shutter: true`) explicitly in `myhome.yaml`.
 
@@ -161,9 +179,9 @@ Single-session gateways (MH200 / MH200N / MH201) need the inter-frame pacing of 
 
 The card renders in the browser's local time zone; a difference to the logbook means the browser and Home Assistant have different zones (the 2 h offset of 2.0.0b12 was issue #305 and is fixed).
 
-### `Send frame` in the card is greyed out or returns `Unauthorized`
+### The Bus Monitor card shows `Unauthorized`, or `Send frame` is greyed out
 
-It needs the **I understand the risk** checkbox and an administrator user; a raw frame can arm or disarm the alarm. Kiosk and long-lived tokens created by non-admins are refused by design.
+All Bus Monitor WebSocket endpoints (`stream`, `history`, `info`, `check_frame`, `send`, `clear`, and `myhome/cover/calibration_trace`) require an **administrator** user (`@require_admin`), because raw SCS traffic exposes household security/presence activity and a raw `*5*…##` frame can arm or disarm the alarm. Kiosk and long-lived tokens created by non-admins are refused by design. For **Send frame**, an administrator must also tick the **I understand the risk** checkbox first (and the frame must pass Firmware Oracle crash preflight).
 
 ### Multi-Gateway & Shared-Bus Behaviour
 

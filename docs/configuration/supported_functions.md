@@ -10,7 +10,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | :---: | :--- | :--- | :---: | :--- |
 | 0 | Scenarios (scenario modules) | — | ⚙️ | Send `*0*<what>*<where>##` with `myhome.send_message`; no entity is created. |
 | 1 | Lighting | `light`, `switch`, `cover`, `binary_sensor`, `sensor` | ✅ | Lighting actuators, declared relay switches & impulse covers, motion/lux sensors; see the platform tables below. |
-| 2 | Automation (shutters, blinds) | `cover` | ✅ | Timed, position-reporting, and Venetian slat-tilt actuators. |
+| 2 | Automation (shutters, blinds) | `cover`, `number`, device triggers | ✅ | Timed, position-reporting (with `minimum_position_step` config `number`), and Venetian slat-tilt actuators, plus gateway-level centralized shutter device triggers. |
 | 3 | Load control (legacy) | — | ❌ | F421 load disconnection; not implemented. |
 | 4 | Thermoregulation | `climate`, `switch`, `binary_sensor`, `sensor` | ✅ | Zone thermostats, central units 3550 (`#0`) and 4695 (`#0#1`), probe-less thermo actuator switches, zone-0 circulation pump binary sensors (`0#1`..`0#9`), probes. |
 | 5 | Burglar alarm | `alarm_control_panel` | 👁️ | Central unit status (read-only) plus `myhome_alarm_event` on the event bus; arm/disarm through installer-programmed AUX frames — see [alarm](alarm.md#arming-and-disarming). |
@@ -21,10 +21,10 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | 13 | Gateway management | — | ⚙️ | Clock sync (`myhome.sync_time`), firmware / model / identity for the device registry and diagnostics. |
 | 14 | Actuator lock | `button` | ✅ | Lock / unlock buttons on every light, switch and cover device. |
 | 15 | CEN scenario pushbuttons | device triggers | ✅ | Short / long press and short / long release (buttons `00..31`), `myhome_cen_event`. |
-| 16 | Sound system | `media_player`, `number`, `button` | ✅ | F441 / F441M matrices, F500 / F500N FM radio tuners, streaming proxy for network decoders. |
+| 16 | Sound system | `media_player`, `number`, `button` | ✅ | F441 / F441M matrices, F500 / F500N FM radio tuners, streaming proxy for network decoders, native audio announcements (`MEDIA_ANNOUNCE` & `myhome.announce`). |
 | 17 | Scenario programmer (scenes) | — | 👁️ | Fires `myhome_scene_event` on scene start/stop/enable/disable; no entity is created. |
-| 18 | Energy management | `sensor` | ✅ | Instantaneous active power (W) and total / daily / monthly energy counters (Wh). |
-| 22 | Sound diffusion (audio matrix & FM tuner) | `media_player`, `number`, `button` | ✅ | F500 / F500N FM tuner control and telemetry (`5#2#S` / `2#S`) on dual-stack gateways (including `H/L4684` FW ≥ `6.0.0`) and `WHO 22`-only gateways (`MyHomeServer1`, `F461`), plus active-source area routing (`4#<area>`) on dual-stack plants (room amplifier discovery and zone commands require `WHO 16`). |
+| 18 | Energy management | `sensor`, `binary_sensor`, `button` | ✅ | Instantaneous active power (W), total / daily / monthly energy counters (Wh), and F522 / F523 load-control actuator Dimension 71 status (`binary_sensor`) + Enable / Force / End-force buttons (`71#0`..`763#0`). |
+| 22 | Sound diffusion (audio matrix & FM tuner) | `media_player`, `number`, `button` | ✅ | Full room amplifier zone discovery (`3#A#P` / `5#3#A#P`), power, volume, 2-frame immediate-ACK matrix routing, Dynamic Proxy streaming, speaker groups, and native announcements (`MEDIA_ANNOUNCE` & `myhome.announce`) on `WHO 22`-only gateways (`MyHomeServer1`, `F461`, `3488`; stock `F460` blocks `WHO 22` over LAN via `BlockWho`), F500 / F500N FM tuner control and telemetry (`5#2#S` / `2#S`) across `WHO 22`-only and dual-stack gateways, plus active-source area routing (`4#<area>`) on dual-stack plants. |
 | 24 | Lighting management (commercial) | — | ❌ | BMNE500 / BMview controllers; not implemented. |
 | 25 | CEN+ pushbuttons and dry contacts | device triggers, `binary_sensor`, `switch` | ✅ | Short / long press, hold repeat, release, rotary dials (`myhome_cenplus_event`), Scenario Plus actions `WHAT = 11..15` (`myhome_scenario_plus_event` + `CEN+ Scenario Plus Control` devices), F482 / 3477 dry contacts, and per-device **Invert state** configuration switches. |
 
@@ -41,7 +41,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | Colour temperature (DALI DT8) | ✅ | Dimension 14, 2000–6535 K; learned from the first colour frame. |
 | HS / RGB colour | ✅ | Learned from the first colour frame; modes accumulate, they never replace each other. |
 | Hardware timer | ✅ | `myhome.turn_on_timed`: the actuator switches off by itself. |
-| Group / area / general commands from wall switches | ✅ | `LightingResyncManager` runs a `500 ms` debounced status sweep (`broadcast_resync`, enabled by default), updates declared `light:` group entities (`where: '#1'`..`'#255'` with optional `members:`), and fires `myhome_group_light_event` / `myhome_area_light_event` / `myhome_general_light_event`. |
+| Group / area / general commands from wall switches | ✅ | `LightingResyncManager` runs a `500 ms` debounced status sweep (`broadcast_resync`, enabled by default), updates declared `light:` group entities (`where: '#1'`..`'#255'` with optional `members:`), and fires `myhome_group_light_event` / `myhome_area_light_event` / `myhome_general_light_event`. On OpenZigBee USB gateways, wireless `WHAT 32` toggle senders fire `myhome_zigbee_light_event` (`message`, `where`, `event: "toggle"`, `gateway_mac`, and `entry_id`). |
 
 ### `switch` (WHO 1 / 4 / 9 / 25)
 
@@ -94,7 +94,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | Trigger (panic) | ❌ | Not sent; no capture shows the central unit accepting it. |
 | Zone status | 👁️ | The panel follows the central unit and the zone-0 broadcast; individual zones are not entities (limitations). |
 
-### `binary_sensor` (WHO 1 / 4 / 9 / 25)
+### `binary_sensor` (WHO 1 / 4 / 9 / 18 / 25)
 
 | Function | Status | Notes |
 | :--- | :---: | :--- |
@@ -102,6 +102,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | Auxiliary channels (WHO 9) | ✅ | AUX 0–9 (declared under `binary_sensor:` in `myhome.yaml`; not auto-discovered from bus traffic). |
 | Motion / presence (WHO 1) | ✅ | Motion frames of lighting sensors (auto-discovered); a timeout restores `off`. |
 | Zone-0 circulation pump actuators (WHO 4) | 👁️ | `F430/2` / `F430/4` zone-0 circulation pump relays (`0#1`..`0#9`, configured via UI subentry flow with blank commands or `myhome.yaml`; `device_class: running`, live Dimension 20 state, and `requesting_zones` from `WHAT 4001`/`4002`). |
+| Load-control actuator disconnected status (WHO 18) | ✅ | BTicino `F522` / `F523` load-control actuators (`71#0`..`763#0`, auto-discovered from `Dimension 71` frames or declared under `binary_sensor:` in `myhome.yaml`; `device_class: problem`, `on` = load disconnected/shed by load control, with `forced`, `below_threshold` — boolean on `advanced` `F522` units, `null` on non-sensing `basic` `F523` units — `protection`, `local_phase`, `advanced`, `advanced_mode`, and `where` attributes). Independent from WHO 1 `light` entities. |
 | Inverted contacts | ✅ | Per-device **Invert state** configuration switch (`EntityCategory.CONFIG`) on WHO 25 and WHO 9 devices, or `inverted: true` in `myhome.yaml`. |
 
 ### `sensor` (WHO 1 / 4 / 18)
@@ -110,17 +111,18 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | :--- | :---: | :--- |
 | Instantaneous power (W) | ✅ | Push-driven; `myhome.start_sending_instant_power` requests a burst of readings (`myhome.stop_sending_instant_power` stops it). |
 | Energy total / today / month (Wh) | ✅ | Today and month are **disabled by default**. |
-| Temperature (zones and probes) | ✅ | Confirmed non-central `WHO = 4` climate zones automatically expose a strictly passive (`should_poll = False`) companion temperature `sensor` (`°C`, `state_class: measurement`, `RestoreSensor`) attached to the zone device for Long-Term Statistics; standalone probes (`WHERE ≥ 100` or Dimension 15) auto-discover independently (polled only when silent), and explicit `sensor:` entries in `myhome.yaml` remain supported without duplicates. |
+| Temperature (zones and probes) | ✅ | Confirmed `WHO = 4` climate zones (`1..99` and 4-zone `4695` central units `#0#1`..`#0#96`; 99-zone `#0` has no room probe) automatically expose a strictly passive (`should_poll = False`) companion temperature `sensor` (`°C`, `state_class: measurement`, `RestoreSensor`) attached to the zone/central-unit device for Long-Term Statistics; standalone probes (`WHERE ≥ 100` or Dimension 15) auto-discover independently (polled only when silent), and explicit `sensor:` entries in `myhome.yaml` remain supported without duplicates. |
 | Proportional 0–10 V actuator output level (`%`) | ✅ | Auto-discovered strictly for explicit `Z#N` (`1 <= Z <= 99`, `1 <= N <= 9`) `Dimension 20` reports (`*#4*Z#N*20*100..200##`) and attached to the zone's `climate` device; inherits `SensorEntity` (`unknown` after restart until the first bus report) and registers `watch_zone_actuators` (startup/reconnect) plus `homeassistant.update_entity` where supported. Discrete `0..22` actuators create no extra entities. |
 | Illuminance (lux) | ✅ | WHO 1 light sensors. |
 | Humidity | ✅ | Dynamically created passive companion `sensor` (`%`, `state_class: measurement`) attached to the zone's `climate` device only when the zone reports `Dimension 60` humidity, restores prior humidity state, or configures `humidity: true`; never polls `*#4*Z*60##`. |
+| Gateway diagnostic sensors (`Connected since`, `Event connections`) | ✅ | Integration-level event-session telemetry on every gateway device (`EntityCategory.DIAGNOSTIC`, zero bus frames): `Connected since` (`device_class: timestamp`, enabled by default, tracks this gateway's own grace-filtered availability independently of warm standby) and `Event connections` (`state_class: total_increasing`, **disabled by default**). |
 
-### `button` (WHO 14 / 2 / 16 / 22)
+### `button` (WHO 14 / 16 / 18 / 22)
 
 | Function | Status | Notes |
 | :--- | :---: | :--- |
-| Lock / unlock actuator | ✅ | On every light, switch and cover device (`EntityCategory.CONFIG`) on gateways that accept outbound `WHO = 14` commands. Omitted and pruned on `F450` and `F455` (whose firmware rejects outbound `*14*0/1*<WHERE>##` before the bus with `*#*0##` NACK, unless backed by a `WHO = 14`-capable shared-bus secondary), while passive `*14*0/1*<WHERE>##` event tracking stays active on `F455`. A press waits for the gateway's answer and raises an error when the gateway rejects the frame with NACK (`command_rejected`, e.g. an unpopulated address `*14*0*99##` on `F461` / `MyHomeServer1`, `tests/fixtures/traces/f461_who14_live_2026-10-18/README.md`), when the frame could not be delivered (`command_not_delivered`), or when it was not confirmed within 15 s (`command_not_confirmed`). |
-| Calibrate travel time | ✅ | On every timed cover device, plus *Calibrate all covers* on the gateway device. |
+| Lock / unlock actuator | ✅ | On every light, switch and cover device (`EntityCategory.CONFIG`) on gateways that accept outbound `WHO = 14` commands. Omitted and pruned on `F450`, `F455`, and `L4686SDK` (whose firmware rejects outbound `*14*0/1*<WHERE>##` before the bus with `*#*0##` NACK, unless backed by a `WHO = 14`-capable shared-bus secondary), while passive `*14*0/1*<WHERE>##` event tracking stays active on `F455` and `L4686SDK`. A press waits for the gateway's answer and raises an error when the gateway rejects the frame with NACK (`command_rejected`, e.g. an unpopulated address `*14*0*99##` on `F461` / `MyHomeServer1`, `tests/fixtures/traces/f461_who14_live_2026-10-18/README.md`), when the frame could not be delivered (`command_not_delivered`), or when it was not confirmed within 15 s (`command_not_confirmed`). |
+| Load-control actuator Enable / Force / End force | ✅ | On every discovered or configured `WHO = 18` `F522` / `F523` load-control actuator (`71#0`..`763#0`): **Enable** (`*18*71*7N#0##`), **Force** (`*18*73*7N#0##`, device default forcing duration), and **End force** (`*18*74*7N#0##`). Omitted and pruned on gateways without WHO 18 actuator support (`F450`, `F453`, `H4684`, `MH200`). Each press waits for gateway confirmation and raises `HomeAssistantError` on NACK or delivery failure. |
 | FM tuner seek up / down | ✅ | Companion *Seek up* and *Seek down* buttons on every declared F500 / F500N `Audio Source` device (`WHO 16` `*16*5000/5100*10S##` or `WHO 22` `*22*5/6*2#S##`). |
 
 ### `number` (WHO 2 / 16 / 22)
@@ -134,13 +136,14 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 
 | Function | Status | Notes |
 | :--- | :---: | :--- |
-| On / off, volume, mute, source 1–4 | ✅ | Per zone / amplifier. |
+| On / off, volume, mute, source 1–4 | ✅ | Per zone / amplifier (`WHO 16` on `WHO 16` / dual-stack gateways; native `WHO 22` `3#A#P` commands and 2-frame matrix routing on `WHO 22`-only gateways `MyHomeServer1`, `F461`, `3488`; stock `F460` blocks `WHO 22` over LAN via `BlockWho`). |
 | FM radio tuner sources (F500 / F500N) | ✅ | Power on/off, stored presets (`Station 1`–`5` by default, dynamically expanding up to `Station 1`–`15` on `WHO 22`), RDS programme text, custom `tuner_pictures` (`MHz=URL`), Media Browser (`BROWSE_MEDIA`), direct frequency tuning (`myhome.tuner_set_frequency` / `play_media`), hardware seek (`myhome.tuner_seek_up` / `tuner_seek_down`), and preset storage (`myhome.tuner_store_station`). |
-| Streaming (play, pause, next, previous) | ✅ | Only when decoders are mapped in the options flow: the zone becomes a Music Assistant / Spotify target and routes the matrix to a free decoder. |
+| Streaming (play, pause, next, previous) | ✅ | Only when decoders are mapped in the options flow: the zone becomes a Music Assistant / Spotify target and routes the matrix (`WHO 16` or `WHO 22`) to a free decoder. |
 | Media metadata | 👁️ | Mirrored from the decoder while a stream is active, or decoded from live FM RDS on tuner sources. |
-| Speaker groups | ✅ | Home Assistant `join` / `unjoin`, optional `auto_join_streaming`, and Music Assistant sync groups: rooms of a group share one decoder and one source (Environment `0` zones `01`–`09` omit `GROUPING`). See [Multi-Room Audio Grouping](media_player.md#multi-room-audio-grouping-music-assistant-home-assistant). |
+| Speaker groups | ✅ | Home Assistant `join` / `unjoin`, optional `auto_join_streaming`, and Music Assistant sync groups: rooms of a group share one decoder and one source (Environment `0` zones `01`–`09` omit `GROUPING` unless an explicit `WHO 22` `output_area` `1`–`9` is known/configured). See [Multi-Room Audio Grouping](media_player.md#multi-room-audio-grouping-music-assistant-home-assistant). |
+| Audio announcements (`MEDIA_ANNOUNCE` & `myhome.announce`) | ✅ | Available on both `WHO 16` and `WHO 22`-only room zones once at least one streaming decoder is mapped in Options: supports standard `play_media(..., announce=True)` (with 50 ms `tts.speak` multi-zone coalescing and active group-leader expansion) and `myhome.announce` (optional `ffmpeg` single-stream chime + `lead_in_ms` merge, Music Assistant `sync_group` zero-dissolution pause/resume, and atomic hardware/volume/group restore). See [Native Announcements & Intercom](media_player.md#native-announcements-intercom). |
 
-### Device triggers (WHO 15 / 25)
+### Device triggers (WHO 2 / 15 / 25)
 
 | Trigger | CEN (`WHO = 15`) | CEN+ (`WHO = 25`) |
 | :--- | :---: | :---: |
@@ -153,9 +156,17 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 
 Buttons `0`–`31` (`button_0`..`button_31`) per device for both CEN and CEN+; every trigger carries the gateway MAC so multi-gateway plants do not cross-fire.
 
+In addition to the 9 CEN / CEN+ pushbutton and rotary trigger types above (which are suppressed on USB/serial `3578` OpenZigBee gateway devices), every MyHOME gateway device exposes **3 centralized shutter (`WHO = 2`) device triggers** driven by general automation broadcasts (`myhome_general_automation_event`, covering `WHERE = 0`, `0#4#<interface>`, and `0#9` on `3578` OpenZigBee gateways):
+
+| Gateway Trigger | Bus Broadcast (`WHO = 2`) | Notes |
+| :--- | :--- | :--- |
+| Centralized shutter open (`centralized_shutter_open`) | `*2*1*0##` | Scoped to the parent gateway MAC. |
+| Centralized shutter close (`centralized_shutter_close`) | `*2*2*0##` | Scoped to the parent gateway MAC. |
+| Centralized shutter stop (`centralized_shutter_stop`) | `*2*0*0##` | Scoped to the parent gateway MAC. |
+
 ## Services
 
-All services are documented in the [Services Reference](services.md): `send_message`, `turn_on_timed`, `sync_time`, `start_sending_instant_power`, `stop_sending_instant_power`, `sweep_bus`, `calibrate_cover`, `stop_cover_calibration`, `set_cover_travel_time`, `reset_cover_travel_time`, `tuner_seek_up`, `tuner_seek_down`, `tuner_set_frequency`, `tuner_store_station`, `send_scenario_plus_command`, `cancel_cover_request`, `acknowledge_cover_fault`.
+All services are documented in the [Services Reference](services.md): `send_message`, `turn_on_timed`, `sync_time`, `start_sending_instant_power`, `stop_sending_instant_power`, `sweep_bus`, `calibrate_cover`, `stop_cover_calibration`, `set_cover_travel_time`, `reset_cover_travel_time`, `tuner_seek_up`, `tuner_seek_down`, `tuner_set_frequency`, `tuner_store_station`, `send_scenario_plus_command`, `cancel_cover_request`, `acknowledge_cover_fault`, `start_bus_recording`, `stop_bus_recording`, `bus_recording_status`, `announce`.
 
 ## Diagnostics and tooling
 
@@ -163,5 +174,5 @@ All services are documented in the [Services Reference](services.md): `send_mess
 | :--- | :---: | :--- |
 | Config-entry diagnostics download | ✅ | Gateway identity, profile, queue depth, bus-monitor ring buffer; credentials redacted. |
 | Bus monitor Lovelace card | ✅ | Live trace, sweep, export, raw send (administrators only). |
-| Repair issues | ✅ | Gateway model contradicted by the WHO 13 device type; password rejected (native reauth). |
-| Gateway diagnostic entities (latency, reconnects) | ❌ | Not exposed as entities; use the diagnostics download and the card. |
+| Repair issues | ✅ | 22 self-clearing and interactive repair issues across gateway identity/auth/timezone/F460 LAN block, shared-bus topology & warm-standby failover, heating central units & unresponsive zones, unmapped actuator statuses, bus collision storms, audio decoder companions, legacy YAML import, and cover calibration cutoffs — see [Home Assistant Repairs](../diagnostics/repair-issues.md). |
+| Gateway connection diagnostic sensors (`Connected since`, `Event connections`) | ✅ | `EntityCategory.DIAGNOSTIC` sensors on every gateway device (`Connected since` timestamp enabled by default; `Event connections` `total_increasing` counter disabled by default). Latency and frame traces remain in the diagnostics download and Bus Monitor card. |

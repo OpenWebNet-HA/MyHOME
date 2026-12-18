@@ -458,11 +458,12 @@ def test_the_models_whose_valve_only_zones_are_read(hass: HomeAssistant, model: 
     assert _handler(hass, model).asks_every_actuator_at_start is True
 
 
+@pytest.mark.parametrize("model", ["F461", "L4686SDK"])
 async def test_the_central_unit_s_status_is_not_asked_again_right_after_the_sweep(
-    hass: HomeAssistant, fast_bus_pacing: None, no_entity_base: None, monkeypatch: pytest.MonkeyPatch
+    model: str, hass: HomeAssistant, fast_bus_pacing: None, no_entity_base: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Live F461, 2026-11-18: `*#4*#0##` at 16:00:58.889 (the sweep) and at 16:01:08.227 (the new entity's poll)."""
-    handler = _acknowledged(_handler(hass, "F461"))
+    handler = _acknowledged(_handler(hass, model))
     assert handler.central_status_just_asked is False
     await handler.initial_discovery()
     await hass.async_block_till_done(wait_background_tasks=True)
@@ -482,12 +483,12 @@ async def test_the_central_unit_s_status_is_not_asked_again_right_after_the_swee
     assert handler.central_status_just_asked is False  # no longer fresh
 
 
-async def test_the_f455_sweep_does_not_ask_the_central_unit(hass: HomeAssistant, fast_bus_pacing: None) -> None:
+async def test_the_f455_sweep_defers_the_central_unit(hass: HomeAssistant, fast_bus_pacing: None) -> None:
     handler = _acknowledged(_handler(hass, "F455"))
     await handler.initial_discovery()
     await hass.async_block_till_done(wait_background_tasks=True)
-    assert "*#4*#0##" not in _drain(handler)
-    assert handler.central_status_just_asked is False
+    assert _drain(handler)[-1] == "*#4*#0##"
+    assert handler.central_status_just_asked is True
 
 
 async def test_a_temperature_read_that_was_not_written_in_time_is_withdrawn(
@@ -506,14 +507,17 @@ def test_the_hardware_table_names_what_the_sweep_sends_in_place_of_the_general_r
     """Audit: "WHO 1, 2, 18 (firmware drops `*#4*0##`)" next to notes that list two WHO 4 requests."""
     for row in ugp.GATEWAY_DISCOVERY_METADATA:
         handler = _handler(hass, str(row["profile_name"]))
-        if str(row["profile_name"]) == "F460":
-            handler.gateway.host = "127.0.0.1"
         general = ugp.GENERAL_ZONE_STATUS in ugp.cast_list(row.get("sweep_omits"))
         sent = [frame for frame in handler._discovery_frames() if frame.startswith("*#4*")]
-        assert sent == (ugp.cast_list(row.get("sweep_replaces")) if general else [ugp.GENERAL_ZONE_STATUS]), row["model"]
+        expected = (
+            []
+            if not handler._profile_supports_who(4)
+            else (ugp.cast_list(row.get("sweep_replaces")) if general else [ugp.GENERAL_ZONE_STATUS])
+        )
+        assert sent == expected, row["model"]
     table = ugp.generate_gateway_discovery_table()
-    assert "WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in table
-    assert "WHO 1, 2, 5, 16 (firmware drops `*#4*0##`) |" in table  # an MH200: nothing is sent in its place
+    assert "WHO 1, 2, 18 (firmware drops `*#4*0##`; inline `*#4*#0##`, `*#4*0#0*20##`, `*#4*0*60##`) |" in table
+    assert "WHO 1, 2, 5, 16 (firmware drops `*#4*0##`; deferred `*#4*#0##`) |" in table
 
 
 # ---------------------------------------------------------------- an outside audit of faed68d3
