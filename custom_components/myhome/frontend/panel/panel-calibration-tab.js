@@ -2324,10 +2324,13 @@ export class CalibrationTab {
     if (this._layer && this._layerAt) {
       return href === this._layerAt && view.history.state?.myhomeCalibration !== this._layer;
     }
-    const pendingId = this._pendingCover?.layer;
-    if (pendingId) {
-      const knownAt = layerUrls.get(pendingId);
-      return (!knownAt || href === knownAt) && view.history.state?.myhomeCalibration !== pendingId;
+    if (
+      this._pendingCover?.layer != null &&
+      this._pendingCover.layerAt &&
+      href === this._pendingCover.layerAt &&
+      view.history.state?.myhomeCalibration !== this._pendingCover.layer
+    ) {
+      return true;
     }
     return false;
   }
@@ -2358,10 +2361,14 @@ export class CalibrationTab {
     const view = this._context?.host?.ownerDocument?.defaultView;
     const currentEntryLayer = () => {
       const candidate = view?.history?.state?.myhomeCalibration;
-      if (!Number.isInteger(candidate) || candidate <= 0) return null;
-      if (this._pendingLayerPop?.id === candidate || this._inflightLayerPop?.id === candidate) return null;
+      if (!Number.isInteger(candidate) || candidate <= 0) return { layer: null, layerAt: null };
+      if (this._pendingLayerPop?.id === candidate || this._inflightLayerPop?.id === candidate) {
+        return { layer: null, layerAt: null };
+      }
       const knownAt = layerUrls.get(candidate);
-      return !knownAt || knownAt === view.location.href ? candidate : null;
+      return !knownAt || knownAt === view.location.href
+        ? { layer: candidate, layerAt: view.location.href }
+        : { layer: null, layerAt: null };
     };
     const reconcileLayer = () => {
       if (this._layer && view?.history && view.history.state?.myhomeCalibration !== this._layer) {
@@ -2374,7 +2381,7 @@ export class CalibrationTab {
       if (!replace) return false;
       const inCurrentGateways = Boolean(this._context?.gateways?.some((entry) => entry.entry_id === entryId));
       if (!inCurrentGateways) {
-        this._pendingCover = { entryId, entityId, returnTo: onReturn, layer: currentEntryLayer() };
+        this._pendingCover = { entryId, entityId, returnTo: onReturn, ...currentEntryLayer() };
         return true;
       }
       const key = JSON.stringify([entryId, entityId]);
@@ -2406,12 +2413,12 @@ export class CalibrationTab {
       const row = this._rows.get(entryId);
       if (!row || (!row.data && !row.error && !row.removed)) {
         this.dismissOverlay();
-        this._pendingCover = { entryId, entityId, returnTo: onReturn, layer: currentEntryLayer() };
+        this._pendingCover = { entryId, entityId, returnTo: onReturn, ...currentEntryLayer() };
         return true;
       }
       return false;
     }
-    this._pendingCover = { entryId, entityId, returnTo: onReturn, layer: currentEntryLayer() };
+    this._pendingCover = { entryId, entityId, returnTo: onReturn, ...currentEntryLayer() };
     if (this._context) this._render();
     return true;
   }
@@ -2673,6 +2680,7 @@ export class CalibrationTab {
                   }
                   const { myhomeCalibration, ...rest } = view.history.state;
                   void myhomeCalibration;
+                  layerUrls.delete(id);
                   try { view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href); } catch { /* no history */ }
                 } else {
                   return;
@@ -2708,6 +2716,7 @@ export class CalibrationTab {
         }
         const { myhomeCalibration, ...rest } = state;
         void myhomeCalibration;
+        layerUrls.delete(id);
         view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href);
       } catch { /* no history */ }
     };
@@ -2730,10 +2739,13 @@ export class CalibrationTab {
   }
 
   _popped(event) {
-    if (!this._layer && this._pendingCover?.layer && event?.state?.myhomeCalibration !== this._pendingCover.layer) {
-      const back = this._pendingCover.returnTo;
+    if (!this._layer && this._pendingCover?.layer != null && event?.state?.myhomeCalibration !== this._pendingCover.layer) {
+      const view = this._context?.host?.ownerDocument?.defaultView;
+      const { returnTo: back, layerAt } = this._pendingCover;
       this._pendingCover = null;
-      if (back) queueMicrotask(() => { try { back(); } catch (error) { console.error(error); } });
+      if (back && (!layerAt || view?.location?.href === layerAt)) {
+        queueMicrotask(() => { try { back(); } catch (error) { console.error(error); } });
+      }
       return;
     }
     const id = this._layer;

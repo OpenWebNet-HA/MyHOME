@@ -2423,3 +2423,243 @@ test("URL-sync popstate onto an entry retaining &cover= defers _layerPush out of
     await tick(4);
   }
 });
+
+test("Persisted reload/evicted myhomeCalibration layer does not swallow unrelated popstate navigations while overview WS is in flight", async () => {
+  const data = baseInventory();
+  const makeDelayedOverviewHass = () => {
+    const waiters = [];
+    const hass = {
+      language: "en",
+      states: {
+        "cover.cucina": { state: "open", attributes: { friendly_name: "Tapparella cucina" } },
+        "cover.salotto": { state: "open", attributes: { friendly_name: "Tapparella salotto" } },
+        "cover.garage": { state: "closed", attributes: { friendly_name: "Tapparella garage" } },
+      },
+      connection: { subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} },
+      callWS: async (message) => {
+        if (message.type === "myhome/panel/inventory") return structuredClone(data);
+        if (message.type === "myhome/cover_profiles/overview") {
+          await new Promise((resolve) => waiters.push(resolve));
+          return overviewFor(message.entry_id);
+        }
+        if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+        return { session: null };
+      },
+    };
+    const flushOverviews = () => {
+      for (const resolve of waiters.splice(0)) resolve();
+    };
+    return { hass, flushOverviews };
+  };
+
+  // 1. Reload on cover.cucina (persisted layer id unknown to layerUrls), Back to another gateway (?entry_id=two) while overview is in flight
+  {
+    const { hass, flushOverviews } = makeDelayedOverviewHass();
+    window.history.replaceState(null, "", "/myhome?entry_id=two");
+    window.history.pushState(
+      { myhomeCalibration: 777 },
+      "",
+      "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+    );
+    const panel = document.createElement("myhome-panel");
+    panel.panel = { url_path: "myhome" };
+    panel.hass = hass;
+    document.body.append(panel);
+    try {
+      await tick(6);
+      assert.equal(panel._calibrationTab._pendingCover?.layer, 777);
+      assert.ok(panel._calibrationTab._pendingCover?.layerAt?.endsWith("/myhome?entry_id=one&tab=calibration&cover=cover.cucina"));
+
+      window.history.back();
+      await tick(6);
+      flushOverviews();
+      await tick(8);
+
+      assert.equal(window.location.search, "?entry_id=two");
+      assert.equal(panel._entryId, "two", "Back to another gateway must not be swallowed by persisted pending layer");
+      assert.equal(panel._coverView, "devices");
+      assert.equal(openCard(panel.shadowRoot), null);
+    } finally {
+      flushOverviews();
+      panel.remove();
+      document.body.replaceChildren();
+      await tick(4);
+    }
+  }
+
+  // 2. Reload on cover.cucina (persisted layer id 778), Forward to cover.salotto while overview is in flight
+  {
+    const { hass, flushOverviews } = makeDelayedOverviewHass();
+    window.history.replaceState(
+      { myhomeCalibration: 778 },
+      "",
+      "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+    );
+    window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.salotto");
+    window.history.back();
+    await tick(4);
+
+    const panel = document.createElement("myhome-panel");
+    panel.panel = { url_path: "myhome" };
+    panel.hass = hass;
+    document.body.append(panel);
+    try {
+      await tick(6);
+      assert.equal(panel._calibrationTab._pendingCover?.layer, 778);
+
+      window.history.forward();
+      await tick(6);
+      flushOverviews();
+      await tick(8);
+
+      assert.equal(window.location.search, "?entry_id=one&tab=calibration&cover=cover.salotto");
+      assert.equal(openCard(panel.shadowRoot)?.dataset.entity, "cover.salotto", "Forward to another cover must open cover.salotto");
+    } finally {
+      flushOverviews();
+      panel.remove();
+      document.body.replaceChildren();
+      await tick(4);
+    }
+  }
+
+  // 3. Reload on cover.cucina (persisted layer id 779), Back to calibration list (no &cover=) while overview is in flight, then Forward back to cover.cucina
+  {
+    const { hass, flushOverviews } = makeDelayedOverviewHass();
+    window.history.replaceState(null, "", "/myhome?entry_id=one&tab=calibration");
+    window.history.pushState(
+      { myhomeCalibration: 779 },
+      "",
+      "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+    );
+    const panel = document.createElement("myhome-panel");
+    panel.panel = { url_path: "myhome" };
+    panel.hass = hass;
+    document.body.append(panel);
+    try {
+      await tick(6);
+      assert.equal(panel._calibrationTab._pendingCover?.layer, 779);
+
+      window.history.back();
+      await tick(6);
+      flushOverviews();
+      await tick(8);
+
+      assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+      assert.equal(panel._urlQuery, JSON.stringify(["one", "calibration", null]));
+      assert.equal(openCard(panel.shadowRoot), null);
+
+      window.history.forward();
+      await tick(6);
+      flushOverviews();
+      await tick(8);
+
+      assert.equal(window.location.search, "?entry_id=one&tab=calibration&cover=cover.cucina");
+      assert.equal(openCard(panel.shadowRoot)?.dataset.entity, "cover.cucina", "Subsequent Forward must reopen cover.cucina");
+    } finally {
+      flushOverviews();
+      panel.remove();
+      document.body.replaceChildren();
+      await tick(4);
+    }
+  }
+});
+
+test("Cold <myhome-panel> mount handles rapid double-Back while myhome/panel/inventory WS is in flight without reopening cover or truncating Forward history", async () => {
+  const data = baseInventory();
+  const origPushState = window.history.pushState.bind(window.history);
+  let resolveInventory;
+  const coldHass = {
+    language: "en",
+    states: {
+      "cover.cucina": { state: "open", attributes: { friendly_name: "Tapparella cucina" } },
+    },
+    connection: { subscribeMessage: async () => () => {}, subscribeEvents: async () => () => {} },
+    callWS: async (message) => {
+      if (message.type === "myhome/panel/inventory") {
+        if (resolveInventory === undefined) {
+          await new Promise((resolve) => { resolveInventory = resolve; });
+        }
+        return structuredClone(data);
+      }
+      if (message.type === "myhome/cover_profiles/overview") return overviewFor(message.entry_id);
+      if (message.type === "myhome/cover_calibration/batch_status") return { active: false };
+      return { session: null };
+    },
+  };
+
+  // Build history stack: /lovelace/0 -> Entry 1 (&cover=cover.cucina) -> Entry 2 ({ myhomeCalibration: 780 }) -> Entry 3 (/config/repairs)
+  window.history.replaceState({ root: true }, "", "/lovelace/0");
+  window.history.pushState({ from: "/lovelace/0" }, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  window.history.pushState(
+    { from: "/lovelace/0", myhomeCalibration: 780 },
+    "",
+    "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+  );
+  window.history.pushState({ from: "/myhome" }, "", "/config/repairs");
+
+  // Back #1: /config/repairs -> Entry 2 ({ myhomeCalibration: 780 }), then cold-mount a brand new <myhome-panel>
+  window.history.back();
+  await tick(4);
+  assert.equal(window.history.state?.myhomeCalibration, 780);
+
+  const panel = document.createElement("myhome-panel");
+  panel.panel = { url_path: "myhome" };
+  panel.hass = coldHass;
+  let pushCalls = 0;
+  window.history.pushState = (...args) => {
+    pushCalls += 1;
+    return origPushState(...args);
+  };
+  document.body.append(panel);
+  try {
+    await tick(2);
+    assert.equal(panel._data ?? null, null, "inventory WS is still in flight");
+    assert.equal(panel._pendingDeepLink?.layer, 780);
+
+    // Rapid Back #2 (Entry 2 -> Entry 1) while myhome/panel/inventory is still in flight
+    window.history.back();
+    await tick(4);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration", "&cover= is stripped on Entry 1");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+    assert.equal(window.history.state?.from, "/lovelace/0");
+
+    // Resolve inventory WS -> panel renders Calibration list without reopening cover.cucina or pushing a synthetic layer
+    resolveInventory?.();
+    resolveInventory = null;
+    await tick(10);
+
+    assert.equal(panel._coverView, "calibration");
+    assert.equal(openCard(panel.shadowRoot), null, "resolved inventory must not reopen cancelled cover on Entry 1");
+    assert.equal(pushCalls, 0, "no synthetic history.pushState should run after rapid cold-mount Back");
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+
+    // Forward history to Entry 2 (cover.cucina) and Entry 3 (/config/repairs) remains intact
+    window.history.forward();
+    await tick(8);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration&cover=cover.cucina");
+    assert.equal(openCard(panel.shadowRoot)?.dataset.entity, "cover.cucina");
+    assert.equal(pushCalls, 0, "Forward back onto Entry 2 adopts layer 780 without pushState");
+
+    window.history.forward();
+    await tick(6);
+    assert.equal(window.location.pathname, "/config/repairs", "Forward history to /config/repairs preserved");
+
+    // Back back through Entry 2 -> Entry 1 -> /lovelace/0 cleanly
+    window.history.back();
+    await tick(8);
+    assert.equal(openCard(panel.shadowRoot)?.dataset.entity, "cover.cucina");
+    window.history.back();
+    await tick(8);
+    assert.equal(openCard(panel.shadowRoot), null);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+    window.history.back();
+    await tick(6);
+    assert.equal(window.location.pathname, "/lovelace/0");
+  } finally {
+    resolveInventory?.();
+    window.history.pushState = origPushState;
+    panel.remove();
+    document.body.replaceChildren();
+    await tick(4);
+  }
+});

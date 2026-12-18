@@ -434,6 +434,26 @@ class MyHomePanel extends HTMLElement {
       return false;
     }
     if (fromPopstate && this._calibrationTab.isPoppingLayer(url)) return false;
+    if (
+      fromPopstate &&
+      !this._data &&
+      this._pendingDeepLink?.cover &&
+      this._pendingDeepLink.layer != null &&
+      this._pendingDeepLink.layerAt === url.href &&
+      window.history.state?.myhomeCalibration !== this._pendingDeepLink.layer
+    ) {
+      this._clearDeepLinkParams({ keepTab: true });
+      if (this._lastUrlParts?.tab === "calibration") {
+        this._pendingDeepLink = {
+          entryId: this._lastUrlParts.entryId,
+          tab: "calibration",
+          cover: null,
+          layer: null,
+          layerAt: null,
+        };
+      }
+      return false;
+    }
     const parts = this._readUrlQuery(url);
     const returningFromOtherPage = this._leftPanel;
     const sameQuery = this._urlQuery === parts.key;
@@ -463,7 +483,15 @@ class MyHomePanel extends HTMLElement {
       this._filters = { query: "", category: "", area: "" };
       const search = this.shadowRoot.getElementById("search");
       if (search) search.value = "";
-      this._pendingDeepLink = { entryId: parts.entryId, tab: "calibration", cover: parts.cover };
+      const historyLayer = window.history.state?.myhomeCalibration;
+      const layer = parts.cover && Number.isInteger(historyLayer) && historyLayer > 0 ? historyLayer : null;
+      this._pendingDeepLink = {
+        entryId: parts.entryId,
+        tab: "calibration",
+        cover: parts.cover,
+        layer,
+        layerAt: layer ? url.href : null,
+      };
     } else {
       this._pendingDeepLink = null;
       if (prevTab === "calibration" || explicit || returningFromOtherPage) this._coverView = "devices";
