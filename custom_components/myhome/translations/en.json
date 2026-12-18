@@ -850,7 +850,7 @@
     },
     "legacy_yaml_parse_error": {
       "title": "Could not load myhome.yaml for {gateway}",
-      "description": "MyHOME could not read or validate `{path}` for {gateway}.\n\n{error}\n\nHome Assistant ignores this file and uses the last imported copy if available. Fix the error in the file shown above, then reload the MyHOME gateway under **Settings → Devices & services**."
+      "description": "MyHOME could not read or validate `{path}` for {gateway}.\n\n```\n{error}\n```\n\nHome Assistant ignores this file and uses the last imported copy if available. Fix the error in the file shown above, then reload the MyHOME gateway under **Settings → Devices & services**."
     },
     "incompatible_decoder_platform": {
       "title": "Decoder {decoder} uses unsupported integration ({platform})",

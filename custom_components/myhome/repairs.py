@@ -113,6 +113,9 @@ def async_create_legacy_yaml_parse_error_issue(
         r"\1: [redacted]",
         " ".join(error.split()),
     )
+    # Prevent runs of 3+ backticks in YAML source excerpts from closing the
+    # Markdown code fence in the repair description.
+    detail = re.sub(r"`{3,}", "'''", detail)
     if len(detail) > 400:
         detail = detail[:399].rstrip() + "…"
     async_create_issue(
