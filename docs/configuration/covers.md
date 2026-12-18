@@ -41,7 +41,7 @@ An Axolute `H4661M2` can report a level just beyond its learned travel. The [#11
 
 For moving reports, MyHOME uses the level as the starting position. The movement status determines whether the cover is opening or closing. Debug logs for clamped reports retain the raw integer level, for example `raw level 252 clamped to 0%`.
 
-Firmware tests injected all 256 stopped levels at one point. `MH201 3.6.44`, `F454 2.0.51`, `MH202 1.0.24` and `L4686SDK 1.20.1` forwarded all levels. `F459 020105`, `MyHomeServer1 028206`, `F461 020011` and `3488 030205` (channel 1) [dropped levels 101..254](known_limitations.md#covers-who-2) before they reached OpenWebNet. If the position stays unknown or stale, try a full end-to-end travel or recalibrate the actuator to obtain an in-range report.
+Firmware tests injected all 256 stopped levels at one point. `MH201 3.6.44`, `F454 2.0.51`, `MH202 1.0.24` and `L4686SDK 1.20.1` forwarded all levels. `F459 2.1.5`, `MyHomeServer1 2.82.6`, `F461 2.0.11` and `3488 3.2.5` (channel 1) [dropped levels 101..254](known_limitations.md#covers-who-2) before they reached OpenWebNet. If the position stays unknown or stale, try a full end-to-end travel or recalibrate the actuator to obtain an in-range report.
 
 During a Venetian tilt pulse, a gateway such as the F454 may translate a STOP before the direction command. Its stationary level can arrive after the direction echo. MyHOME keeps the automatic STOP armed for this sequence. If only the stationary snapshot arrives, MyHOME reconciles the height without assuming a full slat rotation.
 
