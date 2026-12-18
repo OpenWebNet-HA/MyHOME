@@ -1543,6 +1543,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#changes-to-myhomeyaml-have-no-effect" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Changes to myhome.yaml have no effect
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#a-light-or-cover-shows-up-twice-or-as-the-wrong-platform" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2966,6 +2977,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#changes-to-myhomeyaml-have-no-effect" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Changes to myhome.yaml have no effect
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#a-light-or-cover-shows-up-twice-or-as-the-wrong-platform" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3315,6 +3337,8 @@
 </ul>
 </li>
 </ul>
+<h3 id="changes-to-myhomeyaml-have-no-effect">Changes to <code>myhome.yaml</code> have no effect<a class="headerlink" href="#changes-to-myhomeyaml-have-no-effect" title="Permanent link">&para;</a></h3>
+<p>Check <strong>Settings → System → Repairs</strong> for a <a href="../../diagnostics/repair-issues/#legacy-yaml-load-error">Legacy YAML Load Error</a>. One unsupported option can prevent the entire file from loading while existing devices keep their last imported settings. Check the file path in the warning, correct the error and reload the affected MyHOME gateway.</p>
 <h3 id="a-light-or-cover-shows-up-twice-or-as-the-wrong-platform">A light or cover shows up twice, or as the wrong platform<a class="headerlink" href="#a-light-or-cover-shows-up-twice-or-as-the-wrong-platform" title="Permanent link">&para;</a></h3>
 <p>Discovery creates a <code>light</code> for every WHO 1 actuator unless the address is configured as a <code>switch</code>, <code>binary_sensor</code> or <code>sensor</code> in <code>myhome.yaml</code>, and a <code>cover</code> for every WHO 2 address. If you have a relay driving a socket, declare it under <code>switch:</code> so no light is created; the stale light entity can then be removed from its device page.</p>
 <h3 id="a-device-i-deleted-came-back">A device I deleted came back<a class="headerlink" href="#a-device-i-deleted-came-back" title="Permanent link">&para;</a></h3>
