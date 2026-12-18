@@ -76,6 +76,12 @@ class LoadControlStatus:
     ``b0`` into six single-bit fields (``0`` or ``1``). ``WHO_18.pdf`` lists
     ``advanced`` as ``1 = advanced`` / ``2 = basic``, so ``2`` is also
     accepted as ``basic`` (``advanced=False``).
+
+    ``below_threshold`` reflects raw bit 5 (``1 = Below Threshold``,
+    ``0 = Above Threshold`` in ``WHO_18.pdf`` §5.2.23), a per-actuator local
+    current-sensor flag populated on metering actuators (``F522``,
+    ``advanced=True``) and permanently ``0`` on non-sensing ``basic`` actuators
+    (``F523`` / ``*4672N``, ``advanced=False``).
     """
 
     disabled: bool

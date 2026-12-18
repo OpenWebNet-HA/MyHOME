@@ -1848,8 +1848,9 @@ class MyHOMELoadControlBinarySensor(MyHOMEEntity, BinarySensorEntity):
 
     Reports ``is_on = True`` (Problem) when the actuator is disabled/shed by the
     load control unit (e.g. F521), and ``is_on = False`` (OK) when enabled.
-    Exposes ``forced``, ``below_threshold``, ``protection``, ``local_phase``,
-    ``advanced``, and ``advanced_mode`` as state attributes.
+    Exposes ``forced``, ``below_threshold`` (``bool`` when ``advanced=True``,
+    ``None`` on non-sensing ``basic`` actuators such as F523), ``protection``,
+    ``local_phase``, ``advanced``, and ``advanced_mode`` as state attributes.
     """
 
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
@@ -1898,7 +1899,9 @@ class MyHOMELoadControlBinarySensor(MyHOMEEntity, BinarySensorEntity):
             attrs.update(
                 {
                     "forced": self._status.forced,
-                    "below_threshold": self._status.below_threshold,
+                    "below_threshold": (
+                        self._status.below_threshold if self._status.advanced else None
+                    ),
                     "protection": self._status.protection,
                     "local_phase": self._status.local_phase,
                     "advanced": self._status.advanced,
@@ -1918,18 +1921,19 @@ class MyHOMELoadControlBinarySensor(MyHOMEEntity, BinarySensorEntity):
             disabled = last_state.state == STATE_ON
             self._attr_is_on = disabled
             attrs = last_state.attributes
+            adv_flag = bool(attrs.get("advanced", False))
+            below_raw = attrs.get("below_threshold")
             if all(
                 isinstance(attrs.get(k), bool)
-                for k in ("forced", "below_threshold", "protection", "local_phase")
-            ):
-                adv_flag = bool(attrs.get("advanced", False))
+                for k in ("forced", "protection", "local_phase")
+            ) and (isinstance(below_raw, bool) or (not adv_flag and below_raw is None)):
                 adv_mode = attrs.get("advanced_mode")
                 if not isinstance(adv_mode, str) or not adv_mode:
                     adv_mode = "advanced" if adv_flag else "basic"
                 self._status = LoadControlStatus(
                     disabled=disabled,
                     forced=bool(attrs["forced"]),
-                    below_threshold=bool(attrs["below_threshold"]),
+                    below_threshold=below_raw if isinstance(below_raw, bool) else False,
                     protection=bool(attrs["protection"]),
                     local_phase=bool(attrs["local_phase"]),
                     advanced=adv_flag,
