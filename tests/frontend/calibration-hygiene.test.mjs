@@ -49,6 +49,7 @@ const FILES = [
   "tests/frontend/calibration-cover-details.test.mjs",
   "tests/frontend/calibration-cover-overview.test.mjs",
   "tests/frontend/calibration-dialog.test.mjs",
+  "tests/frontend/calibration-disabled-covers.test.mjs",
   "tests/frontend/calibration-exits.test.mjs",
   "tests/frontend/calibration-list.test.mjs",
   "tests/frontend/calibration-overlays.test.mjs",
