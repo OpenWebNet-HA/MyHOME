@@ -816,9 +816,14 @@ export class CalibrationTab {
       return disabledCovers(row.data).map((cover) => {
         const entity = inventory.entities.find((item) => item.entity_id === cover.entity_id && item.entry_id === entry.entry_id);
         const areaId = entity ? model.effectiveArea(entity, inventory.devices) : "";
+        // A disabled entity has no state, so no friendly name: when the usual name ends at the entity id, the cover is
+        // named by its device (as Home Assistant names an entity without a name of its own), then by the overview.
+        const named = entity ? model.entityName(entity, hass) : "";
+        const device = entity?.device_id ? inventory.devices.find((item) => item.id === entity.device_id) : null;
+        const name = named && named !== cover.entity_id ? named : device?.name_by_user || device?.name || cover.name || cover.entity_id;
         // A calibration open (or reserved) on the gateway holds every write there: «Scollega» waits, off.
         return { entry, cover, entity, profile: row.data.profiles.find((item) => item.id === cover.profile_id), revision: row.data.revision,
-          blocked: !!(row.session || row.reserved), name: entity ? model.entityName(entity, hass) : cover.name,
+          blocked: !!(row.session || row.reserved), name,
           area: inventory.areas.find((area) => area.id === areaId)?.name || "" };
       });
     }).sort((a, b) => a.name.localeCompare(b.name));
@@ -1296,6 +1301,8 @@ export class CalibrationTab {
       this._done = "";
       this._render();
       focus('.cal-unlink-confirm [data-action="cal-tab-disabled-cancel"]');
+      // The question and its buttons in view, as the tab's other questions in line (the focus never scrolls).
+      this._context.host.querySelector('.cal-unlink-confirm[role="group"]')?.scrollIntoView?.({ block: "nearest" });
       return;
     }
     const { hass, t } = this._context, generation = this._generation;
@@ -1312,7 +1319,7 @@ export class CalibrationTab {
     } catch (error) {
       if (generation !== this._generation) return;
       // The refusal under the row; «Scollega» is on again (another change saved meanwhile: the data are read first).
-      const said = assignError(t, error);
+      const said = error?.code === "revision_conflict" ? t("calTabUnlinkConflict") : assignError(t, error);
       this._unlink = { key, error: said === t("profileError") ? t("calTabAssignRetry") : said };
       this._render();
       if (error?.code === "revision_conflict") this._read(item.entry.entry_id, generation);

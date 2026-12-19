@@ -176,7 +176,7 @@ describe("the section of disabled covers", () => {
     const before = reads();
     unlink("cover.study_four").click(); await tick();
     confirm().querySelector('[data-action="cal-tab-disabled-confirm"]').click(); await tick(10);
-    assert.equal(row("cover.study_four").querySelector(".cal-unlink-error").textContent, it.wiz_T627);
+    assert.equal(row("cover.study_four").querySelector(".cal-unlink-error").textContent, it.calTabUnlinkConflict, "its own text, not the assignment's");
     assert.equal(row("cover.study_four").querySelector(".cal-travel-confirm"), null, "the question is closed");
     assert.ok(reads() > before, "the data read again");
     assert.equal(unlink("cover.study_four").disabled, false, "Scollega to press again");
@@ -213,5 +213,43 @@ describe("the section of disabled covers", () => {
     // Greyed, never a pointer.
     assert.equal(winner(row("cover.study_four").querySelector(".cal-row-name strong"), "color"), "var(--panel-text-2)");
     assert.equal(winner(row("cover.study_four").querySelector(".cal-row-main"), "cursor"), "default");
+  });
+
+  test("a disabled cover without a name of its own is named by its device, in the row, the question and the notice", async () => {
+    // Home Assistant names such an entity by its device (no registry name, no original name) and a disabled entity has no
+    // state to give a friendly name: the overview's name is then its entity id.
+    const named = inventory();
+    for (const [id, device] of [["cover.study_four", "dev-four"], ["cover.bath_five", "dev-five"]]) {
+      Object.assign(named.entities.find((entity) => entity.entity_id === id), { name: null, original_name: null, device_id: device });
+    }
+    const device = (id, name, name_by_user) => ({ id, entry_ids: ["one"], name, name_by_user, area_id: null, manufacturer: "BTicino", model: "Standard",
+      disabled_by: null, who: "2", address: null, is_gateway: false, gateway_entry_ids: [], identifiers: [] });
+    named.devices.push(device("dev-four", "Study shutter 4 · window", null), device("dev-five", "Bath shutter 5", "Bath shutter 5 · door"));
+    const overview = withDisabled();
+    for (const cover of overview.covers.filter((item) => item.disabled_by)) cover.name = cover.entity_id;
+    const context = await mount({ language: "it", inventory: named, overview });
+    const section = () => context.tab().querySelector(".cal-disabled");
+    const row = (id) => section().querySelector(`.cal-row[data-entity="${id}"]`);
+    assert.deepEqual([...section().querySelectorAll(".cal-row-name strong")].map((name) => name.textContent),
+      ["Bath shutter 5 · door", "Study shutter 4 · window"], "the device's name, the one given by the user first");
+    row("cover.study_four").querySelector('[data-action="cal-tab-disabled-unlink"]').click(); await tick();
+    assert.equal(section().querySelector(".cal-travel-confirm").textContent,
+      fill(it.calTabUnlinkConfirm, { cover: "Study shutter 4 · window", profile: "tall_two_leaf" }));
+    section().querySelector('[data-action="cal-tab-disabled-confirm"]').click(); await tick(10);
+    assert.equal(context.tab().querySelector(".cal-tab-done").textContent, fill(it.wiz_T407, { cover: "Study shutter 4 · window" }));
+  });
+
+  test("the question opened on the last row comes into view, the focus on Annulla without scrolling", async () => {
+    const proto = dom.window.HTMLElement.prototype, into = proto.scrollIntoView, focus = proto.focus;
+    const scrolled = [], focused = [];
+    proto.scrollIntoView = function (option) { scrolled.push([this.className, option]); };
+    proto.focus = function (option) { focused.push([this.dataset.action, option]); return focus.call(this, option); };
+    try {
+      const { root, unlink, confirm } = await open();
+      unlink("cover.study_four").click(); await tick();
+      assert.deepEqual(scrolled, [["cal-inline-below cal-unlink-confirm", { block: "nearest" }]], "brought into view, to the nearest edge");
+      assert.deepEqual(focused.at(-1), ["cal-tab-disabled-cancel", { preventScroll: true }]);
+      assert.equal(root.activeElement, confirm().querySelector('[data-action="cal-tab-disabled-cancel"]'));
+    } finally { proto.scrollIntoView = into; proto.focus = focus; }
   });
 });
