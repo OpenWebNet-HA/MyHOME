@@ -250,6 +250,16 @@ export function timedCovers(data) {
 }
 
 /**
+ * Covers disabled in Home Assistant that still use a profile of the catalogue: they keep that profile in use, so the
+ * list shows them apart, with «Scollega» as their only action. Never one of the measurable covers above.
+ */
+export function disabledCovers(data) {
+  const timed = new Set(timedCovers(data));
+  const profiles = new Set((data?.profiles || []).map((profile) => profile.id));
+  return (data?.covers || []).filter((cover) => cover.disabled_by != null && profiles.has(cover.profile_id) && !timed.has(cover));
+}
+
+/**
  * What the details'
  * «Posizionamento» and the procedure «Controlla il posizionamento» show for a cover, read from the overview only. One
  * question on what the reader sees, then an outcome that leads to one of the two flows: Ricalibra (the times, no tape)
@@ -454,6 +464,8 @@ export class CalibrationTab {
     // only after the panel's navigation it lets go (another gateway is never undone by going back).
     const answering = this._guard === "asked" && this._wizard?.exiting?.() ? this._asked : null;
     this._guard = null;
+    // A question of «Scollega» left open never comes back with the tab.
+    this._unlink = null;
     // One teardown for what the tab hung on the window and on a docked view.
     this._windowOff?.(); this._windowOff = null;
     this._keyboardOff?.(); this._keyboardOff = null; this._keyboardHost = null;
@@ -792,6 +804,31 @@ export class CalibrationTab {
     }).sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  /**
+   * The covers disabled in Home Assistant that still use a profile, from every gateway, by name. They are a list of
+   * their own: no filter, search, order or count of the list above applies to them.
+   */
+  _disabledItems() {
+    const { gateways, inventory, hass } = this._context;
+    return gateways.flatMap((entry) => {
+      const row = this._rows.get(entry.entry_id);
+      if (!row?.data) return [];
+      return disabledCovers(row.data).map((cover) => {
+        const entity = inventory.entities.find((item) => item.entity_id === cover.entity_id && item.entry_id === entry.entry_id);
+        const areaId = entity ? model.effectiveArea(entity, inventory.devices) : "";
+        // A disabled entity has no state, so no friendly name: when the usual name ends at the entity id, the cover is
+        // named by its device (as Home Assistant names an entity without a name of its own), then by the overview.
+        const named = entity ? model.entityName(entity, hass) : "";
+        const device = entity?.device_id ? inventory.devices.find((item) => item.id === entity.device_id) : null;
+        const name = named && named !== cover.entity_id ? named : device?.name_by_user || device?.name || cover.name || cover.entity_id;
+        // A calibration open (or reserved) on the gateway holds every write there: «Scollega» waits, off.
+        return { entry, cover, entity, profile: row.data.profiles.find((item) => item.id === cover.profile_id), revision: row.data.revision,
+          blocked: !!(row.session || row.reserved), name,
+          area: inventory.areas.find((area) => area.id === areaId)?.name || "" };
+      });
+    }).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
   /** The rows in the chosen order: running covers first, then by the column; ties by name, then room. */
   _sorted(items, language) {
     let collator;
@@ -996,11 +1033,13 @@ export class CalibrationTab {
     const clear = narrowed ? `<button type="button" class="cal-tab-clear" data-action="cal-tab-clear">${esc(t("wiz_T510"))}</button>` : "";
     // The head's action: the primary; without it the row is not drawn at all.
     const headActions = this._wizard ? `<button type="button" class="primary${loading ? " is-settling" : ""}" data-action="cal-tab-measure" ${busy || loading || none ? "disabled" : ""}><ha-icon icon="${esc(ICON.calibrate)}" aria-hidden="true"></ha-icon><span>${esc(t("calTabMeasureOne"))}</span></button>` : "";
+    // The covers disabled in Home Assistant that still use a profile: always last, whatever the list above shows.
+    const disabled = this._disabledSection(this._disabledItems());
     let html;
     if (!loading && !failed.length && !this._covers().length) {
       // no cover estimated from its travel times on the gateway(s); the tab's title stays above.
       html = `<h3 class="cal-tab-title">${esc(t("calTabTitle"))}</h3>${this._emptyCard(t(gateways.length > 1 ? "wiz_T495" : "wiz_T492"), t("calTabEmptyBody"),
-        this._howItWorks(), "cal-tab-empty")}`;
+        this._howItWorks(), "cal-tab-empty")}${disabled ? `<div class="cal-list" lang="${esc(language)}">${disabled}</div>` : ""}`;
     } else {
       // The buttons line up with the introduction, not with the title above it.
       // The title with «Come funziona ›» under it, and the two actions on the title's row (the primary first).
@@ -1023,7 +1062,8 @@ export class CalibrationTab {
         ${visible.length || loading || unread ? "" : this._emptyCard(t(noMatchTitle), t("wiz_T494"), clear, "cal-tab-no-match")}
         ${visible.length ? `<div class="cal-list" lang="${esc(language)}">
           ${this._sortHeads()}
-          <div class="cal-list-rows" role="list">${visible.map((item) => this._row(item, busy, language)).join("")}</div></div>` : ""}`;
+          <div class="cal-list-rows" role="list">${visible.map((item) => this._row(item, busy, language)).join("")}</div>${disabled}</div>`
+          : disabled ? `<div class="cal-list" lang="${esc(language)}">${disabled}</div>` : ""}`;
     }
     // Patched in place: the list and its scroll stay where they are.
     morph(this._listView(), html);
@@ -1204,6 +1244,86 @@ export class CalibrationTab {
           </span></span>` : ""}</span>
       </div>
     </div>`;
+  }
+
+  /**
+   * «Disabilitate in Home Assistant (N)»: its caption, then one row for each cover. Nothing when there is none.
+   */
+  _disabledSection(items) {
+    if (!items.length) return "";
+    const { t } = this._context;
+    return `<section class="cal-disabled" aria-labelledby="cal-disabled-title"><div class="cal-disabled-head">
+        <h4 class="cal-disabled-title" id="cal-disabled-title"><span>${esc(t("calTabDisabledTitle"))}</span><span class="count">${esc(items.length)}</span></h4>
+        <p class="muted cal-disabled-caption">${esc(t("calTabDisabledCaption"))}</p></div>
+      <div class="cal-list-rows cal-disabled-rows" role="list">${items.map((item) => this._disabledRow(item)).join("")}</div></section>`;
+  }
+
+  /**
+   * A cover disabled in Home Assistant: the row's own layout, greyed, that never opens (without its entity there is
+   * nothing to show), «Disabilitata» in place of its status, its profile, and «Scollega» alone. «Scollega» asks first,
+   * under the row (Annulla / Scollega il profilo); a refusal is said there too.
+   */
+  _disabledRow(item) {
+    const { t, gateways } = this._context;
+    const key = JSON.stringify([item.entry.entry_id, item.cover.entity_id]);
+    const state = this._unlink?.key === key ? this._unlink : null;
+    const asking = !!state?.asking, busy = !!state?.busy;
+    const button = (action, label, kind, icon = "", disabled = false) => `<button type="button" class="${esc(kind)}" data-action="${esc(action)}" data-id="${esc(key)}"${disabled ? " disabled" : ""}>${icon ? text.iconMarkup(icon) : ""}<span>${esc(label)}</span></button>`;
+    const question = asking ? `<div class="cal-inline-below cal-unlink-confirm" role="group" aria-label="${esc(t("calTabUnlink"))}: ${esc(item.name)}">
+        <p class="cal-travel-confirm">${esc(fill(t("calTabUnlinkConfirm"), { cover: item.name, profile: item.profile.name }))}</p>
+        <span class="cal-travel-buttons">${button("cal-tab-disabled-cancel", t("wiz_T025"), "cal-outlined", "", busy)}${button("cal-tab-disabled-confirm", t("wiz_T406"), "primary", "mdi:link-variant-off", busy || item.blocked)}</span></div>` : "";
+    const error = state?.error ? `<div class="cal-inline-below cal-unlink-confirm"><p class="notice error cal-unlink-error" role="alert">${esc(state.error)}</p></div>` : "";
+    return `<div class="cal-row is-disabled" role="listitem" data-entity="${esc(item.cover.entity_id)}" data-entry="${esc(item.entry.entry_id)}">
+      <div class="cal-row-main">
+        <div class="cal-row-toggle cal-row-static">
+          <span class="cal-row-lead" aria-hidden="true"><span class="cal-row-icon"><ha-icon icon="mdi:window-shutter"></ha-icon></span></span>
+          <span class="cal-row-name"><strong>${esc(item.name)}</strong><span class="muted">${this._subline([item.area, gateways.length > 1 ? item.entry.title : ""], item.entity)}</span></span></div>
+        <span class="cal-row-chips"><span class="cal-row-status"><span class="badge cal-badge" data-status="disabled">${esc(t("calTabDisabledStatus"))}</span></span>
+        <span class="cal-row-profile">${this._profileChip(item.profile.name, false, this._linked(item))}</span></span>
+        <span class="cal-row-actions"><span class="cal-row-ctas"><button type="button" class="cal-row-action" data-action="cal-tab-disabled-unlink" data-id="${esc(key)}" aria-expanded="${asking}"${busy || item.blocked ? " disabled" : ""}>${text.iconMarkup("mdi:link-variant-off")}<span>${esc(t("calTabUnlink"))}</span></button></span></span>
+      </div>${question}${error}
+    </div>`;
+  }
+
+  /** «Scollega» on a disabled cover: ask, cancel, or unlink it (Home Assistant's `assign` with no profile). */
+  async _unlinkAction(action, key) {
+    const item = this._disabledItems().find((entry) => JSON.stringify([entry.entry.entry_id, entry.cover.entity_id]) === key);
+    const focus = (selector) => [...this._context.host.querySelectorAll(selector)].find((button) => button.dataset.id === key)?.focus({ preventScroll: true });
+    if (action === "cal-tab-disabled-cancel") {
+      if (this._unlink?.busy) return;
+      this._unlink = null; this._render(); focus('[data-action="cal-tab-disabled-unlink"]');
+      return;
+    }
+    if (!item || item.blocked || this._unlink?.busy) return;
+    if (action === "cal-tab-disabled-unlink") {
+      // One question at a time: it opens under its row, the focus on «Annulla».
+      this._unlink = { key, asking: true };
+      this._done = "";
+      this._render();
+      focus('.cal-unlink-confirm [data-action="cal-tab-disabled-cancel"]');
+      // The question and its buttons in view, as the tab's other questions in line (the focus never scrolls).
+      this._context.host.querySelector('.cal-unlink-confirm[role="group"]')?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    const { hass, t } = this._context, generation = this._generation;
+    this._unlink = { key, asking: true, busy: true };
+    this._render();
+    try {
+      await hass.callWS({ type: "myhome/cover_profiles/write", entry_id: item.entry.entry_id, entity_id: item.cover.entity_id,
+        revision: item.revision, action: "assign", profile_id: null });
+      if (generation !== this._generation) return;
+      this._unlink = null;
+      this._done = fill(t("wiz_T407"), { cover: item.name });
+      this._render();
+      this.refresh();
+    } catch (error) {
+      if (generation !== this._generation) return;
+      // The refusal under the row; «Scollega» is on again (another change saved meanwhile: the data are read first).
+      const said = error?.code === "revision_conflict" ? t("calTabUnlinkConflict") : assignError(t, error);
+      this._unlink = { key, error: said === t("profileError") ? t("calTabAssignRetry") : said };
+      this._render();
+      if (error?.code === "revision_conflict") this._read(item.entry.entry_id, generation);
+    }
   }
 
   /**
@@ -2168,6 +2288,12 @@ export class CalibrationTab {
       this._pageTabTo(event.key === "Home" ? "overview" : event.key === "End" ? "details" : this._view().tab === "details" ? "overview" : "details");
       return;
     }
+    // Escape closes the question of «Scollega» (never while it writes), the focus back on its «Scollega».
+    if (this._unlink?.asking && !this._page && !this._assign && this._mode.kind === "list" && event.key === "Escape") {
+      event.preventDefault();
+      this._unlinkAction("cal-tab-disabled-cancel", this._unlink.key);
+      return;
+    }
     // Escape is the ✕ of what the frame holds: the details, «Cambia profilo» (to the list).
     if ((this._page || this._assign) && this._menu === null && this._mode.kind === "list" && event.key === "Escape") { event.preventDefault(); this._closePage(); return; }
     if (this._menu === null || this._mode.kind !== "list") return;
@@ -2247,6 +2373,7 @@ export class CalibrationTab {
     else if (action === "cal-tab-check-back") this._checkBack();
     else if (action?.startsWith("cal-tab-travel-")) this._travelAction(action, id);
     else if (action?.startsWith("cal-tab-slats-")) this._slatsAction(action, id);
+    else if (action?.startsWith("cal-tab-disabled-")) this._unlinkAction(action, id);
     else if (action?.startsWith("cal-tab-")) this._render();
   }
 
