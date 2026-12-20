@@ -161,7 +161,7 @@ rules:
     comment: async_step_reconfigure implemented allowing in-place IP, port, password, and USB/serial port updates.
   repair-issues:
     status: done
-    comment: repairs.py, device_health.py, and gateway.py raise 22 self-clearing and interactive repair issues (documented in docs/diagnostics/repair-issues.md), including gateway identity mismatch/correction, F460 LAN blocks, shared-bus topology & failover, heating central-unit/zone faults, decoder companions, and cover calibration cutoffs; password rejection uses ConfigEntryAuthFailed (native reauth repair).
+    comment: repairs.py, device_health.py, and gateway.py raise 23 self-clearing and interactive repair issues (documented in docs/diagnostics/repair-issues.md), including gateway identity mismatch/correction, F460 LAN blocks, shared-bus topology & failover, heating central-unit/zone faults, decoder companions, and cover calibration cutoffs; password rejection uses ConfigEntryAuthFailed (native reauth repair).
   stale-devices:
     status: done
     comment: Empty orphaned devices are pruned at setup; async_remove_config_entry_device lets the user delete any bus device (a device still wired in reappears on its next status frame) and refuses only the gateway device.
