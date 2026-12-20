@@ -36,6 +36,7 @@ from .config_flow_discovery import (
     identify_gateway,
 )
 from .config_flow_expose import ExposeSubentryFlowHandler
+from .config_flow_motion_sensor import MotionSensorSubentryFlowHandler
 from .config_flow_options import MyhomeOptionsFlowHandler
 from .config_flow_thermo_switch import ThermoSwitchSubentryFlowHandler
 from .config_flow_topology import ConfigFlowTopologyMixin
@@ -52,6 +53,7 @@ from .const import (
     IDENTIFICATION_SERIAL,
     LOGGER,
     SUBENTRY_TYPE_EXPOSE,
+    SUBENTRY_TYPE_MOTION_SENSOR,
     SUBENTRY_TYPE_THERMO_SWITCH,
     SUPPORTED_GATEWAY_MODELS,
     SUPPORTED_SERIAL_MODELS,
@@ -251,6 +253,7 @@ class MyhomeFlowHandler(
         return {
             SUBENTRY_TYPE_EXPOSE: ExposeSubentryFlowHandler,
             SUBENTRY_TYPE_THERMO_SWITCH: ThermoSwitchSubentryFlowHandler,
+            SUBENTRY_TYPE_MOTION_SENSOR: MotionSensorSubentryFlowHandler,
         }
 
     def __init__(self):  # type: ignore

@@ -141,6 +141,7 @@ from .const import (
     CONF_STRATEGY,
     CONF_TILT_END_ANGLE,
     CONF_TILT_START_ANGLE,
+    CONF_TIMEOUT,
     CONF_TRAVEL_TIME,
     CONF_TURN_OFF_ACTION,
     CONF_TURN_OFF_COMMAND,
@@ -158,7 +159,9 @@ from .const import (
     EXPLICIT_COVER_KINEMATICS_KEYS,
     LOGGER,
     MAX_MIN_POSITION_DELTA,
+    MAX_MOTION_TIMEOUT,
     MAX_SLAT_TIME,
+    MIN_MOTION_TIMEOUT,
     MIN_SLAT_TIME,
     TYPE_IMPULSE_RELAY,
 )
@@ -977,9 +980,11 @@ def _canonical_who1_point(device: dict[str, typing.Any]) -> dict[str, typing.Any
 
 
 def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, typing.Any]:
-    """Validate binary sensor WHERE, optional F422 bus routing, WHO=4 pumps, and WHO=1 canonical point."""
+    """Validate binary sensor WHERE, optional F422 bus routing, WHO=4 pumps, and WHO=1 motion sensors."""
     who = str(device.get(CONF_WHO, "25"))
     device[CONF_WHO] = who
+    if CONF_TIMEOUT in device and who != "1":
+        raise Invalid("timeout is only supported on WHO=1 motion binary sensors.")
     if who == "4":
         try:
             norm_where, zone, actuator, norm_if = parse_thermo_actuator_where(
@@ -1046,6 +1051,25 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
     if who == "9" and device.get(CONF_BUS_INTERFACE) is not None:
         raise Invalid("WHO=9 auxiliary channels do not support bus interface routing.")
 
+    if who == "1":
+        if raw_where in ("0", "00"):
+            raise Invalid(
+                f"Invalid WHO=1 motion sensor WHERE {raw_where}: broadcast addresses 0 and 00 are not allowed."
+            )
+        raw_cls = device.get(CONF_DEVICE_CLASS)
+        alt_cls = device.get("device_class")
+        for candidate_cls in (raw_cls, alt_cls):
+            if (
+                candidate_cls is not None
+                and candidate_cls != SwitchDeviceClass.SWITCH
+                and candidate_cls != BinarySensorDeviceClass.MOTION
+            ):
+                raise Invalid(
+                    f"WHO=1 binary sensors only support class '{BinarySensorDeviceClass.MOTION}' (got '{candidate_cls}')."
+                )
+        if raw_cls is None or raw_cls == SwitchDeviceClass.SWITCH:
+            device[CONF_DEVICE_CLASS] = BinarySensorDeviceClass.MOTION
+
     device[CONF_WHERE] = raw_where
     return _canonical_who1_point(device)
 
@@ -1059,6 +1083,9 @@ binary_sensor_schema = MyHomeDeviceSchema(
             Required(CONF_NAME): str,
             Optional(CONF_ENTITY_NAME): str,
             Optional(CONF_INVERTED, default=False): Boolean(),
+            Optional(CONF_TIMEOUT): All(
+                _non_bool_int, Range(min=MIN_MOTION_TIMEOUT, max=MAX_MOTION_TIMEOUT)
+            ),
             Optional(CONF_DEVICE_CLASS): In(
                 [
                     BinarySensorDeviceClass.BATTERY,
