@@ -110,7 +110,7 @@ The wizard never builds a WebSocket message itself. `LiveCalibrationGateway` ext
 the profile dialog and only replaces its drawing, so subscriptions, heartbeats, reconnection, take control (two taps
 while the owner is present), Cancel and the per-tab identity are the ones already documented and tested.
 
-## Calibration view (T-01…T-06)
+## Calibration view (T-01…T-05, T-09)
 
 | Board | What is shown | Data | Texts |
 | --- | --- | --- | --- |
@@ -119,7 +119,7 @@ while the owner is present), Cancel and the per-tab identity are the ones alread
 | T-03 session | The covers of the open session marked In progress (a tab guides it / no tab guides it / paused / waiting for the stop) with Open session; new measurements disabled | `cover_profiles/read` on one cover: its `calibration` is the gateway's single session | `calTabRunning_*`, `calTabBusy`, `calOpenSession` |
 | T-04 empty | No timed cover | overview | `calTabEmpty*`, `calTabHowItWorks*` |
 | T-05 details | Row expanded in place: three blocks of at most 360 px (values in use, last measurement and method, profile and who else follows it), in columns while they fit; notes in one shared style (`.cal-note`), including where the times of a never measured cover come from (defaults or YAML); each block ends with its own action, left-aligned 20 px under its content: values → Fine-tune (only with measured rolls), last measurement → Remeasure or Measure, profile → Assign profile | overview `effective` values, origin and provenance | `calTabValues`, `calTabSlats*`, `calTabMethod_*`, `calTabFollowers*`, `wiz_T093`, `wiz_T094`, `wiz_T041`, `wiz_T105`, `wiz_T106`, T377, T378 |
-| T-06 disabled | Covers disabled in Home Assistant that still follow a profile, in their own section always at the bottom of the list (every gateway, by name; filters, sort, search and counts ignore them; hidden when empty): greyed name, Disabled status, the profile chip and one action, Unlink, which asks in line under the row (Cancel / Unlink profile) and then shows the usual unlinked notice; also on the profile's source cover; off while a calibration holds the gateway | overview `disabled_by`, `profile_id`; write `assign` with `profile_id: null` | `calTabDisabled*`, `calTabUnlink*`, `wiz_T406`, `wiz_T407` |
+| T-09 disabled | Covers disabled in Home Assistant that still follow a profile, in their own section always at the bottom of the list (every gateway, by name, 2 before 10; filters, sort, search and counts ignore them; hidden when empty): greyed name, Disabled status, the profile chip and one action, Unlink, which asks in line under the row (Cancel / Unlink profile) and then shows the usual unlinked notice; also on the profile's source cover; off while a calibration holds the gateway, or while the gateway is disabled or not loaded | overview `disabled_by`, `profile_id`; write `assign` with `profile_id: null` | `calTabDisabled*`, `calTabUnlink*`, `wiz_T406`, `wiz_T407` |
 
 The session is read from one cover (up to three are tried in turn if a read fails); when none answers but the
 overview reports the gateway reserved (`assignment_reason: calibration_busy`), new measurements stay disabled.
