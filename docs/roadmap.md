@@ -9,9 +9,9 @@ Our overarching mission is to provide the most reliable, complete, and high-perf
 
 ---
 
-## 🗺️ Current Delivery Status (v2.0.x Stable & v2.1.0 Integration Line)
+## 🗺️ Current Delivery Status (v2.1.0 Stable on `master`)
 
-The major architectural milestones originally planned across Phases 1 through 4 shipped across **`v2.0.0` – `v2.0.4`** on `master`, and the **`v2.1.0` integration line** (`chore/release-2.1.0`, pinned to `OWNd==2.1.0`) delivers the dedicated **MyHOME Administration Sidepanel**, **Native Intercom (`MEDIA_ANNOUNCE` / `myhome.announce`) & `WHO = 22`-only Room Audio Zones**, **USB/Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**, and **`WHO = 18` `F522`/`F523` Load Control** — all validated with **100% statement test coverage**.
+The major architectural milestones originally planned across Phases 1 through 4 shipped across **`v2.0.0` – `v2.0.4`**, and **`v2.1.0`** on `master` (pinned to `OWNd==2.1.0`) delivers the dedicated **MyHOME Administration Sidepanel**, **Native Intercom (`MEDIA_ANNOUNCE` / `myhome.announce`) & `WHO = 22`-only Room Audio Zones**, **USB/Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**, **`WHO = 18` `F522`/`F523` Load Control**, **`WHO = 4` Central-Unit & Dial Hardening**, **Firmware-Aware `WHO = 1` Area Discovery**, and **Read-Only Gateway Capability Probing** — all validated with **100% statement test coverage**.
 
 ```mermaid
 gantt
@@ -69,21 +69,21 @@ gantt
     WHO 14 Lock Tracking, 4695 4-Zone CU & Climate Companions (#977, #995, #1000) :done, 2026-11-18, 2026-11-26
     Lossless Gzipped Bus Trace Recorder, 3488 Gateway & Zone-0 Pumps (#1039, #1040, #1046) :done, 2026-11-27, 2026-12-02
     HA 2026.12 Cover Slat Tilt Geometry & Security Hardening (#1072, v2.0.4) :done, 2026-12-03, 2026-12-08
-    section Delivered in v2.1.0 Integration Line
-    MyHOME Administration Sidepanel & Cover Deep-Links (#374, #1077, #1085, #1109) :done, 2026-11-22, 2026-12-14
+    section Delivered in v2.1.0
+    MyHOME Administration Sidepanel & Cover Deep-Links (#374, #1077, #1085, #1109, #1159) :done, 2026-11-22, 2026-12-20
     Native Intercom (MEDIA_ANNOUNCE / myhome.announce) & WHO 22 Room Zones (#1078, #1079, #1081) :done, 2026-12-08, 2026-12-14
     USB / Serial OpenZigBee Gateways — BTicino 3578 / Legrand 088328 (#233, #956) :done, 2026-12-08, 2026-12-14
-    WHO 18 F522/F523 Load Control, F460 LAN Guard & Standalone Lux (#1083, #1099, #1100) :done, 2026-12-09, 2026-12-14
+    WHO 18 F522/F523 Load Control, F460 LAN Guard & Standalone Lux (#1083, #1099, #1100, #1152) :done, 2026-12-09, 2026-12-19
     section Release Milestones
     Stable v2.0.0 – v2.0.4 on master :done, 2026-11-17, 2026-12-08
-    v2.1.0 Integration Line & GA Stabilization (chore/release-2.1.0) :active, 2026-12-09, 2026-12-20
+    Stable v2.1.0 on master (PR #1082) :done, 2026-12-09, 2026-12-20
 ```
 
 ---
 
 ## 📦 What is Shipped & Operational (v2.0.x & v2.1.0)
 
-The following table summarizes the completed architectural features and protocol subsystems verified across the `v2.0.x` stable releases and the `v2.1.0` integration line:
+The following table summarizes the completed architectural features and protocol subsystems verified across the `v2.0.x` and `v2.1.0` stable releases:
 
 | Priority / Feature | Subsystem | Implementation Status | Highlights |
 |---|---|---|---|

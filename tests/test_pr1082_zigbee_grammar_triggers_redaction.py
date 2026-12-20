@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from homeassistant.const import CONF_MAC, CONF_TYPE
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from OWNd.message import OWNMessage
 from OWNd.profiles import Legrand3578Profile
@@ -250,7 +250,8 @@ async def test_m5_zigbee_light_toggle_event_includes_gateway_mac_and_entry_id(
     """myhome_zigbee_light_event includes gateway_mac, entry_id, and address_family-aware where."""
     events: list[dict[str, object]] = []
     hass.bus.async_listen(
-        "myhome_zigbee_light_event", lambda ev: events.append(dict(ev.data))
+        "myhome_zigbee_light_event",
+        callback(lambda ev: events.append(dict(ev.data))),
     )
 
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: EUI64_MAC})
@@ -299,7 +300,8 @@ async def test_m5_zigbee_light_toggle_event_includes_gateway_mac_and_entry_id(
     # WHO 2 general automation event also passes address_family to effective_message_where()
     auto_events: list[dict[str, object]] = []
     hass.bus.async_listen(
-        "myhome_general_automation_event", lambda ev: auto_events.append(dict(ev.data))
+        "myhome_general_automation_event",
+        callback(lambda ev: auto_events.append(dict(ev.data))),
     )
     shutter_bcast_no_profile = OWNMessage.parse("*2*1*0#9##")
     await dispatcher.process_message(shutter_bcast_no_profile)
