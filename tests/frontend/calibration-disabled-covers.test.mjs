@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { after, afterEach, describe, test } from "node:test";
 
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
-import { cascadeCss, winner } from "./css-cascade.mjs";
+import { block, cascadeCss, winner } from "./css-cascade.mjs";
 import { coverInventory, sampleOverview } from "./fake-calibration.mjs";
 import { dom, mount, reset, tick } from "./wizard-harness.mjs";
 
@@ -326,7 +326,8 @@ describe("the section of disabled covers", () => {
 
   test("the pointer over the row leaves «Scollega»'s border as it is; only the one on the button changes it", async () => {
     const { row, unlink } = await open();
-    const css = cascadeCss.replace(/:hover\b/g, "[data-sim-hover]");
+    // With a real pointer: the rules of a touch screen, which take the hover away, are left out.
+    const css = cascadeCss.replace(block("@media (hover: none) {"), "").replace(/:hover\b/g, "[data-sim-hover]");
     const border = (button) => winner(button, "border-color", css) || winner(button, "border", css).split(" solid ")[1];
     const button = unlink("cover.study_four"), main = row("cover.study_four").querySelector(".cal-row-main");
     const rest = border(button);
