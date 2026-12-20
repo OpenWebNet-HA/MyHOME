@@ -4131,8 +4131,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         dimension: int,
         *,
         interface: Any = _UNSET_INTERFACE,
+        request_frame: str | None = None,
     ) -> str | None:
-        """Claim the sole point-to-point WHERE with an in-flight dimension request (#777, #1096)."""
+        """Claim the sole point-to-point WHERE with an in-flight dimension request (#777, #1096, #1158)."""
         pool = self._command_pool
         if who not in (13, 1013) and who in self.delegated_away_whos:
             sec = self._get_secondary_for_who(who)
@@ -4145,9 +4146,17 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             )
             if standby is not None and standby.is_connected and (tx_check is None or tx_check(int(who))):
                 pool = standby._command_pool
+        if request_frame is None:
+            if interface is _UNSET_INTERFACE:
+                return pool.claim_in_flight_dimension_where(who, dimension)
+            return pool.claim_in_flight_dimension_where(who, dimension, interface=interface)
         if interface is _UNSET_INTERFACE:
-            return pool.claim_in_flight_dimension_where(who, dimension)
-        return pool.claim_in_flight_dimension_where(who, dimension, interface=interface)
+            return pool.claim_in_flight_dimension_where(
+                who, dimension, request_frame=request_frame
+            )
+        return pool.claim_in_flight_dimension_where(
+            who, dimension, interface=interface, request_frame=request_frame
+        )
 
     def _known_light_areas(self) -> list[str]:
         """Return list of known light areas."""

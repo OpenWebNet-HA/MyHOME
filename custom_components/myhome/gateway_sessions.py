@@ -31,9 +31,11 @@ from .gateway_events import GatewayEventDispatcher
 from .trace_recorder import trace_recorder_of
 from .where_grammar import (
     ZIGBEE_BROADCAST_WHERE_RE,
+    bus_interface_from_message,
     canonical_point_spelling,
     expose_message_where,
     is_zigbee_where,
+    message_is_broadcast_where,
     normalize_where,
     parse_zigbee_where,
     where_param,
@@ -50,9 +52,14 @@ EVENT_STALL_TIMEOUT: float = 600.0
 _UNSET_INTERFACE: object = object()
 # Window during which an immediately ACKed empty dimension request (``*#*1##`` with zero
 # command-session frames, as emitted by MH202 010024, MH201 030644, and L4686SDK 012001 on
-# WHO 1 DIMENSION 5/6/7) remains eligible to claim the detector's ~140-170 ms anonymous
-# ``WHERE=0 / 00 / 00#4#IF`` event-session reply (#777, #1096).
+# WHO 1 DIMENSION 5/6/7) or a fast NACK (< 0.75 s with no command-session reply) remains
+# eligible to claim the detector's ~140-170 ms anonymous ``WHERE=0 / 00 / 00#4#IF``
+# event-session reply (#777, #1096, #1158).
 RECENT_ACKED_DIMENSION_WINDOW_S: float = 0.75
+# Brief status-tier hold + one-shot echo suppression window after a WHO 1 DIM 5/6/7
+# query completes with a synchronous command-session ``WHERE=0 / 00 / 00#4#IF`` reply
+# before the gateway's simultaneous event-session echo has arrived (#1158).
+COMMAND_ANONYMOUS_ECHO_GUARD_S: float = 0.10
 _ANONYMOUS_REPLY_WHO1_DIMS: frozenset[int] = frozenset({5, 6, 7})
 EVENT_RESTART_BACKOFF_MIN: float = 5.0
 EVENT_RESTART_BACKOFF_MAX: float = 60.0
@@ -569,6 +576,9 @@ class EventSessionRunner:
                 await self.handler._process_message(message)
             except Exception:
                 LOGGER.exception("%s Failed to process `%s`.", self.log_id, message)
+            pool = getattr(self.handler, "_command_pool", None)
+            if isinstance(pool, CommandWorkerPool) and parsed_msg is not None:
+                pool.consume_pending_command_echo(parsed_msg)
 
     def close(self) -> None:
         """Signal listener termination and unblock waiting workers."""
@@ -877,6 +887,107 @@ def _is_status_report_item(item: Any) -> bool:
         parsed is not None
         and not parsed.is_status_request
         and not parsed.is_dimension_request
+    )
+
+
+def _has_matching_dimension_reply(
+    request_msg: Any,
+    responses: Any,
+    *,
+    profile: Any = None,
+) -> bool:
+    """Return True if ``responses`` contains a dimension reply matching ``request_msg`` (#1158)."""
+    if not responses or not isinstance(responses, list):
+        return False
+    req_parsed = (
+        request_msg
+        if isinstance(request_msg, OWNMessage)
+        else OWNMessage.parse(str(request_msg), gateway=profile)
+        if isinstance(request_msg, str)
+        else request_msg
+    )
+    if req_parsed is None or getattr(req_parsed, "is_dimension_request", False) is not True:
+        return False
+    req_who = getattr(req_parsed, "who", None)
+    req_dim = getattr(req_parsed, "dimension", None)
+    if req_who is None or req_dim is None:
+        return False
+    req_target = _extract_target_key({"message": req_parsed})
+    valid_req_iface, req_iface = bus_interface_from_message(req_parsed)
+    for resp in responses:
+        parsed = (
+            resp
+            if isinstance(resp, OWNMessage)
+            else OWNMessage.parse(str(resp), gateway=profile)
+            if isinstance(resp, str)
+            else resp
+        )
+        if (
+            parsed is None
+            or getattr(parsed, "is_valid", True) is False
+            or getattr(parsed, "is_dimension_request", False) is True
+            or getattr(parsed, "is_status_request", False) is True
+            or getattr(parsed, "is_dimension_writing", False) is True
+        ):
+            continue
+        if (
+            getattr(parsed, "who", None) != req_who
+            or getattr(parsed, "dimension", None) != req_dim
+        ):
+            continue
+        if message_is_broadcast_where(parsed):
+            valid_resp_iface, resp_iface = bus_interface_from_message(parsed)
+            if (
+                valid_req_iface
+                and valid_resp_iface
+                and (resp_iface is None or resp_iface == req_iface)
+            ):
+                return True
+            continue
+        if req_target is not None and _extract_target_key({"message": parsed}) == req_target:
+            return True
+    return False
+
+
+def _is_matching_anonymous_who1_dim_reply(
+    request_msg: Any,
+    resp: Any,
+    *,
+    profile: Any = None,
+) -> bool:
+    """Return True if ``resp`` is an anonymous WHERE=0/00/00#4#IF WHO 1 DIM 5/6/7 reply for ``request_msg``."""
+    if not isinstance(resp, OWNMessage):
+        return False
+    req_parsed = (
+        request_msg
+        if isinstance(request_msg, OWNMessage)
+        else OWNMessage.parse(str(request_msg), gateway=profile)
+        if isinstance(request_msg, str)
+        else request_msg
+    )
+    if (
+        req_parsed is None
+        or getattr(req_parsed, "is_dimension_request", False) is not True
+        or getattr(req_parsed, "who", None) != 1
+        or getattr(req_parsed, "dimension", None) not in _ANONYMOUS_REPLY_WHO1_DIMS
+    ):
+        return False
+    if (
+        getattr(resp, "is_valid", True) is False
+        or getattr(resp, "is_dimension_request", False) is True
+        or getattr(resp, "is_status_request", False) is True
+        or getattr(resp, "is_dimension_writing", False) is True
+        or getattr(resp, "who", None) != 1
+        or getattr(resp, "dimension", None) != getattr(req_parsed, "dimension", None)
+        or not message_is_broadcast_where(resp)
+    ):
+        return False
+    valid_req_iface, req_iface = bus_interface_from_message(req_parsed)
+    valid_resp_iface, resp_iface = bus_interface_from_message(resp)
+    return (
+        valid_req_iface
+        and valid_resp_iface
+        and (resp_iface is None or resp_iface == req_iface)
     )
 
 
@@ -1353,6 +1464,8 @@ class FrameScheduler:
         self._in_flight_status = 0
         self._status_resume_at = 0.0
         self._status_resume_handle: asyncio.TimerHandle | None = None
+        self._status_echo_guard_at = 0.0
+        self._status_echo_guard_handle: asyncio.TimerHandle | None = None
 
     @property
     def maxsize(self) -> int:
@@ -1413,6 +1526,11 @@ class FrameScheduler:
         return self._status_resume_at > time.monotonic()
 
     @property
+    def status_echo_guarded(self) -> bool:
+        """Return True while status requests are briefly held for a pending command-session echo."""
+        return self._status_echo_guard_at > time.monotonic()
+
+    @property
     def is_shutdown(self) -> bool:
         """Return True once shutdown() has been called on the scheduler."""
         return self._is_shutdown
@@ -1420,7 +1538,11 @@ class FrameScheduler:
     @property
     def _allow_status(self) -> bool:
         """Whether a worker may dequeue another status-tier item right now."""
-        return self._in_flight_status < self._max_in_flight_status and not self.status_paused
+        return (
+            self._in_flight_status < self._max_in_flight_status
+            and not self.status_paused
+            and not self.status_echo_guarded
+        )
 
     def pause_status(self, duration: float) -> None:
         """Hold back ``_TIER_STATUS`` items for ``duration`` seconds without blocking commands."""
@@ -1436,12 +1558,37 @@ class FrameScheduler:
             duration, self._on_status_resume
         )
 
+    def guard_status_echo(self, duration: float) -> None:
+        """Briefly hold ``_TIER_STATUS`` while awaiting a potential event-session echo (#1158)."""
+        if duration <= 0 or self._is_shutdown:
+            return
+        guard_until = time.monotonic() + duration
+        if (
+            guard_until <= self._status_echo_guard_at
+            and self._status_echo_guard_handle is not None
+        ):
+            return
+        if self._status_echo_guard_handle is not None:
+            self._status_echo_guard_handle.cancel()
+        self._status_echo_guard_at = guard_until
+        self._status_echo_guard_handle = asyncio.get_running_loop().call_later(
+            duration, self._on_status_echo_guard_resume
+        )
+
+    def clear_status_echo_guard(self) -> None:
+        """Cancel any active command-to-event status echo guard timer."""
+        if self._status_echo_guard_handle is not None:
+            self._status_echo_guard_handle.cancel()
+            self._status_echo_guard_handle = None
+        self._status_echo_guard_at = 0.0
+
     def clear_status_pause(self) -> None:
-        """Cancel any active status-tier cool-down timer."""
+        """Cancel any active status-tier cool-down or echo-guard timer."""
         if self._status_resume_handle is not None:
             self._status_resume_handle.cancel()
             self._status_resume_handle = None
         self._status_resume_at = 0.0
+        self.clear_status_echo_guard()
 
     def resume_status_now(self) -> None:
         """Cancel any active status-tier cool-down timer and immediately wake eligible status waiters."""
@@ -1453,6 +1600,13 @@ class FrameScheduler:
         """Re-enable status-tier dequeuing once the cool-down expires."""
         self._status_resume_handle = None
         self._status_resume_at = 0.0
+        if self._queue.has_eligible(self._in_flight_targets, allow_status=self._allow_status):
+            self._wakeup_all_getters()
+
+    def _on_status_echo_guard_resume(self) -> None:
+        """Re-enable status-tier dequeuing once the command-echo guard expires."""
+        self._status_echo_guard_handle = None
+        self._status_echo_guard_at = 0.0
         if self._queue.has_eligible(self._in_flight_targets, allow_status=self._allow_status):
             self._wakeup_all_getters()
 
@@ -1712,6 +1866,9 @@ class CommandWorkerPool:
             collections.deque(maxlen=32)
         )
         self._anon_reply_pause_until: float = 0.0
+        self._pending_command_echoes: collections.deque[
+            tuple[float, int, int, str | None, str]
+        ] = collections.deque(maxlen=16)
         self._recent_who1_polls: collections.deque[tuple[float, Any]] = collections.deque(maxlen=32)
         self._recent_who2_polls: collections.deque[tuple[float, Any]] = collections.deque(maxlen=16)
         # Set once the gateway refused the password: nothing is queued any more.
@@ -1747,41 +1904,93 @@ class CommandWorkerPool:
         dimension: int,
         *,
         interface: Any = _UNSET_INTERFACE,
+        request_frame: str | None = None,
     ) -> str | None:
-        """Claim the sole point-to-point WHERE with an active or just-ACKed dimension request (#777, #1096).
+        """Claim the sole point-to-point WHERE with an active or just-ACKed dimension request (#777, #1096, #1158).
 
-        Some standalone detectors (such as Legrand 067226 on F454 and BTicino K4659 in
-        Stand-alone mode on F461) answer point-to-point dimension queries
+        Some standalone detectors (such as Legrand 067226 on F454 and BTicino K4659 / HS4659
+        in Stand-alone mode on F461 / MyHomeServer1) answer point-to-point dimension queries
         (``*#1*<WHERE>*5|6|7##``) with an anonymous ``WHERE=0`` / ``WHERE=00`` (local bus) or
-        ``WHERE=00#4#<IF>`` (behind an F422 interface) frame on the event session ~140-170 ms
-        after the request is sent. Most gateways hold the command session ~2 s before returning
-        NACK (leaving the request in ``_in_flight_messages``), whereas MH202 (010024), MH201
-        (030644), and L4686SDK (012001) return an immediate ``*#*1##`` ACK on the command
-        session before the detector's anonymous event-session reply arrives (tracked for
-        ``RECENT_ACKED_DIMENSION_WINDOW_S`` in ``_recent_acked_dimension_requests``).
+        ``WHERE=00#4#<IF>`` (behind an F422 interface) frame. Gateways deliver that reply in
+        one of three ways:
+
+        1. Synchronously on the **command session** (before ``*#*1##`` ACK or ``*#*0##`` NACK,
+           preserving ``_status_request_frame`` on the dispatched reply). When ``request_frame``
+           is supplied, correlation is deterministic from that request frame without touching
+           ``_in_flight_messages`` or ``_recent_acked_dimension_requests`` (and a mismatched or
+           invalid ``request_frame`` returns ``None`` rather than stealing another entry).
+        2. On the **event session** while the command session is still open (held ~2 s before
+           NACK, leaving the request in ``_in_flight_messages``).
+        3. On the **event session** ~140-170 ms after an immediate ``*#*1##`` ACK (MH202 010024,
+           MH201 030644, L4686SDK 012001) or a fast NACK (< ``RECENT_ACKED_DIMENSION_WINDOW_S``)
+           with no command-session reply (tracked in ``_recent_acked_dimension_requests``).
 
         When ``interface`` is supplied as a non-empty F422 interface string (e.g. ``"02"``
         from ``*#1*00#4#02*6*253##``), only requests targeting that same bus interface are
         matched; when ``interface`` is ``None`` (a bare ``*#1*0*...##`` / ``*#1*00*...##``
-        reply, which some gateways emit even for F422-routed sensors), any sole point-to-point
-        target in flight is matched.
+        reply, which some gateways such as MH202 emit even for F422-routed sensors across
+        DIM 5, 6, and 7), any matching point-to-point target is matched.
         When exactly one target ``WHERE`` matches ``(who, dimension)``, consume it so the reply
         can be routed once and any second/ambiguous frame is dropped.
         """
         if getattr(self.handler, "is_zigbee_address_family", False) is True:
             return None
         profile = getattr(getattr(self.handler, "gateway", None), "profile", None)
+        filter_iface = isinstance(interface, str) and bool(interface)
+        expected_iface: str | None = (
+            (interface.lstrip("0") or "0") if interface.isdigit() else interface
+        ) if filter_iface else None
+
+        if request_frame is not None:
+            raw_req = request_frame.strip()
+            if not raw_req:
+                return None
+            parsed_req = OWNMessage.parse(raw_req, gateway=profile)
+            if (
+                parsed_req is None
+                or getattr(parsed_req, "is_valid", True) is False
+                or not getattr(parsed_req, "is_dimension_request", False)
+                or getattr(parsed_req, "who", None) != who
+                or getattr(parsed_req, "dimension", None) != dimension
+                or not getattr(parsed_req, "where", None)
+            ):
+                return None
+            if who in (1, 2):
+                valid_iface, _ = bus_interface_from_message(parsed_req)
+                if not valid_iface:
+                    return None
+            req_where = parsed_req.where
+            req_wp = where_param(parsed_req)
+            raw_where = (
+                f"{req_where}#{'#'.join(str(p) for p in req_wp)}"
+                if req_wp
+                else str(req_where)
+            )
+            norm = _normalize_target_where(who, raw_where)
+            base, req_iface = _split_where(norm)
+            if req_iface is not None and not (req_iface.isdigit() and int(req_iface) <= 15):
+                return None
+            if filter_iface and req_iface != expected_iface:
+                return None
+            if (
+                not norm
+                or base in ("0", "00")
+                or base.startswith("#")
+                or (who in (1, 2) and not is_apl_address(base))
+            ):
+                return None
+            return norm
+
         now = time.monotonic()
+        if self._pending_command_echoes and self._consume_pending_command_echo_claim(
+            who, dimension, expected_iface, now=now
+        ):
+            return None
         while (
             self._recent_acked_dimension_requests
             and (now - self._recent_acked_dimension_requests[0][0]) > RECENT_ACKED_DIMENSION_WINDOW_S
         ):
             self._recent_acked_dimension_requests.popleft()
-
-        filter_iface = isinstance(interface, str) and bool(interface)
-        expected_iface: str | None = (
-            (interface.lstrip("0") or "0") if interface.isdigit() else interface
-        ) if filter_iface else None
 
         candidates: list[tuple[str, Any, Any]] = [
             ("in_flight", msg, msg) for msg in list(self._in_flight_messages)
@@ -1802,17 +2011,24 @@ class CommandWorkerPool:
             )
             if (
                 parsed is None
+                or getattr(parsed, "is_valid", True) is False
                 or not getattr(parsed, "is_dimension_request", False)
                 or getattr(parsed, "who", None) != who
                 or getattr(parsed, "dimension", None) != dimension
                 or not getattr(parsed, "where", None)
             ):
                 continue
+            if who in (1, 2):
+                valid_iface, _ = bus_interface_from_message(parsed)
+                if not valid_iface:
+                    continue
             where = parsed.where
             wp = where_param(parsed)
             raw_where = f"{where}#{'#'.join(str(p) for p in wp)}" if wp else str(where)
             norm = _normalize_target_where(who, raw_where)
             base, req_iface = _split_where(norm)
+            if req_iface is not None and not (req_iface.isdigit() and int(req_iface) <= 15):
+                continue
             if filter_iface and req_iface != expected_iface:
                 continue
             if not norm or base in ("0", "00") or base.startswith("#") or (who in (1, 2) and not is_apl_address(base)):
@@ -2320,6 +2536,15 @@ class CommandWorkerPool:
                         had_open_streams = session_is_open(_command_session)
                         prev_writer = getattr(_command_session, "_stream_writer", None)
                         sent_msg = task["message"]
+                        gw_profile = getattr(self.gateway, "profile", None)
+                        req_msg = _pre_wire_msg if _pre_wire_msg is not None else sent_msg
+                        is_who1_anon_dim_req = (
+                            not is_zigbee
+                            and getattr(req_msg, "is_dimension_request", False) is True
+                            and getattr(req_msg, "who", None) == 1
+                            and getattr(req_msg, "dimension", None)
+                            in _ANONYMOUS_REPLY_WHO1_DIMS
+                        )
                         if not task["is_status_request"]:
                             tx_who = getattr(sent_msg, "who", None)
                             if tx_who == 1:
@@ -2366,6 +2591,7 @@ class CommandWorkerPool:
                                 )
                             raise
                         finally:
+                            done_at = time.monotonic()
                             if isinstance(written, asyncio.Future) and not written.done():
                                 setattr(
                                     written,
@@ -2376,29 +2602,41 @@ class CommandWorkerPool:
                             with contextlib.suppress(ValueError):
                                 self._in_flight_messages.remove(sent_msg)
                             if (collected is True or isinstance(collected, list)) and (
-                                getattr(sent_msg, "is_status_request", False) is True
-                                or getattr(sent_msg, "is_dimension_request", False) is True
+                                getattr(req_msg, "is_status_request", False) is True
+                                or getattr(req_msg, "is_dimension_request", False) is True
                             ):
-                                done_at = time.monotonic()
                                 if (
                                     still_unclaimed
                                     and collected is True
-                                    and getattr(sent_msg, "is_dimension_request", False) is True
+                                    and getattr(req_msg, "is_dimension_request", False) is True
                                 ):
                                     self._recent_acked_dimension_requests.append((done_at, sent_msg))
-                                    if (
-                                        getattr(sent_msg, "who", None) == 1
-                                        and getattr(sent_msg, "dimension", None)
-                                        in _ANONYMOUS_REPLY_WHO1_DIMS
-                                    ):
+                                    if is_who1_anon_dim_req:
                                         self._pause_status_for_anonymous_reply()
-                                poll_who = getattr(sent_msg, "who", None)
+                                elif (
+                                    still_unclaimed
+                                    and isinstance(collected, list)
+                                    and task["is_status_request"]
+                                    and is_who1_anon_dim_req
+                                    and not _has_matching_dimension_reply(
+                                        req_msg, collected, profile=gw_profile
+                                    )
+                                ):
+                                    remaining = RECENT_ACKED_DIMENSION_WINDOW_S - max(
+                                        0.0, done_at - written_at
+                                    )
+                                    if remaining > 0.0:
+                                        self._recent_acked_dimension_requests.append(
+                                            (written_at, sent_msg)
+                                        )
+                                        self._pause_status_for_anonymous_reply(remaining)
+                                poll_who = getattr(req_msg, "who", None)
                                 if poll_who == 2:
                                     self._recent_who2_polls.append((done_at, sent_msg))
                                 elif poll_who == 1:
                                     self._recent_who1_polls.append((done_at, sent_msg))
-                                    if getattr(sent_msg, "is_status_request", False) is True:
-                                        raw_where = expose_message_where(sent_msg)
+                                    if getattr(req_msg, "is_status_request", False) is True:
+                                        raw_where = expose_message_where(req_msg)
                                         if (
                                             raw_where == "0"
                                             or raw_where.partition("#4#")[0].strip() == "0"
@@ -2541,6 +2779,35 @@ class CommandWorkerPool:
                                     setattr(written, "_clean_refusal", True)
                                 if isinstance(err_responses, list) and err_responses:
                                     setattr(written, "_collected_responses", list(err_responses))
+                            is_plain_nack = reason == "nack" or (
+                                reason is None
+                                and type(last_error).__name__ == "OWNNackError"
+                                and getattr(last_error, "busy", False) is not True
+                            )
+                            if (
+                                is_plain_nack
+                                and still_unclaimed
+                                and task["is_status_request"]
+                                and is_who1_anon_dim_req
+                                and not _has_matching_dimension_reply(
+                                    req_msg,
+                                    getattr(last_error, "responses", None),
+                                    profile=gw_profile,
+                                )
+                            ):
+                                # A fast NACK (< RECENT_ACKED_DIMENSION_WINDOW_S) with no
+                                # command-session reply can close the command session before
+                                # the detector's ~140-170 ms anonymous WHERE=0 event-session
+                                # reply arrives (#1158). Hold _TIER_STATUS only for the
+                                # remaining window; normal ~2 s NACKs incur zero delay.
+                                remaining = RECENT_ACKED_DIMENSION_WINDOW_S - max(
+                                    0.0, done_at - written_at
+                                )
+                                if remaining > 0.0:
+                                    self._recent_acked_dimension_requests.append(
+                                        (written_at, sent_msg)
+                                    )
+                                    self._pause_status_for_anonymous_reply(remaining)
                             not_written = reason in _PRE_WIRE_SEND_REASONS
                             _cancel_written(task, not_written=not_written)
                         else:
@@ -2610,6 +2877,7 @@ class CommandWorkerPool:
                         if responses_to_dispatch and isinstance(responses_to_dispatch, list):
                             task_epoch = task.get("op_epoch")
                             owned_dim66 = task.get("zigbee_owned_dim66") is True
+                            dispatched_anon_who1_dim_reply = False
                             for resp in responses_to_dispatch:
                                 if isinstance(resp, OWNMessage):
                                     if isinstance(task_epoch, int) and not isinstance(
@@ -2638,6 +2906,13 @@ class CommandWorkerPool:
                                         )
                                     continue
                                 raw_resp = str(resp)
+                                is_anon_who1_reply = (
+                                    task["is_status_request"]
+                                    and is_who1_anon_dim_req
+                                    and _is_matching_anonymous_who1_dim_reply(
+                                        req_msg, resp, profile=gw_profile
+                                    )
+                                )
                                 duplicate = self.bus_monitor.has_frame_since(
                                     task_start, direction="rx", raw=raw_resp
                                 )
@@ -2648,7 +2923,30 @@ class CommandWorkerPool:
                                         parsed=resp if isinstance(resp, OWNMessage) else None,
                                     )
                                     duplicate = getattr(frame, "is_duplicate", False)
+                                if is_anon_who1_reply and (
+                                    not still_unclaimed or dispatched_anon_who1_dim_reply
+                                ):
+                                    # Event session already claimed ``sent_msg`` while
+                                    # ``send()`` was in progress (Order A), or an earlier
+                                    # anonymous reply in this batch was already dispatched:
+                                    # never dispatch a second copy or arm an echo guard (#1158).
+                                    continue
                                 if duplicate:
+                                    # Back-to-back WHO 1 DIM 5/6/7 polls on different sensors
+                                    # can return identical anonymous WHERE=0 bytes (e.g.
+                                    # ``*#1*0*5*3##`` or ``*#1*0*6*0##``) within BusMonitor's
+                                    # 200 ms dedup window. When the event session did not
+                                    # already claim this request (``still_unclaimed`` is True),
+                                    # dispatch the tagged command-session reply once (#1158).
+                                    if is_anon_who1_reply and isinstance(resp, OWNMessage):
+                                        dispatched_anon_who1_dim_reply = True
+                                        self._record_pending_command_echo(resp)
+                                        self._dispatch_collected_message(
+                                            resp,
+                                            dispatcher_send,
+                                            is_status_request=True,
+                                        )
+                                        continue
                                     # Only the CU that saw the event copy needs the missing
                                     # provenance. Never dispatch a second general bus event.
                                     if (
@@ -2664,6 +2962,9 @@ class CommandWorkerPool:
                                             notify(resp)
                                     continue
                                 if isinstance(resp, OWNMessage):
+                                    if is_anon_who1_reply:
+                                        dispatched_anon_who1_dim_reply = True
+                                        self._record_pending_command_echo(resp)
                                     self._dispatch_collected_message(
                                         resp,
                                         dispatcher_send,
@@ -2709,19 +3010,113 @@ class CommandWorkerPool:
             _sync_cmd_session_trace(False)
             LOGGER.debug("%s Destroying sending worker %s", self.log_id, worker_id)
 
-    def _pause_status_for_anonymous_reply(self) -> None:
-        """Hold back queued status reads until an immediate-ACK WHO 1 DIM 5/6/7 window clears.
+    def _prune_expired_command_echoes(self, now: float) -> None:
+        """Evict expired one-shot command-session echo markers."""
+        while self._pending_command_echoes and self._pending_command_echoes[0][0] <= now:
+            self._pending_command_echoes.popleft()
+
+    def _on_pending_command_echo_consumed(self) -> None:
+        """Release the post-command echo guard early once all pending echoes arrive."""
+        if self._pending_command_echoes or not isinstance(self.send_buffer, FrameScheduler):
+            return
+        if not self.send_buffer.status_paused:
+            self.send_buffer.resume_status_now()
+        else:
+            self.send_buffer.clear_status_echo_guard()
+
+    def _record_pending_command_echo(self, resp: OWNMessage) -> None:
+        """Arm a short status echo guard + one-shot echo marker after an unclaimed command reply (#1158)."""
+        if self._terminate_sender:
+            return
+        _valid_if, raw_if = bus_interface_from_message(resp)
+        norm_if: str | None = (
+            (raw_if.lstrip("0") or "0") if raw_if.isdigit() else raw_if
+        ) if isinstance(raw_if, str) and raw_if else None
+        now = time.monotonic()
+        self._prune_expired_command_echoes(now)
+        self._pending_command_echoes.append(
+            (
+                now + COMMAND_ANONYMOUS_ECHO_GUARD_S,
+                int(getattr(resp, "who", 1) or 1),
+                int(getattr(resp, "dimension", 0) or 0),
+                norm_if,
+                str(resp).strip(),
+            )
+        )
+        if isinstance(self.send_buffer, FrameScheduler):
+            self.send_buffer.guard_status_echo(COMMAND_ANONYMOUS_ECHO_GUARD_S)
+
+    def _consume_pending_command_echo_claim(
+        self,
+        who: int,
+        dimension: int,
+        expected_iface: str | None,
+        *,
+        now: float,
+    ) -> bool:
+        """Consume one matching unexpired command-echo marker for an untagged event claim."""
+        self._prune_expired_command_echoes(now)
+        for entry in list(self._pending_command_echoes):
+            _exp, e_who, e_dim, e_if, _raw = entry
+            if e_who == who and e_dim == dimension and e_if == expected_iface:
+                self._pending_command_echoes.remove(entry)
+                self._on_pending_command_echo_consumed()
+                return True
+        return False
+
+    def consume_pending_command_echo(self, message: OWNMessage) -> bool:
+        """Consume one matching unexpired command-echo marker from an event-session frame."""
+        if not self._pending_command_echoes:
+            return False
+        now = time.monotonic()
+        self._prune_expired_command_echoes(now)
+        if not self._pending_command_echoes:
+            return False
+        dim = getattr(message, "dimension", None)
+        if (
+            getattr(message, "is_valid", True) is False
+            or getattr(message, "is_dimension_request", False) is True
+            or getattr(message, "is_status_request", False) is True
+            or getattr(message, "is_dimension_writing", False) is True
+            or getattr(message, "who", None) != 1
+            or not isinstance(dim, int)
+            or dim not in _ANONYMOUS_REPLY_WHO1_DIMS
+            or not message_is_broadcast_where(message)
+        ):
+            return False
+        valid_if, raw_if = bus_interface_from_message(message)
+        if not valid_if:
+            return False
+        norm_if: str | None = (
+            (raw_if.lstrip("0") or "0") if raw_if.isdigit() else raw_if
+        ) if isinstance(raw_if, str) and raw_if else None
+        raw_str = str(message).strip()
+        for entry in list(self._pending_command_echoes):
+            _exp, e_who, e_dim, e_if, e_raw = entry
+            if e_who == 1 and e_dim == dim and e_if == norm_if and e_raw == raw_str:
+                self._pending_command_echoes.remove(entry)
+                self._on_pending_command_echo_consumed()
+                return True
+        return False
+
+    def _pause_status_for_anonymous_reply(self, window: float | None = None) -> None:
+        """Hold back queued status reads until an immediate-ACK or fast-NACK WHO 1 DIM 5/6/7 window clears.
 
         On MH202 (010024), MH201 (030644), and L4686SDK (012001), WHO 1 DIMENSION 5/6/7
         reads return ``*#*1##`` immediately while the detector's anonymous ``WHERE=0 / 00 /
-        00#4#IF`` event-session reply arrives ~140-170 ms later. Holding ``_TIER_STATUS``
-        until either ``claim_in_flight_dimension_where`` consumes the reply or the post-ACK
-        window expires prevents concurrent periodic illuminance polls and motion DIM 5/7
-        probes from overlapping and becoming ambiguous (without delaying user commands).
+        00#4#IF`` event-session reply arrives ~140-170 ms later. On topologies where a query
+        to an unused address NACKs faster than ``RECENT_ACKED_DIMENSION_WINDOW_S``, ``window``
+        holds ``_TIER_STATUS`` only for the remaining correlation window. Holding ``_TIER_STATUS``
+        until either ``claim_in_flight_dimension_where`` consumes the reply or the window
+        expires prevents concurrent periodic illuminance polls and motion DIM 5/7 probes from
+        overlapping and becoming ambiguous (without delaying user commands).
         """
         if self._terminate_sender or not isinstance(self.send_buffer, FrameScheduler):
             return
-        hold = RECENT_ACKED_DIMENSION_WINDOW_S + 0.02
+        remaining = RECENT_ACKED_DIMENSION_WINDOW_S if window is None else max(0.0, float(window))
+        if remaining <= 0.0:
+            return
+        hold = remaining + 0.02
         prev_until = self.send_buffer._status_resume_at
         self.send_buffer.pause_status(hold)
         if self.send_buffer._status_resume_at > prev_until:
@@ -2793,6 +3188,7 @@ class CommandWorkerPool:
         self._in_flight_messages.clear()
         self._recent_acked_dimension_requests.clear()
         self._anon_reply_pause_until = 0.0
+        self._pending_command_echoes.clear()
         self._recent_who1_polls.clear()
         self._recent_who2_polls.clear()
 
