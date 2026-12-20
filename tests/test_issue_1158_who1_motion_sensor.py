@@ -2913,11 +2913,13 @@ async def test_l1_l2_l3_subentry_move_delete_offline_yaml_preservation_and_fast_
         bs_l3_row = ent_reg.async_get(bs_l3_eid)
         assert bs_l3_row is not None and bs_l3_row.device_id is not None
         orig_dev_id = bs_l3_row.device_id
+        hallway_area = ar.async_get(hass).async_create("Hallway")
+        security_label = lr.async_get(hass).async_create("Security")
         dev_reg.async_update_device(
             orig_dev_id,
-            area_id="hallway_area",
+            area_id=hallway_area.id,
             name_by_user="Custom Hallway PIR",
-            labels={"security"},
+            labels={security_label.label_id},
         )
 
         # C2: user writes 1015 to myhome.yaml on disk, then immediately deletes sub_l3 in UI!
@@ -2942,9 +2944,9 @@ async def test_l1_l2_l3_subentry_move_delete_offline_yaml_preservation_and_fast_
         assert bs_l3_after.device_id == orig_dev_id
         dev_l3_after = dev_reg.async_get(orig_dev_id)
         assert dev_l3_after is not None
-        assert dev_l3_after.area_id == "hallway_area"
+        assert dev_l3_after.area_id == hallway_area.id
         assert dev_l3_after.name_by_user == "Custom Hallway PIR"
-        assert dev_l3_after.labels == {"security"}
+        assert dev_l3_after.labels == {security_label.label_id}
         assert hass.states.get(bs_l3_eid).attributes["Timeout"] == 90.0  # type: ignore[union-attr]
 
         # C3: unload entry (runtime_data=None), add sub_c3 on 1015 while unloaded, then reconfigure
