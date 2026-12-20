@@ -1991,3 +1991,55 @@ async def test_sending_loop_lifecycle_guards_reconnects_traces_desync_and_serial
                 with pytest.raises(asyncio.CancelledError):
                     await wt
                 assert f_c.cancelled()
+
+
+async def test_multiple_distinct_anonymous_who1_replies_dispatch_only_first(
+    hass: HomeAssistant,
+) -> None:
+    """Only the first anonymous WHO 1 DIM 5/6/7 reply in one collected batch is dispatched (#1158)."""
+    from homeassistant.helpers.dispatcher import async_dispatcher_connect
+
+    gw = _make_mock_handler("00:03:50:11:58:a1")
+    gw.hass = hass
+    gw.bus_monitor = BusMonitor()
+    ready = asyncio.Event()
+    ready.set()
+    pool = CommandWorkerPool(gw, event_session_ready=ready)
+    gw._command_pool = pool
+
+    dispatched: list[str] = []
+    unsub = async_dispatcher_connect(
+        hass,
+        f"myhome_message_{gw.mac}",
+        lambda msg: dispatched.append(str(msg)),
+    )
+
+    sess = MagicMock()
+    sess.connect = AsyncMock(return_value={"Success": True})
+    sess.close = AsyncMock()
+    sess.last_error = None
+    sess.send = AsyncMock(
+        return_value=[
+            OWNEvent.parse("*#1*0*6*253##"),
+            OWNEvent.parse("*#1*0*6*500##"),
+        ]
+    )
+
+    try:
+        with (
+            patch("custom_components.myhome.gateway.OWNCommandSession", return_value=sess),
+            patch("custom_components.myhome.gateway._session_is_open", return_value=True),
+        ):
+            worker = asyncio.create_task(pool.sending_loop(0))
+            try:
+                await pool.send_status_request(OWNCommand.parse("*#1*1015*6##"))  # type: ignore[arg-type]
+                await asyncio.wait_for(pool.send_buffer.join(), timeout=2.0)
+                await hass.async_block_till_done()
+                assert dispatched == ["*#1*0*6*253##"]
+                assert len(pool._pending_command_echoes) == 1
+                assert pool._pending_command_echoes[0][4] == "*#1*0*6*253##"
+            finally:
+                pool.close()
+                await asyncio.wait_for(worker, timeout=2.0)
+    finally:
+        unsub()

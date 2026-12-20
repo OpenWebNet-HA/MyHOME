@@ -2923,10 +2923,13 @@ class CommandWorkerPool:
                                         parsed=resp if isinstance(resp, OWNMessage) else None,
                                     )
                                     duplicate = getattr(frame, "is_duplicate", False)
-                                if is_anon_who1_reply and not still_unclaimed:
+                                if is_anon_who1_reply and (
+                                    not still_unclaimed or dispatched_anon_who1_dim_reply
+                                ):
                                     # Event session already claimed ``sent_msg`` while
-                                    # ``send()`` was in progress (Order A): never dispatch
-                                    # the command duplicate or arm an echo guard (#1158).
+                                    # ``send()`` was in progress (Order A), or an earlier
+                                    # anonymous reply in this batch was already dispatched:
+                                    # never dispatch a second copy or arm an echo guard (#1158).
                                     continue
                                 if duplicate:
                                     # Back-to-back WHO 1 DIM 5/6/7 polls on different sensors
@@ -2935,11 +2938,7 @@ class CommandWorkerPool:
                                     # 200 ms dedup window. When the event session did not
                                     # already claim this request (``still_unclaimed`` is True),
                                     # dispatch the tagged command-session reply once (#1158).
-                                    if (
-                                        is_anon_who1_reply
-                                        and not dispatched_anon_who1_dim_reply
-                                        and isinstance(resp, OWNMessage)
-                                    ):
+                                    if is_anon_who1_reply and isinstance(resp, OWNMessage):
                                         dispatched_anon_who1_dim_reply = True
                                         self._record_pending_command_echo(resp)
                                         self._dispatch_collected_message(

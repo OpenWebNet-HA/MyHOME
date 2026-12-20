@@ -3034,6 +3034,7 @@ async def test_l1_l2_l3_subentry_move_delete_offline_yaml_preservation_and_fast_
         patch("custom_components.myhome.gateway.OWNCommandSession", return_value=fake_sess_fn),
         patch("custom_components.myhome.gateway._session_is_open", return_value=True),
         patch("custom_components.myhome.gateway_sessions.time", fake_time_fn),
+        patch("custom_components.myhome.sensor.time", fake_time_fn),
         patch.object(hass.loop, "call_later", side_effect=_spy_call_later),
     ):
         worker_fn = asyncio.create_task(pool_fn.sending_loop(0))
@@ -3566,3 +3567,60 @@ async def test_motion_sensor_helpers_binary_sensor_and_gateway_100pct_coverage(
         finally:
             pool_p.close()
             await asyncio.wait_for(worker, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_issue_1158_illuminance_recent_acked_staleness_window(
+    hass: HomeAssistant,
+) -> None:
+    """Only fresh _recent_acked_dimension_requests entries defer illuminance NACK refusal (#1158)."""
+    from custom_components.myhome.gateway_sessions import RECENT_ACKED_DIMENSION_WINDOW_S
+
+    gw, pool = _make_pool_gateway(hass, "00:03:50:11:58:44")
+    lux = MyHOMEIlluminanceSensor(
+        hass=hass,
+        name="Illuminance 1015",
+        device_id="1015",
+        who="1",
+        where="1015",
+        device_class="illuminance",  # type: ignore[arg-type]
+        manufacturer="BTicino",
+        model="K4659",
+        gateway=gw,
+    )
+    lux.hass = hass
+    lux.entity_id = "sensor.illuminance_1015"
+    lux.async_write_ha_state = MagicMock()
+    lux.async_schedule_update_ha_state = MagicMock()
+
+    clock = [5000.0]
+    fake_time = SimpleNamespace(
+        monotonic=lambda: clock[0],
+        monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+        time=time.time,
+    )
+    req_frame = "*#1*1015*6##"
+
+    def _make_nack_future() -> asyncio.Future[Any]:
+        fut: asyncio.Future[Any] = hass.loop.create_future()
+        fut.cancel()
+        setattr(fut, "_gateway_nack", True)
+        return fut
+
+    with patch("custom_components.myhome.sensor.time", fake_time):
+        # Stale entry (> RECENT_ACKED_DIMENSION_WINDOW_S): latches refusal immediately.
+        pool._recent_acked_dimension_requests.append(
+            (clock[0] - (RECENT_ACKED_DIMENSION_WINDOW_S + 0.05), req_frame)
+        )
+        lux._poll_read_done(_make_nack_future(), readings_before=0, served_by=gw, asked_on=1)
+        assert lux._fallback_read_refused is True
+        assert lux._empty_ack_refusal_handles == []
+
+        # Fresh entry (<= RECENT_ACKED_DIMENSION_WINDOW_S): defers refusal until window expires.
+        lux._fallback_read_refused = False
+        pool._recent_acked_dimension_requests.clear()
+        pool._recent_acked_dimension_requests.append((clock[0] - 0.10, req_frame))
+        lux._poll_read_done(_make_nack_future(), readings_before=0, served_by=gw, asked_on=1)
+        assert lux._fallback_read_refused is False
+        assert len(lux._empty_ack_refusal_handles) == 1
+        lux._cancel_empty_ack_refusal_timers()

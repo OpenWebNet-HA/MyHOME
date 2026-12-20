@@ -2923,7 +2923,12 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
             )
             if isinstance(recent_reqs, collections.deque):
                 expected_frame = f"*#1*{self._where}*6##"
-                if any(str(msg) == expected_frame for _ts, msg in list(recent_reqs)):
+                now = time.monotonic()
+                if any(
+                    str(msg) == expected_frame
+                    and (now - _ts) <= RECENT_ACKED_DIMENSION_WINDOW_S
+                    for _ts, msg in list(recent_reqs)
+                ):
                     self._schedule_deferred_refusal_check(
                         written, readings_before, served_by, asked_on
                     )

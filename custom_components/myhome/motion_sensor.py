@@ -423,7 +423,10 @@ def prune_stale_configured_motion_sensors(
     ):
         return False
 
-    ent_reg = er.async_get(hass)
+    try:
+        ent_reg = er.async_get(hass)
+    except (AttributeError, KeyError, RuntimeError):
+        return False
     reg_entries = list(er.async_entries_for_config_entry(ent_reg, entry_id))
 
     stale_bs_by_pair: dict[tuple[str, str | None], list[er.RegistryEntry]] = {}
