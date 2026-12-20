@@ -16,7 +16,7 @@ on:
         type: boolean
         default: true
       upload_translations:
-        description: "Upload existing translations (nl, fr, it) to seed Crowdin (run once)"
+        description: "Upload existing translations (nl, fr, it) to seed Crowdin (auto-approved; run once)"
         required: false
         type: boolean
         default: false
@@ -24,7 +24,7 @@ on:
         description: "Download approved translated strings from Crowdin"
         required: true
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -42,11 +42,13 @@ jobs:
       contents: write # pushes the l10n_crowdin_v2 branch
       pull-requests: write # opens the translations PR
     steps:
-      # Credentials stay: the Crowdin action pushes its localization branch.
+      # persist-credentials: false ensures GH_TOKEN (optional PAT/App token)
+      # takes precedence over the default GITHUB_TOKEN on push and satisfies zizmor.
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 # zizmor: ignore[artipacked]
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # The secrets reach the shell as env vars, never spliced into the script.
       - name: Check Crowdin credentials
@@ -68,8 +70,11 @@ jobs:
         with:
           upload_sources: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.upload_sources) }}
           upload_translations: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_translations }}
+          auto_approve_imported: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_translations }}
+          import_eq_suggestions: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_translations }}
           download_translations: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.download_translations) }}
-          skip_untranslated_strings: true
+          skip_untranslated_files: true
+          skip_untranslated_strings: false
           export_only_approved: true
           create_pull_request: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.download_translations) }}
           pull_request_title: "chore(translations): update community translations from Crowdin"
@@ -79,5 +84,6 @@ jobs:
           commit_message: "chore(translations): sync community translations from Crowdin"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.CROWDIN_GH_TOKEN }}
           CROWDIN_PROJECT_ID: ${{ secrets.CROWDIN_PROJECT_ID }}
           CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
