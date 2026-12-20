@@ -164,6 +164,21 @@ describe("the section of disabled covers", () => {
     assert.equal(tab().querySelector(".cal-list").lastElementChild.classList.contains("cal-list-rows"), true);
   });
 
+  test("with no active cover the notice shows over the empty card too, the section gone", async () => {
+    const overview = withDisabled();
+    overview.covers = overview.covers.filter((cover) => cover.entity_id === "cover.study_four");
+    const { tab, unlink, confirm, section } = await open({ mount: { overview } });
+    assert.ok(tab().querySelector(".cal-tab-empty"), "no active cover");
+    assert.equal(tab().querySelector(".cal-tab-done"), null);
+    unlink("cover.study_four").click(); await tick();
+    confirm().querySelector('[data-action="cal-tab-disabled-confirm"]').click(); await tick(10);
+    const done = tab().querySelector(".cal-tab-done");
+    assert.equal(done?.textContent, fill(it.wiz_T407, { cover: "Study shutter 4" }));
+    assert.equal(done.getAttribute("role"), "status");
+    assert.ok(tab().querySelector(".cal-tab-empty"));
+    assert.equal(section(), null);
+  });
+
   test("a refusal under the row: another change saved meanwhile reads the data again, «Scollega» on again; the gateway reserved", async () => {
     const { backend, row, unlink, confirm } = await open();
     const callWS = backend.hass.callWS;

@@ -1035,10 +1035,12 @@ export class CalibrationTab {
     const headActions = this._wizard ? `<button type="button" class="primary${loading ? " is-settling" : ""}" data-action="cal-tab-measure" ${busy || loading || none ? "disabled" : ""}><ha-icon icon="${esc(ICON.calibrate)}" aria-hidden="true"></ha-icon><span>${esc(t("calTabMeasureOne"))}</span></button>` : "";
     // The covers disabled in Home Assistant that still use a profile: always last, whatever the list above shows.
     const disabled = this._disabledSection(this._disabledItems());
+    // What the last action did («Profilo scollegato…»), said with or without covers in the list.
+    const done = this._done ? `<p class="notice cal-tab-done" role="status"><span>${esc(this._done)}</span></p>` : "";
     let html;
     if (!loading && !failed.length && !this._covers().length) {
       // no cover estimated from its travel times on the gateway(s); the tab's title stays above.
-      html = `<h3 class="cal-tab-title">${esc(t("calTabTitle"))}</h3>${this._emptyCard(t(gateways.length > 1 ? "wiz_T495" : "wiz_T492"), t("calTabEmptyBody"),
+      html = `<h3 class="cal-tab-title">${esc(t("calTabTitle"))}</h3>${done}${this._emptyCard(t(gateways.length > 1 ? "wiz_T495" : "wiz_T492"), t("calTabEmptyBody"),
         this._howItWorks(), "cal-tab-empty")}${disabled ? `<div class="cal-list" lang="${esc(language)}">${disabled}</div>` : ""}`;
     } else {
       // The buttons line up with the introduction, not with the title above it.
@@ -1053,7 +1055,7 @@ export class CalibrationTab {
           this._filterSelect(counts, this._filter),
           this._countLine(counts),
           " cal-tab-filters")}
-        ${this._done ? `<p class="notice cal-tab-done" role="status"><span>${esc(this._done)}</span></p>` : ""}
+        ${done}
         ${busy && !busy.unread ? `<p class="notice cal-tab-busy" role="status"><span>${esc(t(this._busyText(busy)))}</span></p>` : ""}
         ${this._filter === "to_measure" ? `<p class="cal-note cal-tab-help">${esc(t("calTabToMeasureHelp"))}</p>` : ""}
         ${failed.map((entry) => `<p class="notice error" role="alert">${esc(gateways.length > 1 ? `${entry.title}: ` : "")}${esc(t("calTabError"))}</p>`).join("")}
