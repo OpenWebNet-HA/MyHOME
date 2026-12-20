@@ -42,7 +42,7 @@ If you have the **Terminal & SSH** add-on installed (or connect via SSH), paste 
 
 ```bash
 # Set target release version (check https://github.com/OpenWebNet-HA/MyHOME/releases)
-TAG="2.1.0"
+TAG="2.1.1"
 
 # Download, extract cleanly, verify, and restart Home Assistant
 mkdir -p /config/custom_components && cd /config/custom_components && \
@@ -55,7 +55,7 @@ ha core restart
 ```
 
 > [!NOTE]
-> Replace `TAG="2.1.0"` with any other published release tag from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) if you need a specific version.
+> Replace `TAG="2.1.1"` with any other published release tag from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) if you need a specific version.
 
 ---
 

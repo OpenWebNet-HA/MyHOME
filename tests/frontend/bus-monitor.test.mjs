@@ -334,11 +334,11 @@ test("BusMonitorSection ignores duplicate render while async view import is stil
   section.clear();
 });
 
-test("panel Bus Monitor uses responsive tall stream height while standalone card keeps 280px default and 2.1.0 version", async () => {
+test("panel Bus Monitor uses responsive tall stream height while standalone card keeps 280px default and 2.1.1 version", async () => {
   const viewSrc = await readFile(new URL("../../custom_components/myhome/frontend/panel/panel-bus-monitor-view.js", import.meta.url), "utf8");
   const cardSrc = await readFile(new URL("../../custom_components/myhome/frontend/myhome-bus-card.js", import.meta.url), "utf8");
   const sectionSrc = await readFile(new URL("../../custom_components/myhome/frontend/panel/panel-bus-monitor.js", import.meta.url), "utf8");
-  assert.match(viewSrc, /const CARD_VERSION = "2\.1\.0";/);
+  assert.match(viewSrc, /const CARD_VERSION = "2\.1\.1";/);
   assert.match(viewSrc, /height:\s*var\(--myhome-bus-stream-height,\s*280px\);/);
   assert.match(viewSrc, /:host\(myhome-panel-bus-monitor\)\s*\.stream-container\s*\{\s*height:\s*var\(--myhome-bus-stream-height,\s*clamp\(380px,\s*52vh,\s*680px\)\);/);
   assert.match(viewSrc, /@media \(max-width: 600px\)[\s\S]*:host\(myhome-panel-bus-monitor\)\s*\.stream-container/);

@@ -38,7 +38,7 @@ ATTR_GATEWAY = "gateway"
 ATTR_MESSAGE = "message"
 ATTR_WHERE = "where"
 ATTR_ACTION = "action"
-INTEGRATION_VERSION = "2.1.0"
+INTEGRATION_VERSION = "2.1.1"
 # hass.data[DOMAIN] key holding the OWNd version resolved off the event loop
 DATA_OWND_VERSION = "_ownd_version"
 # Typed HassKey holding the singleton ephemeral announcement HTTP view
