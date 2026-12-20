@@ -68,7 +68,7 @@ async def _yield(n=4):
 
 
 @pytest.fixture
-def gateway():
+def gateway(hass):
     gw = MagicMock()
     gw.mac = "00:03:50:00:00:01"
     gw.log_id = "[MH200 gateway - test]"
@@ -76,8 +76,11 @@ def gateway():
     gw.available = True
     gw.device_registry_id = None
     gw.send_status_request = AsyncMock()
-    gw.config_entry = MagicMock()
-    gw.config_entry.options = {}
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import DOMAIN
+    gw.config_entry = MockConfigEntry(domain=DOMAIN, data={"mac": gw.mac})
+    gw.config_entry.add_to_hass(hass)
     gw.deliveries = []
 
     async def _send(message):
@@ -159,12 +162,11 @@ async def test_calibration_measures_down_and_up_and_persists(hass, gateway, cloc
     assert cover.current_cover_position == 100 and cover.is_closed is False
     assert cover._calibrating is False
 
-    # persisted into the config entry options under the cover's device id
-    hass.config_entries.async_update_entry = MagicMock()
-    cover._persist_calibration(result)
-    entry, kwargs = hass.config_entries.async_update_entry.call_args.args[0], hass.config_entries.async_update_entry.call_args.kwargs
-    assert entry is gateway.config_entry
-    assert kwargs["options"][CONF_COVER_TRAVEL_TIMES]["21"] == result
+    # Native timing writes now use the shared durable store; options are a migration backup.
+    from custom_components.myhome.cover_profiles import get_store
+    store = get_store(hass, gateway.config_entry.entry_id)
+    assert {k: v for k, v in store.data["native_fallbacks"]["21"].items() if k != "provenance"} == result
+    assert CONF_COVER_TRAVEL_TIMES not in gateway.config_entry.options
 
     await hass.async_block_till_done()
     phases = [(e["phase"], e.get("direction")) for e in events]
@@ -559,11 +561,11 @@ async def test_calibrations_on_one_gateway_run_sequentially(hass, gateway, clock
             await t
 
 
-def test_persist_is_a_noop_without_config_entry(hass, gateway):
+async def test_persist_is_a_noop_without_config_entry(hass, gateway):
     cover = _make_cover(hass, gateway)
     gateway.config_entry = None
     hass.config_entries.async_update_entry = MagicMock()
-    cover._persist_calibration({"down": 1, "up": 1, "measured_at": "x"})
+    await cover._persist_calibration({"down": 1, "up": 1, "measured_at": "x"})
     hass.config_entries.async_update_entry.assert_not_called()
 
 
@@ -573,83 +575,15 @@ def test_calibration_event_is_skipped_without_hass(gateway):
     cover._fire_calibration_event("start")  # must not raise
 
 
-# ── button entities ──────────────────────────────────────────────────────
+# ── retired button pruning & setup ──────────────────────────────────────
 
 
-async def test_calibrate_button_calls_the_service_for_its_cover(hass, gateway):
-    from homeassistant.helpers import entity_registry as er
-
-    from custom_components.myhome.button import CalibrateCoverButtonEntity
-    from custom_components.myhome.const import DOMAIN
-
-    registry = er.async_get(hass)
-    registry.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="bedroom_shutter")
-
-    btn = CalibrateCoverButtonEntity(hass=hass, platform="button", device_id="21", where="21", interface=None, name="Bedroom shutter", gateway=gateway)
-    btn.hass = hass
-    assert btn.unique_id == f"{gateway.mac}-2-21-calibrate"
-    assert btn.translation_key == "calibrate_travel_time"
-    await btn.async_update()  # no-op
-
-    calls = []
-    hass.services.async_register(DOMAIN, "calibrate_cover", callback(lambda call: calls.append(dict(call.data))))
-    await btn.async_press()
-    await hass.async_block_till_done(wait_background_tasks=True)
-    assert calls == [{"entity_id": "cover.bedroom_shutter"}]
-
-    # no cover entity registered for this device: nothing is called
-    other = CalibrateCoverButtonEntity(hass=hass, platform="button", device_id="99", where="99", interface=None, name="Ghost", gateway=gateway)
-    other.hass = hass
-    await other.async_press()
-    await hass.async_block_till_done(wait_background_tasks=True)
-    assert len(calls) == 1
-
-
-async def test_calibrate_all_button_targets_every_enabled_cover_of_the_entry(hass, gateway):
-    from homeassistant.helpers import entity_registry as er
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
-
-    from custom_components.myhome.button import CalibrateAllCoversButtonEntity
-    from custom_components.myhome.const import DOMAIN
-
-    entry = MockConfigEntry(domain=DOMAIN, data={"mac": gateway.mac}, unique_id=gateway.mac)
-    entry.add_to_hass(hass)
-    registry = er.async_get(hass)
-    registry.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="a", config_entry=entry)
-    registry.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-22", suggested_object_id="b", config_entry=entry)
-    registry.async_get_or_create("light", DOMAIN, f"{gateway.mac}-1-12", suggested_object_id="l", config_entry=entry)
-    disabled = registry.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-23", suggested_object_id="c", config_entry=entry)
-    registry.async_update_entity(disabled.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
-
-    gateway.unique_id = gateway.mac
-    btn = CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry, gateway=gateway)
-    assert btn.unique_id == f"{gateway.mac}-calibrate-all-covers"
-    assert btn.available is True
-
-    calls = []
-    hass.services.async_register(DOMAIN, "calibrate_cover", callback(lambda call: calls.append(dict(call.data))))
-    await btn.async_press()
-    await hass.async_block_till_done(wait_background_tasks=True)
-    assert calls == [{"entity_id": "cover.a"}, {"entity_id": "cover.b"}]
-
-    # nothing to calibrate -> no call
-    for eid in ("cover.a", "cover.b", "cover.c"):
-        registry.async_remove(eid)
-    await btn.async_press()
-    await hass.async_block_till_done(wait_background_tasks=True)
-    assert len(calls) == 2
-
-
-async def test_button_platform_creates_calibration_buttons_for_registered_and_discovered_covers(hass, gateway):
+async def test_button_platform_creates_no_cover_calibration_buttons_and_prunes_legacy(hass, gateway):
     from homeassistant.helpers import entity_registry as er
     from homeassistant.helpers.dispatcher import async_dispatcher_send
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-    from custom_components.myhome.button import (
-        CalibrateAllCoversButtonEntity,
-        CalibrateCoverButtonEntity,
-        async_setup_entry,
-    )
+    from custom_components.myhome.button import async_setup_entry
     from custom_components.myhome.const import CONF_ENTITY, CONF_PLATFORMS, DOMAIN
 
     entry = MockConfigEntry(domain=DOMAIN, data={"mac": gateway.mac}, unique_id=gateway.mac)
@@ -657,23 +591,28 @@ async def test_button_platform_creates_calibration_buttons_for_registered_and_di
     registry = er.async_get(hass)
     registry.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="bedroom", config_entry=entry, original_name="Bedroom")
     registry.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-22#4#02", suggested_object_id="kitchen", config_entry=entry, original_name="Kitchen")
+    # Pre-seed retired v2.0/v2.1.0b0 calibration buttons plus a WHO=14 lock button that must survive
+    legacy_cov = registry.async_get_or_create("button", DOMAIN, f"{gateway.mac}-2-21-calibrate", suggested_object_id="bedroom_calibrate_travel_time", config_entry=entry)
+    legacy_routed = registry.async_get_or_create("button", DOMAIN, f"{gateway.mac}-2-22#4#02-calibrate", suggested_object_id="kitchen_calibrate_travel_time", config_entry=entry)
+    legacy_all = registry.async_get_or_create("button", DOMAIN, f"{gateway.mac}-calibrate-all-covers", suggested_object_id="gw_calibrate_all_covers", config_entry=entry)
+    keep_lock = registry.async_get_or_create("button", DOMAIN, f"{gateway.mac}-2-21-disable", suggested_object_id="bedroom_disable", config_entry=entry)
     hass.data[DOMAIN] = {gateway.mac: {CONF_PLATFORMS: {"button": {}}, CONF_ENTITY: gateway}}
 
     added = []
     attach_runtime(hass, entry)
     await async_setup_entry(hass, entry, lambda ents: added.extend(ents))
-    calib = [e for e in added if isinstance(e, CalibrateCoverButtonEntity)]
-    assert sorted(e.unique_id for e in calib) == sorted([f"{gateway.mac}-2-21-calibrate", f"{gateway.mac}-2-22#4#02-calibrate"])
-    assert sum(isinstance(e, CalibrateAllCoversButtonEntity) for e in added) == 1
-    assert calib[1]._interface == "02" or calib[0]._interface == "02"
+    # WHO=14 lock/unlock buttons may be created, but zero calibration buttons are added
+    assert all(not e.unique_id.endswith(("-calibrate", "-calibrate-all-covers")) for e in added)
+    assert registry.async_get(legacy_cov.entity_id) is None
+    assert registry.async_get(legacy_routed.entity_id) is None
+    assert registry.async_get(legacy_all.entity_id) is None
+    assert registry.async_get(keep_lock.entity_id) is not None
 
-    # a cover discovered later announces itself; a light does not get one; duplicates are ignored
-    async_dispatcher_send(hass, f"myhome_new_device_{gateway.mac}", {"who": "2", "where": "23", "name": "Attic", "device_id": "23"})
+    # Covers discovered later do not spawn calibration button entities either
+    before_count = len(added)
     async_dispatcher_send(hass, f"myhome_new_device_{gateway.mac}", {"who": "2", "where": "23", "name": "Attic", "device_id": "23"})
     async_dispatcher_send(hass, f"myhome_new_device_{gateway.mac}", {"who": "1", "where": "12", "name": "Lamp", "device_id": "12"})
-    calib = [e for e in added if isinstance(e, CalibrateCoverButtonEntity)]
-    assert len(calib) == 3
-    assert any(e.unique_id == f"{gateway.mac}-2-23-calibrate" for e in calib)
+    assert all(not e.unique_id.endswith(("-calibrate", "-calibrate-all-covers")) for e in added[before_count:])
 
 
 async def test_external_open_during_a_closing_run_interrupts_calibration(hass, gateway, clock, fake_time, sleeps):
@@ -833,7 +772,7 @@ async def test_set_cover_travel_time_manual(hass, gateway):
     assert cover.extra_state_attributes["travel_time_up"] == 19.2
     assert cover.extra_state_attributes["calibration_source"] == "manual"
 
-    stored = _stored_calibration(gateway.config_entry, cover._device_id)
+    stored = cover.native_cover_fallback()
     assert stored["down"] == 18.5
     assert stored["up"] == 19.2
     assert stored["source"] == "manual"
@@ -860,7 +799,7 @@ async def test_reset_cover_travel_time(hass, gateway):
     assert cover.extra_state_attributes["calibration_source"] == "default"
     assert cover.extra_state_attributes["calibrated_at"] is None
 
-    stored = _stored_calibration(gateway.config_entry, cover._device_id)
+    stored = cover.native_cover_fallback()
     assert stored is None
 
 
@@ -979,15 +918,18 @@ async def test_stop_cover_calibration_service_handler(hass, gateway):
 # ── calibration trace is scoped to one gateway (#319 review) ──────────────
 
 
-def _second_gateway(gateway):
+def _second_gateway(gateway, hass):
     other = MagicMock()
     other.mac = "00:03:50:00:00:02"
     other.log_id = "[MH200 gateway - other]"
     other.availability_signal = gateway.availability_signal
     other.available = True
     other.device_registry_id = None
-    other.config_entry = MagicMock()
-    other.config_entry.options = {}
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import DOMAIN
+    other.config_entry = MockConfigEntry(domain=DOMAIN, data={"mac": other.mac})
+    other.config_entry.add_to_hass(hass)
     other.deliveries = []
 
     async def _send(message):
@@ -1011,7 +953,7 @@ async def _calibrate_on(hass, gateway, clock, *, entity_id, run):
 
 async def test_calibration_trace_frames_carry_their_gateway(hass, gateway, clock, fake_time, sleeps):
     """Two gateways calibrate; each frame names the gateway that recorded it and reads filter on it."""
-    other = _second_gateway(gateway)
+    other = _second_gateway(gateway, hass)
     await _calibrate_on(hass, gateway, clock, entity_id="cover.a_shutter", run=20.0)
     await _calibrate_on(hass, other, clock, entity_id="cover.b_shutter", run=30.0)
 
@@ -1044,7 +986,7 @@ async def test_websocket_calibration_trace_is_scoped_to_the_requested_gateway(
     hass, gateway, clock, fake_time, sleeps, attach_gateway
 ):
     """Exporting for gateway A never carries gateway B's frames; omitted mac is the primary gateway; unknown is not_found."""
-    other = _second_gateway(gateway)
+    other = _second_gateway(gateway, hass)
     attach_gateway(gateway.mac, gateway)
     attach_gateway(other.mac, other)
     await _calibrate_on(hass, gateway, clock, entity_id="cover.a_shutter", run=20.0)
@@ -1536,7 +1478,7 @@ async def test_copied_travel_time_reports_its_source(hass, gateway):
     assert attrs["calibration_source"] == "copied"
     assert attrs["copied_from"] == "cover.woonkamer_west"
 
-    stored = _stored_calibration(gateway.config_entry, cover._device_id)
+    stored = cover.native_cover_fallback()
     assert stored["source"] == "copied" and stored["copied_from"] == "cover.woonkamer_west"
 
     # A cover built from the stored calibration (restart) keeps the real source, not "measured"
@@ -1820,8 +1762,8 @@ async def test_concurrent_two_gateway_async_calibrate(hass):
 
     cover_a = _make_cover(hass, gw_a, name="Cover A", device_id="11", where="11")
     cover_b = _make_cover(hass, gw_b, name="Cover B", device_id="22", where="22")
-    cover_a._persist_calibration = MagicMock()
-    cover_b._persist_calibration = MagicMock()
+    cover_a._persist_calibration = AsyncMock()
+    cover_b._persist_calibration = AsyncMock()
 
     # Mock _calibration_run to simulate hardware runs and record trace frames
     async def mock_run_a(direction):
@@ -1878,6 +1820,10 @@ async def test_set_cover_travel_time_min_motor_pulse_only(hass, gateway):
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
     from custom_components.myhome.const import CONF_COVER_TRAVEL_TIMES, DOMAIN
+    from custom_components.myhome.cover_profiles import get_store
+
+    def stored_calibration(device_id):
+        return get_store(hass, entry.entry_id).data["native_fallbacks"].get(str(device_id))
 
     entry = MockConfigEntry(domain=DOMAIN, data={"mac": gateway.mac}, unique_id="entry_pulse_only_test", options={CONF_COVER_TRAVEL_TIMES: {}})
     entry.add_to_hass(hass)
@@ -1906,7 +1852,7 @@ async def test_set_cover_travel_time_min_motor_pulse_only(hass, gateway):
     assert cover.extra_state_attributes["travel_time_up"] == 25.0
     assert cover.extra_state_attributes["calibration_source"] == "default"
 
-    stored = _stored_calibration(gateway.config_entry, cover._device_id)
+    stored = stored_calibration(cover._device_id)
     assert stored is not None
     assert stored == {"min_motor_pulse": 0.25}
     assert "down" not in stored
@@ -1936,7 +1882,7 @@ async def test_set_cover_travel_time_min_motor_pulse_only(hass, gateway):
 
     assert cover_measured._calibration_source == "measured"
     assert cover_measured._calibrated_at == "2026-10-10T12:00:00"
-    stored_m = _stored_calibration(gateway.config_entry, "22")
+    stored_m = stored_calibration("22")
     assert stored_m["down"] == 19.5
     assert stored_m["up"] == 21.0
     assert stored_m["source"] == "measured"
@@ -1963,7 +1909,7 @@ async def test_set_cover_travel_time_min_motor_pulse_only(hass, gateway):
 
     assert cover_copied._calibration_source == "copied"
     assert cover_copied._copied_from == "cover.living_room_west"
-    stored_c = _stored_calibration(gateway.config_entry, "23")
+    stored_c = stored_calibration("23")
     assert stored_c["source"] == "copied"
     assert stored_c["copied_from"] == "cover.living_room_west"
     assert stored_c["min_motor_pulse"] == 0.15
@@ -1976,7 +1922,7 @@ async def test_set_cover_travel_time_min_motor_pulse_only(hass, gateway):
     assert res_y["source"] == "yaml"
     assert res_y["measured_at"] is None
 
-    stored_y = _stored_calibration(gateway.config_entry, "24")
+    stored_y = stored_calibration("24")
     assert stored_y == {"min_motor_pulse": 0.2}
 
     # Simulate YAML configuration edit on reload: travel_time changed to 30.0 s
@@ -2047,7 +1993,7 @@ async def test_reset_cover_travel_time_restores_min_motor_pulse(hass, gateway):
     assert cover.extra_state_attributes["min_motor_pulse"] == 0.4
     assert any(ev.get("phase") == "reset" and ev.get("min_motor_pulse") == 0.4 for ev in events)
 
-    stored = _stored_calibration(gateway.config_entry, cover._device_id)
+    stored = cover.native_cover_fallback()
     assert stored is None
 
 
@@ -2169,249 +2115,37 @@ def test_calibration_cutoff_message_guides_manual_timing_not_stopwatch() -> None
     assert err_open.seconds == 121.2
 
 
-async def test_calibrate_button_cutoff_logs_warning_notifies_and_creates_repair(
-    hass, gateway, caplog
-) -> None:
-    """CalibrateCoverButtonEntity handles CalibrationCutoff with warning log, notification, and fixable repair."""
-    from homeassistant.helpers import device_registry as dr
-    from homeassistant.helpers import entity_registry as er
-    from homeassistant.helpers import issue_registry as ir
+async def test_calibration_hub_batch_lifecycle_and_stop_generation(hass, gateway) -> None:
+    """CoverCalibrationHub tracks batch state and stop_generation across async_stop_cover_calibration()."""
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-    from custom_components.myhome.button import CalibrateCoverButtonEntity
-    from custom_components.myhome.const import DOMAIN
-    from custom_components.myhome.repairs import ISSUE_COVER_CALIBRATION_CUTOFF
-
-    entry = MockConfigEntry(domain=DOMAIN, data={"mac": gateway.mac}, unique_id=gateway.mac)
-    entry.add_to_hass(hass)
-    gateway.config_entry = entry
-
-    dev_reg = dr.async_get(hass)
-    device = dev_reg.async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, f"{gateway.mac}-2-22#4#02")},
-        name="Cover 22I02",
-    )
-    dev_reg.async_update_device(device.id, name_by_user="Gordijn woonkamer")
-
-    ent_reg = er.async_get(hass)
-    cover_entry = ent_reg.async_get_or_create(
-        "cover",
-        DOMAIN,
-        f"{gateway.mac}-2-22#4#02",
-        suggested_object_id="gordijn_woonkamer",
-        config_entry=entry,
-        device_id=device.id,
-    )
-
-    btn = CalibrateCoverButtonEntity(
-        hass=hass,
-        platform="button",
-        device_id="22#4#02",
-        where="22",
-        interface="02",
-        name="Cover 22I02",
-        gateway=gateway,
-        config_entry=entry,
-    )
-    btn.hass = hass
-
-    mode = {"action": "cutoff"}
-
-    async def _fake_calibrate(call) -> None:
-        if mode["action"] == "cutoff":
-            raise CalibrationCutoff("Gordijn woonkamer", "close", 60.9, 60.0)
-        if mode["action"] == "error":
-            raise HomeAssistantError("Actuator locked via WHO=14")
-
-    hass.services.async_register(DOMAIN, "calibrate_cover", _fake_calibrate)
-
-    with (
-        patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify,
-        patch("custom_components.myhome.button.persistent_notification.async_dismiss") as mock_dismiss,
-        caplog.at_level("WARNING"),
-    ):
-        await btn.async_press()
-        await hass.async_block_till_done(wait_background_tasks=True)
-
-        assert any(rec.levelname == "WARNING" and "cutoff" in rec.message.lower() for rec in caplog.records)
-        assert not any(rec.levelname == "ERROR" for rec in caplog.records)
-        mock_notify.assert_called_once()
-        notif_msg = mock_notify.call_args.args[1]
-        assert "/config/repairs" in notif_msg
-        assert "Gordijn woonkamer" in mock_notify.call_args.kwargs["title"]
-
-        issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22_4_02"
-        issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
-        assert issue is not None
-        assert issue.is_fixable is True
-        assert issue.translation_key == ISSUE_COVER_CALIBRATION_CUTOFF
-        assert issue.translation_placeholders == {
-            "name": "Gordijn woonkamer",
-            "limit": "60",
-            "seconds": "60.9",
-        }
-        assert issue.data["entity_id"] == cover_entry.entity_id
-        assert issue.data["device_id"] == "22#4#02"
-
-        # Non-cutoff HomeAssistantError posts notification cleanly without crashing
-        mock_notify.reset_mock()
-        caplog.clear()
-        mode["action"] = "error"
-        await btn.async_press()
-        await hass.async_block_till_done(wait_background_tasks=True)
-        assert any(rec.levelname == "WARNING" for rec in caplog.records)
-        assert not any(rec.levelname == "ERROR" for rec in caplog.records)
-        mock_notify.assert_called_once()
-        assert "Actuator locked" in mock_notify.call_args.args[1]
-
-        # Subsequent success dismisses notification and clears the cutoff repair issue
-        mode["action"] = "ok"
-        await btn.async_press()
-        await hass.async_block_till_done(wait_background_tasks=True)
-        mock_dismiss.assert_called_once()
-        assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
-
-
-async def test_calibrate_button_resolves_entry_mac_fallback_and_suffix_name(hass, gateway) -> None:
-    """Routed covers keep Cover <suffix> default name and CalibrateCoverButtonEntity falls back to entry_mac."""
-    from homeassistant.helpers import entity_registry as er
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
-
-    from custom_components.myhome.button import (
-        CalibrateCoverButtonEntity,
-    )
-    from custom_components.myhome.button import (
-        async_setup_entry as setup_buttons,
-    )
-    from custom_components.myhome.const import CONF_ENTITY, CONF_PLATFORMS, DOMAIN
-
-    # 1. Routed cover without device/entity name gets "Cover 22I02" (address.suffix), not "Cover 22"
-    entry_suffix = MockConfigEntry(domain=DOMAIN, data={"mac": gateway.mac}, unique_id=gateway.mac)
-    entry_suffix.add_to_hass(hass)
-    ent_reg = er.async_get(hass)
-    ent_reg.async_get_or_create(
-        "cover",
-        DOMAIN,
-        f"{gateway.mac}-2-22#4#02",
-        suggested_object_id="cover_22i02",
-        config_entry=entry_suffix,
-    )
-    hass.data[DOMAIN] = {gateway.mac: {CONF_PLATFORMS: {"button": {}}, CONF_ENTITY: gateway}}
-    added: list = []
-    attach_runtime(hass, entry_suffix)
-    await setup_buttons(hass, entry_suffix, added.extend)
-    calib_btns = [e for e in added if isinstance(e, CalibrateCoverButtonEntity)]
-    assert len(calib_btns) == 1
-    assert calib_btns[0]._device_name == "Cover 22I02"
-
-    # 2. entry_mac fallback when entity unique_id uses entry.data[CONF_MAC] rather than gateway.mac
-    entry_mac = "00:03:50:aa:bb:ff"
-    entry_fallback = MockConfigEntry(domain=DOMAIN, data={"mac": entry_mac}, unique_id=entry_mac)
-    entry_fallback.add_to_hass(hass)
-    ent_reg.async_get_or_create(
-        "cover",
-        DOMAIN,
-        f"{entry_mac}-2-33#4#02",
-        suggested_object_id="fallback_cover",
-        config_entry=entry_fallback,
-    )
-    btn = CalibrateCoverButtonEntity(
-        hass=hass,
-        platform="button",
-        device_id="33#4#02",
-        where="33",
-        interface="02",
-        name="Cover 33I02",
-        gateway=gateway,
-        config_entry=entry_fallback,
-    )
-    btn.hass = hass
-
-    called: list[dict] = []
-    hass.services.async_register(DOMAIN, "calibrate_cover", callback(lambda call: called.append(dict(call.data))))
-    await btn.async_press()
-    await hass.async_block_till_done(wait_background_tasks=True)
-    assert called == [{"entity_id": "cover.fallback_cover"}]
-
-
-async def test_calibrate_all_button_continues_on_cover_failure_and_aborts_on_stop(hass, gateway) -> None:
-    """CalibrateAllCoversButtonEntity continues past per-cover failures and stops immediately on stop_cover_calibration."""
-    from homeassistant.helpers import entity_registry as er
-    from homeassistant.helpers import issue_registry as ir
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
-
-    from custom_components.myhome.button import CalibrateAllCoversButtonEntity
     from custom_components.myhome.const import DOMAIN
     from custom_components.myhome.cover_calibration import get_calibration_hub
-    from custom_components.myhome.repairs import ISSUE_COVER_CALIBRATION_CUTOFF
 
     entry = MockConfigEntry(domain=DOMAIN, data={"mac": gateway.mac}, unique_id=gateway.mac)
     entry.add_to_hass(hass)
     gateway.config_entry = entry
     gateway.unique_id = gateway.mac
 
-    ent_reg = er.async_get(hass)
-    ent_reg.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="a", config_entry=entry)
-    ent_reg.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-22", suggested_object_id="b", config_entry=entry)
-    ent_reg.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-23", suggested_object_id="c", config_entry=entry)
-
-    btn = CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry, gateway=gateway)
     hub = get_calibration_hub(gateway)
-
-    # Part 1: cover.a hits cutoff, cover.b succeeds, cover.c fails with locked -> all 3 attempted
-    attempted: list[str] = []
-
-    async def _run_part1(call) -> None:
-        eid = call.data["entity_id"]
-        attempted.append(eid)
-        if eid == "cover.a":
-            raise CalibrationCutoff("Cover A", "close", 61.0, 60.0)
-        if eid == "cover.c":
-            raise HomeAssistantError("Cover C: locked via WHO=14")
-
-    hass.services.async_register(DOMAIN, "calibrate_cover", _run_part1)
-
-    with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
-        await btn.async_press()
-        await hass.async_block_till_done(wait_background_tasks=True)
-
-        assert attempted == ["cover.a", "cover.b", "cover.c"]
-        assert ir.async_get(hass).async_get_issue(
-            DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_21"
-        ) is not None
-        assert ir.async_get(hass).async_get_issue(
-            DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22"
-        ) is None
-        mock_notify.assert_called_once()
-        summary = mock_notify.call_args.args[1]
-        assert "Succeeded: 1" in summary
-        assert "Failed: 2" in summary
-        assert "/config/repairs" in summary
-
-    # Part 2: stop_cover_calibration called during cover.a -> aborts cover.b & cover.c immediately
-    attempted.clear()
     gen_before = hub.stop_generation
+    batch_gen = hub.begin_batch()
+    assert batch_gen == gen_before
+    assert hub.is_batch_running is True
+    assert hub.is_batch_stopped(batch_gen) is False
 
-    async def _run_part2(call) -> None:
-        eid = call.data["entity_id"]
-        attempted.append(eid)
-        if eid == "cover.a":
-            stopped = await async_stop_cover_calibration(hass)
-            assert stopped is True
-            raise CalibrationInterrupted("Cover A", "Calibration stopped by user")
+    # Calling end_batch with a mismatched generation leaves batch state untouched
+    hub.end_batch(batch_gen + 99)
+    assert hub.is_batch_running is True
 
-    hass.services.async_register(DOMAIN, "calibrate_cover", _run_part2)
+    stopped = await async_stop_cover_calibration(hass)
+    assert stopped is True
+    assert hub.stop_generation == gen_before + 1
+    assert hub.is_batch_stopped(batch_gen) is True
+    assert hub.is_batch_running is False
 
-    with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
-        await btn.async_press()
-        await hass.async_block_till_done(wait_background_tasks=True)
-
-        assert hub.stop_generation == gen_before + 1
-        assert attempted == ["cover.a"]
-        mock_notify.assert_called_once()
-        summary = mock_notify.call_args.args[1]
-        assert "Stopped / remaining: 3" in summary
+    hub.end_batch(batch_gen)
+    assert hub.is_batch_running is False
 
 
 async def test_calibrate_persists_source_measured(hass, gateway, clock, fake_time, sleeps) -> None:
@@ -2432,7 +2166,7 @@ async def test_calibrate_persists_source_measured(hass, gateway, clock, fake_tim
     result = await asyncio.wait_for(task, 5)
 
     assert result["source"] == "measured"
-    stored = entry.options[CONF_COVER_TRAVEL_TIMES]["21"]
+    stored = cover.native_cover_fallback()
     assert stored["source"] == "measured"
     assert stored["down"] == pytest.approx(19.2, abs=0.01)
     assert stored["up"] == pytest.approx(20.4, abs=0.01)
@@ -2603,6 +2337,7 @@ async def test_manual_timing_failsafe_restores_settle_on_timeout_and_cancels_cle
     hub.end_batch(batch_gen)
 
     assert cover.begin_manual_timing("owner_a") is True
+    assert cover.begin_manual_timing("owner_b") is False
     cover.end_manual_timing("owner_b")
     assert cover._settles_on_timer is False
     assert cover._manual_timing_owner == "owner_a"
@@ -2704,10 +2439,11 @@ async def test_legacy_cutoff_sync_guards_native_scope_zero_padded_and_registry_r
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_05") is not None
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_06") is not None
 
-    # M3: Saving manual travel time on 05 pops stale '0005' alias so issue stays cleared
+    # Saving through the panel store supersedes the stale legacy option.
     await cover_05.async_set_travel_time(travel_time_down=18.0, travel_time_up=19.0)
-    assert "0005" not in entry.options[CONF_COVER_TRAVEL_TIMES]
-    assert entry.options[CONF_COVER_TRAVEL_TIMES]["05"]["source"] == "manual"
+    assert "0005" in entry.options[CONF_COVER_TRAVEL_TIMES]
+    assert cover_05.native_cover_fallback()["source"] == "manual"
+    async_sync_cover_calibration_issues(hass, entry)
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_05") is None
 
     # M4: Deleting cover 06 from registry cleans CONF_COVER_TRAVEL_TIMES, pops runtime entity, and clears issue
@@ -2720,20 +2456,15 @@ async def test_legacy_cutoff_sync_guards_native_scope_zero_padded_and_registry_r
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_06") is None
 
 
-async def test_calibrate_buttons_guard_unloaded_unavailable_exposed_and_duplicate_batch(
+async def test_set_travel_time_dismisses_notification_and_clears_cutoff_issue(
     hass, gateway
 ) -> None:
-    """M5, Minor #3, Minor #4: Buttons reject unloaded/unavailable covers without clearing issues, skip exposed covers, and block duplicate batches."""
+    """Resolving a cutoff cover via set_cover_travel_time dismisses its notification and clears its repair issue."""
     from homeassistant.helpers import entity_registry as er
     from homeassistant.helpers import issue_registry as ir
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-    from custom_components.myhome.button import (
-        CalibrateAllCoversButtonEntity,
-        CalibrateCoverButtonEntity,
-    )
-    from custom_components.myhome.const import CONF_WHERE, CONF_WHO, DOMAIN
-    from custom_components.myhome.data import MyHOMERuntimeData
+    from custom_components.myhome.const import DOMAIN
     from custom_components.myhome.repairs import (
         ISSUE_COVER_CALIBRATION_CUTOFF,
         async_create_cover_cutoff_issue,
@@ -2747,92 +2478,14 @@ async def test_calibrate_buttons_guard_unloaded_unavailable_exposed_and_duplicat
 
     ent_reg = er.async_get(hass)
     ent_21 = ent_reg.async_get_or_create(
-        "cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="unloaded_21", config_entry=entry
+        "cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="cover_21", config_entry=entry
     )
-    ent_22 = ent_reg.async_get_or_create(
-        "cover", DOMAIN, f"{gateway.mac}-2-22", suggested_object_id="loaded_22", config_entry=entry
-    )
-    ent_reg.async_get_or_create(
-        "cover", DOMAIN, f"{gateway.mac}-2-23", suggested_object_id="exposed_23", config_entry=entry
-    )
-
-    cover_22 = _make_cover(hass, gateway, device_id="22", where="22", name="Cover 22")
-    cover_22.entity_id = ent_22.entity_id
-
-    runtime = MyHOMERuntimeData(
-        gateway=gateway,
-        expose=[{CONF_WHO: 2, CONF_WHERE: "23", "entity_id": "cover.external"}],
-    )
-    # 21 is intentionally absent (unloaded), 22 is loaded
-    runtime.entities["cover"] = {"22": cover_22}
-    entry.runtime_data = runtime
-
-    # Existing cutoff issue on 21 must NOT be deleted when 21 is unloaded
     async_create_cover_cutoff_issue(
         hass, entry.entry_id, "21", ent_21.entity_id, "Cover 21", 60.0, 61.0
     )
     issue_21_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_21"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_21_id) is not None
 
-    called: list[str] = []
-    block_22 = asyncio.Event()
-    started_22 = asyncio.Event()
-
-    async def _svc_calibrate(call) -> None:
-        eid = call.data["entity_id"]
-        called.append(eid)
-        if eid == ent_22.entity_id:
-            started_22.set()
-            await block_22.wait()
-
-    hass.services.async_register(DOMAIN, "calibrate_cover", _svc_calibrate)
-
-    # 1. Single-cover button on unloaded 21 -> warns, notifies, never calls service, preserves cutoff issue
-    btn_21 = CalibrateCoverButtonEntity(
-        hass=hass,
-        platform="button",
-        device_id="21",
-        where="21",
-        interface=None,
-        name="Cover 21",
-        gateway=gateway,
-        config_entry=entry,
-    )
-    btn_21.hass = hass
-    with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
-        await btn_21.async_press()
-        await hass.async_block_till_done(wait_background_tasks=True)
-        assert called == []
-        mock_notify.assert_called_once()
-        assert "not loaded" in mock_notify.call_args.args[1]
-        assert ir.async_get(hass).async_get_issue(DOMAIN, issue_21_id) is not None
-
-    # 2. Batch button skips exposed 23, marks unloaded 21 as Failed, and rejects duplicate concurrent batch press
-    btn_all = CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry, gateway=gateway)
-    with patch(
-        "custom_components.myhome.button.is_exposed_on_bus",
-        side_effect=lambda _h, _e, who, where: str(who) == "2" and str(where) == "23",
-    ):
-        assert btn_all._cover_entity_ids() == sorted([ent_21.entity_id, ent_22.entity_id])
-
-        with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
-            await btn_all.async_press()
-            await asyncio.wait_for(started_22.wait(), timeout=2.0)
-            assert cover_22.calibration_hub.is_batch_running is True
-
-            # Duplicate press while batch is running is rejected immediately
-            await btn_all.async_press()
-            assert any("already in progress" in c.args[1] for c in mock_notify.call_args_list)
-
-            block_22.set()
-            await hass.async_block_till_done(wait_background_tasks=True)
-
-            assert called == [ent_22.entity_id]  # only loaded 22 ran; 21 failed preflight; 23 excluded
-            final_summary = mock_notify.call_args_list[-1].args[1]
-            assert "Succeeded: 1" in final_summary
-            assert "Failed: 1" in final_summary
-            assert ir.async_get(hass).async_get_issue(DOMAIN, issue_21_id) is not None
-
-    # 3. Minor #4: Resolving 21 via set_cover_travel_time dismisses its deterministic notification
     cover_21 = _make_cover(hass, gateway, device_id="21", where="21", name="Cover 21")
     notif_21 = cover_calibration_notification_id(entry.entry_id, "21")
     with patch("custom_components.myhome.repairs.persistent_notification.async_dismiss") as mock_dismiss:
@@ -2841,108 +2494,20 @@ async def test_calibrate_buttons_guard_unloaded_unavailable_exposed_and_duplicat
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_21_id) is None
 
 
-async def test_button_readiness_helpers_and_batch_interruption_edge_cases(hass, gateway) -> None:
-    """Exercise button readiness checks, entity_component fallback, wall-switch interruption, and pre-loop batch stop."""
+async def test_cover_sync_and_reset_edge_cases(hass, gateway) -> None:
+    """cover.py sync & reset edge cases: None guard, non-mapping stored item, live-only covers, and 000X reset."""
     from types import SimpleNamespace
 
-    from homeassistant.const import STATE_UNAVAILABLE
     from homeassistant.helpers import entity_registry as er
-    from homeassistant.helpers.entity_component import DATA_INSTANCES
+    from homeassistant.helpers import issue_registry as ir
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-    from custom_components.myhome.button import (
-        CalibrateAllCoversButtonEntity,
-        _check_cover_ready_for_calibration,
-        _resolve_cover_device_id,
-    )
     from custom_components.myhome.const import DOMAIN
     from custom_components.myhome.cover import async_sync_cover_calibration_issues
-    from custom_components.myhome.cover_calibration import get_calibration_hub
     from custom_components.myhome.data import MyHOMERuntimeData
     from custom_components.myhome.repairs import ISSUE_COVER_LEGACY_CUTOFF
 
-    entry = MockConfigEntry(domain=DOMAIN, data={"mac": gateway.mac}, unique_id=gateway.mac)
-    entry.add_to_hass(hass)
-    gateway.config_entry = entry
-    gateway.unique_id = gateway.mac
-
-    # 1. _resolve_cover_device_id returns None when entity is absent from registry
-    assert _resolve_cover_device_id(hass, "cover.missing", gateway.mac, entry) is None
-
-    # 2. _check_cover_ready_for_calibration branches: gateway down, state unavailable, runtime cover unavailable, entity_comp fallback
-    gateway.available = False
-    assert (
-        _check_cover_ready_for_calibration(hass, entry, gateway, "cover.c1", "21", "Cover 21")
-        == "Cover 21: gateway is unavailable"
-    )
-    gateway.available = True
-
-    hass.states.async_set("cover.c1", STATE_UNAVAILABLE)
-    assert (
-        _check_cover_ready_for_calibration(hass, entry, gateway, "cover.c1", "21", "Cover 21")
-        == "Cover 21: cover is unavailable"
-    )
-    hass.states.async_set("cover.c1", "open")
-
-    runtime = MyHOMERuntimeData(gateway=gateway)
-    runtime.entities["cover"] = {"21": SimpleNamespace(available=False)}
-    entry.runtime_data = runtime
-    assert (
-        _check_cover_ready_for_calibration(hass, entry, gateway, "cover.c1", "21", "Cover 21")
-        == "Cover 21: cover is unavailable"
-    )
-
-    # EntityComponent fallback when runtime has no "cover" dict
-    entry_no_rt = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:aa:bb:01"}, unique_id="00:03:50:aa:bb:01")
-    entry_no_rt.add_to_hass(hass)
-    comp_map: dict[str, object] = {"cover.c1": SimpleNamespace(available=True)}
-    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
-        get_entity=lambda eid: comp_map.get(eid)
-    )
-    try:
-        assert (
-            _check_cover_ready_for_calibration(hass, entry_no_rt, gateway, "cover.c1", "21", "Cover 21")
-            is None
-        )
-        assert (
-            _check_cover_ready_for_calibration(hass, entry_no_rt, gateway, "cover.missing", "99", "Cover 99")
-            == "Cover 99: cover entity is not loaded"
-        )
-    finally:
-        hass.data[DATA_INSTANCES].pop("cover", None)
-
-    # 3. Batch button: wall-switch CalibrationInterrupted without stop_all continues to next cover;
-    #    stop_all after non-interrupted error hits top-of-loop is_batch_stopped on next cover.
-    entry.runtime_data = MyHOMERuntimeData(gateway=gateway)
     ent_reg = er.async_get(hass)
-    e1 = ent_reg.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="b1", config_entry=entry)
-    e2 = ent_reg.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-22", suggested_object_id="b2", config_entry=entry)
-    e3 = ent_reg.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-23", suggested_object_id="b3", config_entry=entry)
-
-    btn_all = CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry, gateway=gateway)
-    hub = get_calibration_hub(gateway)
-    seen: list[str] = []
-
-    async def _svc_wall_and_stop(call) -> None:
-        eid = call.data["entity_id"]
-        seen.append(eid)
-        if eid == e1.entity_id:
-            raise CalibrationInterrupted("Cover 21", "External wall switch pressed")
-        if eid == e2.entity_id:
-            await hub.async_stop()
-
-    hass.services.async_register(DOMAIN, "calibrate_cover", _svc_wall_and_stop)
-    with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
-        await btn_all.async_press()
-        await hass.async_block_till_done(wait_background_tasks=True)
-        assert seen == [e1.entity_id, e2.entity_id]  # e3 skipped at top of loop after stop_all()
-        summary = mock_notify.call_args.args[1]
-        assert "Succeeded: 1" in summary
-        assert "Failed: 1" in summary
-        assert "Stopped / remaining: 1" in summary
-        assert e3.entity_id not in seen
-
-    # 4. cover.py sync & reset edge cases: None guard, non-mapping stored item, live-only covers, and 000X reset
     async_sync_cover_calibration_issues(None, None)
 
     mac2 = "00:03:50:aa:bb:02"
@@ -2980,7 +2545,6 @@ async def test_button_readiness_helpers_and_batch_interruption_edge_cases(hass, 
     rt2.entities["cover"] = {"31": cov_31, "32": cov_32}
     entry_live.runtime_data = rt2
     async_sync_cover_calibration_issues(hass, entry_live)
-    from homeassistant.helpers import issue_registry as ir
 
     issue_reg = ir.async_get(hass)
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry_live.entry_id}_31") is not None
@@ -2997,7 +2561,365 @@ async def test_button_readiness_helpers_and_batch_interruption_edge_cases(hass, 
     # Third: async_reset_travel_time pops legacy 0007 key even when canonical 07 is absent from stored
     cov_07 = _make_cover(hass, gw2, device_id="07", where="07", name="Cover 07")
     await cov_07.async_reset_travel_time()
-    assert "0007" not in entry_live.options[CONF_COVER_TRAVEL_TIMES]
+    assert cov_07.native_cover_fallback() is None
+    assert "0007" not in cov_07._profile_store.data["native_fallbacks"]
+
+
+async def test_explicit_simple_exclusion_and_panel_configuration_url(hass, gateway) -> None:
+    """Explicit strategy: simple and native covers omit configuration_url while timed/zero-travel covers expose the Calibration deep link."""
+    from homeassistant.helpers import entity_registry as er
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import CONF_STRATEGY, DOMAIN
+    from custom_components.myhome.cover import is_explicit_simple_cover
+    from custom_components.myhome.data import MyHOMERuntimeData
+    from custom_components.myhome.panel import panel_cover_calibration_url
+    from custom_components.myhome.typing_compat import device_info_to_dict
+
+    # 1. is_explicit_simple_cover edge branches: None entry, runtime=None, live entity, 00XX + F422 symbolic YAML fallback
+    assert is_explicit_simple_cover(None, "21") is False
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Main",
+        data={"mac": gateway.mac},
+        unique_id=gateway.mac,
+        options={"ignored_addresses": ["2/26"]},
+    )
+    entry.add_to_hass(hass)
+    gateway.config_entry = entry
+    gateway.unique_id = gateway.mac
+    assert is_explicit_simple_cover(entry, "21") is False
+
+    ent_reg = er.async_get(hass)
+    e21 = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="timed_21", config_entry=entry
+    )
+    e22 = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gateway.mac}-2-22", suggested_object_id="zero_22", config_entry=entry
+    )
+    ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gateway.mac}-2-23", suggested_object_id="simple_23", config_entry=entry
+    )
+    ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gateway.mac}-2-29", suggested_object_id="native_29", config_entry=entry
+    )
+
+    cover_timed = _make_cover(hass, gateway, device_id="21", where="21", name="Timed 21")
+    cover_zero = _make_cover(hass, gateway, device_id="22", where="22", name="Zero 22", travel_time=0)
+    cover_simple_live = _make_cover(
+        hass, gateway, device_id="23", where="23", name="Simple 23", strategy_name="simple"
+    )
+    cover_native = _make_cover(
+        hass, gateway, device_id="29", where="29", name="Native 29", advanced=True
+    )
+    runtime = MyHOMERuntimeData(
+        gateway=gateway,
+        platforms={
+            "button": {},
+            "cover": {
+                "24": {"where": "24", CONF_STRATEGY: "simple"},
+                "25": {"where": "25", "travel_time": 0},
+                "2-07": {"where": "07", CONF_STRATEGY: "simple"},
+                "2-28": {
+                    "where": "28",
+                    "bus_interface": "02",
+                    CONF_STRATEGY: "simple",
+                },
+            },
+        },
+    )
+    runtime.entities["cover"] = {
+        "21": cover_timed,
+        "22": cover_zero,
+        "23": cover_simple_live,
+    }
+    entry.runtime_data = runtime
+
+    assert is_explicit_simple_cover(entry, "21") is False
+    assert is_explicit_simple_cover(entry, "22") is False
+    assert is_explicit_simple_cover(entry, "23") is True
+    assert is_explicit_simple_cover(entry, "24") is True
+    assert is_explicit_simple_cover(entry, "25") is False
+    assert is_explicit_simple_cover(entry, "0007") is True
+    assert is_explicit_simple_cover(entry, "28#4#02") is True
+
+    # 2. DeviceInfo.configuration_url targets Calibration only on timed/zero-travel covers
+    assert device_info_to_dict(cover_timed.device_info)["configuration_url"] == panel_cover_calibration_url(
+        entry.entry_id, e21.entity_id
+    )
+    assert device_info_to_dict(cover_zero.device_info)["configuration_url"] == panel_cover_calibration_url(
+        entry.entry_id, e22.entity_id
+    )
+    assert device_info_to_dict(cover_simple_live.device_info)["configuration_url"] is None
+    assert device_info_to_dict(cover_native.device_info)["configuration_url"] is None
+
+
+async def test_calibrate_cover_rejections_direct_cutoff_issue_and_zero_travel_promotion(
+    hass, gateway, clock, fake_time, sleeps
+) -> None:
+    """myhome.calibrate_cover rejects scope/simple/native targets, creates cutoff issue directly, and promotes travel_time:0."""
+    from homeassistant.helpers import issue_registry as ir
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import DOMAIN
+    from custom_components.myhome.cover import MyHOMEScopeCover
+    from custom_components.myhome.cover_scope import CoverScope
+    from custom_components.myhome.repairs import ISSUE_COVER_CALIBRATION_CUTOFF
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Main",
+        data={"mac": gateway.mac},
+        unique_id=gateway.mac,
+        options={},
+    )
+    entry.add_to_hass(hass)
+    gateway.config_entry = entry
+
+    cover = _make_cover(hass, gateway, device_id="21", where="21", name="Living Blind")
+
+    # 1. Rejections: native Dim 10, scope, explicit strategy: simple
+    native_cover = _make_cover(
+        hass, gateway, device_id="22", where="22", name="Native 22", advanced=True
+    )
+    with pytest.raises(HomeAssistantError) as err_native:
+        await native_cover.async_calibrate()
+    assert err_native.value.translation_key == "cover_reports_position"
+
+    scope_cover = MyHOMEScopeCover(
+        hass=hass,
+        name="Area 1",
+        entity_name=None,
+        device_id="1",
+        who="2",
+        where="1",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter",
+        gateway=gateway,
+        travel_time=25,
+        scope=CoverScope.of("1"),
+    )
+    with pytest.raises(HomeAssistantError) as err_scope:
+        await scope_cover.async_calibrate()
+    assert err_scope.value.translation_key == "cover_not_calibratable"
+
+    simple_cover = _make_cover(
+        hass, gateway, device_id="23", where="23", name="Simple 23", strategy_name="simple"
+    )
+    with pytest.raises(HomeAssistantError) as err_simple:
+        await simple_cover.async_calibrate()
+    assert err_simple.value.translation_key == "cover_not_calibratable"
+
+    # 2. travel_time: 0 without strategy: simple calibrates and promotes to TimedCurtainStrategy
+    zero_cover = _make_cover(
+        hass, gateway, device_id="24", where="24", name="Zero 24", travel_time=0
+    )
+    assert zero_cover.strategy.assumed_state is True
+    task_z = asyncio.create_task(zero_cover.async_calibrate())
+    for direction_frame, run_s in (("1", 20.0), ("2", 17.5), ("1", 18.5)):
+        await _yield()
+        _, written = gateway.deliveries[-1]
+        clock.now += 0.2
+        written.set_result(clock.now)
+        await _yield()
+        clock.now += 0.5
+        zero_cover.handle_event(OWNEvent.parse(f"*2*{direction_frame}*24##"))
+        await _yield()
+        clock.now += run_s
+        zero_cover.handle_event(OWNEvent.parse("*2*0*24##"))
+        await _yield()
+    res_z = await asyncio.wait_for(task_z, 5)
+    assert res_z["down"] == pytest.approx(17.5, abs=0.01)
+    assert zero_cover.strategy.assumed_state is False
+
+    # 3. Direct async_calibrate() hitting CalibrationCutoff creates ISSUE_COVER_CALIBRATION_CUTOFF in cover.py
+    cutoff_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_21"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, cutoff_id) is None
+    task_c = asyncio.create_task(cover.async_calibrate())
+    await _drive_run(cover, gateway, clock, direction_frame="1", write_delay=0.2, motor_delay=0.5, run=25.0)
+    await _drive_run(cover, gateway, clock, direction_frame="2", write_delay=0.2, motor_delay=0.5, run=60.9)
+    with pytest.raises(CalibrationCutoff):
+        await asyncio.wait_for(task_c, 5)
+    cutoff_issue = ir.async_get(hass).async_get_issue(DOMAIN, cutoff_id)
+    assert cutoff_issue is not None and cutoff_issue.is_fixable
+    assert cutoff_issue.translation_placeholders["limit"] == "60"
+
+
+async def test_legacy_cutoff_excludes_explicit_simple_assumed_state_stop_written_and_wall_settle(
+    hass, gateway
+) -> None:
+    """Verify explicit simple legacy cutoff skip, confirm_open_end_stop assumed_state guard, stored_record, async_stop_and_wait_written, and end_manual_timing wall settle."""
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers import issue_registry as ir
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import CONF_STRATEGY, DOMAIN
+    from custom_components.myhome.cover import async_sync_cover_calibration_issues
+    from custom_components.myhome.data import MyHOMERuntimeData
+    from custom_components.myhome.repairs import ISSUE_COVER_LEGACY_CUTOFF
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Svc",
+        data={"mac": gateway.mac},
+        unique_id=gateway.mac,
+        options={
+            CONF_COVER_TRAVEL_TIMES: {
+                "21": {"down": 61.0, "up": 61.0},  # live explicit simple -> must NOT flag
+                "22": {"down": 61.0, "up": 61.0},  # YAML explicit simple -> must NOT flag
+                "23": {"down": 61.0, "up": 61.0},  # timed -> flagged
+            }
+        },
+    )
+    entry.add_to_hass(hass)
+    gateway.config_entry = entry
+    gateway.unique_id = gateway.mac
+
+    ent_reg = er.async_get(hass)
+    for dev_id in ("21", "22", "23"):
+        ent_reg.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-{dev_id}", config_entry=entry)
+
+    simple_live = _make_cover(
+        hass, gateway, device_id="21", where="21", name="Simple Live", strategy_name="simple"
+    )
+    timed_23 = _make_cover(hass, gateway, device_id="23", where="23", name="Timed 23")
+    runtime = MyHOMERuntimeData(
+        gateway=gateway,
+        platforms={
+            "cover": {
+                "22": {"where": "22", CONF_STRATEGY: "simple"},
+            }
+        },
+    )
+    runtime.entities["cover"] = {"21": simple_live, "23": timed_23}
+    entry.runtime_data = runtime
+
+    # 1. async_sync_cover_calibration_issues skips both live and YAML-only explicit simple covers
+    issue_reg = ir.async_get(hass)
+    async_sync_cover_calibration_issues(hass, entry)
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_21") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_22") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_23") is not None
+
+    # 2. confirm_open_end_stop() assumed_state guard leaves explicit simple cover untouched
+    assert simple_live.strategy.assumed_state is True
+    simple_live._attr_current_cover_position = None
+    simple_live._attr_is_closed = None
+    simple_live.async_write_ha_state.reset_mock()
+    simple_live.confirm_open_end_stop()
+    assert simple_live.current_cover_position is None
+    assert simple_live.is_closed is None
+    simple_live.async_write_ha_state.assert_not_called()
+
+    # 3. stored_record() public wrapper delegates to _stored_record()
+    assert timed_23.stored_record() == {"down": 61.0, "up": 61.0}
+    uncal = _make_cover(hass, gateway, device_id="29", where="29", name="Uncal 29")
+    assert uncal.stored_record() is None
+
+    # 4. async_stop_and_wait_written handles Future success, failure, timeout, and non-Future return
+    ok_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    ok_fut.set_result(1.0)
+    with patch.object(timed_23, "_async_stop", AsyncMock(return_value=ok_fut)):
+        assert await timed_23.async_stop_and_wait_written(timeout=0.05) is True
+
+    err_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    err_fut.set_exception(RuntimeError("nack"))
+    with patch.object(timed_23, "_async_stop", AsyncMock(return_value=err_fut)):
+        assert await timed_23.async_stop_and_wait_written(timeout=0.05) is False
+
+    pending_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    with patch.object(timed_23, "_async_stop", AsyncMock(return_value=pending_fut)):
+        assert await timed_23.async_stop_and_wait_written(timeout=0.01) is False
+
+    with patch.object(timed_23, "_async_stop", AsyncMock(return_value=None)):
+        assert await timed_23.async_stop_and_wait_written(timeout=0.05) is True
+
+    # 5. Wall-switch move during guided timing arms _wall_settle_unsub when end_manual_timing() restores timer
+    assert timed_23.begin_manual_timing("flow_owner") is True
+    timed_23.handle_event(OWNEvent.parse("*2*1*23##"))
+    assert timed_23.is_opening is True
+    assert timed_23._wall_settle_unsub is None
+    timed_23.end_manual_timing("flow_owner")
+    assert timed_23._wall_settle_unsub is not None
+    timed_23.handle_event(OWNEvent.parse("*2*0*23##"))
+
+
+async def test_sync_calibration_issues_clears_stale_cutoff_for_panel_governed_cover_without_registry(
+    hass, gateway
+) -> None:
+    """async_sync_cover_calibration_issues skips and cleans stale cutoff issues for panel-governed covers."""
+    from homeassistant.helpers import issue_registry as ir
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import DOMAIN
+    from custom_components.myhome.cover import async_sync_cover_calibration_issues
+    from custom_components.myhome.cover_profiles import get_store
+    from custom_components.myhome.data import MyHOMERuntimeData
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        ISSUE_COVER_LEGACY_CUTOFF,
+        async_create_cover_cutoff_issue,
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Panel Sync",
+        data={"mac": gateway.mac},
+        unique_id=gateway.mac,
+    )
+    entry.add_to_hass(hass)
+    gateway.config_entry = entry
+    gateway.unique_id = gateway.mac
+
+    # Live covers without entity registry entries (exercises live_covers fallback path with unique_id).
+    cov_21 = _make_cover(hass, gateway, device_id="21", where="21", name="Panel 21")
+    cov_22 = _make_cover(hass, gateway, device_id="22", where="22", name="TravelOnly 22")
+    runtime = MyHOMERuntimeData(gateway=gateway)
+    runtime.entities["cover"] = {"21": cov_21, "22": cov_22}
+    entry.runtime_data = runtime
+
+    store = get_store(hass, entry.entry_id)
+    async with store.lock:
+        await store.load()
+    store.data["profiles"]["p1"] = {
+        "name": "Standard",
+        "opening_time": 22.0,
+        "closing_time": 21.0,
+        "provenance": {
+            "opening": {"source": "manual", "recorded_at": None, "origin_unique_id": None},
+            "closing": {"source": "manual", "recorded_at": None, "origin_unique_id": None},
+        },
+    }
+    store.data["assignments"][cov_21.unique_id] = "p1"
+    # Cover 22 has only travel_cm (not complete panel timing) -> must NOT clear its cutoff issue.
+    store.data["covers"][cov_22.unique_id] = {"overrides": {}, "travel_cm": 180.0}
+    store.data["native_fallbacks"]["21"] = {"down": 61.0, "up": 61.0, "source": "measured"}
+    store.data["native_fallbacks"]["22"] = {"down": 61.0, "up": 61.0, "source": "measured"}
+
+    async_create_cover_cutoff_issue(hass, entry.entry_id, "21", cov_21.entity_id, "Panel 21", 60.0, 61.0)
+    async_create_cover_cutoff_issue(hass, entry.entry_id, "22", cov_22.entity_id, "TravelOnly 22", 60.0, 61.0)
+
+    issue_reg = ir.async_get(hass)
+    async_sync_cover_calibration_issues(hass, entry)
+
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_21") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_21") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22") is not None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_22") is not None
+
+    # Also verify _panel_profile_store() falls back to _profile_store when gateway has no config_entry.
+    gateway.config_entry = None
+    cov_21._profile_store = store
+    assert cov_21.is_panel_timing_managed() is True
+    assert cov_21.is_panel_calibration_busy() is False
+    store.calibration = object()
+    assert cov_21.is_panel_calibration_busy() is True
+    assert cov_21.begin_manual_timing("flow") is False
+    store.calibration = None
+    assert cov_21.is_panel_calibration_busy() is False
 
 
 

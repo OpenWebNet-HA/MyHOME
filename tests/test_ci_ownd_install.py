@@ -103,7 +103,16 @@ def test_install_ownd_for_tests_uses_manifest_pin_on_normal_pr_in_ci(
 
     assert result == pinned_reqs[0]
     assert len(ls_remote_calls) == 1
-    assert pip_calls == [[sys.executable, "-m", "pip", "install", *pinned_reqs]]
+    assert pip_calls == [
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            *tests_conftest._ha_constraint_args(),
+            *pinned_reqs,
+        ]
+    ]
     assert all("OWNd.git@master" not in arg for cmd in pip_calls for arg in cmd)
 
 
@@ -128,7 +137,16 @@ def test_install_ownd_for_tests_skips_ls_remote_on_master_in_ci(
     )
 
     assert result == pinned_reqs[0]
-    assert pip_calls == [[sys.executable, "-m", "pip", "install", *pinned_reqs]]
+    assert pip_calls == [
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            *tests_conftest._ha_constraint_args(),
+            *pinned_reqs,
+        ]
+    ]
 
 
 def test_install_ownd_for_tests_uses_paired_branch_when_present_in_ci(
@@ -154,7 +172,16 @@ def test_install_ownd_for_tests_uses_paired_branch_when_present_in_ci(
     expected_target = f"git+{tests_conftest._OWND_REPO_URL}@{branch}"
     assert result == expected_target
     assert pip_calls == [
-        [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", expected_target]
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            *tests_conftest._ha_constraint_args(),
+            "--upgrade",
+            "--force-reinstall",
+            expected_target,
+        ]
     ]
 
 
@@ -188,12 +215,21 @@ def test_install_ownd_for_tests_falls_back_to_master_when_pin_unreleased_in_ci(
     expected_fallback = f"git+{tests_conftest._OWND_REPO_URL}@master"
     assert result == expected_fallback
     assert pip_calls == [
-        [sys.executable, "-m", "pip", "install", "OWNd==9.9.9", "some-other-dep>=1.0"],
         [
             sys.executable,
             "-m",
             "pip",
             "install",
+            *tests_conftest._ha_constraint_args(),
+            "OWNd==9.9.9",
+            "some-other-dep>=1.0",
+        ],
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            *tests_conftest._ha_constraint_args(),
             "--upgrade",
             "--force-reinstall",
             expected_fallback,
@@ -223,7 +259,16 @@ def test_install_ownd_for_tests_outside_ci_uses_manifest_and_propagates_errors(
         tests_conftest._install_ownd_for_tests(manifest_path=str(manifest), env={})
         == "OWNd==2.0.1"
     )
-    assert pip_calls == [[sys.executable, "-m", "pip", "install", "OWNd==2.0.1"]]
+    assert pip_calls == [
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            *tests_conftest._ha_constraint_args(),
+            "OWNd==2.0.1",
+        ]
+    ]
 
     def fail_check_call(cmd, **kwargs):  # type: ignore[no-untyped-def]
         raise subprocess.CalledProcessError(1, cmd)
@@ -254,9 +299,30 @@ def test_pypi_standards_workflow_installs_pinned_ownd_unless_paired_or_unrelease
     script = install_step["run"]
     assert "git ls-remote --heads" in script
     assert "grep -Fx" in script
+    phcc_pos = script.find("pip install pytest-homeassistant-custom-component")
+    constraints_pos = script.find('export PIP_CONSTRAINT="$HA_CONSTRAINTS"')
+    assert phcc_pos != -1
+    assert constraints_pos != -1
+    assert phcc_pos < constraints_pos
+    assert "pip install homeassistant\n" not in script
     assert (
         'pip install ".[test]" homeassistant python-dateutil pytz pytest-socket\n'
         'pip install --upgrade --force-reinstall "git+https://github.com/OpenWebNet-HA/OWNd.git@${OWND_REF}" \\\n'
         '  || pip install --upgrade --force-reinstall "git+https://github.com/OpenWebNet-HA/OWNd.git@master"'
     ) not in script
     assert '|| pip install --upgrade --force-reinstall "git+https://github.com/OpenWebNet-HA/OWNd.git@master"' not in script
+
+
+def test_ha_constraint_args_when_present_or_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_ha_constraint_args returns ['-c', path] when HA constraints exist and [] otherwise."""
+    monkeypatch.setattr(tests_conftest.os.path, "isfile", lambda _p: True)
+    args = tests_conftest._ha_constraint_args()
+    assert len(args) == 2
+    assert args[0] == "-c"
+    assert args[1].endswith("package_constraints.txt")
+
+    monkeypatch.setattr(tests_conftest.os.path, "isfile", lambda _p: False)
+    assert tests_conftest._ha_constraint_args() == []
+

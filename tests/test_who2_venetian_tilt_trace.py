@@ -250,7 +250,6 @@ async def test_who2_venetian_tilt_firmware_oracle_conformance(
         "F453AV",
         "F454",
         "F459",
-        "F460",
         "F461",
         "H4684",
         "MH200",
@@ -258,18 +257,18 @@ async def test_who2_venetian_tilt_firmware_oracle_conformance(
         "MH202",
         "MyHomeServer1",
     }
-    advanced_who2_gateways = {"F454", "F459", "F460", "F461", "MH202", "MyHomeServer1"}
+    advanced_who2_gateways = {"F454", "F459", "F461", "MH202", "MyHomeServer1"}
 
     # 1. Timed slat tilt commands (*2*1*31##, *2*2*31##, *2*0*31##, *#2*31##)
-    # are accepted and forwarded across all 10 automation gateways.
+    # are accepted and forwarded across all 9 automation gateways.
     for basic_frame in ("*2*1*31##", "*2*2*31##", "*2*0*31##", "*#2*31##"):
         by_prod = {e["product"]: e for e in verdicts[basic_frame]}
         for prod in all_autom_gateways:
             assert by_prod[prod]["verdict"] == "out", f"Expected {prod} to forward {basic_frame}"
 
-    # 2. On 9 of 10 automation gateways (all except MH202), bt_autom synthesizes a
+    # 2. On 8 of 9 automation gateways (all except MH202), bt_autom synthesizes a
     # pre-direction STOP telegram ($033100120A) before UP ($0331001208) or DOWN ($0331001209),
-    # and on F454/F459/F460/F461/MyHomeServer1 emits *2*1000#0*31## followed by *2*1000#1*31##.
+    # and on F454/F459/F461/MyHomeServer1 emits *2*1000#0*31## followed by *2*1000#1*31##.
     f454_up = next(e for e in verdicts["*2*1*31##"] if e["product"] == "F454")
     f454_up_bus = [bytes.fromhex(bf).decode("ascii").strip() for bf in f454_up["bus_frames"]]
     assert f454_up_bus == ["$033100120A", "$0331001208"]
@@ -303,7 +302,7 @@ async def test_who2_venetian_tilt_firmware_oracle_conformance(
     assert cover.current_cover_tilt_position == 50
 
     # 3. Advanced Dimension 11 write (*#2*31*#11#001*40##) and Dimension 10 query (*#2*31*10##)
-    # are forwarded by the 6 advanced WHO 2 gateways and normalized to *#2*31*#11#001#1*40##.
+    # are forwarded by the 5 advanced WHO 2 gateways and normalized to *#2*31*#11#001#1*40##.
     dim11_by_prod = {e["product"]: e for e in verdicts["*#2*31*#11#001*40##"]}
     dim10_by_prod = {e["product"]: e for e in verdicts["*#2*31*10##"]}
     for prod in advanced_who2_gateways:

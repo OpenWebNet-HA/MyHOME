@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import typing
+from collections.abc import Mapping
 
 import voluptuous as vol
 from homeassistant.helpers import entity_registry as er
@@ -21,7 +22,23 @@ from .const import (
     CONF_SOURCE_TUNER,
     CONF_TUNER_PICTURES,
 )
-from .decoder_companion import async_get_excluded_decoders
+from .data import get_runtime_data
+from .decoder_companion import (
+    async_decoder_platform_problem,
+    async_get_excluded_decoders,
+)
+
+
+def _decoder_problem_error(hass: typing.Any, entity_id: str) -> str | None:
+    """Map a disqualifying decoder platform problem to an options-flow error key."""
+    problem = async_decoder_platform_problem(hass, entity_id)
+    if problem is None:
+        return None
+    return (
+        "myhome_entity_not_allowed"
+        if problem == "myhome"
+        else "mass_entity_not_allowed"
+    )
 
 
 def _coerce_pre_gain(value: typing.Any) -> int:
@@ -57,13 +74,42 @@ class OptionsFlowAudioMixin:
             )
         except Exception:  # pylint: disable=broad-except
             return []
+        loaded_uids: set[str] = set()
+        runtime = get_runtime_data(self.config_entry)
+        if runtime is not None:
+            for player in runtime.media_players.values():
+                if uid := getattr(player, "unique_id", None):
+                    loaded_uids.add(str(uid))
+                env_fn = getattr(player, "_matrix_environment", None)
+                env = env_fn() if callable(env_fn) else None
+                if isinstance(env, str) and len(env) == 1 and env.isdigit() and env != "0":
+                    environments.add(env)
         for entry in entries:
-            if entry.domain != "media_player" or "#16" not in (entry.unique_id or ""):
+            uid = entry.unique_id or ""
+            if (
+                entry.domain != "media_player"
+                or ("#16" not in uid and "#22" not in uid)
+                or uid in loaded_uids
+            ):
                 continue
-            zone = (entry.unique_id or "").rsplit("-", 1)[-1].split("#")[0]
+            zone = uid.rsplit("-", 1)[-1].split("#")[0]
             # Only two-digit amplifiers (01-99) have an environment digit
             if len(zone) == 2 and zone.isdigit():
                 environments.add(zone[0])
+        raw_options = getattr(self, "options", None)
+        opts = (
+            raw_options
+            if raw_options is not None
+            else getattr(self.config_entry, "options", None)
+        )
+        stored_defaults = (
+            opts.get(CONF_SOURCE_DEFAULTS) if isinstance(opts, Mapping) else None
+        )
+        if isinstance(stored_defaults, Mapping):
+            for env_key in stored_defaults:
+                env_str = str(env_key).strip()
+                if len(env_str) == 1 and "1" <= env_str <= "9":
+                    environments.add(env_str)
         environments.discard("0")
         return sorted(environments)
 
@@ -71,7 +117,6 @@ class OptionsFlowAudioMixin:
         self, user_input: dict[str, typing.Any], errors: dict[str, str]
     ) -> None:
         """Validate decoder and companion media_player entity IDs and source uniqueness."""
-        registry = er.async_get(self.hass)
         seen_sources: dict[int, str] = {}
         for i in range(1, CONF_DECODER_SLOTS + 1):
             entity_key = CONF_DECODER_ENTITY.format(i)
@@ -83,13 +128,8 @@ class OptionsFlowAudioMixin:
             if entity_val:
                 if not entity_val.startswith("media_player."):
                     errors[entity_key] = "not_a_media_player"
-                else:
-                    entry = registry.async_get(entity_val)
-                    if entry and entry.platform == "mass":
-                        # Prevent infinite loops by rejecting MA clones
-                        errors[entity_key] = "mass_entity_not_allowed"
-                    elif entry and entry.platform == "myhome":
-                        errors[entity_key] = "myhome_entity_not_allowed"
+                elif entity_err := _decoder_problem_error(self.hass, entity_val):
+                    errors[entity_key] = entity_err
 
                 src_val = int(user_input.get(source_key, i) or i)
                 if src_val in seen_sources:
@@ -102,14 +142,10 @@ class OptionsFlowAudioMixin:
                     errors[companion_key] = "companion_without_decoder"
                 elif not companion_val.startswith("media_player."):
                     errors[companion_key] = "not_a_media_player"
-                else:
-                    comp_entry = registry.async_get(companion_val)
-                    if companion_val == entity_val:
-                        errors[companion_key] = "companion_same_as_decoder"
-                    elif comp_entry and comp_entry.platform == "mass":
-                        errors[companion_key] = "mass_entity_not_allowed"
-                    elif comp_entry and comp_entry.platform == "myhome":
-                        errors[companion_key] = "myhome_entity_not_allowed"
+                elif companion_val == entity_val:
+                    errors[companion_key] = "companion_same_as_decoder"
+                elif comp_err := _decoder_problem_error(self.hass, companion_val):
+                    errors[companion_key] = comp_err
 
     def _persist_audio_options(self, user_input: dict[str, typing.Any]) -> None:
         """Persist environment default sources, matrix input labels, and decoder slots."""

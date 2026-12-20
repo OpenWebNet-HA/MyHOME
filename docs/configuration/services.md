@@ -29,6 +29,7 @@ This document provides a comprehensive reference for all custom services registe
 | [`myhome.start_bus_recording`](#18-myhomestart_bus_recording) | Gateway | Starts a lossless, daily-rotated gzipped JSONL bus trace capture (myhome_bus_trace_v1) under myhome_traces/ using existing gateway sessions without opening extra sockets, preserving rapid repeats and command outcomes across Home Assistant restarts. |
 | [`myhome.stop_bus_recording`](#19-myhomestop_bus_recording) | Gateway | Stops an active lossless OpenWebNet bus trace recording, flushes remaining buffered frames to disk, and clears the auto-resume state file. |
 | [`myhome.bus_recording_status`](#20-myhomebus_recording_status) | Gateway | Returns the active or most recent lossless bus trace recording status, segment filenames, byte usage, and frame counters. |
+| [`myhome.announce`](#21-myhomeannounce) | `media_player` | Plays a TTS message or audio clip across one or more MyHOME audio zones, optionally prepending a chime merged into a single gapless stream, then atomically restores prior amplifier power, matrix sources, volumes, and groups. |
 <!-- SERVICES_TABLE_END -->
 
 ---
@@ -68,7 +69,7 @@ Turns on an individual `WHO = 1` light or switch actuator with a **hardware-offl
 > **Why use this service?** Standard Home Assistant timers (e.g. `delay: 00:02:00` followed by `light.turn_off`) will fail if Home Assistant restarts or crashes during the delay. `myhome.turn_on_timed` programs the hardware actuator itself to count down and power off autonomously on the physical bus.
 
 > [!NOTE]
-> **Supported Entities**: `myhome.turn_on_timed` applies only to individual point-to-point `WHO = 1` light and switch actuators (`0.5–918,000` seconds via preset `WHAT` codes or `Dimension 2` `*#1*WHERE*#2*H*M*S##`). Calling it on an SCS group light (`#G`, `group_no_timer`), a `WHO = 4` probe-less thermo switch (`thermo_switch_no_timer`), or a `WHO = 9/25` **Invert state** configuration switch (`invert_switch_no_timer`) raises a `ServiceValidationError`.
+> **Supported Entities**: `myhome.turn_on_timed` applies only to individual point-to-point `WHO = 1` light and switch actuators (`0.5–918,000` seconds via preset `WHAT` codes or `Dimension 2` `*#1*WHERE*#2*H*M*S##`). On OpenZigBee USB gateways (`Legrand 3578` / `BTicino 3578`), only the fixed `WHO = 1` timed-ON presets (`0.5 s`, `30 s`, `1–5 min`, `15 min`; `WHAT = 11..18`) exist in the ZigBee protocol (`ownkb:claim:c001487`), so arbitrary `Dimension 2` durations raise a `ServiceValidationError`. Calling it on an SCS group light (`#G`, `group_no_timer`), a `WHO = 4` probe-less thermo switch (`thermo_switch_no_timer`), or a `WHO = 9/25` **Invert state** configuration switch (`invert_switch_no_timer`) also raises a `ServiceValidationError`.
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -101,6 +102,7 @@ Asks the gateway to set its real-time clock (RTC) to Home Assistant's local time
 
 > [!NOTE]
 > - **Shared-Bus Topology**: When `gateway` is omitted, follower (`secondary` / `standby`) gateways on a shared SCS bus are automatically skipped so only primary gateways broadcast clock updates.
+> - **OpenZigBee Serial Gateways (`3578`)**: OpenZigBee USB coordinators (`Legrand 3578` / `BTicino 3578`) have no real-time clock and do not implement SCS/TCP `WHO = 13` clock dimensions (`0`, `1`, `22`; `ownkb:claim:c001851`), so they are automatically skipped.
 > - **Unknown or Missing Gateway**: A `gateway` MAC that matches no loaded gateway raises `ServiceValidationError` (`gateway_not_found`), and calling the action while no MyHOME gateway is set up raises `no_gateway_loaded`; no frame is queued in either case.
 > - **Whole-Hour UTC Offset Requirement**: Because the OpenWebNet `WHO = 13` timezone offset field (`0HH` / `1HH`) only encodes whole hours, calling `myhome.sync_time` when Home Assistant is configured in a fractional-hour timezone (such as `Asia/Kolkata` `+05:30`) raises `ServiceValidationError` (`sync_time_unsupported_offset`) rather than transmitting a truncated offset.
 
@@ -161,18 +163,55 @@ target:
 
 Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band **Bus Monitor** with fresh data for troubleshooting. Interactive calls require a Home Assistant **administrator** account (non-administrator users receive `Unauthorized`; automations and system calls without a user context remain allowed).
 
+On a connected SCS lighting gateway, **`myhome.sweep_bus` always follows a delivered or answered `*#1*0##` with per-area WHO=1 requests**, even if no light replied. The follow-up stops if the transmitting gateway disconnects or shuts down. The service does not require a blank start or a reload.
+
+[Automatic lighting discovery](runtime_behaviour.md#lighting-area-discovery) skips these extra requests on a normal Home Assistant restart with registered lights. On a blank start (no pre-existing lights), or when you reload the integration or add a gateway while Home Assistant is running, the follow-up requires a point-to-point lighting reply or a delivered general request with known `#4#<Int>` sub-bus lights.
+
+With `force: false`, the service sends the same general requests as startup. The lighting follow-up checks `*#1*00##`, `*#1*1##` through `*#1*9##`, `*#1*100##`, and known or observed `#4#<Int>` scopes. It skips `00` and `100` on `H4684` and `MH200`, skips sub-bus scopes on `H4684`, and stops probing unseen areas after the first empty read that takes at least 5 seconds or times out. Set `force: true` to override these firmware and timing limits.
+
 > [!NOTE]
-> With the default `force: false` the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes `*#4*0##` (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends **no WHO 4 frame at all**: the general request is left out and the service triggers no per-zone `*#4*<WHERE>##` or `*#4*<WHERE>*0##` poll (those belong to the climate entities' own polling, see [climate](climate.md)). `*#16*0*5##` is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1. With `force: true` the requests are sent, and the firmware still drops them before they reach the bus (a NACK on the command session, nothing on the event session).
+> On the gateways whose firmware drops or misroutes `*#4*0##` (3488, F450, F453, F453AV, F454, F455, F459, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends **no WHO 4 frame at all**: the general request is left out and the service triggers no per-zone `*#4*<WHERE>##` or `*#4*<WHERE>*0##` poll (those belong to the climate entities' own polling, see [climate](climate.md)). `*#16*0*5##` is left out the same way on 3488, F450, F459, F461, MH202 and MyHomeServer1; on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`), `myhome.sweep_bus` instead sends the `WHO = 22` general sound status and volume polls (`*#22*5#3#0#0*12##` and `*#22*5#3#0#0*1##`, unless `WHO = 16` or `WHO = 22` is delegated away on a shared bus). See [Energy devices (WHO 18)](#energy-devices-who-18) for the addresses and dimensions queried on each gateway. With `force: true` the requests (including `WHO = 22` general sound polls and all WHO=1 area probes) are sent, and any unsupported general frames are still dropped by the gateway firmware before they reach the bus (a NACK on the command session, nothing on the event session).
+
+### Gateway capabilities
+
+The sweep automatically runs 28 additional read-only checks on SCS gateways whose firmware has not been emulated. These include F452, F452V, F458, H4890, Generic and unidentified models. The sweep skips the clock read on all of them and on the L4686SDK (including its 3559 and 088230 aliases), even with `force: true`.
+
+For emulated models (3488, F450, F453, F453AV, F454, F455, F459, F461, H4684, L4686SDK, MH200, MH200N, MH201, MH202 and MyHomeServer1), set `probe_capabilities: true` to run the checks, for example after a firmware update. This option is independent of `force`. ZigBee gateways (3578) use their existing inventory scan.
+
+The checks run after the general sweep and before the energy point queries. They cover gateway identity, heating controls, one local heating zone (zone 1 if none is known), lighting, automation, alarm, sound and energy. Each request has up to 15 seconds for queuing and a response. Waiting for a heating read turn and for the bus to settle after multi-frame replies, including central unit replies, can take additional time. Allow several minutes. Entities discovered meanwhile are polled once the checks are over.
+
+`timeout` means that the gateway received the request and did not answer. A request that never left the send queue, or that is routed to a different gateway, is marked `not_sent`. A dropped or interrupted command session can leave a request marked `cancelled`. The checks stop without publishing results if the gateway is unloaded or reloaded, refuses the password, or refuses all command connections. Reloading also clears the results of earlier runs, so download Diagnostics first.
+
+After the completion message in the log, download **Diagnostics** for the gateway from **Settings → Devices & services → MyHOME**. Attach the file to a GitHub issue with the gateway model, firmware and connected device types. The latest `capability_probe` contains per-frame outcomes, latency in milliseconds, reply counts, up to three scrubbed samples and advisory `inferred_hints`. A NACK can also mean that no device answered: the gateway then replies after about 1.3 to 9 seconds, while a request that the firmware refuses takes about 15 ms, so compare `latency_ms`. The hints never change the active gateway profile.
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
 | :--- | :---: | :---: | :--- | :--- |
-| `gateway` | string | No | Target gateway MAC address (defaults to all gateways). | `"00:03:50:20:00:01"` |
+| `gateway` | string | No | Target gateway MAC address. By default, the sweep skips followers on a shared bus. Specify a follower explicitly to include it. | `"00:03:50:20:00:01"` |
 | `force` | boolean | No | Force probe across all subsystems regardless of gateway profile restrictions, including the general requests the gateway firmware drops (`*#4*0##`, `*#16*0*5##` on most models; see [runtime behaviour](runtime_behaviour.md)). Defaults to `false`, which sends the same general requests as the startup sweep. | `true` |
+| `probe_capabilities` | boolean | No | Include read-only checks on emulated SCS gateways. Defaults to `false`. Other SCS gateways always run the checks. | `true` |
+
+### Energy devices (WHO 18)
+Independent gateways run their sweeps in parallel. Each gateway sends one WHO 18 query at a time so commands and other polls can run between queries. The action waits for the last sweep to finish. With `force: false`, the sweep selects queries in three steps.
+
+1. **Known devices first.** Every meter and load-control actuator with an enabled entity in Home Assistant is queried, also outside the default addresses (`Dimension 71` only for the actuators).
+2. **Then the remaining default addresses.** The sweep asks for power (`Dimension 113`) first so it can find meters that report power alone. For actuators it also asks for status (`Dimension 71`) when supported. It skips total energy (`Dimension 51`) only if each of those reads went unanswered for at least 0.75 seconds and the device sent no event. A Linux gateway without energy devices takes about 40 seconds for this.
+3. **Stop scanning on a slow gateway.** If an unanswered read at one of these addresses takes 5 seconds or more, or OWNd reports a command timeout, the sweep logs the delay and skips the remaining addresses. This also applies to unidentified and `Generic` gateways.
+
+The `F455` is known to take 10 seconds for each query that nothing answers. It skips step 2 and queries only known devices, or the factory meter address `51` when there are none.
+
+`force: true` queries all 18 default addresses and any known meters or actuators outside that range, such as `510`, `911` or `710#0`. Run it once to find new devices on an `F455` or another slow gateway. An `F455` needs about nine minutes for the default addresses. Commands still go out in between.
+
+With either setting, two consecutive transport failures stop the WHO 18 sweep on that gateway alone. These include requests that cannot be sent, lose their connection or still have no result after 25 seconds in the command worker. A busy reply resets the count.
+
+While a gateway is being swept, another `myhome.sweep_bus` call does not start a second sweep of it.
 
 ### Example YAML Call
 ```yaml
 action: myhome.sweep_bus
+data:
+  gateway: "00:03:50:20:00:01"
+  probe_capabilities: true
 ```
 
 ---
@@ -181,13 +220,13 @@ action: myhome.sweep_bus
 
 Measures a timed cover's travel times **on the bus** and stores them, replacing the guessed `travel_time`. The cover is driven fully **up** (so its position is known), then fully **down** (timed), then fully **up** again (timed). Covers of one gateway are calibrated **one at a time** — a single-session gateway cannot drive two motors reliably and overlapping runs would confuse the timing. The cover moves for about three full travels; do not run it while the cover must stay put. Interactive calls require a Home Assistant **administrator** account (non-administrator users receive `Unauthorized`; automations and system calls without a user context remain allowed).
 
-The measured values are the actuator's run times (motor start → actuator stop status). They equal the physical travel when the installer calibrated the actuator's run-time parameter to closely match the real travel (e.g. by setting the `M` configurator or virtual configuration in MyHOME_Suite). An actuator left at its factory default **60 s run-time limit** (reported with `M=0`, `last_run_seconds` ~60–61 s) stops itself, not at the end stop: such a run ends at about 60–61 s and is **refused** (`failed`, nothing stored) as soon as it ends, whoever called the service. For that cover, you can use the guided **Start → Stop** manual timing flow in **Settings → System → Repairs** (created automatically when triggered from a calibration button), adjust the actuator's timed stop setting in MyHOME_Suite (to a couple of seconds above the real travel when the cover takes under ~58 s; above 60 s only whole-minute steps exist), or without touching the actuator, stop a run by hand (wall switch or the cover's Stop) once it reaches the end stop, read `last_run_seconds` from the cover's attributes and store it with `myhome.set_cover_travel_time`.
+The measured values are the actuator's run times (motor start → actuator stop status). They equal the physical travel when the installer calibrated the actuator's run-time parameter to closely match the real travel (e.g. by setting the `M` configurator or virtual configuration in MyHOME_Suite). An actuator left at its factory default **60 s run-time limit** (reported with `M=0`, `last_run_seconds` ~60–61 s) stops itself, not at the end stop: such a run ends at about 60–61 s and is **refused** (`failed`, nothing stored) as soon as it ends, whoever called the service, and creates a fixable [`cover_calibration_cutoff`](../diagnostics/repair-issues.md#cover-actuator-run-time-cutoff) Repair Issue in **Settings → System → Repairs**. For that cover, we recommend the [**MyHOME** administration panel](../sidepanel.md) (**Covers · WHO 2 → Calibration**, see [Calibration UI overview](../panel-calibration-screens.md#current-behaviour)) for guided basic calibration, tape-measure refinement, and reusable shared cover profiles; you can also use the built-in Repairs **Start → Stop** fallback flow, adjust the actuator's timed stop setting in MyHOME_Suite (to a couple of seconds above the real travel when the cover takes under ~58 s; above 60 s only whole-minute steps exist), or without touching the actuator, stop a run by hand (wall switch or the cover's Stop) once it reaches the end stop, read `last_run_seconds` from the cover's attributes and store it with `myhome.set_cover_travel_time`.
 
-The guard catches **only the configurator's whole-minute limits**: a run ending from 1 s before a limit to 5 s per minute after it — 59–65 s at 60 s, 119–130 s at 120 s (the `M=1` setting a 60–86 s cover needs on an `F411/2` or `F411/4`, and ~125.5–127.1 s observed on `4672` actuators in #433), 179–195 s at 180 s, and so on up to 10 min. The failed event then carries `actuator_limit` (the limit in seconds). Limits above 3 min (and a 3 min stop arriving after the 180 s wait) fail first on the 180 s wait for the stop status. An actuator whose run-time parameter the installer set significantly longer than the physical travel stops itself when its timer expires, and that duration is stored as the travel time: nothing on the bus tells it apart from a real end stop, only manual timing can. If the stored time is longer than the cover visibly takes to move, time a run stopped by hand (`last_run_seconds`) or set `travel_time` manually with `myhome.set_cover_travel_time`.
+The guard catches **only the configurator's whole-minute limits**: a run ending from 1 s before a limit to 5 s per minute after it — 59–65 s at 60 s, 119–130 s at 120 s (the `M=1` setting a 60–86 s cover needs on an `F411/2` or `F411/4`, and ~125.5–127.1 s observed on `4672` actuators in #433), 179–195 s at 180 s, and so on up to 10 min. The failed event then carries `actuator_limit` (the limit in seconds). Limits above 3 min (and a 3 min stop arriving after the 180 s wait) fail first on the 180 s wait for the stop status. An actuator whose run-time parameter the installer set significantly longer than the physical travel stops itself when its timer expires, and that duration is stored as the travel time: nothing on the bus tells it apart from a real end stop, only manual timing can. If the stored time is longer than the cover visibly takes to move, calibrate it in the **MyHOME** panel (**Covers · WHO 2 → Calibration**), time a run stopped by hand (`last_run_seconds`), or set `travel_time` manually with `myhome.set_cover_travel_time`.
 
-Results are stored in the config entry options (`cover_travel_times`), survive restarts and reinstalls, apply to discovered covers without any YAML, and show up as entity attributes: `travel_time_down`, `travel_time_up`, `calibration_source` (`measured` / `manual` / `copied` / `yaml` / `default`), `calibrated_at` (and `copied_from` when copied). Every run of a timed cover is measured the same way, calibration or not: `motion_started_at` is the motor-start anchor of the current run and `last_run_seconds` / `last_run_direction` / `last_run_ended_at` describe the last completed run (motor start → stop frame written, re-anchored to the stop status when relayed, or actuator stop status), so a run stopped by hand at the end stop gives the physical travel without the calibration service. Advanced covers (which report their position) are refused. Progress is published on the event bus as `myhome_cover_calibration` (`phase`: `queued`, `start`, `run`, `done`, `failed`).
+Results are stored in the config entry options (`cover_travel_times`), survive restarts and reinstalls, apply to discovered covers without any YAML, and show up as entity attributes: `travel_time_down`, `travel_time_up`, `calibration_source` (`measured` / `manual` / `copied` / `yaml` / `default`), `calibrated_at` (and `copied_from` when copied). Every run of a timed cover is measured the same way, calibration or not: `motion_started_at` is the motor-start anchor of the current run and `last_run_seconds` / `last_run_direction` / `last_run_ended_at` describe the last completed run (motor start → stop frame written, re-anchored to the stop status when relayed, or actuator stop status), so a run stopped by hand at the end stop gives the physical travel without the calibration service. Advanced covers (which report their position natively) are refused (`cover_reports_position`), and group, area, general, and explicit `strategy: simple` covers are refused (`cover_not_calibratable`); covers configured only with `travel_time: 0` without `strategy: simple` remain calibratable. Progress is published on the event bus as `myhome_cover_calibration` (`phase`: `queued`, `start`, `run`, `done`, `failed`).
 
-The same action sits behind the **Calibrate travel time** button on every timed cover's device page (`button.<cover name>_calibrate_travel_time`), and the **Calibrate all covers** button on the gateway device (`button.<gateway name>_calibrate_all_covers`), which runs sequentially in a managed background task, reports outcomes in a persistent notification, and creates fixable Repair Issues for any actuator cutoffs.
+For interactive calibration from the UI, open the timed cover's **Calibration** view directly from its device page configuration link (`homeassistant://myhome?entry_id=...&tab=calibration&cover=...`) or via the **MyHOME** sidebar panel (**Covers · WHO 2 → Calibration**). The legacy `button.<cover>_calibrate_travel_time` and `button.<gateway>_calibrate_all_covers` entities were removed in `v2.1.0`; `myhome.calibrate_cover` and `myhome.stop_cover_calibration` remain available for automations and scripts (including targeting multiple covers or `all`).
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -207,7 +246,7 @@ target:
 
 ## 8. `myhome.stop_cover_calibration`
 
-Stops the calibration that is running and cancels every cover still queued behind it. The moving cover receives a stop command, its calibration event reports `phase: failed` with *Calibration stopped by user*, and nothing is stored. Without a `gateway` every gateway's queue is cleared. Also available as an entity service on any cover (targets that cover's gateway).
+Stops the calibration that is running and cancels every cover still queued behind it. The moving cover receives a stop command, its calibration event reports `phase: failed` with *Calibration stopped by user*, and nothing is stored. This is a domain-level action (not a cover entity service) accepting an optional `gateway` MAC address; when `gateway` is omitted, every gateway's calibration queue is cleared.
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -223,7 +262,7 @@ action: myhome.stop_cover_calibration
 
 ## 9. `myhome.set_cover_travel_time`
 
-Stores the physical travel times of a timed cover **by hand** — the manual alternative to `calibrate_cover` for gateways that cannot calibrate reliably (MH200 / MH200N single-session pacing, or actuators at a configurator run-time limit such as 60 s or 120 s). Time the closing and opening runs (via the cover's `last_run_seconds` attribute, the guided Repair Flow, or a stopwatch) and pass them here. `travel_time` fills whichever direction has no explicit value; note that `travel_time_down` on its own also sets the up time (the two are assumed equal unless `travel_time_up` is given), whereas `travel_time_up` on its own leaves the stored down time untouched — pass both when you only want to change one. Travel times must lie between 1 s and 300 s. The motor start-up floor (`min_motor_pulse`) can also be configured here (0.0 to 5.0 s, 0.0 disables). When setting travel times, the result is stored like a measured calibration (`calibration_source: manual`); when only `slat_time` and/or `min_motor_pulse` are specified, existing travel times, source, and calibration timestamps remain untouched. On position-reporting Venetian blinds (`advanced: true` / `advanced_shutter: true` with `slat_tilt: true`, such as `F401` / `K4672M2S`), `slat_time` and/or `min_motor_pulse` are accepted while `travel_time*` fields are rejected; other position-reporting covers refuse the service. Interactive calls require a Home Assistant **administrator** account (non-administrator users receive `Unauthorized`; automations and system calls without a user context remain allowed).
+Stores the physical travel times of a timed cover **by hand** — the manual fallback to `calibrate_cover` and the [**MyHOME** panel](../sidepanel.md) (**Covers · WHO 2 → Calibration**) for gateways that cannot calibrate reliably (MH200 / MH200N single-session pacing, or actuators at a configurator run-time limit such as 60 s or 120 s). Time the closing and opening runs (via the cover's `last_run_seconds` attribute, the built-in Repairs **Start → Stop** flow, or a stopwatch) and pass them here. `travel_time` fills whichever direction has no explicit value; note that `travel_time_down` on its own also sets the up time (the two are assumed equal unless `travel_time_up` is given), whereas `travel_time_up` on its own leaves the stored down time untouched — pass both when you only want to change one. Travel times must lie between 1 s and 300 s. The motor start-up floor (`min_motor_pulse`) can also be configured here (0.0 to 5.0 s, 0.0 disables). When setting travel times, the result is stored like a measured calibration (`calibration_source: manual`); when only `slat_time` and/or `min_motor_pulse` are specified, existing travel times, source, and calibration timestamps remain untouched. On position-reporting Venetian blinds (`advanced: true` / `advanced_shutter: true` with `slat_tilt: true`, such as `F401` / `K4672M2S`), `slat_time` and/or `min_motor_pulse` are accepted while `travel_time*` fields are rejected; other position-reporting covers refuse the service. Interactive calls require a Home Assistant **administrator** account (non-administrator users receive `Unauthorized`; automations and system calls without a user context remain allowed).
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -271,7 +310,7 @@ target:
 
 ## 11. `myhome.tuner_seek_up`
 
-Commands an F500 / F500N sound source tuner entity (`WHERE` 101–109) to seek forward (`*16*5000*10S##`) to the next receivable FM radio frequency on the SCS bus.
+Commands an F500 / F500N sound source tuner entity (`WHERE` 101–109 / `WHO 22` `2#S`) to seek forward to the next receivable FM radio frequency on the SCS bus, dispatching `*16*5000*10S##` on `WHO = 16` gateways or `*22*5*2#S##` on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`).
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -289,7 +328,7 @@ target:
 
 ## 12. `myhome.tuner_seek_down`
 
-Commands an F500 / F500N sound source tuner entity (`WHERE` 101–109) to seek backward (`*16*5100*10S##`) to the previous receivable FM radio frequency on the SCS bus.
+Commands an F500 / F500N sound source tuner entity (`WHERE` 101–109 / `WHO 22` `2#S`) to seek backward to the previous receivable FM radio frequency on the SCS bus, dispatching `*16*5100*10S##` on `WHO = 16` gateways or `*22*6*2#S##` on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`).
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -411,7 +450,7 @@ data:
 
 Starts an in-band, lossless, daily-rotated gzipped JSONL bus trace recording (`myhome_bus_trace_v1`) under `<config>/myhome_traces/` without opening any extra TCP sockets on the gateway. Both the persistent event session (`channel: "event"`) and the command worker pool (`channel: "cmd"` TX, RX replies, connect/disconnect transitions, and `cmd_done` latency/outcomes) are tapped **before** `BusMonitor`'s 200 ms deduplication window so rapid scene bursts, dimmer steps, and cross-session echoes are preserved intact.
 
-Buffered records are flushed off the event loop in compressed gzip blocks every 30 seconds (or at 64 KiB), and active multi-day recordings automatically resume across Home Assistant restarts until `duration_hours` elapses or `max_megabytes` is reached.
+Buffered records are flushed off the event loop in compressed gzip blocks every 30 seconds (or at 64 KiB), and active multi-day recordings automatically resume across Home Assistant restarts until `duration_hours` elapses or `max_megabytes` is reached. Supports optional response data (`SupportsResponse.OPTIONAL`): when called with `return_response: true` (or `response_variable:` in an automation or script), the action returns the active recorder status dictionary (identical schema to `myhome.bus_recording_status`).
 
 > [!IMPORTANT]
 > **Privacy & Backups**:
@@ -440,7 +479,7 @@ data:
 
 ## 19. `myhome.stop_bus_recording`
 
-Stops an active lossless OpenWebNet bus trace recording, flushes any remaining buffered frames to the `.jsonl.gz` segment on disk, and removes the auto-resume state file.
+Stops an active lossless OpenWebNet bus trace recording, flushes any remaining buffered frames to the `.jsonl.gz` segment on disk, and removes the auto-resume state file. Supports optional response data (`SupportsResponse.OPTIONAL`): when called with `return_response: true` (or `response_variable:` in an automation or script), the action returns the final recorder status dictionary (for the targeted `gateway`, or for the primary / first active stopped gateway when `gateway` is omitted).
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -467,4 +506,55 @@ Returns the runtime status of the lossless bus trace recorder (`SupportsResponse
 ```yaml
 action: myhome.bus_recording_status
 response_variable: trace_status
+```
+
+---
+
+## 21. `myhome.announce`
+
+Plays a text-to-speech (`message`) or audio clip (`media_content_id`) announcement across one or more MyHOME `WHO = 16` or `WHO = 22` room amplifier zones (using native `WHO = 16` commands on `WHO = 16` / dual-stack gateways, and immediate-ACK `WHO = 22` power, volume, and 2-frame matrix routing commands on `WHO = 22`-only gateways such as `MyHomeServer1`, `F461`, and `3488`; stock `F460` blocks `WHO = 22` over LAN via `BlockWho`), optionally prepending a chime (`pre_announce_url`) and leading DAC wake-up silence (`lead_in_ms`) merged into a single gapless MP3 stream, then atomically restores prior amplifier power states, matrix source routing, hardware volumes (including previously-OFF rooms), and `DecoderPool` groups.
+
+Announcements on each gateway are serialized by a per-gateway `AnnouncementCoordinator` with a bounded FIFO queue (up to `5` pending announcements; exceeding the queue raises `announce_queue_full`). Before starting playback on the backend decoder, the coordinator suspends anti-hiss auto-off and auto-join timers, pauses any active owning Music Assistant player or `sync_group` without reporting `off` (preventing `sync_group` dissolution), silences any non-targeted ON rooms on the decoder's source, runs media preparation, IP decoder waking, and SCS bus framing concurrently (skipping redundant routing on bus-confirmed environments and querying unknown target volumes best-effort before applying `volume`), awaits deterministic SCS bus delivery (`written` futures) with smart relay-settle overlap, and guarantees silent-first restore (`Volume → Power OFF → Matrix Routing → Wake active silenced listeners`, never waking parked, paused, or stray silent rooms back ON) in a `finally` block even on error or cancellation.
+
+> [!NOTE]
+> - **Source Selection (`message` XOR `media_content_id`)**: Provide **either** `message` **or** `media_content_id`, never both and never neither (`announce_invalid_source`).
+> - **Target Filtering & Multi-Gateway Support**: Any Home Assistant target (`entity_id`, `area_id`, `device_id`, `floor_id`, `label_id`) is supported. `MyHOMESoundSource` FM tuner entities are automatically skipped when mixed with room amplifier zones; if zero valid room zones remain, the action raises `ServiceValidationError` (`announce_no_target_zones`). Targets spanning multiple gateways run concurrently per gateway.
+> - **Decoder Prerequisite**: At least one streaming decoder must be configured in the gateway's integration Options (**Configure → Decoders**); otherwise the action raises `ServiceValidationError` (`announce_no_decoders`).
+> - **Single-Stream `ffmpeg` Merge**: When `pre_announce_url` is provided (or `lead_in_ms > 0` during merging), the integration merges the silence pad, optional chime, and speech into a single 192 kbps stereo MP3 served over an ephemeral cryptographic token URL (`/api/myhome/announce/<token>.mp3`). If `ffmpeg` is not available on the host, the integration logs a warning and falls back to sequential playback.
+> - **Music Assistant Sync Groups**: Because Music Assistant Sync Groups bypass HA's native `announce=True` route, call `myhome.announce` (or `tts.speak` / `media_player.play_media(..., announce=True)`) directly against your MyHOME room targets for multi-room native chime/TTS announcements with full snapshot/restore. See [Music Assistant Announcement Behavior & Recommended Settings](media_player.md#music-assistant-announcement-behavior-recommended-settings).
+
+### Fields
+| Parameter | Type | Required | Description | Example |
+| :--- | :---: | :---: | :--- | :--- |
+| `entity_id` | target | **Yes** | One or more MyHOME `media_player` room amplifier entities (also accepts `area_id`, `device_id`, `floor_id`, or `label_id`). | `media_player.living_room_sound` |
+| `message` | string | No* | Text to synthesize via Home Assistant text-to-speech (mutually exclusive with `media_content_id`). | `"Dinner is ready!"` |
+| `tts_entity` | entity id | No | Target `tts.*` entity used to synthesize `message` (required when `message` is set and no default TTS engine is configured). | `tts.piper` |
+| `language` | string | No | Optional language override passed to the TTS engine (e.g. `en-US`, `nl-NL`, `fr-FR`, `it-IT`). | `"en-US"` |
+| `tts_options` | mapping | No | Optional engine-specific TTS options dictionary (for example a voice name). | `{"voice": "en_US-lessac-medium"}` |
+| `media_content_id` | string | No* | Audio URL, `/local/...` path, or `media-source://` URI to play (mutually exclusive with `message`). | `"media-source://media_source/local/alerts/doorbell.mp3"` |
+| `media_content_type` | string | No | Media MIME or Home Assistant content type for `media_content_id` (default `music`). | `"music"` |
+| `pre_announce_url` | string | No | Optional chime URL, `/local/...` path, or `media-source://` URI merged ahead of the announcement into a single gapless stream. | `"/local/sounds/chime.mp3"` |
+| `volume` | float | No | Temporary amplifier volume (`0.0`–`1.0`) applied to targeted zones during the announcement. | `0.65` |
+| `restore` | boolean | No | Restore pre-announcement amplifier power, matrix sources, volumes, and groups after playback (default `true`). | `true` |
+| `lead_in_ms` | integer | No | Optional leading silence (`0`–`2000` ms; automatic `500` ms warm / `1800` ms cold when omitted) prepended before the chime/speech when merging audio so Cast/network DAC output unmute never clips the opening of the announcement. | `500` |
+| `timeout` | float | No | Maximum seconds to wait for announcement playback to finish before restoring hardware state (`5`–`300` s, default `60` s). | `60` |
+
+\* Exactly one of `message` or `media_content_id` must be provided.
+
+### Example YAML Call
+```yaml
+action: myhome.announce
+target:
+  entity_id:
+    - media_player.living_room_sound
+    - media_player.kitchen_sound
+data:
+  message: "Dinner is ready!"
+  tts_entity: tts.piper
+  language: "en-US"
+  pre_announce_url: "/local/sounds/chime.mp3"
+  volume: 0.65
+  lead_in_ms: 500
+  restore: true
+  timeout: 60
 ```

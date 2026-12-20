@@ -6,7 +6,7 @@ This guide explains how to configure and automate the BTicino / Legrand **Diffus
 
 ## 🎵 Subsystem Architecture
 
-In MyHOME systems, multi-room audio is managed by dedicated hardware analog matrices, room amplifiers, and FM tuner sources communicating over the SCS bus using **OpenWebNet `WHO = 16`** and **`WHO = 22`** (amplifier zones and matrix routing use `WHO = 16` with `WHO = 22` active-source area tracking on dual-stack gateways, while F500/F500N FM RDS tuners support full control and telemetry across both `WHO = 16` and `WHO = 22`, including `WHO = 22`-only gateways such as `MyHomeServer1` and `F461`).
+In MyHOME systems, multi-room audio is managed by dedicated hardware analog matrices, room amplifiers, and FM tuner sources communicating over the SCS bus using **OpenWebNet `WHO = 16`** and **`WHO = 22`**. `WHO = 16` and dual-stack gateways control amplifier zones and matrix routing over `WHO = 16` with `WHO = 22` active-source area tracking; `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`; stock `F460` blocks `WHO = 22` over LAN via `BlockWho` and is unsupported over LAN) run full room amplifier zone discovery, power, volume, 2-frame immediate-ACK matrix routing, Dynamic Proxy streaming, speaker groups, and native announcements natively over `WHO = 22`; and F500/F500N FM RDS tuners support full control and telemetry across both `WHO = 16` and `WHO = 22`.
 
 ### Supported Hardware
 - **Audio Matrix**: F441, F441M (4 stereo source inputs S1–S4, up to 8 independent stereo room amplifier environment outputs over the 2-wire SCS bus)
@@ -31,7 +31,7 @@ Music Assistant / Home Assistant
         │  1. Play, pause, volume target the ROOM entity: media_player.<room> (e.g. Bathroom)
         ▼
 MyHOME Dynamic Proxy
-        ├──► OpenWebNet WHO=16 over 2-wire SCS Bus (CONTROL)
+        ├──► OpenWebNet WHO=16 / WHO=22 over 2-wire SCS Bus (CONTROL)
         │       ├── Routes matrix environment output to matrix input S1..S4
         │       └── Wakes & powers room amplifier ──► Speakers
         │
@@ -91,7 +91,7 @@ The schematic below from the official BTicino MyHOME Diffusion Sonore documentat
 3. **Configure MyHOME Options:** Open **Settings → Devices & Services → MyHOME → Configure**:
     - **Source names** (*Source 1*–*Source 4*): name what is physically wired to each input (e.g. `S1 — WiiM Streamer`) and leave unused inputs blank.
     - **Default source per environment** (optional): set which source a room starts on when switched on.
-    - **Decoder rows** (up to 4): map each streamer's `media_player` entity to its matrix input (S1–S4), and set an optional pre-gain offset (e.g. `+15%`). See [Gain Staging](#gain-staging-bus-noise-elimination).
+    - **Decoder rows** (up to 4): map each streamer's `media_player` entity to its matrix input (S1–S4), and set an optional pre-gain offset (e.g. `+15%`). See [Gain Staging](#gain-staging-bus-noise-elimination). For streamers whose native integration cannot accept direct URLs (such as Cambridge Audio), pair a DLNA DMR or Google Cast **Streaming companion** (see [Backend Stream Compatibility](#backend-stream-compatibility-dlna-dmr-cambridge-audio-wiim-squeezelite)), and never select a `music_assistant` shadow entity as a decoder.
 
     > [!NOTE]
     > Mapping at least one decoder in this step is what unlocks streaming support (`play_media`) on your MyHOME room entities.
@@ -102,6 +102,7 @@ The schematic below from the official BTicino MyHOME Diffusion Sonore documentat
     - Under provider settings, select and enable your MyHOME room amplifier entities (`media_player.<room>`).
     - For smooth multi-room listening across the whole house, create a [Sync Group](#recommended-one-music-assistant-sync-group-for-the-house) with **Dynamic members ON**.
 6. **Dashboard:** The stock `media-control` and `tile` cards work directly on the room entities. See [Dashboard Display](#dashboard-display-lovelace-speaker-cards) for ready-made cards, including dynamic cards that only display actively playing rooms.
+7. **Announcements & Intercom (optional):** Once at least one streaming decoder is mapped, every MyHOME room entity supports native `tts.speak`, `media_player.play_media(..., announce=True)`, and the multi-zone [`myhome.announce`](services.md#21-myhomeannounce) action with optional chime merging and automatic volume/source/group restore (see [Native Announcements & Intercom](#native-announcements-intercom)). For a ready-to-use stock Lovelace intercom panel, follow [Recipe 8: House Intercom Panel](lovelace_recipes.md#recipe-8-house-intercom-panel), or import the bundled `doorbell_audio_announcement.yaml` blueprint for automated doorbell chimes and spoken alerts.
 
 ---
 
@@ -142,6 +143,7 @@ If Music Assistant does not list your MyHOME amplifier rooms:
 2. **Connect to Home Assistant:** Provide your Home Assistant URL and token (or confirm the auto-discovered connection).
 3. **Enable MyHOME Rooms:** Under the player provider settings, select and enable the MyHOME room amplifier entities (`media_player.<room>`) you want to use.
 4. **Configure Decoders in MyHOME:** A MyHOME room entity only advertises `play_media` (streaming support) once at least one decoder is mapped in the MyHOME integration options (**Settings → Devices & Services → MyHOME → Configure → Decoders**). If no decoders are configured, the room operates in standalone fallback mode (volume/source only) and Music Assistant will not accept stream commands for it.
+5. **`WHO = 22` `3#0#P` Zones & Grouping (`SET_MEMBERS`):** For `WHO = 22` area-`0` (`3#0#P`) zones without a pre-configured `output_area`, MyHOME advertises `GROUPING` only after learning the matrix output area from bus traffic. Because Music Assistant reads `GROUPING` once at startup, configure `output_area` upfront in `myhome.yaml` or reload Music Assistant's **Home Assistant Players** provider after initial bus discovery (see [WHO = 22 Room Amplifier Zones](#who-22-room-amplifier-zones-myhomeserver1-f461-3488)).
 
 ---
 
@@ -172,7 +174,7 @@ To bridge modern streaming platforms (such as **Music Assistant**, **Spotify Con
          │ - State & metadata mirror │
          └─────┬───────────────┬─────┘
                │               │
-      [IP Service Call]   [OpenWebNet WHO 16 Control]
+      [IP Service Call]   [OpenWebNet WHO 16 / 22 Control]
                │               │ (Power, Volume, Routing)
                ▼               ▼
        ┌───────────────┐ ┌───────────────┐
@@ -195,8 +197,9 @@ Selecting a source sends the same two frames a wall panel puts on the bus:
 
 | Frame | Meaning |
 | :--- | :--- |
-| `*16*3*10S##` | Activate source device `S` |
-| `*16*3*1ES##` | Route environment `E` to source `S` |
+| `*16*3*10S##` | Activate source device `S` (`WHO = 16` / dual-stack gateways) |
+| `*16*3*1ES##` | Route environment `E` to source `S` (`WHO = 16` / dual-stack gateways) |
+| `*22*0#4#E*6##` → `*22*1#4#E*2#S##` | Disconnect previous source on output area `E`, then connect source `S` (`WHO = 22`-only gateways: emits the exact same SCS matrix bus telegrams with immediate `ACK`) |
 
 On dual-stack gateways whose firmware omits or mis-translates `*16*3*1ES##` when an amplifier wakes on its stored source (such as `H/L4684` FW ≥ `6.0.0`), the integration also tracks canonical `WHO = 22` active-source area notifications (`*22*23#4#<E>*5#2#<S>##`, `*22*21#4#<E>*5#2#<S>##`, and `*22*1/2#4#<E>*2#<S>##`) so every zone in environment `E` stays synchronized with the active matrix input.
 
@@ -488,6 +491,101 @@ To stream seamlessly to Cambridge Audio network players:
 
 ---
 
+<a id="native-announcements-intercom"></a>
+## 📢 Native Announcements & Intercom
+
+Once at least one streaming decoder is mapped in the integration Options (**Configure → Decoders**), every MyHOME room amplifier entity advertises `MediaPlayerEntityFeature.MEDIA_ANNOUNCE`, and the integration provides the [`myhome.announce`](services.md#21-myhomeannounce) action for multi-zone intercom and alert announcements.
+
+> [!TIP]
+> **Replaces 400+ line manual YAML snapshot/restore intercom scripts**: Because MyHOME runs inside the integration with direct access to each room's true hardware power state (`_attr_state`), `_parked` flag, bus-confirmed matrix routing, and gateway ACK futures, you no longer need huge custom scripts to snapshot/restore rooms, pause Music Assistant, or avoid leaving announcement volume stuck on OFF amplifiers. Call `myhome.announce` directly (or `media_player.play_media` with `announce: true`) — or pair it with the ~20-line room-picker [House Intercom Panel recipe](lovelace_recipes.md#recipe-8-house-intercom-panel).
+
+This works across all three standard Home Assistant announcement entry points:
+
+- **Home Assistant `tts.speak` / Assist pipelines / `media_player.play_media(..., announce=True)`**: standard entity-level announcements.
+- **Music Assistant (`play_announcement`)**: automatically expands native `announce=True` calls targeting an active MyHOME group leader to every member of that group (see [Music Assistant Announcement Behavior & Recommended Settings](#music-assistant-announcement-behavior-recommended-settings) for Sync Group and volume-strategy settings).
+- **`myhome.announce` action**: single-call multi-zone announcements with optional TTS synthesis, chime prepending (`pre_announce_url`), leading silence (`lead_in_ms`), temporary volume override, and guaranteed hardware restore — also ready to use with the [House Intercom Panel recipe](lovelace_recipes.md#recipe-8-house-intercom-panel) and the `doorbell_audio_announcement.yaml` automation blueprint.
+
+> [!NOTE]
+> **`WHO = 16` and `WHO = 22`-Only Gateway Support**: Native announcements (`MEDIA_ANNOUNCE` and `myhome.announce`) work identically on `WHO = 16` / dual-stack gateways and on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`; stock `F460` blocks `WHO = 22` over LAN via `BlockWho`) using immediate-ACK `WHO = 22` power, volume, and 2-frame matrix routing commands. On a shared bus where `WHO = 16` or `WHO = 22` is delegated away to a secondary gateway, room zones remain on that secondary to prevent duplicate entities (see [WHO = 22 Room Amplifier Zones](#who-22-room-amplifier-zones-myhomeserver1-f461-3488)).
+
+### Announcement State Machine
+
+Every gateway runs a dedicated `AnnouncementCoordinator` (`asyncio.Lock` + bounded FIFO queue of up to `5` pending announcements). Before touching the SCS bus or backend decoder, the coordinator snapshots every targeted zone, every active member of an interrupted streaming group, every co-environment zone sharing an F441/F441M output, and every stray ON zone currently listening to the borrowed decoder's source, then suspends anti-hiss auto-off, auto-join, and bus-routing group teardowns (`_announcing = True`) until hardware restore frames have been written and acknowledged on the bus:
+
+```mermaid
+stateDiagram-v2
+    [*] --> IDLE
+    IDLE --> COALESCING : play_media announce (50 ms window)
+    COALESCING --> QUEUED : Window elapsed (merged targets)
+    IDLE --> QUEUED : myhome.announce
+    QUEUED --> SNAPSHOTTING : Acquire per-gateway lock
+    SNAPSHOTTING --> PREPARING : Snapshot zones, scoped pool books & upstream
+    PREPARING --> PLAYING : 3-way parallel media + decoder wake + bus ACK + smart settle
+    PLAYING --> RESTORING : Playback floor + idle debounce (or timeout)
+    PREPARING --> RESTORING : Error or cancellation
+    RESTORING --> IDLE : Revoke token, stop decoder, Volume -> OFF -> Route -> Wake, resume upstream
+```
+
+### Multi-Target `tts.speak` Coalescing & Group Expansion
+
+- **50 ms same-context coalescing**: When Home Assistant's `tts.speak` or `media_player.play_media(..., announce=True)` targets several MyHOME rooms in one call, Home Assistant invokes each entity concurrently with the same context. `AnnouncementCoordinator` coalesces matching requests arriving within a `50 ms` window into **one** synchronized multi-zone broadcast (deduplicating matrix routing frames and playing the clip once instead of repeating it room by room).
+- **Active group-leader expansion (Music Assistant)**: When a Music Assistant announcement (`play_announcement`) targets a MyHOME zone that currently leads an active streaming group, the coordinator expands the broadcast to `[leader, *members]` automatically. Standard Home Assistant `tts.speak` / `play_media(..., announce=True)` calls and explicit `myhome.announce` calls honor the exact caller-supplied target room(s).
+
+### Startup Latency Pipeline
+
+To minimize startup delay on single-session gateways (such as `MH200`, where `OFF` takes ~`0.22 s`, `ON` / routing ~`0.78 s`, and `set_volume` ~`0.22 s`), `AnnouncementCoordinator` overlaps independent hardware paths instead of running them serially:
+
+- **3-way parallelism at `t = 0`**: Media preparation (concurrent TTS/chime URL resolution, parallel downloads, and `ffmpeg` merging), IP decoder preparation (parallel `turn_on` across hardware decoder and Cast/DLNA companion, feed-volume sync, and unmuting), and SCS bus frame transmission all start concurrently via `asyncio.gather()`. Cold Cast/StreamMagic wake time is hidden inside the SCS bus wake sequence.
+- **Bus-confirmed routing skip**: Target environments already bus-confirmed on the decoder's source skip redundant `*16*3*10S##` + `*16*3*1ES##` (or `WHO = 22` `*22*0#4#<E>*6##` + `*22*1#4#<E>*2#<S>##`) frames on both prepare and restore; when `WHO = 16` routing is needed, `*16*3*10S##` is also skipped if the source is already playing or fresh in `routing_recent`.
+- **Smart relay settle (no double-padding)**: `DEFAULT_RELAY_SETTLE_DELAY` (`0.5 s`) is measured against the actual gateway `written` ACK timestamp of the last wake/route frame and overlapped with trailing volume writes and merged-clip `lead_in_ms` silence, eliminating blind `0.5 s` sleeps whenever `lead_in_ms >= 500 ms` or volume writes already absorbed the settle interval.
+
+### Single-Stream `ffmpeg` Chime Merging & `lead_in_ms`
+
+Many Cast and network DAC streamers stutter between back-to-back short audio clips or clip the first `300–500 ms` of audio while unmuting their analog output stage when woken from warm `idle`.
+
+- When `pre_announce_url` is supplied (or audio merging is active), MyHOME uses the host `ffmpeg` binary asynchronously (no shell invocation, temp files offloaded from the event loop) to normalize and concatenate `[lead_in_ms silence] + [chime] + [200 ms gap] + [announcement] + [400 ms trail]` into a **single gapless 192 kbps 44.1 kHz stereo MP3**.
+- The merged stream is served ephemerally from `/api/myhome/announce/<token>.mp3` using a unique cryptographic token per run (`HEAD`, `GET`, and `Range` supported) and revoked immediately in `finally:`.
+- Combined with smart post-ACK relay-settle tracking (`0.5 s` floor), automatic `lead_in_ms` (`500 ms` warm / `1800 ms` cold when omitted, or an explicit `0–2000 ms` override) prevents opening chime/speech clipping on both cold and warm back-to-back runs without double-sleeping.
+- If `ffmpeg` is not installed on the host, MyHOME logs a warning and gracefully falls back to sequential playback without failing the announcement.
+
+### Music Assistant `sync_group` Zero-Dissolution, Stray Silencing & Restore Order
+
+- **Zero `sync_group` dissolution**: When `myhome.announce` interrupts an active Music Assistant queue (`hass_players` or `sync_group`), the coordinator resolves the owning MA queue entity in O(1) via the Home Assistant Entity Registry, pauses it once, and keeps all originally-ON active group zones at a non-`off` state during the announcement. Any non-targeted active group room (including an excluded `sync_group` leader) is physically silenced on the SCS bus (`*16*13*<WHERE>##` / `*22*0#4#0*3#A#P##`) while its HA entity stays non-`off`, then woken back ON before `DecoderPool` books are restored and `media_player.media_play` resumes the MA queue at its exact track position.
+- **Stray ON-room silencing & no resurrection of silent/paused/parked rooms**: Non-targeted ON zones listening to the borrowed decoder's source (including stray ON rooms in other environments and zones with pending group-leave OFF timers) are silenced BEFORE announcement audio starts and blocked from auto-joining. After playback, parked rooms, paused-unparked groups, and stray silent ON rooms on the streamer source are **never** woken back ON into silence (paused multi-room groups transition cleanly to `PARKED`, preserving their Music Assistant `sync_group` while keeping amplifiers physically OFF).
+- **Silent-first hardware restore order (`Volume → Power OFF → Matrix Routing → Wake Silenced`)**: After stopping the backend decoder, MyHOME executes restore in strict silent order:
+  1. **Restore original hardware volumes** on every targeted zone whose volume changed — including previously-OFF, parked, and stray-silent rooms — while amplifiers are still awake and silent on the stopped decoder source (if a target's pre-announcement volume was unknown, MyHOME issues a best-effort `*#16*<WHERE>*1##` / `*#22*3#A#P*1##` status query before overwriting it). Announcement volume never stays stuck in BTicino's non-volatile volume registers.
+  2. **Power OFF** every room that belongs OFF or `PARKED` before touching matrix routing.
+  3. **Restore matrix environment routing** (e.g. back to FM Radio on Source 1) only after OFF rooms are powered down and ON rooms have returned to their original listening volume — preventing FM Radio blasts at announcement volume or leaks into OFF rooms.
+  4. **Wake back ON** remaining legitimately active silenced listeners (never stray silent or paused rooms).
+- **Physical F441 / F441M matrix scope**: Matrix routing (`*16*3*1ES##` or `WHO = 22` `*22*0#4#<E>*6##` → `*22*1#4#<E>*2#<S>##`) switches an entire environment `E` (`1`–`8`). If a targeted room shares environment `E` with a non-targeted ON room playing Radio (Source 1), the co-environment room is snapshotted, protected from stray auto-off during the announcement, and returned to Source 1 afterward, though it will audibly hear the announcement input while environment `E` is routed to the decoder. Environment `0` (`01`–`09` / `3#0#P` without `output_area`) zones still receive wake and volume frames while skipping matrix routing.
+
+> [!TIP]
+> **Cambridge Audio / StreamMagic (`MXN10` / `CXN`) Announcement Companion Tip**:
+> Automatic streaming-companion discovery prioritizes `dlna_dmr` ahead of `cast`. If your Cambridge Audio StreamMagic player resets or drops short announcement clips over DLNA DMR, open **Settings → Devices & Services → MyHOME → Configure**, locate your decoder slot, and explicitly select the player's **Google Cast (`cast`)** entity in **Streaming companion**.
+
+<a id="music-assistant-announcement-behavior-recommended-settings"></a>
+### Music Assistant Announcement Behavior & Recommended Settings
+
+Music Assistant's Home Assistant Player Provider (`hass_players`) has three upstream announcement behaviors to keep in mind when combining Music Assistant with MyHOME's analog matrix:
+
+- **Announcement volume strategy (`announce_volume_strategy`)**: In newer Music Assistant versions where `HomeAssistantPlayer` omits `AnnouncementFeature.SUPPORTS_VOLUME`, Music Assistant's default `announce_volume_strategy="percentual"` bypasses Home Assistant's native `announce=True` route and falls back to Music Assistant's built-in announcement flow (`stop` → `unjoin` → `volume_set` → regular `play_media` without `announce=True` → restore). Set **`announce_volume_strategy`** to **`"none"`** on your MyHOME player in Music Assistant — or call [`myhome.announce`](services.md#21-myhomeannounce) directly with its `volume` field (or `media_player.play_media(..., announce=True, extra={"volume": ...})`) — so announcements use MyHOME's native single-bus `announce=True` pipeline with full SCS wake, routing, and hardware restore.
+- **Music Assistant Sync Groups bypass `announce=True`**: Because `hass_players` does not advertise `AnnouncementFeature.COORDINATES_START`, announcements sent to a **Music Assistant Sync Group** player always bypass `announce=True` and instead run `join` + a regular leader `play_media` call without `announce=True`. For multi-room native MyHOME announcements with chime merging, TTS synthesis, temporary volume override, and guaranteed snapshot/restore, target your MyHOME room entities directly via Home Assistant `media_player.play_media(..., announce=True)`, `tts.speak`, or [`myhome.announce`](services.md#21-myhomeannounce) — MyHOME automatically coalesces concurrent room targets within `50 ms` and broadcasts them once in sample-accurate lockstep over the single analog matrix bus (while pausing and restoring any active Music Assistant Sync Group without dissolving it).
+- **Native `announce=True` queue-lock timing**: When Music Assistant invokes Home Assistant's native `announce=True` path, Music Assistant's `hass` provider awaits Home Assistant's `media_player.play_media(..., announce=True)` call to completion (which blocks while MyHOME finishes playback and restores the SCS bus) and then sleeps for the clip duration afterward. Expect Music Assistant's queue lock (`announcement_in_progress`) to stay held briefly after MyHOME has already restored playback.
+
+### Platform Resume Boundaries
+
+| Pre-Announcement Audio Source | Interruption Strategy | Restore & Resume Result |
+| :--- | :--- | :--- |
+| **All zones OFF / PARKED** | Wakes OFF targets (`OFF → ON`), routes environments, applies announcement volume. | **100% Exact** — restores original volumes (including OFF amps), switches OFF, preserves parked groups. |
+| **BTicino F500 FM Radio / Line-In (e.g. Source 1)** | Switches target environment(s) temporarily to the decoder source while the tuner keeps running undisturbed. | **100% Lossless & Instant** — restores environment routing back to Radio and original room volumes. |
+| **Music Assistant (`play_announcement` / `announce=True`)** | MA pauses its own queue and invokes `play_media(..., announce=True)` (solo/leader calls when using native `announce=True`; see [Music Assistant Announcement Behavior](#music-assistant-announcement-behavior-recommended-settings)). | **100% Exact & Position-Preserving** — MA resumes its queue natively upon return (after MA's post-call sleep releases its queue lock). |
+| **Music Assistant (`hass_players` / `sync_group`) via `myhome.announce`** | Resolves owning MA `sync_group`/player via Entity Registry, pauses MA once, physically silences non-targeted group rooms while holding HA state non-`off`. | **100% Exact & Position-Preserving** — zero `sync_group` dissolution; wakes silenced rooms, restores books, calls `media_play` on the paused MA entity. |
+| **Multi-decoder plant (idle 2nd decoder available)** | Borrows the idle decoder; active music on another decoder/environment continues undisturbed. | **Zero Interruption** — unrelated active rooms keep playing throughout. |
+| **Raw Google Cast (`default_media_receiver`, direct HTTP/radio URL)** | Stops active stream cleanly before playing the announcement. | **Best-Effort Yes** — replays non-ephemeral `http://`/`https://` URL (with `media_seek` when finite and seekable). |
+| **StreamMagic native (`cambridge_audio`) & External Connect / AirPlay / 3rd-party Cast apps** | Announcement playback on the sole shared decoder replaces the external hardware session (`cambridge_audio` does not expose `media_content_id`, and third-party Connect/AirPlay/Cast app sessions cannot be re-established). | **Hard Platform Boundary (Not Resumable)** — restores matrix routing, volumes, and `DecoderPool` books cleanly; post-restore pair-aware anti-hiss powers off/parks silent rooms after `3.0 s`. Play via Music Assistant or dedicate a second decoder for guaranteed resume. |
+
+---
+
 ## 🎧 Passive Source & Metadata Tracking (Streamer-First Workflow)
 
 You do not need to initiate playback through Home Assistant or Music Assistant to see track metadata:
@@ -625,7 +723,7 @@ stateDiagram-v2
     ON --> PENDING_OFF: Decoder Idle/Off (3s) or Paused (60s)
     ON --> PENDING_OFF: Member Unjoined (5s grace period)
     PENDING_OFF --> ON: Decoder resumes playing (Timer Cancelled)
-    PENDING_OFF --> OFF: Another room claims paused/idle decoder (< 60s, Amp OFF after 5s grace)
+    PENDING_OFF --> OFF: Another room claims paused/idle decoder (< 60s, Amp silenced immediately before playback)
     PENDING_OFF --> PARKED: Auto-Off Timer Expires (Group Preserved, Amp OFF)
     PENDING_OFF --> OFF: Grace Period Expires (Standalone / Unjoined)
     PARKED --> ON: Same group resumes (media_play / play_media / turn_on)
@@ -641,7 +739,7 @@ Music Assistant's player UI only offers **Play / Pause** (it has **no Stop butto
 Because the decoder is paused or idle under a MyHOME room's ownership, it remains **soft-held** and can be reclaimed immediately in both windows (the 5-minute `PAUSE_TAKEOVER_AFTER` lock only protects **unassigned** decoders paused by an external non-MyHOME session such as Spotify Connect started directly on the hardware streamer):
 
 - **Same group resumes**: Calling `media_play`, `play_media`, or `turn_on` on `Room A` cancels the timer (if `< 60s`) or wakes its parked amplifiers (`*16*13*<WHERE>##` → `*16*3*<WHERE>##` if `≥ 60s`) and resumes playback on the same decoder.
-- **Another room starts playback `< 60s` after pause (`PENDING_OFF` takeover)**: If `Room B` (`zone_36`) starts playback before the 60-second anti-hiss timer fires, `DecoderPool.claim()` immediately reassigns the paused/idle decoder to `Room B` and records the displaced group (`zone_17` + `zone_18`). `_reconcile_pool_loss()` clears `_active_decoder` and cancels the 60-second timer on `Room A`, prevents `Room A` from passively mirroring or auto-joining `Room B`'s stream, and schedules the 5-second delayed-off grace timer so `zone_17` and `zone_18` send `*16*13*<WHERE>##` and power off their physical amplifiers cleanly.
+- **Another room starts playback `< 60s` after pause (`PENDING_OFF` takeover)**: If `Room B` (`zone_36`) starts playback before the 60-second anti-hiss timer fires, `DecoderPool.claim()` immediately reassigns the paused/idle decoder to `Room B` and records the displaced group (`zone_17` + `zone_18`). `_reconcile_pool_loss()` clears `_active_decoder` and cancels the 60-second timer on `Room A`, and `_async_silence_stray_zones_on_source()` immediately sends `*16*13*<WHERE>##` (and awaits gateway confirmation) for displaced unparked rooms — as well as any other stray/unowned ON rooms listening to the claimed matrix source or sharing a routed target environment — **before** playback starts, while leaving rooms on other sources (such as FM Radio on Source 1) untouched. Pre-existing ON rooms are also guarded against auto-joining when the decoder transitions to `playing` unless physically activated after the current claim began.
 - **Another room starts playback `≥ 60s` after pause (`PARKED` takeover)**: Once `Room A` is parked (`_parked = True`, physical amplifiers already OFF), `DecoderPool.claim()` immediately reassigns the decoder to `Room B`, dissolves the parked group in the pool, and reconciles the displaced rooms (`_parked = False`, `_active_decoder = None`, HA state `off`) with **zero bus frames** sent to amplifiers that are already physically powered off.
 
 ```mermaid
@@ -649,7 +747,7 @@ stateDiagram-v2
     state "ON (playing) — Amp ON, HA playing, holds decoder_1" as A_ON
     state "PENDING_OFF (0–60s after MA Pause) — Amp ON, HA paused/idle, 60s timer" as A_PENDING
     state "PARKED (>= 60s Soft-Hold) — Amp OFF (*16*13*17/18##), HA idle/paused, group kept" as A_PARKED
-    state "OFF (Displaced < 60s) — Amp OFF (*16*13*17/18## after 5s grace), HA off, group dissolved" as A_OFF_ACTIVE
+    state "OFF (Displaced < 60s) — Amp silenced (*16*13*17/18## before playback), HA off, group dissolved" as A_OFF_ACTIVE
     state "OFF (Displaced >= 60s) — Amp already OFF (0 bus frames), HA off, group dissolved" as A_OFF_PARKED
 
     [*] --> A_ON
@@ -667,14 +765,14 @@ Every OpenWebNet frame received on the SCS bus is evaluated against the pure dec
 
 | Frame Pattern | Description | Power Transition | Handling & Rationale |
 | :--- | :--- | :--- | :--- |
-| `*16*3*<WHERE>##`<br>`*16*0*<WHERE>##` | Amplifier ON (stereo / mono) | `PowerTransition.WAKE_ON` | Powers the amplifier ON; cancels any pending auto-off or grace timers. |
-| `*16*1001*<WHERE>##`<br>to `*16*1015*<WHERE>##` | Wall switch Volume-UP rocker (+1 to +15) | `PowerTransition.WAKE_ON` | Physical volume-up rocker intentionally wakes and turns ON the amplifier ([#579](https://github.com/OpenWebNet-HA/MyHOME/issues/579)). |
-| `*16*1101*<WHERE>##`<br>to `*16*1115*<WHERE>##` | Wall switch Volume-DOWN rocker (−1 to −15) | `PowerTransition.NO_CHANGE` | Steps volume down only. Never powers on an inactive amplifier. |
-| `*#16*<WHERE>*1*<LEVEL>##`<br>`*#22*3#A#P*1*<LEVEL>##` | Dimension 1 volume status report (0–31) | `PowerTransition.NO_CHANGE` | **CRITICAL**: Updates `volume_level` only. Never wakes or turns on an OFF amplifier ([#669](https://github.com/OpenWebNet-HA/MyHOME/issues/669), [#682](https://github.com/OpenWebNet-HA/MyHOME/issues/682)). |
-| `*#16*<WHERE>*#1*<LEVEL>##` | Dimension #1 volume set command | `PowerTransition.NO_CHANGE` | Writes target volume level. Does not alter amplifier power state. |
-| `*16*3*1ES##`<br>`*22*1/2/21/23#4#<E>*...##` | Matrix environment routing frame (`WHO 16` / `WHO 22` area active-source notification) | `PowerTransition.NO_CHANGE` | Routes environment `E` to source `S`. Handled by routing logic; does not change power state. |
-| `*16*3*10S##` | Source device activation frame | `PowerTransition.NO_CHANGE` | Toggles source hardware `S`. Does not alter room amplifier power. |
-| `*16*13*<WHERE>##`<br>`*16*10*<WHERE>##` | Amplifier OFF (stereo / mono) | `PowerTransition.WAKE_ECHO_OFF`<br>`PowerTransition.PARKED_CONFIRM_OFF`<br>`PowerTransition.REAL_OFF` | • If within 3.0s of wake: ignored as self-echo.<br>• If amplifier is parked: acknowledged as auto-off echo.<br>• Otherwise: real OFF from wall switch or gateway; powers off entity and disbands group. |
+| `*16*3*<WHERE>##`<br>`*16*0*<WHERE>##`<br>`*22*1#4#<area>*3#A#P##`<br>`*#22*3#A#P*12*1*<X>##` | Amplifier ON (stereo / mono / `WHO 22` Dim 12 active) | `PowerTransition.WAKE_ON` | Powers the amplifier ON; cancels any pending auto-off or grace timers. On `WHO 22`, `12*1*<X>` updates power ON only and never overwrites `_attr_source` (`<X>` is `4` = Stereo on `F441M` vs channel `1`/`2` on `F441`). |
+| `*16*1001*<WHERE>##` to `*16*1015*<WHERE>##`<br>`*22*3#<N>*3#A#P##` | Wall switch Volume-UP rocker (+1 to +15) | `PowerTransition.WAKE_ON` | Physical volume-up rocker intentionally wakes and turns ON the amplifier ([#579](https://github.com/OpenWebNet-HA/MyHOME/issues/579)). |
+| `*16*1101*<WHERE>##` to `*16*1115*<WHERE>##`<br>`*22*4#<N>*3#A#P##` | Wall switch Volume-DOWN rocker (−1 to −15) | `PowerTransition.NO_CHANGE` | Steps volume down only. Never powers on an inactive amplifier. |
+| `*#16*<WHERE>*1*<LEVEL>##`<br>`*#22*3#A#P*1*<LEVEL>##`<br>`*#22*5#3#A#P*1*<LEVEL>##` | Dimension 1 volume status report (0–31) | `PowerTransition.NO_CHANGE` | **CRITICAL**: Updates `volume_level` only. Never wakes or turns on an OFF amplifier ([#669](https://github.com/OpenWebNet-HA/MyHOME/issues/669), [#682](https://github.com/OpenWebNet-HA/MyHOME/issues/682)). |
+| `*#16*<WHERE>*#1*<LEVEL>##`<br>`*#22*3#A#P*#1*<LEVEL>##` | Dimension #1 volume set command | `PowerTransition.NO_CHANGE` | Writes target volume level. Does not alter amplifier power state. |
+| `*16*3*1ES##`<br>`*22*1/2/21/23#4#<E>*2#<S>##`<br>`*22*35#4#<E>#<S>*3#A#P##` | Matrix environment / zone routing frame (`WHO 16` / `WHO 22`) | `PowerTransition.NO_CHANGE` | Routes environment `E` (or updates zone source) to source `S`. Handled by routing logic; does not change power state. |
+| `*16*3*10S##`<br>`*22*0#4#<E>*6##` | Source activation / `WHO 22` area disconnect | `PowerTransition.NO_CHANGE` | Toggles source hardware `S` or clears stale routing coalescing cache. Does not alter room amplifier power or clear `_attr_source`. |
+| `*16*13*<WHERE>##`<br>`*16*10*<WHERE>##`<br>`*22*0#4#<0..9>*3#A#P##`<br>`*#22*3#A#P*12*0*10##` | Amplifier OFF (stereo / mono / `WHO 22` standby) | `PowerTransition.WAKE_ECHO_OFF`<br>`PowerTransition.PARKED_CONFIRM_OFF`<br>`PowerTransition.REAL_OFF` | • If within 3.0s of wake: ignored as self-echo.<br>• If amplifier is parked: acknowledged as auto-off echo.<br>• Otherwise: real OFF from wall switch or gateway; powers off entity and disbands group. |
 
 ### Video Door Entry (Intercom Ducking) & Sound Diffusion Interaction
 
@@ -688,21 +786,47 @@ In installations equipped with both BTicino Sound Diffusion (F441/F441M, WHO = 1
 
 ---
 
-## 📜 OpenWebNet WHO = 16 Reference Frames
+<a id="who-22-room-amplifier-zones-myhomeserver1-f461-3488"></a>
+## 🎛️ WHO = 22 Room Amplifier Zones (MyHomeServer1, F461, 3488)
 
-`<WHERE>` is an amplifier (`01`–`99`), an environment (`#0`–`#9`) or `0` for
-all amplifiers. The integration addresses individual amplifiers.
+Gateways that run `bt_multi` without `bt_difson` (**`MyHomeServer1`**, **`F461`**, and **`HomeTouch 3488`**) drop every `WHO = 16` command. On these `WHO = 22`-only gateways, MyHOME automatically switches room amplifier discovery, control, Dynamic Proxy streaming, speaker grouping, and native announcements (`MEDIA_ANNOUNCE` / `myhome.announce`) to native `WHO = 22` (`OWNSoundDiffusionEvent` / `OWNSoundDiffusionCommand`). *(Stock **BTicino F460** firmware sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost LAN clients — see [Known Limitations](known_limitations.md) — so `WHO = 22` room zones are disabled over remote LAN.)*
 
-| Action | OpenWebNet Frame | Description |
-| :--- | :--- | :--- |
-| **Amplifier ON** | `*16*3*<WHERE>##` | Stereo channel ON. `*16*0*<WHERE>##` is the base-band form. |
-| **Amplifier OFF** | `*16*13*<WHERE>##` | Stereo channel OFF. `*16*10*<WHERE>##` is the base-band form. |
-| **Volume UP** | `*16*1001*<WHERE>##` | One step up; `1001`–`1015` step +1 to +15. |
-| **Volume DOWN** | `*16*1101*<WHERE>##` | One step down; `1101`–`1115` step −1 to −15. |
-| **Set Exact Volume** | `*#16*<WHERE>*#1*<LEVEL>##` | Writes the volume, `<LEVEL>` 0–31. |
-| **Volume Report** | `*#16*<WHERE>*1*<LEVEL>##` | Amplifier reporting its volume, 0–31. |
-| **Activate Source `S`** | `*16*3*10S##` | Switches source device `S` on (`101`–`109`). |
-| **Route Environment to Source** | `*16*3*1ES##` | Routes every amplifier of environment `E` to source `S`. Not in `WHO_16.pdf`; established from bus captures on two installations. |
+- **Zero impact on `WHO = 16` / dual-stack gateways**: Gateways with `WHO = 16` support (`MH200`, `MH200N`, `F454`, `MH202`, `H4684`, etc.) stay on `WHO = 16` unchanged, avoiding duplicate entities. On a shared bus where the Primary delegates `WHO = 16` or `WHO = 22` to a secondary gateway, `WHO = 22` room-zone discovery and startup polling are automatically suppressed on the Primary so existing shared-bus setups never gain duplicate `#22` room entities.
+- **Canonical addressing (`3#A#P` / `5#3#A#P` ↔ `EA`)**: Individual speaker addresses `3#A#P` and local control frames `5#3#A#P` (`A` and `P` in `0..9`, excluding broadcast `3#0#0` and `5#3#0#0`) normalize to the same canonical two-digit `EA` room address (`3#7#5` → `75`, `3#4#1` → `41`, `3#0#6` → `06`) under entity unique ID `{mac}-22-{EA}#22`. Non-zone targets (`2#S`, `5#2#S`, `4#A`, `6`, `5#3#0#0`) never create room entities.
+- **Startup discovery & bus sweep**: At startup, a `WHO = 22`-only gateway sends `*#22*5#3#0#0*12##` (which produces the exact SCS broadcast status query `$04B500808F` of `*#16*0*5##`; an empty-bus `NACK` after `bt_multi`'s 2 s timeout is benign and never marks `WHO = 22` unsupported). Calling `myhome.sweep_bus` additionally queries `*#22*5#3#0#0*12##` and `*#22*5#3#0#0*1##`.
+- **2-frame immediate-ACK matrix routing & safe commands**: Rather than `WHAT 35` (`*22*35#4#<area>#<S>*3#A#P##`, which waits 750 ms for an SCS smart-source reply and returns `NACK` on passive analog line-in decoders), MyHOME routes environments using explicit `*22*0#4#<area>*6##` followed by `*22*1#4#<area>*2#<S>##`, emitting the exact same SCS matrix telegrams with immediate `ACK`. Bare `*22*0*WHERE##` / `*22*1*WHERE##` power frames (which crash `bt_multi` on 9 of 13 gateway models) are never emitted.
+- **2-channel `F441` vs 4-output `F441M` (`output_area`)**: On an `F441M`, room address area `A` equals the matrix output (`1..8`). On a 2-channel `F441`, a room amplifier such as `3#7#5` can be wired to matrix output `1` or `2`. MyHOME automatically learns `output_area` from bus frames (`WHAT 1/2/0/34` or `WHAT 35`), aligns `DecoderPool` environment locks and `AnnouncementCoordinator` co-environment snapshots onto that matrix output, and also supports declaring `output_area` (`1`–`9`) in `myhome.yaml` for deterministic cold-boot routing (including for `3#0#P` zones whose address area is `0`):
+
+```yaml
+00:03:50:20:00:01:
+  media_player:
+    living_room_sound:
+      who: "22"
+      where: "3#7#5"
+      name: "Living Room Sound"
+      output_area: 1
+```
+
+> [!NOTE]
+> **Music Assistant Grouping (`SET_MEMBERS`) on `WHO = 22` `3#0#P` Zones**: For `WHO = 22` `3#0#P` zones without a pre-configured `output_area`, the zone starts in Environment `0` (without `MediaPlayerEntityFeature.GROUPING`) and learns its matrix output area dynamically from bus traffic, after which it advertises `GROUPING`. Because Music Assistant's Home Assistant Players provider (`hass_players`) reads `GROUPING` only once at startup, either configure `output_area` upfront in `myhome.yaml` or reload Music Assistant's **Home Assistant Players** provider after initial bus discovery so Music Assistant exposes `SET_MEMBERS` grouping for those zones.
+
+---
+
+## 📜 OpenWebNet WHO = 16 & WHO = 22 Reference Frames
+
+For `WHO = 16`, `<WHERE>` is an amplifier (`01`–`99`), an environment (`#0`–`#9`), or `0` for all amplifiers. For `WHO = 22`, individual speakers are addressed `3#A#P` (`A, P` in `0..9`, excluding `0#0`), sources are `2#S`, and all amplifiers are `5#3#0#0`. The integration addresses individual amplifiers for zone control.
+
+| Action | `WHO = 16` Frame | `WHO = 22` Frame (`MyHomeServer1`, `F461`, `3488`) | Description |
+| :--- | :--- | :--- | :--- |
+| **Amplifier ON** | `*16*3*<WHERE>##` | `*22*1#4#<area>*3#A#P##` | Stereo channel ON (`*16*0*<WHERE>##` is the base-band `WHO 16` form). Never send bare `*22*1*WHERE##`. |
+| **Amplifier OFF** | `*16*13*<WHERE>##` | `*22*0#4#0*3#A#P##` | Area-agnostic stereo channel OFF (`*16*10*<WHERE>##` is base-band `WHO 16`). Never send bare `*22*0*WHERE##`. |
+| **Volume UP** | `*16*1001*<WHERE>##` | `*22*3#1*3#A#P##` | One step up (`#1` required on `WHO 22`; bare `*22*3*` is translated by `bt_multi` as a step-0 no-op). |
+| **Volume DOWN** | `*16*1101*<WHERE>##` | `*22*4#1*3#A#P##` | One step down (`1101`–`1115` on `WHO 16`; `#1` step on `WHO 22`). |
+| **Set Exact Volume** | `*#16*<WHERE>*#1*<LEVEL>##` | `*#22*3#A#P*#1*<LEVEL>##` | Writes the amplifier volume (`<LEVEL>` `0`–`31`). |
+| **Volume Report** | `*#16*<WHERE>*1*<LEVEL>##` | `*#22*3#A#P*1*<LEVEL>##` | Amplifier reporting its volume (`0`–`31`; never wakes an OFF amplifier). |
+| **Status Poll** | `*#16*<WHERE>*5##` / `*#16*0*5##` | `*#22*3#A#P*12##` / `*#22*5#3#0#0*12##` | Per-zone or general broadcast amplifier status query. |
+| **Activate Source `S`** | `*16*3*10S##` | `*22*1#4#<area>*2#<S>##` | Switches source device `S` on (`101`–`109` / `2#S`). |
+| **Route Environment to Source** | `*16*3*1ES##` | `*22*0#4#<E>*6##` → `*22*1#4#<E>*2#<S>##` | Routes every amplifier of matrix output/environment `E` to source `S` with immediate `ACK`. |
 
 > OWNd 2.0.0b8 and earlier send volume down as `*16*1000*<WHERE>##`, which the
 > specification does not define; OWNd 2.0.0b9 sends `*16*1101*<WHERE>##`.

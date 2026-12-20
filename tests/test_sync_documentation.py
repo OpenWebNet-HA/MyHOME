@@ -219,6 +219,34 @@ def test_check_markdown_link_health_detects_empty_and_broken(tmp_path, monkeypat
     assert any("Broken relative file link" in m and "missing_page.md" in m for m in messages)
 
 
+def test_check_markdown_link_health_supports_html_anchor_ids_outside_code_fences(tmp_path, monkeypatch):
+    """Verify check_markdown_link_health accepts explicit HTML <a id="..."> anchors outside code fences."""
+    doc = tmp_path / "anchors.md"
+    doc.write_text(
+        "# Anchors\n\n"
+        "[Valid HTML anchor](#custom-html-id)\n\n"
+        '<a id="custom-html-id"></a>\n'
+        "## Different Heading Title\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(syncdoc, "DOCS_DIR", tmp_path)
+    monkeypatch.setattr(syncdoc, "DOCS_V09_DIR", tmp_path / "missing_v09")
+    ok, messages = syncdoc.check_markdown_link_health()
+    assert ok is True, messages
+
+    doc.write_text(
+        "# Anchors\n\n"
+        "[Fenced HTML anchor](#fenced-only-id)\n\n"
+        "```html\n"
+        '<a id="fenced-only-id"></a>\n'
+        "```\n",
+        encoding="utf-8",
+    )
+    ok_bad, msgs_bad = syncdoc.check_markdown_link_health()
+    assert ok_bad is False
+    assert any("#fenced-only-id" in m for m in msgs_bad)
+
+
 
 
 
@@ -266,6 +294,51 @@ def test_sync_version_references_mismatch_const_manifest(monkeypatch):
     ok, messages = syncdoc.sync_version_references(update=False)
     assert ok is False
     assert any("Version mismatch" in m for m in messages)
+
+
+def test_sync_version_references_card_version_drift_and_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify sync_version_references checks and updates CARD_VERSION in panel-bus-monitor-view.js."""
+    expected_version = syncdoc.extract_integration_version_from_const()
+    assert expected_version
+
+    fake_docs = tmp_path / "docs"
+    fake_docs.mkdir()
+    fake_view = tmp_path / "panel-bus-monitor-view.js"
+    fake_view.write_text(
+        '// Fallback only\nconst CARD_VERSION = "1.0.0";\nconst DEFAULT_MAX_FRAMES = 500;\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(syncdoc, "DOCS_DIR", fake_docs)
+    monkeypatch.setattr(syncdoc, "ROADMAP_MD", tmp_path / "ROADMAP.md")
+    monkeypatch.setattr(syncdoc, "BUS_VIEW_JS", fake_view)
+
+    ok, messages = syncdoc.sync_version_references(update=False)
+    assert ok is False
+    assert any("Outdated CARD_VERSION" in m for m in messages)
+
+    ok_up, messages_up = syncdoc.sync_version_references(update=True)
+    assert ok_up is True
+    assert any(f"Updated CARD_VERSION to '{expected_version}'" in m for m in messages_up)
+    updated_text = fake_view.read_text(encoding="utf-8")
+    assert f'const CARD_VERSION = "{expected_version}";' in updated_text
+    assert "const DEFAULT_MAX_FRAMES = 500;" in updated_text
+
+    ok_after, messages_after = syncdoc.sync_version_references(update=False)
+    assert ok_after is True
+    assert any(f"CARD_VERSION '{expected_version}' in sync" in m for m in messages_after)
+
+    # Missing CARD_VERSION fails in both check and update modes
+    fake_view.write_text("const DEFAULT_MAX_FRAMES = 500;\n", encoding="utf-8")
+    ok_missing, messages_missing = syncdoc.sync_version_references(update=False)
+    assert ok_missing is False
+    assert any("Could not read CARD_VERSION" in m for m in messages_missing)
+
+    ok_missing_up, _ = syncdoc.sync_version_references(update=True)
+    assert ok_missing_up is False
 
 
 def test_sync_supported_domains_missing_platform(tmp_path, monkeypatch):
@@ -659,13 +732,14 @@ def test_roadmap_tables_empty_tx_oracle_partial_and_covered_states(tmp_path):
     fix_dir = tmp_path / "fixtures"
     fix_dir.mkdir()
 
-    # 1. Empty corpus: normal gateways are Needed, 3578 is Deferred, Dim 10=255 is Synthetic, CU 4695 is Needed
+    # 1. Empty corpus: normal gateways are Needed, 3578 is Shipped (v2.1.0 · Trace Needed), Dim 10=255 is Synthetic, CU 4695 is Needed
     empty_summary = urt.scan_fixture_corpus(fixtures_dir=fix_dir)
     gw_empty = {r.mermaid_id: r for r in urt.evaluate_gateway_rows(empty_summary)}
     sub_empty = {r.mermaid_id: r for r in urt.evaluate_subsystem_rows(empty_summary)}
     assert gw_empty["GW_F454"].status_cell == "🔴 **Needed**"
     assert gw_empty["GW_F453"].status_cell == "🔴 **Needed**"
-    assert gw_empty["GW_3578"].status_cell == "🔴 **Deferred (v2.1+)**"
+    assert gw_empty["GW_F460"].status_cell == "⛔ **Unsupported (LAN)**"
+    assert gw_empty["GW_3578"].status_cell == "🟡 **Shipped (v2.1.0 · Trace Needed)**"
     assert sub_empty["SUB_COV_255"].status_cell == "🟡 **Synthetic**"
     assert sub_empty["SUB_CU4695"].status_cell == "🔴 **Needed**"
     assert sub_empty["SUB_WHO22"].status_cell == "🔴 **Needed**"
@@ -725,10 +799,24 @@ def test_roadmap_tables_empty_tx_oracle_partial_and_covered_states(tmp_path):
         ),
         encoding="utf-8",
     )
+    # Diagnostic-only F460 trace (WHO 13/1013) must stay Unsupported (LAN), never flip to Partial.
+    (diag_dir / "f460_diag.json").write_text(
+        json.dumps(
+            {
+                "gateway": {"model": "F460"},
+                "frames": [
+                    {"direction": "rx", "raw": "*#13**15*200##"},
+                    {"direction": "rx", "raw": "*#1013**1*132*15*5*0##"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     diag_summary = urt.scan_fixture_corpus(fixtures_dir=fix_dir)
     gw_diag = {r.mermaid_id: r for r in urt.evaluate_gateway_rows(diag_summary)}
     sub_diag = {r.mermaid_id: r for r in urt.evaluate_subsystem_rows(diag_summary)}
     assert gw_diag["GW_MH202"].status_cell == "🟡 **Partial**"
+    assert gw_diag["GW_F460"].status_cell == "⛔ **Unsupported (LAN)**"
     assert sub_diag["SUB_DIAG"].status_cell == "🟢 **Covered**"
 
     # 5. Functional physical RX frames + cover_travel_times + log/jsonl parsing yield Covered
@@ -770,12 +858,23 @@ def test_roadmap_tables_empty_tx_oracle_partial_and_covered_states(tmp_path):
         "[00:01:00.200] [RX] *22*1#4#1*3#7#5##\n",
         encoding="utf-8",
     )
+    # Even with an unblocked CEN+ (WHO 25) frame, F460 must remain Unsupported (LAN).
+    (f453_dir / "f460_cenplus.json").write_text(
+        json.dumps(
+            {
+                "gateway": {"model": "F460"},
+                "frames": [{"direction": "rx", "raw": "*25*21#1*211##"}],
+            }
+        ),
+        encoding="utf-8",
+    )
 
     cov_summary = urt.scan_fixture_corpus(fixtures_dir=fix_dir)
     gw_cov = {r.mermaid_id: r for r in urt.evaluate_gateway_rows(cov_summary)}
     sub_cov = {r.mermaid_id: r for r in urt.evaluate_subsystem_rows(cov_summary)}
 
     assert gw_cov["GW_F453"].status_cell == "🟢 **Covered**"
+    assert gw_cov["GW_F460"].status_cell == "⛔ **Unsupported (LAN)**"
     assert "optional legacy `F452 / F452V` captures welcomed" in gw_cov["GW_F453"].target_cell
     assert gw_cov["GW_F455"].status_cell == "🟢 **Covered**"
     assert gw_cov["GW_MHS1"].status_cell == "🟢 **Covered**"
@@ -1190,3 +1289,232 @@ def test_a_client_log_counts_the_frames_it_received_and_not_the_ones_it_sent(tmp
 
     # The two reads it sent and the ACK / NACK (no WHO) are not counted; the answer is.
     assert [(frame.gateway, frame.raw) for frame in summary.rx_frames] == [("F455", "*#4*303*0*0233##")]
+
+
+def test_check_markdown_link_health_rejects_docs_escape_and_github_only_double_hyphen_anchors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relative links escaping docs/ and GitHub-only double-hyphen anchors fail inside docs/."""
+    docs_dir = tmp_path / "docs"
+    (docs_dir / "configuration").mkdir(parents=True)
+    outside_py = tmp_path / "custom_components" / "myhome" / "websocket.py"
+    outside_py.parent.mkdir(parents=True)
+    outside_py.write_text("# code\n", encoding="utf-8")
+
+    (docs_dir / "configuration" / "binary-sensors.md").write_text(
+        "# Binary Sensors\n\n## 5. Load-Control Actuators (WHO = 18)\n",
+        encoding="utf-8",
+    )
+    (docs_dir / "panel-websocket-api.md").write_text(
+        "# WS API\n\nSee [websocket.py](../custom_components/myhome/websocket.py).\n",
+        encoding="utf-8",
+    )
+    sensors_md = docs_dir / "configuration" / "sensors.md"
+    sensors_md.write_text(
+        "# Sensors\n\nSee [WHO 18](binary-sensors.md#5-load-control-actuators-who--18).\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(syncdoc, "DOCS_DIR", docs_dir)
+    monkeypatch.setattr(syncdoc, "DOCS_V09_DIR", tmp_path / "no_v09")
+
+    ok, msgs = syncdoc.check_markdown_link_health()
+    assert ok is False
+    assert any("Relative link escapes docs/ directory" in m and "panel-websocket-api.md" in m for m in msgs)
+    assert any("Broken heading anchor '#5-load-control-actuators-who--18'" in m for m in msgs)
+
+    # Fixing both to a docs-scoped link and single-hyphen MkDocs slug passes cleanly
+    (docs_dir / "panel-websocket-api.md").write_text(
+        "# WS API\n\nSee [Binary Sensors](configuration/binary-sensors.md#5-load-control-actuators-who-18).\n",
+        encoding="utf-8",
+    )
+    sensors_md.write_text(
+        "# Sensors\n\nSee [WHO 18](binary-sensors.md#5-load-control-actuators-who-18).\n",
+        encoding="utf-8",
+    )
+    ok_clean, msgs_clean = syncdoc.check_markdown_link_health()
+    assert ok_clean is True, msgs_clean
+
+
+def test_sync_packaging_metadata_enforces_and_updates_requirements_docs_ownd_pin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 7 rejects unpinned OWNd>=... in requirements-docs.txt and auto-pins to manifest.json."""
+    manifest_ver, ownd_req = syncdoc.extract_manifest_version_info()
+    assert manifest_ver and ownd_req
+
+    fake_pyproject = tmp_path / "pyproject.toml"
+    fake_pyproject.write_text((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    fake_contrib = tmp_path / "CONTRIBUTING.md"
+    fake_contrib.write_text("Use Python 3.14 in WSL.\n", encoding="utf-8")
+    fake_req_docs = tmp_path / "requirements-docs.txt"
+    fake_req_docs.write_text(
+        "mkdocs-material>=9.5.0\nmike>=2.1.0\nOWNd>=2.0.0b8\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(syncdoc, "PYPROJECT_TOML", fake_pyproject)
+    monkeypatch.setattr(syncdoc, "CONTRIBUTING_MD", fake_contrib)
+    monkeypatch.setattr(syncdoc, "REQUIREMENTS_DOCS_TXT", fake_req_docs)
+
+    ok_before, msgs_before = syncdoc.sync_packaging_metadata(update=False)
+    assert ok_before is False
+    assert any("missing exact" in m and ownd_req in m for m in msgs_before)
+
+    ok_upd, msgs_upd = syncdoc.sync_packaging_metadata(update=True)
+    assert ok_upd is True, msgs_upd
+    assert f"\n{ownd_req}\n" in f"\n{fake_req_docs.read_text(encoding='utf-8')}\n"
+    assert "OWNd>=2.0.0b8" not in fake_req_docs.read_text(encoding="utf-8")
+
+    ok_after, _ = syncdoc.sync_packaging_metadata(update=False)
+    assert ok_after is True
+
+
+def test_sync_packaging_metadata_handles_inline_comments_and_duplicate_ownd_lines(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 7 strips inline comments on OWNd pins and deduplicates duplicate OWNd lines on --update."""
+    manifest_ver, ownd_req = syncdoc.extract_manifest_version_info()
+    assert manifest_ver and ownd_req
+
+    fake_pyproject = tmp_path / "pyproject.toml"
+    fake_pyproject.write_text((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    fake_contrib = tmp_path / "CONTRIBUTING.md"
+    fake_contrib.write_text("Use Python 3.14 in WSL.\n", encoding="utf-8")
+    fake_req_docs = tmp_path / "requirements-docs.txt"
+
+    monkeypatch.setattr(syncdoc, "PYPROJECT_TOML", fake_pyproject)
+    monkeypatch.setattr(syncdoc, "CONTRIBUTING_MD", fake_contrib)
+    monkeypatch.setattr(syncdoc, "REQUIREMENTS_DOCS_TXT", fake_req_docs)
+
+    # 1. Valid pin with an inline `# ...` comment must pass check mode without false positives
+    fake_req_docs.write_text(
+        f"mkdocs-material>=9.5.0\n{ownd_req}  # must match manifest.json\n",
+        encoding="utf-8",
+    )
+    ok_inline_valid, msgs_inline_valid = syncdoc.sync_packaging_metadata(update=False)
+    assert ok_inline_valid is True, msgs_inline_valid
+
+    # 2. Stale pin with inline comment + duplicate OWNd line must fail check mode and heal cleanly on --update
+    fake_req_docs.write_text(
+        f"mkdocs-material>=9.5.0\nOWNd>=2.0.0b8  # legacy comment\n{ownd_req}\n",
+        encoding="utf-8",
+    )
+    ok_dup, msgs_dup = syncdoc.sync_packaging_metadata(update=False)
+    assert ok_dup is False
+    assert any("missing exact" in m for m in msgs_dup)
+
+    ok_healed, msgs_healed = syncdoc.sync_packaging_metadata(update=True)
+    assert ok_healed is True, msgs_healed
+    healed_text = fake_req_docs.read_text(encoding="utf-8")
+    assert healed_text.count("OWNd") == 1
+    assert f"{ownd_req}  # legacy comment" in healed_text
+
+    ok_recheck, msgs_recheck = syncdoc.sync_packaging_metadata(update=False)
+    assert ok_recheck is True, msgs_recheck
+
+
+def test_sync_branch_urls_keeps_v09_on_master_and_switches_doc_blobs_and_readme_dev_urls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mkdocs-v0.9.yml stays on master while docs blob URLs and README v2.1 links switch pre-release <-> stable."""
+    bp_dir = tmp_path / "blueprints" / "automation" / "myhome"
+    bp_dir.mkdir(parents=True)
+    for src_bp in (REPO_ROOT / "blueprints" / "automation" / "myhome").glob("*.yaml"):
+        (bp_dir / src_bp.name).write_text(src_bp.read_text(encoding="utf-8"), encoding="utf-8")
+
+    fake_docs = tmp_path / "docs"
+    (fake_docs / "guides").mkdir(parents=True)
+    (fake_docs / "configuration").mkdir(parents=True)
+    (fake_docs / "guides" / "hardware-coupled-sensors.md").write_text(
+        (REPO_ROOT / "docs" / "guides" / "hardware-coupled-sensors.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (fake_docs / "configuration" / "intercom.md").write_text(
+        (REPO_ROOT / "docs" / "configuration" / "intercom.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (fake_docs / "sidepanel.md").write_text("# Sidepanel\n", encoding="utf-8")
+    (fake_docs / "configuration" / "openzigbee.md").write_text("# OpenZigBee\n", encoding="utf-8")
+
+    panel_ws = fake_docs / "panel-websocket-api.md"
+    panel_ws.write_text(
+        "See [panel.py](https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/panel.py)\n"
+        "and [qs](https://github.com/OpenWebNet-HA/MyHOME/blob/v2-phase1-architecture/custom_components/myhome/quality_scale.yaml).\n",
+        encoding="utf-8",
+    )
+    qs_doc = fake_docs / "quality_scale_plan.md"
+    qs_doc.write_text(
+        "See [qs](https://github.com/OpenWebNet-HA/MyHOME/blob/master/custom_components/myhome/quality_scale.yaml).\n",
+        encoding="utf-8",
+    )
+
+    mkdocs_main = tmp_path / "mkdocs.yml"
+    mkdocs_main.write_text("edit_uri: edit/chore/release-2.1.0/docs/\n", encoding="utf-8")
+    mkdocs_v09 = tmp_path / "mkdocs-v0.9.yml"
+    mkdocs_v09.write_text("edit_uri: edit/chore/release-2.1.0/docs-v0.9/\n", encoding="utf-8")
+
+    fake_readme = tmp_path / "README.md"
+    fake_readme.write_text(
+        "- [OpenZigBee](https://openwebnet-ha.github.io/MyHOME/latest/configuration/openzigbee/)\n"
+        "- [Intercom](https://openwebnet-ha.github.io/MyHOME/latest/configuration/intercom/)\n"
+        "- [Sidepanel](https://openwebnet-ha.github.io/MyHOME/latest/sidepanel/)\n",
+        encoding="utf-8",
+    )
+
+    import re
+
+    orig_manifest = (REPO_ROOT / "custom_components" / "myhome" / "manifest.json").read_text(encoding="utf-8")
+    fake_manifest = tmp_path / "manifest.json"
+    fake_manifest.write_text(
+        re.sub(r'"version":\s*"[^"]+"', '"version": "2.1.0b1"', orig_manifest),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(syncdoc, "BLUEPRINTS_DIR", bp_dir)
+    monkeypatch.setattr(syncdoc, "DOCS_DIR", fake_docs)
+    monkeypatch.setattr(syncdoc, "MKDOCS_YML", mkdocs_main)
+    monkeypatch.setattr(syncdoc, "MKDOCS_V09_YML", mkdocs_v09)
+    monkeypatch.setattr(syncdoc, "MANIFEST_JSON", fake_manifest)
+    monkeypatch.setattr(syncdoc, "README_MD", fake_readme)
+
+    # 1. On 2.1.0b1: mkdocs-v0.9.yml on chore/release-2.1.0, v2-phase1-architecture blob, and /latest/ v2.1 links fail
+    ok_pre, msgs_pre = syncdoc.sync_blueprints_and_branch_urls(update=False)
+    assert ok_pre is False
+    assert any("mkdocs-v0.9.yml" in m for m in msgs_pre)
+    assert any("v2-phase1-architecture" in m for m in msgs_pre)
+    assert any("Outdated manual channel URL" in m for m in msgs_pre)
+
+    assert syncdoc.sync_blueprints_and_branch_urls(update=True)[0] is True
+    assert syncdoc.sync_blueprints_and_branch_urls(update=False)[0] is True
+    assert "edit_uri: edit/master/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
+    assert "edit_uri: edit/chore/release-2.1.0/docs/" in mkdocs_main.read_text(encoding="utf-8")
+    assert "blob/master/custom_components/myhome/quality_scale.yaml" in qs_doc.read_text(encoding="utf-8")
+    assert "blob/chore/release-2.1.0/custom_components/myhome/panel.py" in panel_ws.read_text(encoding="utf-8")
+    assert "v2-phase1-architecture" not in panel_ws.read_text(encoding="utf-8")
+    assert "/MyHOME/dev/sidepanel/" in fake_readme.read_text(encoding="utf-8")
+    assert syncdoc._validate_canonical_site_urls(fake_readme.read_text(encoding="utf-8"), "README.md") == []
+
+    # 2. On stable 2.1.0: chore/release-2.1.0 blob links and /dev/ README links must flip to master and /latest/
+    fake_manifest.write_text(
+        re.sub(r'"version":\s*"[^"]+"', '"version": "2.1.0"', orig_manifest),
+        encoding="utf-8",
+    )
+    ok_st_before, msgs_st_before = syncdoc.sync_blueprints_and_branch_urls(update=False)
+    assert ok_st_before is False
+    assert any("panel-websocket-api.md" in m for m in msgs_st_before)
+    assert any("Outdated manual channel URL" in m for m in msgs_st_before)
+
+    assert syncdoc.sync_blueprints_and_branch_urls(update=True)[0] is True
+    assert syncdoc.sync_blueprints_and_branch_urls(update=False)[0] is True
+    assert "edit_uri: edit/master/docs/" in mkdocs_main.read_text(encoding="utf-8")
+    assert "edit_uri: edit/master/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
+    assert "blob/master/custom_components/myhome/panel.py" in panel_ws.read_text(encoding="utf-8")
+    assert "chore/release-2.1.0" not in panel_ws.read_text(encoding="utf-8")
+    assert "/MyHOME/latest/sidepanel/" in fake_readme.read_text(encoding="utf-8")
+    assert "/MyHOME/dev/" not in fake_readme.read_text(encoding="utf-8")
+

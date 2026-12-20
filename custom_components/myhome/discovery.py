@@ -31,7 +31,6 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -58,12 +57,18 @@ from .const import (
     CONF_ZONE,
     DOMAIN,
     LOGGER,
+    normalize_gateway_mac,
 )
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData, get_runtime_data
 from .expose import is_exposed_on_bus
 from .ignored import IgnoredAddresses
+from .load_control import (
+    LOAD_CONTROL_BUTTON_SUFFIXES,
+    normalize_load_control_where,
+    parse_load_control_button_unique_id,
+)
 from .migrate import can_remove_entry_device
-from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
+from .myhome_device import MyHOMEEntity, bind_entity_lifecycle, gateway_address_family
 from .thermo_switch import has_thermo_switch_subentry
 from .topology import entry_for_mac, peer_unique_id
 from .where_grammar import (
@@ -106,6 +111,9 @@ class Address:
     @classmethod
     def from_message(cls, message: Any) -> Address | None:
         """Address of an OWNd event, or ``None`` when it carries no WHERE."""
+        if getattr(message, "is_zigbee", False) is True:
+            zb_where = getattr(message, "zigbee_where", None)
+            return cls(str(zb_where), None) if zb_where else None
         where = getattr(message, "where", None)
         if not where:
             return None
@@ -189,7 +197,7 @@ def is_motion_end(message: Any) -> bool:
 
     The gateway translator decodes the SCS presence status frame (class 0x1D) value 00
     as WHAT 34 and value 01 as WHAT 39 (OpenWebNet-HA/own-firmware-oracle#56, merged, findings/who1-motion-detector.md:
-    F454, F459, F460, F461, MH200N, MH202, MyHomeServer1); an F454 + Legrand 067226 sends WHAT 39 about
+    F454, F459, F461, MH200N, MH202, MyHomeServer1); an F454 + Legrand 067226 sends WHAT 39 about
     45 s after the last WHAT 34 (#777). OWNd releases without WHAT 39 report it as
     ``unknown_state`` 39, later ones as ``motion_end``.
     """
@@ -780,7 +788,7 @@ def _prune_climate_companions_by_id(
         hass, registry, cfg_entry, runtime, zone, iface
     )
     excluded_suffixes: set[str] = set()
-    if keep_yaml_temp:
+    if keep_yaml_temp or unified_into_central:
         excluded_suffixes.add("-temperature")
     if unified_into_central:
         excluded_suffixes.add("-output-level")
@@ -791,6 +799,8 @@ def _prune_climate_companions_by_id(
     def _remove_sensor(entity_id: str) -> None:
         reg_ent = registry.async_get(entity_id)
         if reg_ent is not None:
+            if reg_ent.config_entry_id != config_entry_id:
+                return
             if (
                 not removing_four_zone_central
                 and zone is not None
@@ -804,11 +814,35 @@ def _prune_climate_companions_by_id(
                 touched_devices.add(reg_ent.device_id)
         registry.async_remove(entity_id)
 
+    def _master_sensor_stems(zkey: str) -> set[str]:
+        """Match older MAC spellings and move the probe without replacing its registry row."""
+        matched: set[str] = set()
+        for sensor in er.async_entries_for_config_entry(registry, config_entry_id):
+            if sensor.domain != "sensor" or not sensor.unique_id:
+                continue
+            who, tail = parse_unique_id(sensor.unique_id, gw_mac, *macs)
+            if who != "4" or tail not in (f"{zkey}-temperature", f"{zkey}-humidity"):
+                continue
+            matched.add(sensor.unique_id.rsplit("-", 1)[0])
+            if not unified_into_central or keep_yaml_temp or not tail.endswith("-temperature"):
+                continue
+            central = dev_reg.async_get_or_create(
+                config_entry_id=config_entry_id,
+                identifiers={(DOMAIN, f"{gw_mac or entry_mac}-4-#0#{zkey}")},
+            )
+            if sensor.device_id != central.id:
+                if sensor.device_id:
+                    touched_devices.add(sensor.device_id)
+                registry.async_update_entity(sensor.entity_id, device_id=central.id)
+        return matched
+
     if not sibling_climate:
         stems: set[str] = {unique_id} if unique_id else set()
         if zone is not None:
             zkey = f"{zone}{BUS_ROUTING}{iface}" if iface else zone
             stems.update(f"{m}-4-{zkey}" for m in macs if m)
+            if unified_into_central or removing_four_zone_central:
+                stems.update(_master_sensor_stems(zkey))
         for stem in stems:
             for suffix in allowed_suffixes:
                 comp_sensor = registry.async_get_entity_id("sensor", DOMAIN, f"{stem}{suffix}")
@@ -953,6 +987,29 @@ def _resolve_binary_sensor_where(
             {},
         )
         return str(bs_cfg.get(CONF_WHERE, clean_cand or candidate))
+    if bs_who == "18":
+        clean_cand = normalize_load_control_where(candidate) or candidate.removeprefix("18-")
+        bs_cfg = next(
+            (
+                dict(configured_bs[k])
+                for k in (f"18-{clean_cand}", f"18-{clean_cand}#0", clean_cand, f"{clean_cand}#0", candidate)
+                if isinstance(configured_bs.get(k), Mapping)
+                and str(configured_bs[k].get(CONF_WHO) or "") == "18"
+            ),
+            {},
+        )
+        if not bs_cfg:
+            bs_cfg = next(
+                (
+                    dict(raw_cfg)
+                    for cfg_key, raw_cfg in configured_bs.items()
+                    if isinstance(raw_cfg, Mapping)
+                    and str(raw_cfg.get(CONF_WHO) or "") == "18"
+                    and normalize_load_control_where(raw_cfg.get(CONF_WHERE, cfg_key)) == clean_cand
+                ),
+                {},
+            )
+        return normalize_load_control_where(bs_cfg.get(CONF_WHERE, clean_cand)) or clean_cand
     bs_addr = Address.from_device_id(candidate)
     bs_cfg = config_for(dict(configured_bs), bs_addr, f"1-{bs_addr.key}")
     if not bs_cfg:
@@ -1114,6 +1171,11 @@ def prune_companions_for_removed_entry(
                 _remove_companion(delta_number)
     has_sibling_bs = False
     if entry.domain == "binary_sensor":
+        cfg_entry = hass.config_entries.async_get_entry(config_entry_id)
+        runtime = get_runtime_data(cfg_entry) if cfg_entry is not None else None
+        runtime_mac = str(runtime.mac) if runtime is not None and runtime.mac else ""
+        gw_mac = str(getattr(runtime.gateway, "mac", runtime_mac)) if runtime is not None else ""
+        entry_mac = str(cfg_entry.data.get(CONF_MAC, runtime_mac)) if cfg_entry is not None else ""
         if entry.device_id:
             remaining = er.async_entries_for_device(
                 registry, entry.device_id, include_disabled_entities=True
@@ -1134,12 +1196,17 @@ def prune_companions_for_removed_entry(
                         and (e.unique_id or "").endswith("-invert")
                     ):
                         _remove_companion(e.entity_id)
+                    elif (
+                        e.domain == "button"
+                        and e.platform == DOMAIN
+                        and e.config_entry_id == config_entry_id
+                        and parse_load_control_button_unique_id(
+                            e.unique_id, gw_mac, entry_mac, runtime_mac
+                        )
+                        is not None
+                    ):
+                        _remove_companion(e.entity_id)
         elif entry.unique_id:
-            cfg_entry = hass.config_entries.async_get_entry(config_entry_id)
-            runtime = get_runtime_data(cfg_entry) if cfg_entry is not None else None
-            runtime_mac = str(runtime.mac) if runtime is not None and runtime.mac else ""
-            gw_mac = str(getattr(runtime.gateway, "mac", runtime_mac)) if runtime is not None else ""
-            entry_mac = str(cfg_entry.data.get(CONF_MAC, runtime_mac)) if cfg_entry is not None else ""
             configured_bs = runtime.platforms.get("binary_sensor", {}) if runtime is not None else {}
             from .binary_sensor import (
                 binary_sensor_canonical_where,
@@ -1178,6 +1245,16 @@ def prune_companions_for_removed_entry(
                             for d in cand_devs:
                                 if d:
                                     invert_uids.add(f"{m}-{bs_who}-{d}-invert")
+                elif not has_sibling_bs and bs_who == "18":
+                    clean_18 = normalize_load_control_where(canon_where) or canon_where
+                    for m in {gw_mac, entry_mac, runtime_mac}:
+                        if m and clean_18:
+                            for suffix in LOAD_CONTROL_BUTTON_SUFFIXES:
+                                btn_eid = registry.async_get_entity_id(
+                                    "button", DOMAIN, f"{m}-18-{clean_18}{suffix}"
+                                )
+                                if btn_eid is not None:
+                                    _remove_companion(btn_eid)
             if not has_sibling_bs:
                 for inv_uid in invert_uids:
                     inv_eid = registry.async_get_entity_id("switch", DOMAIN, inv_uid)
@@ -1477,7 +1554,7 @@ def announce_new_device(hass: HomeAssistant, mac: str, who: str, address: Addres
     """Tell the button and number platforms a lockable/native actuator exists."""
     async_dispatcher_send(
         hass,
-        f"myhome_new_device_{dr.format_mac(mac)}",
+        f"myhome_new_device_{normalize_gateway_mac(mac) or mac}",
         {"who": who, "where": address.where, "interface": address.interface, "name": name, "device_id": address.key},
     )
 
@@ -1724,8 +1801,16 @@ class PlatformDiscovery:
         # Signals are keyed on the entry's MAC (what the gateway handler publishes under).
         self.mac: str = str(config_entry.data.get(CONF_MAC) or self.runtime.mac)
         self.known = KnownDevices()
+        self._keys_by_unique_id: dict[str, tuple[str, ...]] = {}
+        self._registered_unique_ids: set[str] = set()
+        self._unsub_by_unique_id: dict[str, list[Callable[[], None]]] = {}
         self.router = self.runtime.router
-        self.configured: dict[str, Any] = self.runtime.platforms.get(platform, {})
+        is_zb_gw = gateway_address_family(getattr(self.runtime, "gateway", None)) == "zigbee"
+        self.configured: dict[str, Any] = (
+            self.runtime.platforms.setdefault(platform, {})
+            if is_zb_gw
+            else self.runtime.platforms.get(platform, {})
+        )
         self.ignored_addresses = IgnoredAddresses.from_config_entry(config_entry)
 
     def _is_ignored(self, address: Address) -> bool:
@@ -1969,17 +2054,93 @@ class PlatformDiscovery:
             and ctx.registry_entry.name
         ):
             for entity in created:
-                entity._legacy_compat_name = ctx.registry_entry.name
+                entity._legacy_entity_name = ctx.registry_entry.name
         self.known.add(*keys)
         sub_keys = (
             list(self.subscribe_keys(ctx)) if self.subscribe_keys is not None else keys
         )
+        key_tuple = tuple(keys)
         for entity in created:
-            bind_entity_lifecycle(
-                entity,
-                partial(self.router.subscribe, self.who, sub_keys, entity.handle_event),
-            )
+            uid = getattr(entity, "unique_id", None)
+            uid_str = uid if isinstance(uid, str) and uid else None
+
+            def _attach_router(
+                _entity: Any = entity, _uid: str | None = uid_str
+            ) -> Callable[[], None]:
+                unsub = self.router.subscribe(self.who, sub_keys, _entity.handle_event)
+                if _uid is not None:
+                    self._unsub_by_unique_id[_uid] = [unsub]
+                return unsub
+
+            bind_entity_lifecycle(entity, _attach_router)
+            if uid_str is not None:
+                self._keys_by_unique_id[uid_str] = key_tuple
+                if ctx.registry_entry is not None:
+                    self._registered_unique_ids.add(uid_str)
+            on_reg_remove = getattr(entity, "async_on_registry_remove", None)
+            if callable(on_reg_remove):
+                on_reg_remove(lambda u=uid: self._sync_removed_registry_entries(u))
         return created
+
+    @callback
+    def _sync_removed_registry_entries(self, removed_unique_id: str | None = None) -> None:
+        """Discard keys of deleted registry entries once no entry of this platform owns them."""
+        active_uids = {
+            e.unique_id
+            for e in self.registry_entries()[1]
+            if e.domain == self.platform and e.unique_id and e.unique_id != removed_unique_id
+        }
+        self._registered_unique_ids.update(active_uids & self._keys_by_unique_id.keys())
+        evicted_uids = [
+            u
+            for u in self._keys_by_unique_id
+            if u not in active_uids and (u == removed_unique_id or u in self._registered_unique_ids)
+        ]
+        if not evicted_uids:
+            return
+        for uid in evicted_uids:
+            self._registered_unique_ids.discard(uid)
+            for unsub in self._unsub_by_unique_id.pop(uid, ()):
+                unsub()
+        evicted_keys = [
+            key
+            for uid in evicted_uids
+            for key in self._keys_by_unique_id.pop(uid)
+        ]
+        still_owned = {
+            k
+            for uid_keys in self._keys_by_unique_id.values()
+            for k in uid_keys
+        }
+        for key in evicted_keys:
+            if key not in still_owned:
+                self.known.discard(key)
+
+    @callback
+    def _on_registry_updated(self, event: Any) -> None:
+        """Track registered entities and forget keys of deleted ones."""
+        data = getattr(event, "data", None)
+        if not isinstance(data, dict):
+            return
+        action = data.get("action")
+        entity_id = data.get("entity_id")
+        if isinstance(entity_id, str) and not entity_id.startswith(f"{self.platform}."):
+            return
+        if action in ("create", "update"):
+            registry, _ = self.registry_entries()
+            entry = (
+                registry.async_get(entity_id)
+                if registry is not None and isinstance(entity_id, str)
+                else None
+            )
+            if (
+                entry is not None
+                and entry.config_entry_id == self.config_entry.entry_id
+                and entry.unique_id in self._keys_by_unique_id
+            ):
+                self._registered_unique_ids.add(entry.unique_id)
+        elif action == "remove":
+            self._sync_removed_registry_entries()
 
     # ── bus ─────────────────────────────────────────────────────────────
 
@@ -2015,20 +2176,34 @@ class PlatformDiscovery:
                 return
             if self.pre_message and self.pre_message(message, address, self.known):
                 return
-            if not is_translation and address.key not in self.known and self._discovers():
-                ctx = DeviceContext(
-                    address=address, who=str(getattr(message, "who", self.who)), source="bus", message=message,
-                    cfg=config_for(self.configured, address),
-                )
-                if not self.accept or self.accept(ctx):
-                    created = self._create(ctx)
-                    if created:
-                        # Already subscribed: the frame below is their first state
-                        self.async_add_entities(created)
-                        if self.announce:
-                            announce_new_device(
-                                self.hass, self.mac, self.who, address, self._name_of(created[0], address)
-                            )
+            self.discover_and_route(message, address, is_translation=is_translation)
+            return
+        self.route(message, address)
+
+    @callback
+    def discover_and_route(
+        self, message: Any, address: Address, *, is_translation: bool = False
+    ) -> None:
+        """Discover ``address`` when unknown and allowed, then route ``message`` to it."""
+        if self._is_ignored(address):
+            return
+        if not is_translation and address.key not in self.known and self._discovers():
+            ctx = DeviceContext(
+                address=address,
+                who=str(getattr(message, "who", self.who)),
+                source="bus",
+                message=message,
+                cfg=config_for(self.configured, address),
+            )
+            if not self.accept or self.accept(ctx):
+                created = self._create(ctx)
+                if created:
+                    # Already subscribed: the frame below is their first state
+                    self.async_add_entities(created)
+                    if self.announce:
+                        announce_new_device(
+                            self.hass, self.mac, self.who, address, self._name_of(created[0], address)
+                        )
         self.route(message, address)
 
     @callback
@@ -2041,6 +2216,18 @@ class PlatformDiscovery:
         if keys:
             self.router.publish(self.who, keys, message)
 
+    @callback
+    def relay(self, message: Any) -> None:
+        """Deliver a point-to-point frame to the device already known at its address, never discovering one.
+
+        For what a frame stands for rather than what it is (a shutter's command translation,
+        see `cover_translation`): an address that is ignored or exposed on the bus stays
+        silent, as for the frames themselves.
+        """
+        address = self.address_of(message)
+        if address is not None and address.key in self.known and not self._is_ignored(address):
+            self.route(message, address)
+
     def listen(self) -> None:
         """Subscribe to the gateway's frames for the life of the config entry."""
         self.config_entry.async_on_unload(
@@ -2049,16 +2236,39 @@ class PlatformDiscovery:
 
     # ── the whole cycle ─────────────────────────────────────────────────
 
+    @callback
+    def _on_reconfigure(self, platform: str | None = None) -> None:
+        """Create newly seeded configured entities at runtime without waiting for reload."""
+        if platform is not None and platform != self.platform:
+            return
+        entities = self.configure()
+        if entities:
+            self.async_add_entities(entities)
+
     def start(self, *, listen: bool = True, add: bool = True) -> list[Entity]:
         """Restore, configure, add the result (unless the platform adds it), and start discovery."""
+        if hasattr(self.hass, "bus") and hasattr(self.config_entry, "async_on_unload"):
+            self.config_entry.async_on_unload(
+                self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._on_registry_updated)
+            )
         entities = self.restore() + self.configure()
         if entities and add:
             self.async_add_entities(entities)
         if listen:
             self.listen()
+            if add and hasattr(self.config_entry, "async_on_unload"):
+                self.config_entry.async_on_unload(
+                    async_dispatcher_connect(
+                        self.hass,
+                        f"myhome_reconfigure_{self.mac}",
+                        self._on_reconfigure,
+                    )
+                )
+        raw_log_id = getattr(getattr(self.runtime, "gateway", None), "log_id", None)
+        log_id = raw_log_id if isinstance(raw_log_id, str) and raw_log_id else "MyHOME"
         LOGGER.debug(
             "%s: %s restored/configured %d entities (%d addresses known)",
-            self.mac, self.platform, len(entities), len(self.known),
+            log_id, self.platform, len(entities), len(self.known),
         )
         return entities
 

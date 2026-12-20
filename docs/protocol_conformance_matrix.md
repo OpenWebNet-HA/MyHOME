@@ -1,8 +1,8 @@
 # OpenWebNet Protocol Conformance & Capability Matrix
 
 > **Authoritative Specification & Verification Baseline**  
-> *Last Updated: November 17, 2026*  
-> *Corpus Version: 2.0.0 (455 Fixtures, 21 Subsystems, 1,100+ Automated Conformance Assertions)*
+> *Last Updated: December 16, 2026*  
+> *Corpus Version: 2.1.0 (520 Fixtures, 22 Subsystem Files incl. OpenZigBee `#9`, 1,200+ Automated Conformance Assertions)*
 
 This document serves as the **verifiable truth** for OpenWebNet protocol conformance across the Home Assistant (`OpenWebNet-HA/MyHOME`) and Python protocol driver (`OpenWebNet-HA/OWNd`) ecosystem.
 
@@ -16,7 +16,7 @@ To prevent divergence and eliminate guesswork, every protocol frame and capabili
 |---|---|---|
 | **1. The Judge** | Legrand OpenWebNet Official Specification Manuals (interrogated via `openwebnet-mcp`) | **Legal Grammar**: Defines whether a frame syntax, dimension boundary, or parameter structure is strictly valid per Legrand standards. |
 | **2. The Reference Oracle** | `openwebnet4j` & openHAB OpenWebNet Binding (by Massimo Valla) | **Wire Baseline**: Provides empirical on-wire factory strings, real-world edge cases, and 10+ years of mature production testing. |
-| **3. The Firmware Oracle** | `own-firmware-oracle` (`tests/golden/firmware_oracle.json`, 742 inputs across 13 emulated gateways) | **Hardware Truth**: Provides hash-pinned gateway replies, SCS bus forwarding verdicts, and crash boundaries from real gateway binaries. |
+| **3. The Firmware Oracle** | `own-firmware-oracle` (`tests/golden/firmware_oracle.json`, 742 unique inputs across 16 emulated gateways — 13 Linux QEMU + 3 bare-metal `F455`, `MH201`, `L4686SDK`; 18 catalogued firmware images) | **Hardware Truth**: Provides hash-pinned gateway replies, SCS bus forwarding verdicts, and crash boundaries from real gateway binaries. |
 | **4. The SUT** | `OWNd` protocol engine & `custom_components/myhome` runtime | **System Under Test**: Must parse, validate, roundtrip serialize, and build frames with 100% fidelity. |
 
 ---
@@ -46,10 +46,11 @@ To prevent divergence and eliminate guesswork, every protocol frame and capabili
 | **25** | **CEN+ / Dry Contacts**| Short press; start, hold and release of an extended press (`2OBJECT`); ScenarioPlus; dry contacts | `*25*21#1*21##`, `*25*22#1*21##`, `*25*12*131##`, `*25*31#1*339##` | Valid | Matched + Live Captures | **VERIFIED (100%)** |
 | **1001** | **Lighting Diag** | Actuator autodiagnostic 24-bit (`Dim 7` / `Dim 11`) bitmasks, Object model/FW/ID, Status request (probe-only) | `*#1001*0*7*111111111111111101101111##`, `*#1001*74*11*111110111111111111110111##`, `*#1001*0*2*1*3*8##` | Valid | Live Captures | **VERIFIED (100%)** |
 | **1004** | **Thermo Diag** | Central/Probe/Zone 24-bit (`Dim 7/11`) & 16-bit (`Dim 20/21/22`) masks, Fault counters (`23`) | `*#1004*#0*7##`, `*#1004*66*11*111111111111111111111111##`, `*#1004*#66*22*1111111111111111##`, `*#1004*#0*23##` | Valid | Live Captures | **VERIFIED (100%)** |
+| **1 / 2 / 13 (`#9`)** | **OpenZigBee (`3578`)** | Busy NACK (`*#*6##`), `#9` coarse dimming/groups/unit broadcasts, Dim 11 shutter level without `#001`, Supervisor (`*13*66*##`), Dim 66 product scan & 8-octet IEEE EUI-64 (`Dim 12`) | `*#*6##`, `*1*2*10000101#9##`, `*#2*10000201#9*#11*50##`, `*13*66*##`, `*#13*10000101#9*66*0*256##` | Valid (OpenZigBee v4.0) | Matched + Encyclopedia (`who99_openzigbee.yaml`) | **VERIFIED (100%)** |
 
 A `probe-only` operation is a command or request that a contributor sent to an F461 (firmware 2.0.11) and that the gateway answered with NACK; no stored trace receives it. The matrix counts it as parsed and round-tripped by OWNd, not as a function confirmed on hardware. The fixture notes in `tests/golden/frames/` name the trace behind each capture.
 
-Sources for the examples changed in [OWNd#77](https://github.com/OpenWebNet-HA/OWNd/issues/77). The MyHomeServer1 firmware, run on an emulated bus, produces a bus frame for each of them and refuses the examples they replace. The WHO 15 press and short release (`*15*01*73##`, `*15*01#1*73##`) were captured on an MH200N + MyHomeServer1 bus in [MyHOME#541](https://github.com/OpenWebNet-HA/MyHOME/issues/541). Long release and extended hold (`#2`, `#3`) are verified in both firmware and the four-digit `0512` capture in [MyHOME#624](https://github.com/OpenWebNet-HA/MyHOME/issues/624). The WHO 25 examples are MH201 and H4890 captures from [MyHOME#418](https://github.com/OpenWebNet-HA/MyHOME/issues/418) and [MyHOME#466](https://github.com/OpenWebNet-HA/MyHOME/issues/466). The WHO 13 reads use the published empty-`WHERE` form `*#13**DIMENSION##` (Encyclopedia `who-13-integration-gateway/dimensions.md` "Read form"): in `own-firmware-oracle` (`ownd-audit-frames` and `who13-clock`) all emulated gateways answer `*#13**0##` and `*#13**22##` with ACK and the current time, while the `WHERE 0` spelling `*#13*0*0##` is `nack, silent`; `OWNGatewayCommand.request_time()` and the event keepalive emit `*#13**0##`.
+Sources for the examples changed in [OWNd#77](https://github.com/OpenWebNet-HA/OWNd/issues/77). The MyHomeServer1 firmware, run on an emulated bus, produces a bus frame for each of them and refuses the examples they replace. The WHO 15 press and short release (`*15*01*73##`, `*15*01#1*73##`) were captured on an MH200N + MyHomeServer1 bus in [MyHOME#541](https://github.com/OpenWebNet-HA/MyHOME/issues/541). Long release and extended hold (`#2`, `#3`) are verified in both firmware and the four-digit `0512` capture in [MyHOME#624](https://github.com/OpenWebNet-HA/MyHOME/issues/624). The WHO 25 examples are MH201 and H4890 captures from [MyHOME#418](https://github.com/OpenWebNet-HA/MyHOME/issues/418) and [MyHOME#466](https://github.com/OpenWebNet-HA/MyHOME/issues/466). The WHO 13 reads use the published empty-`WHERE` form `*#13**DIMENSION##` (Encyclopedia `who-13-integration-gateway/dimensions.md` "Read form"): in `own-firmware-oracle` (`ownd-audit-frames` and `who13-clock`) all 15 RTC-equipped emulated gateways (13 Linux + bare-metal `F455` and `MH201`) answer `*#13**0##` and `*#13**22##` with ACK and the current time (whereas RTC-less `L4686SDK` NACKs `*#13**22##` and broadcasts zeroed `00:00:00` / `00/00/0000` SCS clock/date writes on `*#13**0##` / `*#13**1##`), while the `WHERE 0` spelling `*#13*0*0##` (`*#13*0*1##`) is `nack, silent` on the 13 Linux gateways and `MH201` and broadcasts zeroed SCS clock/date writes on `F455` and `L4686SDK`; `OWNGatewayCommand.request_time()` and the event keepalive emit `*#13**0##` (keepalive disabled on `L4686SDK` / `Generic`, and `frame_safety` blocks the clock-resetting forms per model).
 
 ---
 
@@ -78,7 +79,7 @@ Sources for the examples changed in [OWNd#77](https://github.com/OpenWebNet-HA/O
 Any contributor or user can independently verify the conformance suite:
 
 ```bash
-# Run automated assertions against the 455-fixture golden corpus
+# Run automated assertions against the 520-fixture golden corpus
 python -m pytest tests/test_golden_conformance.py tests/test_golden_privacy.py
 
 # Run non-mutating schema, privacy & corpus.json sync validation

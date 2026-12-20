@@ -1,10 +1,20 @@
 """Constants for the MyHome component."""
+from __future__ import annotations
+
 import logging
 import re
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import Platform
+from homeassistant.helpers import device_registry as dr
+from homeassistant.util.hass_dict import HassKey
+from OWNd.message import (
+    ZIGBEE_PRESET_TO_PERCENT as ZIGBEE_PRESET_TO_PERCENT,
+)
+from OWNd.message import (
+    ZIGBEE_STATUS_WHAT_TO_PERCENT as ZIGBEE_STATUS_WHAT_TO_PERCENT,
+)
 
 from .where_grammar import (
     area_of_where as area_of_where,
@@ -16,6 +26,11 @@ from .where_grammar import (
     normalize_where as normalize_where,
 )
 
+if TYPE_CHECKING:
+    import aiohttp
+
+    from .media_player_announce import MyHOMEAnnounceAudioView
+
 LOGGER = logging.getLogger(__package__)
 DOMAIN = "myhome"
 
@@ -23,9 +38,49 @@ ATTR_GATEWAY = "gateway"
 ATTR_MESSAGE = "message"
 ATTR_WHERE = "where"
 ATTR_ACTION = "action"
-INTEGRATION_VERSION = "2.0.4"
+INTEGRATION_VERSION = "2.1.0"
 # hass.data[DOMAIN] key holding the OWNd version resolved off the event loop
 DATA_OWND_VERSION = "_ownd_version"
+# Typed HassKey holding the singleton ephemeral announcement HTTP view
+DATA_ANNOUNCE_AUDIO_VIEW: HassKey[MyHOMEAnnounceAudioView] = HassKey(
+    f"{DOMAIN}_announce_audio_view"
+)
+# Typed HassKey holding the SSRF-hardened external aiohttp ClientSession
+DATA_ANNOUNCE_HTTP_SESSION: HassKey[aiohttp.ClientSession] = HassKey(
+    f"{DOMAIN}_announce_http_session"
+)
+
+_SERIAL_LOG_PATH_RE = re.compile(
+    r"(/dev/serial/by-(?:id|path)/|(?i:socket|rfc2217|spy|hwgrep|tcp|esphome)://|/dev/(?:cu|tty)\.)"
+    r"(?:[^\s\"'<>\[\]]*\[[^\s\]\"'<>]+\][^\s\"'<>\]]*|[^\s\"'<>\]]+)"
+)
+_HEX_MAC_OR_EUI64_RE = re.compile(r"^[0-9a-fA-F]{12}(?:[0-9a-fA-F]{4})?$", re.ASCII)
+
+
+def normalize_gateway_mac(raw: object) -> str | None:
+    """Normalize a 6-octet MAC or 8-octet IEEE EUI-64 to lowercase ``xx:xx:...``."""
+    if not isinstance(raw, str):
+        return None
+    text = "".join(raw.split())
+    if not text:
+        return None
+    candidate = text
+    for sep in (":", "-", "."):
+        if sep in candidate:
+            parts = candidate.split(sep)
+            if len(parts) in (6, 8) and all(1 <= len(p) <= 2 for p in parts):
+                candidate = "".join(p.zfill(2) for p in parts)
+            break
+    stripped = re.sub(r"[.:-]", "", candidate)
+    if _HEX_MAC_OR_EUI64_RE.fullmatch(stripped) is not None:
+        lower = stripped.lower()
+        return ":".join(lower[i : i + 2] for i in range(0, len(lower), 2))
+    return dr.format_mac(text)
+
+
+def redact_serial_port_for_log(port: str) -> str:
+    """Scrub serial-number tokens and remote bridge endpoints from serial port log strings."""
+    return _SERIAL_LOG_PATH_RE.sub(r"\1**REDACTED**", port)
 
 
 @lru_cache(maxsize=1)
@@ -63,7 +118,12 @@ PLATFORMS: tuple[Platform, ...] = (
     Platform.LOCK,
 )
 CONF_ADDRESS = "address"
+CONF_SERIAL_PORT = "serial_port"
+CONF_BAUDRATE = "baudrate"
+DEFAULT_BAUDRATE = 19200
+SUPPORTED_SERIAL_MODELS: tuple[str, ...] = ("Legrand 3578", "BTicino 3578", "Legrand 088328")
 CONF_OWN_PASSWORD = "password"
+CONF_CLEAR_PASSWORD = "clear_password"
 CONF_FIRMWARE = "firmware"
 CONF_SSDP_LOCATION = "ssdp_location"
 CONF_SSDP_ST = "ssdp_st"
@@ -117,6 +177,7 @@ CONF_INVERTED_BINARY_SENSORS = "inverted_binary_sensors"
 SIGNAL_NEW_BINARY_SENSOR = "myhome_new_binary_sensor_{}"
 SIGNAL_BINARY_SENSOR_INVERTED = "myhome_binary_sensor_inverted_{}"
 SIGNAL_NEW_CLIMATE_ZONE = "myhome_new_climate_zone_{}"
+SIGNAL_NEW_MOTION_SENSOR = "myhome_new_motion_sensor_{}"
 SIGNAL_CLIMATE_HUMIDITY = "myhome_climate_humidity_{}"
 CONF_ADVANCED_SHUTTER = "advanced"
 CONF_SLAT_TILT = "slat_tilt"
@@ -272,6 +333,15 @@ SERVICE_TUNER_SEEK_UP = "tuner_seek_up"
 SERVICE_TUNER_SEEK_DOWN = "tuner_seek_down"
 SERVICE_TUNER_SET_FREQUENCY = "tuner_set_frequency"
 SERVICE_TUNER_STORE_STATION = "tuner_store_station"
+SERVICE_ANNOUNCE = "announce"
+
+# ── Audio announcements (MEDIA_ANNOUNCE & myhome.announce) ──────────────────
+DEFAULT_ANNOUNCE_TIMEOUT = 60.0        # max seconds to wait for announcement playback
+DEFAULT_ANNOUNCE_LEAD_IN_MS = 500      # ms of leading silence for warm DAC/Cast unmute
+COLD_ANNOUNCE_LEAD_IN_MS = 1800        # ms of leading silence when waking a cold/standby decoder
+DEFAULT_RELAY_SETTLE_DELAY = 0.5       # s after final bus ACK for F441M relay unmute
+MAX_PENDING_ANNOUNCEMENTS = 5          # bounded per-gateway announcement FIFO queue
+ANNOUNCE_COALESCE_WINDOW = 0.05        # s window to merge concurrent tts.speak targets
 
 # Default source per environment. The F441M routes per output and an output
 # serves one environment, so a default belongs to an environment, not to a
@@ -279,6 +349,7 @@ SERVICE_TUNER_STORE_STATION = "tuner_store_station"
 # Stored as {environment_digit: source_number}; a missing entry means "leave
 # the routing alone", which is the default.
 CONF_SOURCE_DEFAULTS = "source_defaults"
+CONF_OUTPUT_AREA = "output_area"  # Optional WHO=22 matrix output area (1..9) for 2-ch F441 / 3#0#P
 CONF_SOURCE_DEFAULT_FIELD = "default_source_env_{}"  # options-flow field name
 
 # ── Light transition modes (software stepped dimming) ─────────────────────
@@ -627,6 +698,7 @@ GATEWAY_DEVICE_TYPE_MAP: dict[str, str] = {
 # How the configured gateway model was established.
 IDENTIFICATION_SSDP = "ssdp"        # the gateway announced its modelName over UPnP/SSDP
 IDENTIFICATION_MANUAL = "manual"    # the user picked the model in the config flow
+IDENTIFICATION_SERIAL = "serial"    # probed over USB/serial (Legrand 3578 / BTicino 3578)
 IDENTIFICATION_WHO13 = "who13"      # no model configured; labelled from WHO=13 dimension 15
 IDENTIFICATION_UNKNOWN = "unknown"
 

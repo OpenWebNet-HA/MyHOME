@@ -1707,10 +1707,20 @@ async def test_dali_combined_ct_brightness_f422_nack_poll_guard_and_coarse_quant
     pri_dali._promote_color_mode(ColorMode.COLOR_TEMP)
     pri_dali._attr_is_on = False
     pri_e.runtime_data.entities["light"] = {"27#4#02": pri_dali}
+
+    @callback
+    def handle_primary_dali_message(msg: Any) -> None:
+        # Match PlatformDiscovery.handle_message: dispatch must update the light
+        # on the event loop before the standby watchdog processes the same echo.
+        # An undecorated lambda runs in the executor and races that watchdog.
+        assert asyncio.get_running_loop() is hass.loop
+        if isinstance(msg, OWNEvent):
+            pri_dali.handle_event(msg)
+
     unsub_pri = async_dispatcher_connect(
         hass,
         f"myhome_message_{pri_mac}",
-        callback(lambda msg: pri_dali.handle_event(msg) if isinstance(msg, OWNEvent) else None),
+        handle_primary_dali_message,
     )
     try:
         done_stb = hass.loop.create_future()
@@ -2522,8 +2532,10 @@ async def test_lock_on_relay_and_pending_dim1_and_who1_scope_polls(
     assert relay_05.brightness is None
     assert relay_05._attr_brightness_pct is None
 
+    await hass.async_block_till_done()
     ev_relay.clear()
     assert handler._actuator_locks.observe(OWNCommand.parse("*14*0*05##")) is True
+    await hass.async_block_till_done()
     assert relay_05.actuator_locked is True
     assert relay_05.brightness is None
     assert relay_05._attr_brightness_pct is None
@@ -2921,7 +2933,6 @@ async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
 
     from custom_components.myhome import button as button_mod
     from custom_components.myhome.button import (
-        CalibrateCoverButtonEntity,
         DisableCommandButtonEntity,
         EnableCommandButtonEntity,
     )
@@ -2932,7 +2943,7 @@ async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
     mac = GW_MAC
     assert handler.supports_who14_commands is False
 
-    # Pre-seed registry with an actuator light, a cover, stale lock/unlock buttons, and a calibration button
+    # Pre-seed registry with an actuator light, a cover, stale lock/unlock buttons, and a retired calibration button
     ent_reg = er.async_get(hass)
     ent_reg.async_get_or_create("light", DOMAIN, f"{mac}-1-05", config_entry=entry)
     ent_reg.async_get_or_create("cover", DOMAIN, f"{mac}-2-06", config_entry=entry)
@@ -2940,7 +2951,7 @@ async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
     stale_l_en = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-1-05-enable", config_entry=entry)
     stale_c_dis = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-disable", config_entry=entry)
     stale_c_en = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-enable", config_entry=entry)
-    keep_cal = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-calibrate", config_entry=entry)
+    retired_cal = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-calibrate", config_entry=entry)
 
     entry.runtime_data.platforms["button"] = {
         "07": {"who": "1", "where": "07", "name": "YAML Light 07"},
@@ -2949,16 +2960,15 @@ async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
     added: list[Any] = []
     assert await button_mod.async_setup_entry(hass, entry, added.extend) is True
 
-    # Zero Lock/Unlock buttons created; cover calibration button still created
+    # Zero Lock/Unlock buttons created; retired cover calibration button is pruned too
     assert not any(isinstance(e, (DisableCommandButtonEntity, EnableCommandButtonEntity)) for e in added)
-    assert any(isinstance(e, CalibrateCoverButtonEntity) for e in added)
+    assert added == []
 
-    # All 4 stale Lock/Unlock registry entries pruned; calibration button preserved
-    for stale in (stale_l_dis, stale_l_en, stale_c_dis, stale_c_en):
+    # All 4 stale Lock/Unlock registry entries and the retired calibration button are pruned
+    for stale in (stale_l_dis, stale_l_en, stale_c_dis, stale_c_en, retired_cal):
         assert ent_reg.async_get(stale.entity_id) is None
-    assert ent_reg.async_get(keep_cal.entity_id) is not None
 
-    # Dynamic new-device signal on F455/F450 still creates no Lock/Unlock buttons, but creates cover calibration
+    # Dynamic new-device signal on F455/F450 creates no Lock/Unlock or retired calibration buttons
     added.clear()
     async_dispatcher_send(
         hass,
@@ -2971,8 +2981,7 @@ async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
         {"who": "2", "device_id": "09", "where": "09", "name": "Cover 09"},
     )
     await hass.async_block_till_done()
-    assert not any(isinstance(e, (DisableCommandButtonEntity, EnableCommandButtonEntity)) for e in added)
-    assert any(isinstance(e, CalibrateCoverButtonEntity) for e in added)
+    assert added == []
 
     # Passive incoming *14*0*05## on F455/F450 still updates ActuatorLockManager cleanly
     assert handler._actuator_locks.observe(OWNMessage.parse("*14*0*05##")) is True
@@ -4316,7 +4325,8 @@ async def test_pr1032_review_fixes_inband_model_prune_case_mac_options_reload_an
     )
     entry_opt_s.add_to_hass(hass)
     with patch.object(hass.config_entries, "async_schedule_reload") as mock_reload:
-        result = await hass.config_entries.options.async_init(entry_opt_s.entry_id)
+        menu = await hass.config_entries.options.async_init(entry_opt_s.entry_id)
+        result = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         result = await hass.config_entries.options.async_configure(
             result["flow_id"],
             user_input={
@@ -4875,7 +4885,8 @@ async def test_pr1032_audit_real_ha_secondary_lifecycle_model_change_disable_ree
             await orig_stop()
 
         sec.runtime_data.expose_manager.async_stop = _slow_stop  # type: ignore[method-assign]
-        res = await hass.config_entries.options.async_init(sec.entry_id)
+        menu = await hass.config_entries.options.async_init(sec.entry_id)
+        res = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         res = await hass.config_entries.options.async_configure(
             res["flow_id"],
             user_input={
@@ -4895,7 +4906,8 @@ async def test_pr1032_audit_real_ha_secondary_lifecycle_model_change_disable_ree
         assert ent_reg.async_get_entity_id("button", DOMAIN, f"{mac_p}-2-06-disable") is None
 
         # 2b. Switch back to F461 -> primary reloads after sec unloads and recreates Lock/Unlock buttons
-        res = await hass.config_entries.options.async_init(sec.entry_id)
+        menu = await hass.config_entries.options.async_init(sec.entry_id)
+        res = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         res = await hass.config_entries.options.async_configure(
             res["flow_id"],
             user_input={
@@ -4968,7 +4980,7 @@ def test_prune_who14_lock_buttons_handles_uninitialized_entity_registry_and_remo
             assert prune_who14_lock_buttons(MagicMock(), entry, gw_f450) == 0
 
     # 2. peer_handles_who(peer, 14) enforces remote_blocked_who (e.g. F460 over LAN in #1039)
-    #    without mutating MagicMock peers, while allowing loopback / non-blocked peers.
+    #    without mutating MagicMock peers or treating RX as TX support.
     f460_like_profile = SimpleNamespace(remote_blocked_who=(0, 1, 2, 4, 9, 14, 15, 18, 22, 29))
     peer_lan_effective = SimpleNamespace(
         _effective_profile=lambda: f460_like_profile,
@@ -4985,12 +4997,13 @@ def test_prune_who14_lock_buttons_handles_uninitialized_entity_registry_and_remo
     )
     assert peer_handles_who(peer_lan_direct, 14) is False
 
-    peer_loopback = SimpleNamespace(
-        _effective_profile=lambda: f460_like_profile,
-        _profile_supports_who=lambda w: True,
-        _own_supports_who14_commands=True,
+    # Without a transport predicate the RX check can pass, but TX must still be refused.
+    rx_only_peer = SimpleNamespace(
+        _effective_profile=lambda: SimpleNamespace(remote_blocked_who=(14,)),
+        _profile_supports_who=lambda w: w == 14,
+        _own_supports_who14_commands=False,
     )
-    assert peer_handles_who(peer_loopback, 14) is True
+    assert peer_handles_who(rx_only_peer, 14) is False
 
     # MagicMock peer without _effective_profile / gateway must not synthesize those attributes
     mock_peer = MagicMock()

@@ -234,7 +234,7 @@ async def test_actuators_are_asked_after_the_startup_sweep(hass, fast_bus_pacing
     # The sweep itself asks every actuator in the place of the dropped *#4*0##: the zone that
     # was waiting for it is served by that request and does not put a second burst on the bus.
     assert queued.count("*#4*0#0*20##") == 1
-    assert queued[-1] == "*#18*51*113##"
+    assert queued[-2:] == ["*#18*51*113##", "*#22*5#3#0#0*12##"]
 
 
 async def test_reconnect_asks_the_actuators_again(hass, fast_bus_pacing):
@@ -338,16 +338,18 @@ async def test_no_fan_speed_poll_in_the_valve_s_season(hass):
     assert "*#4*2*11##" not in _status_frames(zone)
     _feed(zone, "*4*0*2##")  # cooling season: the fan coil's side
     await zone.async_update()
-    assert _status_frames(zone)[-1] == "*#4*2*11##"
+    assert _dimension_requests(zone) == [("2", 19), ("2", 11)]
+    assert "*#4*2*11##" not in _status_frames(zone)
 
 
-async def test_known_sides_without_a_season_still_poll_the_fan_speed(hass):
-    """The side is known but the season is not yet: ask, as before."""
+async def test_known_hybrid_sides_wait_for_a_live_season(hass):
+    """The side is known but the season is not yet known."""
     zone = _zone(hass)
     _feed(zone, "*#4*2#2*20*5##", "*#4*2*19*5*0##")
     assert zone._season is None
     await zone.async_update()
-    assert _status_frames(zone)[-1] == "*#4*2*11##"
+    assert _dimension_requests(zone) == [("2", 19)]
+    assert "*#4*2*11##" not in _status_frames(zone)
 
 
 async def test_fan_coil_side_is_asked_again_only_if_the_first_answer_never_came(hass):
@@ -395,7 +397,7 @@ async def test_restored_sides_are_not_asked_again(hass):
     )
     await zone.async_added_to_hass()
     zone._gateway_handler.request_zone_dimension.assert_not_called()
-    assert _status_frames(zone)[-1] == "*#4*2*11##"  # the side is known and it is the fan coil's season
+    assert _status_frames(zone) == ["*#4*2##"]  # restored season cannot authorize a read
 
 
 async def test_a_configured_fan_coil_asks_the_side_before_the_first_poll(hass):
@@ -480,48 +482,30 @@ async def test_valves_on_both_sides_still_give_no_fan_mode(hass):
     assert zone._fan is False and zone.fan_mode is None
 
 
-async def test_a_request_held_by_the_sweep_starts_its_wait_at_the_first_check_after_it(hass, monkeypatch):
-    """Nothing checks the entity during the hold: the stale stamp must not count as the wait."""
-    monkeypatch.setattr("custom_components.myhome.climate.FAN_COIL_SIDES_WAIT", 0.5)
-    zone = _zone(hass)
+@pytest.mark.parametrize("poll_during_sweep", [True, False])
+async def test_a_queued_probe_does_not_expire_after_a_long_sweep(hass, monkeypatch, poll_during_sweep):
+    monkeypatch.setattr("custom_components.myhome.climate.FAN_COIL_SIDES_WAIT", 0)
+    zone = _zone(hass, fan=True)
     zone._gateway_handler.initial_discovery_pending = True
-    zone._gateway_handler.sweep_active = False
     _feed(zone, *F461_POLL_REPLY, "*#4*2#2*20*5##")
-    zone._fan_coil_sides_asked_at -= 1.0  # a sweep longer than the wait, no poll meanwhile
+    if poll_during_sweep:
+        await zone.async_update()
     zone._gateway_handler.initial_discovery_pending = False
     await zone.async_update()
-    assert "*#4*2*11##" not in _status_frames(zone)  # the wait starts at this check
-    zone._fan_coil_sides_asked_at -= 1.0
-    await zone.async_update()
-    assert _status_frames(zone)[-1] == "*#4*2*11##"
+    assert zone._fan_coil_sides_asked_at is None
+    assert zone._fan_coil_sides_pending()
+    assert _dimension_requests(zone) == [("2", 19)]
+    assert "*#4*2*11##" not in _status_frames(zone)
 
 
-async def test_a_long_startup_sweep_does_not_expire_the_fan_coil_side_wait(hass, monkeypatch):
-    """The request waits for the startup sweep; the wait for its answer starts once the sweep is over."""
-    monkeypatch.setattr("custom_components.myhome.climate.FAN_COIL_SIDES_WAIT", 0.5)
-    zone = _zone(hass)
-    zone._gateway_handler.initial_discovery_pending = True
-    zone._gateway_handler.sweep_active = False
-    _feed(zone, *F461_POLL_REPLY, "*#4*2#2*20*5##")
-    zone._fan_coil_sides_asked_at -= 1.0  # a sweep longer than the wait
-    await zone.async_update()
-    assert "*#4*2*11##" not in _status_frames(zone)  # still pending: nothing has left the gateway
-    zone._gateway_handler.initial_discovery_pending = False
-    await zone.async_update()
-    assert "*#4*2*11##" not in _status_frames(zone)  # the wait starts now
-    zone._fan_coil_sides_asked_at -= 1.0
-    await zone.async_update()
-    assert _status_frames(zone)[-1] == "*#4*2*11##"
-
-
-async def test_a_gateway_without_zone_requests_keeps_polling_the_fan_speed(hass):
-    """An older gateway handler (no ``request_zone_dimension``) behaves as before."""
+async def test_a_gateway_without_zone_requests_cannot_verify_the_fan_side(hass):
     zone = _zone(hass)
     del zone._gateway_handler.request_zone_dimension
     _feed(zone, *F461_POLL_REPLY, "*#4*2#2*20*5##")
     assert zone._fan_coil_sides_asked_at is None
     await zone.async_update()
-    assert _status_frames(zone)[-1] == "*#4*2*11##"
+    assert "*#4*2*11##" not in _status_frames(zone)
+    assert zone._sides_state == "refused"
 
 
 # ------------------------------------------------------------------ entity: dimension 20 and 19 kept apart (review 5639409551, 2)
@@ -812,16 +796,18 @@ async def test_the_startup_run_does_not_wait_the_coalesce_window(hass, fast_bus_
 
 # ------------------------------------------------------------------ cross-check follow-ups
 
-async def test_an_unanswered_dimension_19_does_not_disable_the_fan_speed_poll_for_good(hass, monkeypatch):
-    """The one-shot request may be refused or lost with the session: after the wait, ask as before."""
+async def test_an_unanswered_dimension_19_can_be_probed_again(hass, monkeypatch):
+    """An actuator-inferred fan needs a positive reply even after timeout."""
     monkeypatch.setattr("custom_components.myhome.climate.FAN_COIL_SIDES_WAIT", 0.5)
     zone = _zone(hass)
     _feed(zone, *F461_POLL_REPLY, "*#4*2#2*20*5##")
     await zone.async_update()
     assert "*#4*2*11##" not in _status_frames(zone)  # pending
+    assert zone._sides_guard()
     zone._fan_coil_sides_asked_at -= 1.0  # the wait is over, no answer came
+    assert not zone._fan_coil_sides_pending()
     await zone.async_update()
-    assert _status_frames(zone)[-1] == "*#4*2*11##"
+    assert "*#4*2*11##" not in _status_frames(zone)
     _feed(zone, "*#4*2#2*20*5##")  # the next fan coil report may ask again
     assert zone._gateway_handler.request_zone_dimension.call_count == 2
 
@@ -915,19 +901,19 @@ async def test_season_change_without_a_fan_coil_asks_nothing(hass):
 
 
 async def test_the_first_season_after_add_does_not_ask_twice(hass):
-    """Restored sides, no season: the poll on add already asked ``*#4*2*11##``."""
+    """Restored hybrid sides wait for the first own season."""
     zone = _zone(hass)
     _added_at_once(zone)
     zone.async_get_last_state = AsyncMock(
         return_value=State("climate.zone_2", "cool", {"fan_mode": "auto", "fan_coil_cooling": True, "fan_coil_heating": False})
     )
     await zone.async_added_to_hass()
-    assert _status_frames(zone) == ["*#4*2##", "*#4*2*11##"]
+    assert _status_frames(zone) == ["*#4*2##"]
     _feed(zone, "*#4*2*0*0239##", "*4*0*2##")  # the poll's reply names the cooling season
-    zone._gateway_handler.request_zone_dimension.assert_not_called()
+    zone._gateway_handler.request_zone_dimension.assert_called_once_with("2", 11)
 
 
-async def test_a_restored_cooling_season_spelled_conditioning_by_ownd_is_not_a_change(hass):
+async def test_first_live_season_even_if_restored_cooling(hass):
     """The restored attribute says ``cooling``, OWNd decodes ``*4*0*2##`` as ``conditioning``."""
     zone = _zone(hass)
     _added_at_once(zone)
@@ -935,11 +921,11 @@ async def test_a_restored_cooling_season_spelled_conditioning_by_ownd_is_not_a_c
         return_value=State("climate.zone_2", "cool", {"fan_mode": "low", "fan_coil_cooling": True, "fan_coil_heating": False, "season": "cooling"})
     )
     await zone.async_added_to_hass()
-    assert _status_frames(zone)[-1] == "*#4*2*11##"
+    assert _status_frames(zone) == ["*#4*2##"]
     _feed(zone, "*4*0*2##")
-    zone._gateway_handler.request_zone_dimension.assert_not_called()
+    zone._gateway_handler.request_zone_dimension.assert_called_once_with("2", 11)
     _feed(zone, "*4*1*2##", "*4*0*2##")  # a real round trip through the valve's season
-    assert _dimension_requests(zone) == [("2", 11)]
+    assert _dimension_requests(zone) == [("2", 11), ("2", 11)]
 
 
 async def test_a_season_decoded_as_a_mode_by_an_older_ownd_asks_the_fan_speed_too(hass):

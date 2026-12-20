@@ -6,12 +6,13 @@ Verifies the integration and protocol engine health of OWNd across:
 2. Latest published PyPI release (pip install --pre -U OWNd)
 3. Upstream development version (git+https://github.com/OpenWebNet-HA/OWNd.git@master)
 
-Executes 5 comprehensive validation gates:
+Executes 6 comprehensive validation gates:
 - Gate 1: Metadata & Version Lockstep Audit
 - Gate 2: OpenWebNet Golden Corpus Conformance (one fixture per tests/golden/corpus.json entry)
 - Gate 3: Integration Platform Import Cleanliness
 - Gate 4: Mock Gateway TCP Handshake & Asynchronous Event Loopback
 - Gate 5: Firmware Oracle Conformance (parser resilience on real firmware outputs & rejection guarantees)
+- Gate 6: Integration worker using the installed OWNd send API
 """
 
 import argparse
@@ -83,14 +84,39 @@ def is_pypi_released(package: str, version: str) -> bool:
     return False
 
 
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def _sanitize_git_ref(raw_ref: str | None) -> str:
+    """Return ``raw_ref`` when it is a safe git ref name, else ``'master'``."""
+    candidate = (raw_ref or "").strip()
+    if not candidate or ".." in candidate or not _SAFE_REF_RE.fullmatch(candidate):
+        return "master"
+    return candidate
+
+
+def _ha_constraint_args() -> list[str]:
+    """Return ['-c', path] when Home Assistant package_constraints.txt exists."""
+    try:
+        import homeassistant
+
+        constraints = Path(homeassistant.__file__).resolve().parent / "package_constraints.txt"
+        if constraints.is_file():
+            return ["-c", str(constraints)]
+    except Exception:
+        pass
+    return []
+
+
 def install_target(target: str, pinned_version: str, dev_ref: str | None = None) -> tuple[bool, bool]:
     """Install the specified OWNd target.
 
     Returns (success, dev_fallback).
     """
     print(f"\n--- Installing OWNd target: '{target}' ---")
+    constraint_args = _ha_constraint_args()
     if target == "pinned":
-        cmd = [sys.executable, "-m", "pip", "install", f"OWNd=={pinned_version}"]
+        cmd = [sys.executable, "-m", "pip", "install", *constraint_args, f"OWNd=={pinned_version}"]
         res = run_cmd(cmd, check=False)
         if res.returncode == 0:
             return True, False
@@ -108,19 +134,48 @@ def install_target(target: str, pinned_version: str, dev_ref: str | None = None)
             print("Falling back to installing development OWNd so PR validation can proceed...")
             dev_ok, _ = install_target("dev", pinned_version, dev_ref=dev_ref)
             return dev_ok, True
-        cmd = [sys.executable, "-m", "pip", "install", "--pre", "-U", "OWNd"]
+        cmd = [sys.executable, "-m", "pip", "install", *constraint_args, "--pre", "-U", "OWNd"]
         res = run_cmd(cmd, check=False)
         return res.returncode == 0, False
     elif target == "dev":
-        ref = dev_ref or os.environ.get("OWND_REF") or os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME") or "master"
-        # Try installing from matching branch/ref first if available
+        raw_ref = (
+            dev_ref
+            or os.environ.get("OWND_REF")
+            or os.environ.get("GITHUB_HEAD_REF")
+            or os.environ.get("GITHUB_REF_NAME")
+        )
+        ref = _sanitize_git_ref(raw_ref)
+        deps_res = run_cmd(
+            [sys.executable, "-m", "pip", "install", *constraint_args, "aiohttp", "defusedxml", "serialx>=1.8.2"],
+            check=False,
+        )
+        if deps_res.returncode != 0:
+            return False, False
         print(f"Attempting to install OWNd@{ref}...")
-        cmd = [sys.executable, "-m", "pip", "install", "--force-reinstall", f"git+https://github.com/OpenWebNet-HA/OWNd.git@{ref}"]
+        cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            *constraint_args,
+            "--force-reinstall",
+            "--no-deps",
+            f"git+https://github.com/OpenWebNet-HA/OWNd.git@{ref}",
+        ]
         res = run_cmd(cmd, check=False)
-        if res.returncode == 0:
-            return True, False
+        if res.returncode == 0 or ref == "master":
+            return res.returncode == 0, False
         print(f"[WARN] Failed to install OWNd@{ref}, falling back to master branch...")
-        cmd = [sys.executable, "-m", "pip", "install", "--force-reinstall", "git+https://github.com/OpenWebNet-HA/OWNd.git@master"]
+        cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            *constraint_args,
+            "--force-reinstall",
+            "--no-deps",
+            "git+https://github.com/OpenWebNet-HA/OWNd.git@master",
+        ]
         res = run_cmd(cmd, check=False)
         return res.returncode == 0, False
     else:
@@ -197,10 +252,12 @@ def verify_golden_corpus() -> tuple[bool, str]:
 def verify_platform_imports() -> tuple[bool, str]:
     """Gate 3: Verify integration platform import cleanliness."""
     platforms = [
-        "myhome", "myhome.const", "myhome.gateway", "myhome.light", "myhome.switch",
-        "myhome.cover", "myhome.climate", "myhome.sensor", "myhome.binary_sensor",
-        "myhome.button", "myhome.number", "myhome.alarm_control_panel", "myhome.media_player",
-        "myhome.diagnostics", "myhome.websocket",
+        "myhome", "myhome.const", "myhome.gateway", "myhome.gateway_serial",
+        "myhome.zigbee_inventory", "myhome.trace_recorder", "myhome.frame_safety",
+        "myhome.services", "myhome.light", "myhome.switch", "myhome.cover",
+        "myhome.climate", "myhome.sensor", "myhome.binary_sensor", "myhome.button",
+        "myhome.number", "myhome.lock", "myhome.alarm_control_panel",
+        "myhome.media_player", "myhome.diagnostics", "myhome.websocket",
     ]
     sys.path.insert(0, str(REPO_ROOT))
     for p in platforms:
@@ -287,6 +344,16 @@ def verify_firmware_oracle(target: str = "pinned") -> tuple[bool, str]:
     return True, f"{count} oracle inputs checked across {gws} firmware targets (parser extraction & rejection guarantees verified)"
 
 
+def verify_command_worker() -> tuple[bool, str]:
+    """Exercise the integration worker against the actual installed send API."""
+    result = run_cmd([
+        sys.executable, "-m", "pytest", "tests/test_gateway_send_compat.py", "-q",
+    ], check=False)
+    if result.returncode != 0:
+        return False, "The command worker is incompatible with the installed OWNd send API"
+    return True, "Real OWNd command/status send and ACK processing passed"
+
+
 def run_smoke_suite(target: str, skip_install: bool = False, dev_ref: str | None = None) -> bool:
     """Execute all smoke test gates for the specified target."""
     pinned = get_pinned_version()
@@ -313,6 +380,7 @@ def run_smoke_suite(target: str, skip_install: bool = False, dev_ref: str | None
         ("Gate 3: Platform Import Cleanliness", verify_platform_imports),
         ("Gate 4: Mock Gateway TCP Handshake & Loopback", lambda: asyncio.run(run_loopback_async())),
         ("Gate 5: Firmware Oracle Conformance", lambda: verify_firmware_oracle(target=target)),
+        ("Gate 6: Installed Command API", verify_command_worker),
     ]
 
     all_passed = True

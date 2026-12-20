@@ -237,8 +237,6 @@ def test_entity_icon_translations_not_hardcoded(hass):
     from pathlib import Path
 
     from custom_components.myhome.button import (
-        CalibrateAllCoversButtonEntity,
-        CalibrateCoverButtonEntity,
         DisableCommandButtonEntity,
         EnableCommandButtonEntity,
     )
@@ -264,14 +262,6 @@ def test_entity_icon_translations_not_hardcoded(hass):
                 where="12", interface=None, manufacturer="BTicino", model="Actuator", gateway=gateway,
             ),
         ),
-        (
-            "button",
-            CalibrateCoverButtonEntity(
-                hass=hass, platform="button", device_id="12", where="12",
-                interface=None, name="C1", gateway=gateway, config_entry=entry,
-            ),
-        ),
-        ("button", CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry, gateway=gateway)),
         (
             "number",
             MyHOMECoverMinPositionDeltaNumber(

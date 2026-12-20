@@ -1,0 +1,836 @@
+{
+  "capture": {
+    "kind": "bus_monitor_passive_trace_excerpt",
+    "title": "BTicino F461 (2.0.11) with K4659 in Stand-alone daylight & presence mode at WHERE 41#4#02 alongside Scenarios-mode K4659 sensors",
+    "reporter": "lyubomirtraykov",
+    "sources": [
+      "https://github.com/OpenWebNet-HA/MyHOME/issues/1096"
+    ],
+    "captured_at": "2026-12-11",
+    "abbreviated": true,
+    "abbreviation_note": "Excerpt from the 500-frame passive MyHOME Bus Monitor trace attached to issue #1096 (11:34:25-11:52:49, 18m24s), keeping all WHO=1 DIMENSION 6 (illuminance) and DIMENSION 7 (motion timeout) queries and replies across Scenarios-mode K4659 sensors (1001, 1002#4#02-1006#4#02) and the Stand-alone K4659 at 41#4#02 (which never pushes unsolicited lux and answers *#1*41#4#02*6## with anonymous *#1*00#4#02*6*253## ~162-170 ms later), while omitting unrelated WHO=1 dimmer/motion-repeat, WHO=4 climate, and WHO=25 frames."
+  },
+  "gateway": {
+    "model": "F461",
+    "firmware": "2.0.11",
+    "connection_type": "tcp",
+    "command_worker_count": 1,
+    "queue_pacing_s": 0.05
+  },
+  "environment": {
+    "ha_version": "2026.12.2",
+    "integration_version": "2.0.4",
+    "ownd_version": "2.0.3"
+  },
+  "plant": {
+    "standalone_sensor": {
+      "manufacturer": "BTicino",
+      "model": "K4659",
+      "object_mode": "Stand alone daylight and presence sensor",
+      "where": "41#4#02",
+      "area": "4",
+      "point": "1",
+      "interface": "02",
+      "anonymous_reply_where": "00#4#02",
+      "reported_lux": 253,
+      "unsolicited_lux_reports": 0
+    },
+    "scenarios_sensors": [
+      "1001",
+      "1002#4#02",
+      "1003#4#02",
+      "1005#4#02",
+      "1006#4#02"
+    ]
+  },
+  "frames": [
+    {
+      "time": "11:34:30.634",
+      "t": 0.0,
+      "direction": "tx",
+      "raw": "*#1*1001*6##",
+      "who": 1,
+      "note": "Startup illuminance poll for Scenarios-mode K4659 at local WHERE 1001"
+    },
+    {
+      "time": "11:34:30.733",
+      "t": 0.099,
+      "direction": "rx",
+      "raw": "*#1*1001*6*2779##",
+      "who": 1
+    },
+    {
+      "time": "11:34:30.785",
+      "t": 0.151,
+      "direction": "tx",
+      "raw": "*#1*1003*6##",
+      "who": 1
+    },
+    {
+      "time": "11:34:30.949",
+      "t": 0.315,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1704##",
+      "who": 1
+    },
+    {
+      "time": "11:34:32.841",
+      "t": 2.207,
+      "direction": "tx",
+      "raw": "*#1*1004*6##",
+      "who": 1
+    },
+    {
+      "time": "11:34:34.897",
+      "t": 4.263,
+      "direction": "tx",
+      "raw": "*#1*1005*6##",
+      "who": 1
+    },
+    {
+      "time": "11:34:35.094",
+      "t": 4.46,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*279##",
+      "who": 1
+    },
+    {
+      "time": "11:34:36.954",
+      "t": 6.32,
+      "direction": "tx",
+      "raw": "*#1*1004#4#02*6##",
+      "who": 1
+    },
+    {
+      "time": "11:34:39.012",
+      "t": 8.378,
+      "direction": "tx",
+      "raw": "*#1*1005#4#02*6##",
+      "who": 1,
+      "note": "Startup illuminance poll for Scenarios-mode K4659 at F422-routed WHERE 1005#4#02"
+    },
+    {
+      "time": "11:34:39.157",
+      "t": 8.523,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*300##",
+      "who": 1
+    },
+    {
+      "time": "11:34:39.209",
+      "t": 8.575,
+      "direction": "tx",
+      "raw": "*#1*1003#4#02*6##",
+      "who": 1,
+      "note": "Startup illuminance poll for Scenarios-mode K4659 at F422-routed WHERE 1003#4#02"
+    },
+    {
+      "time": "11:34:39.382",
+      "t": 8.748,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1690##",
+      "who": 1
+    },
+    {
+      "time": "11:34:39.434",
+      "t": 8.8,
+      "direction": "tx",
+      "raw": "*#1*1006#4#02*6##",
+      "who": 1,
+      "note": "Startup illuminance poll for Scenarios-mode K4659 at F422-routed WHERE 1006#4#02"
+    },
+    {
+      "time": "11:34:39.574",
+      "t": 8.94,
+      "direction": "rx",
+      "raw": "*#1*1006#4#02*6*199##",
+      "who": 1
+    },
+    {
+      "time": "11:34:39.626",
+      "t": 8.992,
+      "direction": "tx",
+      "raw": "*#1*1002#4#02*6##",
+      "who": 1,
+      "note": "Startup illuminance poll for Scenarios-mode K4659 at F422-routed WHERE 1002#4#02"
+    },
+    {
+      "time": "11:34:39.782",
+      "t": 9.148,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2916##",
+      "who": 1
+    },
+    {
+      "time": "11:35:02.126",
+      "t": 31.492,
+      "direction": "rx",
+      "raw": "*#1*1006#4#02*6*197##",
+      "who": 1
+    },
+    {
+      "time": "11:35:19.263",
+      "t": 48.629,
+      "direction": "tx",
+      "raw": "*#1*1005#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:35:19.437",
+      "t": 48.803,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:36:38.766",
+      "t": 128.132,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1580##",
+      "who": 1
+    },
+    {
+      "time": "11:36:52.758",
+      "t": 142.124,
+      "direction": "tx",
+      "raw": "*#1*1002#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:36:52.902",
+      "t": 142.268,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:36:54.318",
+      "t": 143.684,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2588##",
+      "who": 1
+    },
+    {
+      "time": "11:37:08.222",
+      "t": 157.588,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*283##",
+      "who": 1
+    },
+    {
+      "time": "11:37:36.805",
+      "t": 186.171,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2279##",
+      "who": 1
+    },
+    {
+      "time": "11:37:40.877",
+      "t": 190.243,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1528##",
+      "who": 1
+    },
+    {
+      "time": "11:37:41.373",
+      "t": 190.739,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*310##",
+      "who": 1
+    },
+    {
+      "time": "11:37:44.773",
+      "t": 194.139,
+      "direction": "rx",
+      "raw": "*#1*1006#4#02*6*191##",
+      "who": 1
+    },
+    {
+      "time": "11:37:49.479",
+      "t": 198.845,
+      "direction": "tx",
+      "raw": "*#1*1005#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:37:49.645",
+      "t": 199.011,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:37:54.727",
+      "t": 204.093,
+      "direction": "rx",
+      "raw": "*#1*1001*6*2779##",
+      "who": 1
+    },
+    {
+      "time": "11:38:01.678",
+      "t": 211.044,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2448##",
+      "who": 1
+    },
+    {
+      "time": "11:38:21.366",
+      "t": 230.732,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2963##",
+      "who": 1
+    },
+    {
+      "time": "11:38:27.999",
+      "t": 237.365,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*290##",
+      "who": 1
+    },
+    {
+      "time": "11:38:32.678",
+      "t": 242.044,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1478##",
+      "who": 1
+    },
+    {
+      "time": "11:39:03.968",
+      "t": 273.334,
+      "direction": "tx",
+      "raw": "*#1*1002#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:39:04.134",
+      "t": 273.5,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:39:22.485",
+      "t": 291.851,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2507##",
+      "who": 1
+    },
+    {
+      "time": "11:39:44.575",
+      "t": 313.941,
+      "direction": "tx",
+      "raw": "*#1*1003#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:39:44.734",
+      "t": 314.1,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:39:50.350",
+      "t": 319.716,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1348##",
+      "who": 1
+    },
+    {
+      "time": "11:39:53.230",
+      "t": 322.596,
+      "direction": "rx",
+      "raw": "*#1*1006#4#02*6*180##",
+      "who": 1
+    },
+    {
+      "time": "11:40:02.911",
+      "t": 332.277,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2243##",
+      "who": 1
+    },
+    {
+      "time": "11:40:15.190",
+      "t": 344.556,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1199##",
+      "who": 1
+    },
+    {
+      "time": "11:40:53.236",
+      "t": 382.602,
+      "direction": "tx",
+      "raw": "*#1*1003#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:40:53.414",
+      "t": 382.78,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:41:15.473",
+      "t": 404.839,
+      "direction": "tx",
+      "raw": "*#1*1002#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:41:15.638",
+      "t": 405.004,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:41:18.534",
+      "t": 407.9,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2023##",
+      "who": 1
+    },
+    {
+      "time": "11:41:23.134",
+      "t": 412.5,
+      "direction": "tx",
+      "raw": "*#1*1005#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:41:23.301",
+      "t": 412.667,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:41:25.206",
+      "t": 414.572,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*257##",
+      "who": 1
+    },
+    {
+      "time": "11:41:34.086",
+      "t": 423.452,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2371##",
+      "who": 1
+    },
+    {
+      "time": "11:41:53.182",
+      "t": 442.548,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*295##",
+      "who": 1
+    },
+    {
+      "time": "11:42:25.894",
+      "t": 475.26,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2138##",
+      "who": 1
+    },
+    {
+      "time": "11:42:33.581",
+      "t": 482.947,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*281##",
+      "who": 1
+    },
+    {
+      "time": "11:42:53.502",
+      "t": 502.868,
+      "direction": "rx",
+      "raw": "*#1*1006#4#02*6*167##",
+      "who": 1
+    },
+    {
+      "time": "11:42:53.878",
+      "t": 503.244,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*1959##",
+      "who": 1
+    },
+    {
+      "time": "11:43:05.942",
+      "t": 515.308,
+      "direction": "rx",
+      "raw": "*#1*1001*6*2757##",
+      "who": 1
+    },
+    {
+      "time": "11:43:08.134",
+      "t": 517.5,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1084##",
+      "who": 1
+    },
+    {
+      "time": "11:43:42.542",
+      "t": 551.908,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*1838##",
+      "who": 1
+    },
+    {
+      "time": "11:43:43.192",
+      "t": 552.558,
+      "direction": "tx",
+      "raw": "*#1*1002#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:43:43.358",
+      "t": 552.724,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:43:53.127",
+      "t": 562.493,
+      "direction": "tx",
+      "raw": "*#1*1005#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:43:53.310",
+      "t": 562.676,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:45:02.318",
+      "t": 631.684,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*1991##",
+      "who": 1
+    },
+    {
+      "time": "11:45:08.680",
+      "t": 638.046,
+      "direction": "tx",
+      "raw": "*#1*1001*7##",
+      "who": 1
+    },
+    {
+      "time": "11:45:08.799",
+      "t": 638.165,
+      "direction": "rx",
+      "raw": "*#1*1001*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:45:15.167",
+      "t": 644.533,
+      "direction": "tx",
+      "raw": "*#1*1003#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:45:15.334",
+      "t": 644.7,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:45:56.918",
+      "t": 686.284,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1169##",
+      "who": 1
+    },
+    {
+      "time": "11:46:08.360",
+      "t": 697.726,
+      "direction": "tx",
+      "raw": "*#1*1002#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:46:08.534",
+      "t": 697.9,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:46:23.598",
+      "t": 712.964,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*302##",
+      "who": 1
+    },
+    {
+      "time": "11:46:28.327",
+      "t": 717.693,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2410##",
+      "who": 1
+    },
+    {
+      "time": "11:46:28.801",
+      "t": 718.167,
+      "direction": "tx",
+      "raw": "*#1*1001*7##",
+      "who": 1
+    },
+    {
+      "time": "11:46:28.918",
+      "t": 718.284,
+      "direction": "rx",
+      "raw": "*#1*1001*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:46:39.374",
+      "t": 728.74,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1325##",
+      "who": 1
+    },
+    {
+      "time": "11:46:48.709",
+      "t": 738.075,
+      "direction": "rx",
+      "raw": "*#1*1006#4#02*6*184##",
+      "who": 1
+    },
+    {
+      "time": "11:47:06.489",
+      "t": 755.855,
+      "direction": "tx",
+      "raw": "*#1*1005#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:47:06.678",
+      "t": 756.044,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:47:56.879",
+      "t": 806.245,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*263##",
+      "who": 1
+    },
+    {
+      "time": "11:48:02.278",
+      "t": 811.644,
+      "direction": "rx",
+      "raw": "*#1*1006#4#02*6*174##",
+      "who": 1
+    },
+    {
+      "time": "11:48:10.926",
+      "t": 820.292,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2225##",
+      "who": 1
+    },
+    {
+      "time": "11:48:17.119",
+      "t": 826.485,
+      "direction": "rx",
+      "raw": "*#1*1001*6*2779##",
+      "who": 1
+    },
+    {
+      "time": "11:48:26.784",
+      "t": 836.15,
+      "direction": "tx",
+      "raw": "*#1*1002#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:48:26.950",
+      "t": 836.316,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:48:35.214",
+      "t": 844.58,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*288##",
+      "who": 1
+    },
+    {
+      "time": "11:48:52.382",
+      "t": 861.748,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2507##",
+      "who": 1
+    },
+    {
+      "time": "11:49:16.885",
+      "t": 886.251,
+      "direction": "rx",
+      "raw": "*#1*1006#4#02*6*186##",
+      "who": 1
+    },
+    {
+      "time": "11:49:31.286",
+      "t": 900.652,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1405##",
+      "who": 1
+    },
+    {
+      "time": "11:49:52.055",
+      "t": 921.421,
+      "direction": "tx",
+      "raw": "*#1*1003#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:49:52.223",
+      "t": 921.589,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:50:09.055",
+      "t": 938.421,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*6*2737##",
+      "who": 1
+    },
+    {
+      "time": "11:50:40.614",
+      "t": 969.98,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*312##",
+      "who": 1
+    },
+    {
+      "time": "11:51:08.654",
+      "t": 998.02,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1453##",
+      "who": 1
+    },
+    {
+      "time": "11:51:11.894",
+      "t": 1001.26,
+      "direction": "rx",
+      "raw": "*#1*1006#4#02*6*194##",
+      "who": 1
+    },
+    {
+      "time": "11:51:32.430",
+      "t": 1021.796,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*302##",
+      "who": 1
+    },
+    {
+      "time": "11:51:47.367",
+      "t": 1036.733,
+      "direction": "tx",
+      "raw": "*#1*41#4#02*6##",
+      "who": 1,
+      "note": "Manual illuminance (DIMENSION 6) query to Stand-alone K4659 at 41#4#02 (A=4, PL=1, I=2)"
+    },
+    {
+      "time": "11:51:47.534",
+      "t": 1036.9,
+      "direction": "rx",
+      "raw": "*#1*00#4#02*6*253##",
+      "who": 1,
+      "note": "Stand-alone K4659 replies with anonymous WHERE=00#4#02 (253 lx) on event session ~162-170 ms later"
+    },
+    {
+      "time": "11:51:57.208",
+      "t": 1046.574,
+      "direction": "tx",
+      "raw": "*#1*1001*7##",
+      "who": 1
+    },
+    {
+      "time": "11:51:57.302",
+      "t": 1046.668,
+      "direction": "rx",
+      "raw": "*#1*1001*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:52:02.341",
+      "t": 1051.707,
+      "direction": "tx",
+      "raw": "*#1*41#4#02*6##",
+      "who": 1,
+      "note": "Manual illuminance (DIMENSION 6) query to Stand-alone K4659 at 41#4#02 (A=4, PL=1, I=2)"
+    },
+    {
+      "time": "11:52:02.511",
+      "t": 1051.877,
+      "direction": "rx",
+      "raw": "*#1*00#4#02*6*253##",
+      "who": 1,
+      "note": "Stand-alone K4659 replies with anonymous WHERE=00#4#02 (253 lx) on event session ~162-170 ms later"
+    },
+    {
+      "time": "11:52:08.893",
+      "t": 1058.259,
+      "direction": "tx",
+      "raw": "*#1*41#4#02*6##",
+      "who": 1,
+      "note": "Manual illuminance (DIMENSION 6) query to Stand-alone K4659 at 41#4#02 (A=4, PL=1, I=2)"
+    },
+    {
+      "time": "11:52:09.055",
+      "t": 1058.421,
+      "direction": "rx",
+      "raw": "*#1*00#4#02*6*253##",
+      "who": 1,
+      "note": "Stand-alone K4659 replies with anonymous WHERE=00#4#02 (253 lx) on event session ~162-170 ms later"
+    },
+    {
+      "time": "11:52:13.901",
+      "t": 1063.267,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*281##",
+      "who": 1
+    },
+    {
+      "time": "11:52:15.767",
+      "t": 1065.133,
+      "direction": "tx",
+      "raw": "*#1*1002#4#02*7##",
+      "who": 1
+    },
+    {
+      "time": "11:52:15.958",
+      "t": 1065.324,
+      "direction": "rx",
+      "raw": "*#1*1002#4#02*7*0*0*5##",
+      "who": 1
+    },
+    {
+      "time": "11:52:44.998",
+      "t": 1094.364,
+      "direction": "rx",
+      "raw": "*#1*1005#4#02*6*320##",
+      "who": 1
+    },
+    {
+      "time": "11:52:47.070",
+      "t": 1096.436,
+      "direction": "rx",
+      "raw": "*#1*1003#4#02*6*1528##",
+      "who": 1
+    }
+  ]
+}

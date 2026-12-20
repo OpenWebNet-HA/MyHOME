@@ -7,9 +7,11 @@ import pytest
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_MAC
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 
 from custom_components.myhome.const import (
     CONF_FILE_PATH,
+    DOMAIN,
 )
 from custom_components.myhome.legacy_yaml import (
     _read_legacy_yaml,
@@ -19,15 +21,20 @@ from custom_components.myhome.legacy_yaml import (
 
 
 @pytest.fixture
-def mock_hass(tmp_path):
-    """Create a minimal mock HomeAssistant instance without spinning up core."""
-    hass = MagicMock(spec=HomeAssistant)
-    hass.config = MagicMock()
-    hass.config.path = MagicMock(side_effect=lambda p: str(tmp_path / p))
-    hass.async_add_executor_job = AsyncMock(side_effect=lambda f, *args: f(*args))
-    hass.config_entries = MagicMock()
-    hass.config_entries.async_entries = MagicMock(return_value=[])
-    return hass
+def mock_hass(hass, tmp_path):
+    """Run file jobs inline but use Home Assistant's real issue registry."""
+    mock = MagicMock(spec=HomeAssistant)
+    mock.data = hass.data
+    mock.config = MagicMock()
+    mock.config.path = MagicMock(side_effect=lambda p: str(tmp_path / p))
+    mock.async_add_executor_job = AsyncMock(side_effect=lambda f, *args: f(*args))
+    mock.config_entries = MagicMock()
+    mock.config_entries.async_entries = MagicMock(return_value=[])
+    return mock
+
+
+def _parse_issue(hass, entry):
+    return ir.async_get(hass).async_get_issue(DOMAIN, f"legacy_yaml_parse_error_{entry.entry_id}")
 
 
 @pytest.fixture
@@ -170,6 +177,18 @@ async def test_legacy_yaml_top_level_platforms_multi_gateway_rejected(
 
     # Must be empty because config was rejected
     assert len(configured_platforms["light"]) == 0
+    issue = _parse_issue(mock_hass, base_entry)
+    assert issue.translation_placeholders["path"] == str(yaml_file)
+    assert "gateway MAC" in issue.translation_placeholders["error"]
+    assert "2 gateways" in issue.translation_placeholders["error"]
+
+    yaml_file.write_text(
+        "00:03:50:81:22:33:\n  light:\n    kitchen:\n      where: '15'\n      name: Kitchen\n",
+        encoding="utf-8",
+    )
+    await load_legacy_myhome_yaml(mock_hass, base_entry, configured_platforms)
+    assert _parse_issue(mock_hass, base_entry) is None
+    assert configured_platforms["light"]["15"]["name"] == "Kitchen"
 
 
 # ── 3. MAC Key Matching (Table-Driven) ──────────────────────────────────────
@@ -258,8 +277,9 @@ async def test_legacy_yaml_device_normalization_and_routing(mock_hass, base_entr
 # ── 5. Error Handling & Edge Cases ──────────────────────────────────────────
 
 
-async def test_legacy_yaml_syntax_error(mock_hass, base_entry, tmp_path):
-    """Syntax error in myhome.yaml logs error and does not raise."""
+@pytest.mark.parametrize("replacement", [None, "", "null\n", "{}\n"])
+async def test_legacy_yaml_syntax_error(mock_hass, base_entry, tmp_path, replacement):
+    """A syntax error raises a repair until the file is removed or emptied."""
     yaml_file = tmp_path / "myhome.yaml"
     yaml_file.write_text("00:03:50:81:22:33: [invalid yaml structure: {", encoding="utf-8")
     configured_platforms = _make_configured_platforms()
@@ -268,17 +288,41 @@ async def test_legacy_yaml_syntax_error(mock_hass, base_entry, tmp_path):
     await load_legacy_myhome_yaml(mock_hass, base_entry, configured_platforms)
     for plat_dict in configured_platforms.values():
         assert len(plat_dict) == 0
+    issue = _parse_issue(mock_hass, base_entry)
+    assert issue.translation_placeholders["path"] == str(yaml_file)
+    assert issue.translation_placeholders["gateway"] == base_entry.data[CONF_MAC]
+    assert "line" in issue.translation_placeholders["error"]
+
+    if replacement is None:
+        yaml_file.unlink()
+    else:
+        yaml_file.write_text(replacement, encoding="utf-8")
+    await load_legacy_myhome_yaml(mock_hass, base_entry, configured_platforms)
+    assert _parse_issue(mock_hass, base_entry) is None
 
 
-async def test_legacy_yaml_non_dict_content(mock_hass, base_entry, tmp_path):
-    """File containing valid YAML that is not a dictionary is ignored cleanly."""
+@pytest.mark.parametrize("content", ["- item1\n- item2\n", "a scalar", "false", "0"])
+async def test_legacy_yaml_non_dict_content(mock_hass, base_entry, tmp_path, content):
+    """YAML lists and scalars cannot define gateway sections."""
     yaml_file = tmp_path / "myhome.yaml"
-    yaml_file.write_text("- item1\n- item2\n", encoding="utf-8")
+    yaml_file.write_text(content, encoding="utf-8")
     configured_platforms = _make_configured_platforms()
 
     await load_legacy_myhome_yaml(mock_hass, base_entry, configured_platforms)
+    assert "mapping" in _parse_issue(mock_hass, base_entry).translation_placeholders["error"]
     for plat_dict in configured_platforms.values():
         assert len(plat_dict) == 0
+
+
+@pytest.mark.parametrize("key", ["host", "port", "password"])
+async def test_legacy_yaml_rejected_gateway_options(mock_hass, base_entry, tmp_path, key):
+    """The repair identifies the invalid key without exposing a gateway credential."""
+    yaml_file = tmp_path / "myhome.yaml"
+    yaml_file.write_text(f"00:03:50:81:22:33:\n  {key}: supersecret\n", encoding="utf-8")
+    await load_legacy_myhome_yaml(mock_hass, base_entry, _make_configured_platforms())
+    placeholders = _parse_issue(mock_hass, base_entry).translation_placeholders
+    assert key in placeholders["error"]
+    assert "supersecret" not in str(placeholders)
 
 
 def test_read_legacy_yaml_helper(tmp_path):
@@ -316,12 +360,26 @@ def test_read_legacy_yaml_helper(tmp_path):
 
 async def test_legacy_yaml_executor_exception(mock_hass, base_entry):
     """When executor job raises an unexpected error, loader logs and returns cleanly."""
+    base_entry.options = {CONF_FILE_PATH: "/stale/path/myhome.yaml"}
     mock_hass.async_add_executor_job.side_effect = RuntimeError("Executor disk failure")
     configured_platforms = _make_configured_platforms()
 
     await load_legacy_myhome_yaml(mock_hass, base_entry, configured_platforms)
+    assert _parse_issue(mock_hass, base_entry).translation_placeholders == {
+        "gateway": base_entry.data[CONF_MAC],
+        "path": "/stale/path/myhome.yaml",
+        "error": "Executor disk failure",
+    }
     for plat_dict in configured_platforms.values():
         assert len(plat_dict) == 0
+
+    # When a different file was actually read, update the same issue with that path.
+    mock_hass.async_add_executor_job.side_effect = None
+    mock_hass.async_add_executor_job.return_value = ("/config/myhome.yaml", None, OSError("Denied"))
+    await load_legacy_myhome_yaml(mock_hass, base_entry, configured_platforms)
+    placeholders = _parse_issue(mock_hass, base_entry).translation_placeholders
+    assert placeholders["path"] == "/config/myhome.yaml"
+    assert placeholders["error"] == "Denied"
 
 
 async def test_legacy_yaml_mac_key_fallback_branches(mock_hass, base_entry, tmp_path):
@@ -384,6 +442,9 @@ async def test_legacy_yaml_section_of_another_gateway_does_not_warn(
 ):
     """With two gateways, a file that only has the other gateway's section is not a mismatch."""
     yaml_file = tmp_path / "myhome.yaml"
+    yaml_file.write_text("light: [", encoding="utf-8")
+    await load_legacy_myhome_yaml(mock_hass, base_entry, _make_configured_platforms())
+    assert _parse_issue(mock_hass, base_entry) is not None
     yaml_file.write_text(
         "'00:03:50:99:99:99':\n  light:\n    hallway:\n      where: '21'\n      name: 'Hallway'\n",
         encoding="utf-8",
@@ -400,6 +461,7 @@ async def test_legacy_yaml_section_of_another_gateway_does_not_warn(
         await load_legacy_myhome_yaml(mock_hass, base_entry, configured_platforms)
 
     assert not [r for r in caplog.records if r.levelname == "WARNING" and "myhome.yaml" in r.getMessage()]
+    assert _parse_issue(mock_hass, base_entry) is None
 
 
 def _other_entry(mac: str | None) -> ConfigEntry:
@@ -498,6 +560,7 @@ async def test_legacy_yaml_malformed_section_key_is_a_parse_error_not_a_mismatch
     assert configured_platforms["light"] == {}
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     assert len(errors) == 1 and "Invalid MAC address" in errors[0]
+    assert "Invalid MAC address" in _parse_issue(mock_hass, base_entry).translation_placeholders["error"]
     assert _myhome_warnings(caplog) == []
 
 

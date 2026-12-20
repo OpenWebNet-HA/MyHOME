@@ -196,6 +196,9 @@ if not hasattr(OWNSoundEvent, "volume_step_delta"):  # pragma: no cover - PyPI O
     setattr(OWNSoundEvent, "volume_step_delta", property(_sound_step_delta))
 
 __all__ = [
+    "ZIGBEE_BROADCAST_WHERE_RE",
+    "ZIGBEE_GROUP_WHERE_RE",
+    "ZIGBEE_UNICAST_WHERE_RE",
     "area_of_where",
     "automation_dim10_info",
     "bus_interface_from_message",
@@ -207,7 +210,10 @@ __all__ = [
     "central_unit_season",
     "central_unit_where",
     "contact_where_aliases",
+    "controlled_zone_address",
+    "controlled_zone_parts",
     "diagnose_apl_where",
+    "effective_message_where",
     "encode_apl_where",
     "expose_message_where",
     "four_zone_central_where",
@@ -226,11 +232,15 @@ __all__ = [
     "is_thermo_pump_where",
     "is_valid_hs_tuple",
     "is_valid_rgb_tuple",
+    "is_zigbee_where",
     "normalize_expose_where",
     "normalize_where",
     "padded_contact_where",
     "parse_apl_where",
     "parse_thermo_actuator_where",
+    "parse_who22_zone_where",
+    "parse_zigbee_group_where",
+    "parse_zigbee_where",
     "split_zone_routing",
     "thermo_dim19_status",
     "thermo_dim20_actuator_target",
@@ -247,8 +257,95 @@ __all__ = [
     "validate_standalone_zones",
     "validate_thermo_trigger_command",
     "where_param",
+    "who22_event_zone",
+    "who22_speaker_address",
     "zone_number",
 ]
+
+
+ZIGBEE_UNICAST_WHERE_RE = re.compile(r"^(\d{1,10})(\d{2})#9$", re.ASCII)
+ZIGBEE_GROUP_WHERE_RE = re.compile(r"^#([1-9]\d*)#9$", re.ASCII)
+ZIGBEE_BROADCAST_WHERE_RE = re.compile(r"^0(?:#(\d{2}))?#9$", re.ASCII)
+
+
+def parse_zigbee_where(
+    where: str | None,
+    address_family: str | None = None,
+) -> tuple[str, str] | None:
+    """Split ZigBee unicast ``<ADDR><UNIT>#9`` into ``('<ADDR>', '<UNIT>')`` under ``address_family='zigbee'``.
+
+    Enforces ``OWNd``'s 32-bit unsigned node-address bounds (``1..4294967295``).
+    Contextless strings (``address_family=None``) and wired SCS strings
+    (``address_family='scs'``) return ``None`` so wired ``Z#N`` actuator
+    strings like ``012#9`` never misclassify as ZigBee.
+    """
+    if address_family != "zigbee" or not isinstance(where, str) or "#4#" in where:
+        return None
+    match = ZIGBEE_UNICAST_WHERE_RE.fullmatch(where.strip())
+    if match is None:
+        return None
+    addr, unit = match.group(1), match.group(2)
+    if not (1 <= int(addr) <= 4294967295):
+        return None
+    return addr, unit
+
+
+def parse_zigbee_group_where(
+    where: str | None,
+    address_family: str | None = None,
+) -> int | None:
+    """Parse ZigBee group ``#<G>#9`` (``1..65535``) into ``int G`` under ``address_family='zigbee'``."""
+    if address_family != "zigbee" or not isinstance(where, str):
+        return None
+    match = ZIGBEE_GROUP_WHERE_RE.fullmatch(where.strip())
+    if match is None:
+        return None
+    grp = int(match.group(1))
+    return grp if 1 <= grp <= 65535 else None
+
+
+def is_zigbee_where(
+    where: str | None,
+    address_family: str | None = None,
+) -> bool:
+    """Return True if ``where`` carries an OpenZigBee ``#9`` suffix under ``address_family='zigbee'``.
+
+    Contextless strings (``address_family=None``) and wired SCS strings
+    (``address_family='scs'``) return ``False``. Excludes wired SCS group 9
+    (``#9``) and F422 interface routing (``...#4#09`` / ``...#4#9``).
+    """
+    if address_family != "zigbee" or not isinstance(where, str):
+        return False
+    candidate = where.strip()
+    if not candidate.endswith("#9") or "#4#" in candidate:
+        return False
+    return (
+        parse_zigbee_where(candidate, address_family=address_family) is not None
+        or parse_zigbee_group_where(candidate, address_family=address_family) is not None
+        or ZIGBEE_BROADCAST_WHERE_RE.fullmatch(candidate) is not None
+    )
+
+
+def effective_message_where(
+    message: Any,
+    *,
+    address_family: str | None = None,
+) -> str | None:
+    """Context-gated WHERE of a message: ``zigbee_where`` when ZigBee, else ``message.where``."""
+    if getattr(message, "is_zigbee", False) is True:
+        zb_where = getattr(message, "zigbee_where", None)
+        if isinstance(zb_where, str) and zb_where:
+            return zb_where
+    raw = getattr(message, "where", None)
+    if not (isinstance(raw, (str, int)) and not isinstance(raw, bool) and str(raw)):
+        return None
+    raw_str = str(raw)
+    if address_family == "zigbee" and getattr(message, "who", None) in (1, 2, 13):
+        wp = where_param(message)
+        candidate = f"{raw_str}#{'#'.join(str(p) for p in wp)}" if wp else raw_str
+        if is_zigbee_where(candidate, address_family="zigbee"):
+            return candidate
+    return raw_str
 
 
 def is_actuator_where(where: str) -> bool:
@@ -279,8 +376,22 @@ def is_actuator_where(where: str) -> bool:
 
 
 def zone_number(where: str) -> str:
-    """The zone without a legacy ``4-`` prefix or ``#``: ``"#0"`` -> ``"0"``, ``"4-12"`` -> ``"12"``."""
-    return where.removeprefix("4-").replace("#", "")
+    """Keep compound identities intact. Only simple zones lose their leading hash."""
+    clean = where.removeprefix("4-")
+    return clean if "#" in clean.removeprefix("#") else clean.removeprefix("#")
+
+
+def controlled_zone_parts(where: str) -> tuple[str, str] | None:
+    """Canonical (zone, controller) for a compound WHO 4 zone without routing."""
+    match = re.fullmatch(r"#(0?[1-9]|[1-9][0-9])#(0?[1-9]|[1-9][0-9])", where.removeprefix("4-"))
+    return (str(int(match[1])), str(int(match[2]))) if match else None
+
+
+def controlled_zone_address(message: Any) -> str | None:
+    """Reassemble the compound identity split across WHERE and its parameters by OWNd."""
+    if (zone := four_zone_controlled_zone(message)) is None:
+        return None
+    return f"#{zone}#{int(_where_params(message)[0])}"
 
 
 def canonical_thermo_zone(where: str) -> str | None:
@@ -867,7 +978,11 @@ def contact_where_aliases(where: str) -> list[str]:
     return list(dict.fromkeys(candidates))
 
 
-def normalize_expose_where(who: int, where: str | int | None) -> str:
+def normalize_expose_where(
+    who: int,
+    where: str | int | None,
+    address_family: str | None = None,
+) -> str:
     """Return canonical WHERE string for an expose binding on ``who``."""
     raw = str(where if where is not None else "").strip()
     if who == 13 or not raw:
@@ -879,6 +994,8 @@ def normalize_expose_where(who: int, where: str | int | None) -> str:
             return bare
         return clean
     if who in (1, 2, 14):
+        if who in (1, 2) and is_zigbee_where(raw, address_family=address_family):
+            return raw
         # OWNd keeps `0004` as typed (OWNd#123); the gateways only accept and
         # report an area-0 point in two digits, so the MyHOME boundary spells
         # it `04` (#147). Silent: the yaml / UI value is validated elsewhere.
@@ -897,7 +1014,12 @@ def expose_message_where(message: Any) -> str:
     raw_str = str(raw_where).strip()
     tail = where_param(message)
     full_str = f"{raw_str}#{'#'.join(str(p) for p in tail)}" if tail else raw_str
-    return normalize_expose_where(who, full_str) if isinstance(who, int) else full_str
+    address_family = "zigbee" if getattr(message, "is_zigbee", False) is True else None
+    return (
+        normalize_expose_where(who, full_str, address_family=address_family)
+        if isinstance(who, int)
+        else full_str
+    )
 
 
 _THERMO_ACTUATOR_WHERE_RE = re.compile(
@@ -1146,7 +1268,7 @@ def _decode_thermo_output_code(
       ``17B40230F9`` control frame); supported on Dimension 19, Dimension 20, and
       ``#20`` on ``MyHomeServer1`` (``028206``) and ``F461`` (``020011``). Short 4-byte
       inbound ``$17B7<DST>3<ACT><VAL>\r`` (2-digit UART PIC) /
-      ``$017B7<DST>3<ACT><VAL>\r`` (3-digit RPMsg PIC on ``F460``/``F461``) translates
+      ``$017B7<DST>3<ACT><VAL>\r`` (3-digit RPMsg PIC on ``F461``) translates
       to Dimension 20 (``*#4*Z#N*20*...##``) only (``$04B7...`` is an outbound prefix);
       Dimension 19 ``100..200`` on ``MyHomeServer1`` ``028206`` / ``F461`` ``020011``
       comes only from extended 8-byte zone valve replies
@@ -1607,3 +1729,63 @@ def validate_thermo_trigger_command(raw: str | None) -> str:
         raise ValueError(f"Invalid OpenWebNet command frame: {frame}")
     return frame
 
+
+def message_is_broadcast_where(message: Any) -> bool:
+    """Return True when ``message`` carries an anonymous/broadcast WHERE (``0`` or ``00``, optionally ``#4#IF``)."""
+    raw = getattr(message, "where", None)
+    if not raw:
+        return getattr(message, "is_general", False) is True
+    clean = str(raw).split("-")[-1]
+    return not clean.startswith("#") and clean.split("#")[0] in ("0", "00")
+
+
+def parse_who22_zone_where(raw: str) -> str | None:
+    """Parse a WHO=22 speaker/zone-control WHERE (``3#A#P`` or ``5#3#A#P``) into ``EA``.
+
+    Both ``A`` and ``P`` are single ASCII digits ``0``..``9``; broadcast ``0#0``
+    (``3#0#0`` / ``5#3#0#0``) is rejected and returns ``None``.
+    """
+    text = raw.strip()
+    parts = text.split("#")
+    if len(parts) == 3 and parts[0] == "3":
+        area_tok, point_tok = parts[1], parts[2]
+    elif len(parts) == 4 and parts[0] == "5" and parts[1] == "3":
+        area_tok, point_tok = parts[2], parts[3]
+    else:
+        return None
+    if (
+        len(area_tok) == 1
+        and len(point_tok) == 1
+        and _is_ascii_uint(area_tok)
+        and _is_ascii_uint(point_tok)
+        and not (area_tok == "0" and point_tok == "0")
+    ):
+        return f"{area_tok}{point_tok}"
+    return None
+
+
+def who22_event_zone(message: Any) -> str | None:
+    """Extract canonical two-digit zone ``EA`` from a WHO=22 speaker or zone-control frame.
+
+    Handles both OWNd's split representation (``where="3"``, ``where_param=["A", "P"]``;
+    ``where="5"``, ``where_param=["3", "A", "P"]``) and pre-joined test strings
+    (``where="3#A#P"``). Never misparses Area 4 (``3#4#P``) as an F422 ``#4#II`` suffix.
+    """
+    if str(getattr(message, "who", "")) != "22":
+        return None
+    raw_where = getattr(message, "where", None)
+    if not raw_where:
+        return None
+    where_str = str(raw_where).strip()
+    if "#" not in where_str:
+        params = _where_params(message)
+        if params:
+            where_str = f"{where_str}#{'#'.join(params)}"
+    return parse_who22_zone_where(where_str)
+
+
+def who22_speaker_address(zone: str) -> str | None:
+    """Format a canonical two-digit audio zone ``EA`` (``01``..``99``) as WHO=22 ``3#E#A``."""
+    if len(zone) == 2 and _is_ascii_uint(zone) and zone != "00":
+        return f"3#{zone[0]}#{zone[1]}"
+    return None

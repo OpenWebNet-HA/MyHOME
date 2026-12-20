@@ -8,7 +8,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.cover import ATTR_POSITION, ATTR_TILT_POSITION
 from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
@@ -23,7 +22,15 @@ from .cover_motion import (
     tilt_semantic_opening,
 )
 from .myhome_device import bind_entity_lifecycle
-from .where_grammar import canonical_point_spelling, normalize_where
+from .typing_compat import (
+    COVER_SERVICE_ARG_POSITION,
+    COVER_SERVICE_ARG_TILT_POSITION,
+)
+from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
+    canonical_point_spelling,
+    normalize_where,
+)
 
 if TYPE_CHECKING:
     from .cover import MyHOMECover
@@ -83,7 +90,7 @@ class CoverScope:
         """The scope a WHERE addresses, or ``None`` for a point-to-point address."""
         where = str(where)
         norm_iface = _normalize_scope_iface(interface)
-        if where == "0":
+        if where == "0" or ZIGBEE_BROADCAST_WHERE_RE.fullmatch(where) is not None:
             return cls("general", where, norm_iface)
         if where in _AREA_WHERES:
             return cls("area", where, norm_iface)
@@ -99,6 +106,14 @@ class CoverScope:
         own_iface = _normalize_scope_iface(self.interface)
         cov_iface = _normalize_scope_iface(cover._interface)
         if self.kind == "general":
+            zb_bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(self.where)
+            if zb_bcast is not None:
+                bcast_unit = zb_bcast.group(1) or "00"
+                return (
+                    cov_iface is None
+                    and cover._zb_parts is not None
+                    and (bcast_unit == "00" or cover._zb_parts[1] == bcast_unit)
+                )
             # as relay_general delivers it; behind an interface, that interface's covers
             return own_iface is None or cov_iface == own_iface
         if self.kind == "area":
@@ -147,6 +162,14 @@ class CoverFamily:
             scopes.append(own)
         return [c._device_id for c in self._covers if any(s.contains(c) for s in scopes)]
 
+    def group_members(self, where: str, interface: str | None) -> frozenset[str] | None:
+        """The address keys `myhome.yaml` declares for a group, or None when no group cover declares any."""
+        declared = frozenset[str]().union(*(
+            c.scope.members for c in self._covers
+            if c.scope is not None and c.scope.kind == "group" and (c.scope.where, c.scope.interface) == (where, interface)
+        ))
+        return declared or None
+
     @callback
     def membership_changed(self) -> None:
         """A cover joined or left Home Assistant: every scope cover re-resolves whom it follows."""
@@ -178,6 +201,7 @@ class MyHOMEScopeCover(MyHOMECover):
         self._run_timeout_direction: str | None = None
         super().__init__(*args, **kwargs)
         self.scope = scope
+        self._refresh_device_info()
         self._attr_extra_state_attributes["scope"] = scope.kind
         self._unsub_members: CALLBACK_TYPE | None = None
         self._pulse_followers: list[MyHOMECover] = []
@@ -492,8 +516,8 @@ class MyHOMEScopeCover(MyHOMECover):
     async def async_set_cover_position(self, **kwargs: Any) -> None:
         if all_fan_out := self._fan_out_position_members():
             members = list(all_fan_out)
-            if ATTR_POSITION in kwargs:
-                target_pos = kwargs[ATTR_POSITION]
+            if COVER_SERVICE_ARG_POSITION in kwargs:
+                target_pos = kwargs[COVER_SERVICE_ARG_POSITION]
                 if 0 < target_pos < 100:
                     runnable = [
                         m
@@ -746,9 +770,11 @@ class MyHOMEScopeCover(MyHOMECover):
         return _mean_position(tilts)
 
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
-        if ATTR_TILT_POSITION not in kwargs:
+        if COVER_SERVICE_ARG_TILT_POSITION not in kwargs:
             return
-        target_tilt = max(0, min(100, int(round(float(kwargs[ATTR_TILT_POSITION])))))
+        target_tilt = max(
+            0, min(100, int(round(float(kwargs[COVER_SERVICE_ARG_TILT_POSITION]))))
+        )
         if all_fan_out := self._fan_out():
             tiltable = self._filter_set_tilt_members(
                 [m for m in all_fan_out if m._slat_tilt], target_tilt
@@ -829,7 +855,9 @@ class MyHOMEScopeCover(MyHOMECover):
                     if action == "open":
                         if self._has_explicit_tilt_geometry:
                             open_pos = self._tilt_geometry.open_position
-                            open_kwargs: dict[str, Any] = {ATTR_TILT_POSITION: open_pos}
+                            open_kwargs: dict[str, Any] = {
+                                COVER_SERVICE_ARG_TILT_POSITION: open_pos
+                            }
                             if 0 < open_pos < 100:
                                 open_kwargs["_home_if_unknown"] = True
                             await member.async_set_cover_tilt_position(**open_kwargs)
@@ -845,7 +873,7 @@ class MyHOMEScopeCover(MyHOMECover):
                                 self._tilt_geometry,
                             )
                             await member.async_set_cover_tilt_position(
-                                **{ATTR_TILT_POSITION: close_target}
+                                **{COVER_SERVICE_ARG_TILT_POSITION: close_target}
                             )
                         else:
                             await member.async_close_cover_tilt(**kwargs)

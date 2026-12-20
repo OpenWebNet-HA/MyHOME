@@ -42,6 +42,7 @@ from .const import (
     CONF_SSDP_LOCATION,
     CONF_UDN,
     IDENTIFICATION_MANUAL,
+    IDENTIFICATION_SERIAL,
     IDENTIFICATION_SSDP,
     IDENTIFICATION_UNKNOWN,
     IDENTIFICATION_WHO13,
@@ -54,7 +55,9 @@ from .const import (
     WHO1013_OBJECT_MODELS,
     WHO1013_OBSERVED_OBJECT_MODELS,
     gateway_model_family,
+    redact_serial_port_for_log,
 )
+from .where_grammar import effective_message_where
 
 # Labels that name no model: an entry carrying one is labelled from the in-band evidence.
 UNTRUSTED_MODEL_LABELS: frozenset[str] = frozenset({"", "generic", "gateway", "unknown"})
@@ -347,11 +350,15 @@ class GatewayIdentityMixin:
 
     @property
     def identification_source(self) -> str:
-        """How the configured model was established (SSDP > manual > WHO=13)."""
+        """How the configured model was established (SSDP / serial > manual > WHO=13)."""
         data = getattr(self.config_entry, "data", None) or {}
         if data.get(CONF_SSDP_LOCATION) or data.get(CONF_UDN):
             return IDENTIFICATION_SSDP
         model_source = data.get("model_source")
+        if model_source == IDENTIFICATION_SERIAL or (
+            getattr(self, "is_serial_transport", False) is True and not model_source
+        ):
+            return IDENTIFICATION_SERIAL
         if model_source == IDENTIFICATION_WHO13:
             return IDENTIFICATION_WHO13
         if model_source == IDENTIFICATION_MANUAL:
@@ -397,7 +404,12 @@ class GatewayIdentityMixin:
 
     def _handle_gateway_diagnostics(self, message: Any) -> None:
         """Handle WHO=13 Gateway Management diagnostic telemetry."""
-        from . import gateway as _gw
+        from . import (  # frenck-ignore: FRENCK-STY-04 - circular import with gateway
+            gateway as _gw,
+        )
+
+        if getattr(message, "is_zigbee", False) is True or effective_message_where(message):
+            return
 
         dim = getattr(message, "dimension", None)
         dim_val = getattr(message, "dimension_value", [])
@@ -420,7 +432,10 @@ class GatewayIdentityMixin:
 
         if dim == 15 and dim_val:
             self._who13["pending_code"] = False
-            self._handle_device_type(str(dim_val[0]))
+            if getattr(self, "is_serial_transport", False) is True:
+                self._who13["code"] = str(dim_val[0])
+            else:
+                self._handle_device_type(str(dim_val[0]))
         elif dim in (23, 24) and dim_val:
             self._who13["kernel" if dim == 23 else "distribution"] = ".".join(str(v) for v in dim_val)
         elif dim == 16:
@@ -485,10 +500,11 @@ class GatewayIdentityMixin:
         """Everything observed so far, each source kept apart."""
         source = self.identification_source
         configured = str(self.gateway.model_name or "") or None
+        is_tech = source in (IDENTIFICATION_SSDP, IDENTIFICATION_SERIAL)
         return GatewayIdentityEvidence(
             manual=configured if source == IDENTIFICATION_MANUAL else None,
-            technical=configured if source == IDENTIFICATION_SSDP else None,
-            technical_source=source if source == IDENTIFICATION_SSDP else None,
+            technical=configured if is_tech else None,
+            technical_source=source if is_tech else None,
             prior_label=configured if source == IDENTIFICATION_WHO13 else None,
             who13_code=self._who13["code"],
             who1013_code=self._who1013["code"],
@@ -569,6 +585,84 @@ class GatewayIdentityMixin:
         else:
             self._set_conflict(None, entry_id)
         self._sync_device_registry_model(model)
+        self.sync_remote_blocked_gateway_issue()
+
+    def sync_remote_blocked_gateway_issue(self, *, allow_create: bool = True) -> None:
+        """Create or clear the unsupported remote-blocked gateway repair issue (e.g. F460 over LAN).
+
+        When ``allow_create`` is False (pre-connection setup check), clears a stale issue once
+        the configured model/host is no longer remote-blocked without logging or re-creating
+        issues during early ``ConfigEntryNotReady`` / ``ConfigEntryAuthFailed`` exits.
+        """
+        from . import gateway as _gw  # noqa: PLC0415
+
+        entry = getattr(self, "config_entry", None)
+        entry_id = getattr(entry, "entry_id", None)
+        if not isinstance(entry_id, str) or not entry_id:
+            return
+        host = getattr(self.gateway, "host", None) or getattr(self, "host", None)
+        host_str = str(host) if host is not None else None
+        model = str(getattr(self.gateway, "model_name", None) or getattr(self, "model", "") or "")
+        firmware = getattr(self.gateway, "firmware", None)
+        firmware_str = firmware if isinstance(firmware, str) else None
+        profile_fn = getattr(self, "_effective_profile", None)
+        effective_profile = (
+            profile_fn() if callable(profile_fn) else getattr(self.gateway, "profile", None)
+        )
+        blocked_model = model
+        blocked_whos = _gw.gateway_remote_blocked_whos(
+            model,
+            host_str,
+            firmware_str,
+            profile=effective_profile,
+        )
+        if not blocked_whos:
+            resolution = getattr(self, "_identity_resolution", None)
+            conflict_reading = getattr(resolution, "conflict_reading", None)
+            if (
+                isinstance(conflict_reading, CodeReading)
+                and conflict_reading.certain
+                and conflict_reading.known
+            ):
+                who13 = getattr(self, "_who13", None)
+                inband_fw = who13.get("firmware") if isinstance(who13, dict) else None
+                conflict_whos = _gw.gateway_remote_blocked_whos(
+                    conflict_reading.canonical,
+                    host_str,
+                    inband_fw if isinstance(inband_fw, str) else None,
+                )
+                if conflict_whos:
+                    blocked_model = conflict_reading.canonical
+                    blocked_whos = conflict_whos
+        if blocked_whos:
+            if not allow_create:
+                return
+            gateway_title = str(
+                getattr(entry, "title", None) or blocked_model or "MyHOME Gateway"
+            )
+            whos_text = ", ".join(str(w) for w in blocked_whos)
+            if not getattr(self, "_remote_blocked_warned", False):
+                self._remote_blocked_warned = True
+                getattr(_gw, "LOGGER").warning(
+                    "%s Gateway model `%s` blocks remote LAN OpenWebNet traffic (BlockWho: %s). "
+                    "Lights, covers, climate, energy, and audio cannot be discovered or controlled "
+                    "over LAN on this gateway. BTicino F460 is for Home + Control only; use BTicino "
+                    "F461 (incompatible alongside F460 on the same installation) or another "
+                    "supported OpenWebNet gateway.",
+                    self.log_id,
+                    blocked_model,
+                    whos_text,
+                )
+            _gw.async_create_unsupported_gateway_issue(
+                self.hass,
+                entry_id,
+                gateway_name=gateway_title,
+                model=blocked_model,
+                blocked_whos=whos_text,
+            )
+            return
+        self._remote_blocked_warned = False
+        _gw.async_delete_unsupported_gateway_issue(self.hass, entry_id)
 
     def _apply_model(self, model: str) -> None:
         """Make ``model`` the entry's model: handler, profile, log id, config entry and title."""
@@ -582,7 +676,11 @@ class GatewayIdentityMixin:
 
             fw = entry_firmware(self.config_entry)
         self.gateway.profile = _gw._profile_for_model(model, fw)
-        self.gateway._log_id = f"[{model} gateway - {self.gateway.host}]"
+        serial_port = getattr(self, "serial_port", None)
+        if isinstance(serial_port, str) and serial_port and not getattr(self.gateway, "host", None):
+            self.gateway._log_id = f"[{model} - {redact_serial_port_for_log(serial_port)}]"
+        else:
+            self.gateway._log_id = f"[{model} gateway - {self.gateway.host}]"
         self._trim_sending_workers(model)
         self._recheck_door_entry_locks()
         self._recheck_who14_buttons()
@@ -628,28 +726,37 @@ class GatewayIdentityMixin:
         entry = getattr(self, "config_entry", None)
         if hass is None or entry is None:
             return
-        from .button import prune_who14_lock_buttons
+        from .button import prune_who14_lock_buttons, prune_who18_actuator_buttons  # noqa: PLC0415
 
-        removed = prune_who14_lock_buttons(hass, entry, self)
+        removed = prune_who14_lock_buttons(hass, entry, self) + prune_who18_actuator_buttons(
+            hass, entry, self
+        )
         if getattr(self, "supports_who14_commands", True) is False:
             setattr(self, "_who14_buttons_enabled", False)
         notify = getattr(self, "_notify_availability", None)
-        if (removed or getattr(self, "_own_supports_who14_commands", True) is False) and callable(
-            notify
-        ):
+        if (
+            removed
+            or getattr(self, "_own_supports_who14_commands", True) is False
+            or getattr(self, "_own_supports_who18_actuator_commands", True) is False
+        ) and callable(notify):
             notify()
         if getattr(self, "is_follower", False):
             primary_fn = getattr(self, "_get_primary_gateway", None)
             primary = primary_fn() if callable(primary_fn) else None
             pri_entry = getattr(primary, "config_entry", None) if primary is not None else None
             if primary is not None and pri_entry is not None:
-                pri_removed = prune_who14_lock_buttons(hass, pri_entry, primary)
+                pri_removed = prune_who14_lock_buttons(
+                    hass, pri_entry, primary
+                ) + prune_who18_actuator_buttons(hass, pri_entry, primary)
                 if getattr(primary, "supports_who14_commands", True) is False:
                     setattr(primary, "_who14_buttons_enabled", False)
                 pri_notify = getattr(primary, "_notify_availability", None)
                 if (
                     pri_removed
+                    or getattr(primary, "supports_who14_commands", True) is False
+                    or getattr(primary, "supports_who18_actuator_commands", True) is False
                     or getattr(self, "_own_supports_who14_commands", True) is False
+                    or getattr(self, "_own_supports_who18_actuator_commands", True) is False
                 ) and callable(pri_notify):
                     pri_notify()
 

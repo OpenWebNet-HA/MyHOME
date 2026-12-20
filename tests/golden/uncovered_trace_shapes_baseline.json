@@ -1,6 +1,6 @@
 {
   "description": "Monotonically shrinking legacy trace-shape ratchet. New trace shapes MUST be added to tests/golden/frames/*.yaml instead of growing this file.",
-  "total_uncovered_shapes": 259,
+  "total_uncovered_shapes": 258,
   "shapes": {
     "command_or_event|0|3|area_or_point|-|-": {
       "example_frame": "*0*3*43##",
@@ -195,8 +195,8 @@
       "first_seen_in": "tests/fixtures/traces/issue_466/config_entry-myhome_MyHomeServer1_who25_scenario_plus.json"
     },
     "command_or_event|25|32#1|area_or_point|-|-": {
-      "example_frame": "*25*32#1*31##",
-      "first_seen_in": "tests/fixtures/traces/issue_466/config_entry-myhome_F454_step_commands.json"
+      "example_frame": "*25*32#1*329##",
+      "first_seen_in": "tests/fixtures/traces/discussion_770_f453_n4692/myhome_sweep_F453_all_2026-11-14T13-34-42.json"
     },
     "command_or_event|2|10#2|area_or_point|-|-": {
       "example_frame": "*2*10#001#1*05##",
@@ -255,8 +255,8 @@
       "first_seen_in": "tests/fixtures/traces/f461_live_2026-10-24/myhome_trace_F461_live_2026-10-24.json"
     },
     "command_or_event|4|110#1|central|-|-": {
-      "example_frame": "*4*110#0200*#0##",
-      "first_seen_in": "tests/fixtures/traces/issue_453/myhome_trace_MyHomeServer1_all_2026-09-25T19-40-15.json"
+      "example_frame": "*4*110#0080*#0##",
+      "first_seen_in": "tests/fixtures/traces/discussion_770_f453_n4692/myhome_sweep_F453_all_2026-11-14T13-34-42.json"
     },
     "command_or_event|4|1101|central|-|-": {
       "example_frame": "*4*1101*#0##",
@@ -292,7 +292,7 @@
     },
     "command_or_event|4|23|central|-|-": {
       "example_frame": "*4*23*#0##",
-      "first_seen_in": "tests/fixtures/traces/issue_453/myhome_trace_H4890_all_2026-09-25T19-40-19.json"
+      "first_seen_in": "tests/fixtures/traces/discussion_770_f453_n4692/myhome_sweep_F453_all_2026-11-14T13-34-42.json"
     },
     "command_or_event|4|302|area_or_point|-|-": {
       "example_frame": "*4*302*2##",
@@ -440,10 +440,6 @@
     },
     "dimension_request|18|-|area_or_point#wp1|113|0": {
       "example_frame": "*#18*71#0*113##",
-      "first_seen_in": "tests/fixtures/traces/f461_live_2026-10-23/myhome_trace_F461_live_2026-10-23.json"
-    },
-    "dimension_request|18|-|area_or_point#wp1|71|0": {
-      "example_frame": "*#18*71#0*71##",
       "first_seen_in": "tests/fixtures/traces/f461_live_2026-10-23/myhome_trace_F461_live_2026-10-23.json"
     },
     "dimension_request|18|-|area_or_point#wp1|72#dp1|0": {
@@ -603,8 +599,8 @@
       "first_seen_in": "tests/fixtures/traces/f461_live_2026-10-15/myhome_trace_F461_live_2026-10-15.json"
     },
     "dimension_request|4|-|area_or_point|14|0": {
-      "example_frame": "*#4*2*14##",
-      "first_seen_in": "tests/fixtures/traces/f461_live_2026-10-15/myhome_trace_F461_live_2026-10-15.json"
+      "example_frame": "*#4*64*14##",
+      "first_seen_in": "tests/fixtures/traces/f454_2_0_50_sweep_2026-11-26/myhome_sweep_F454_all_2026-11-26T15-23-55.json"
     },
     "dimension_request|4|-|area_or_point|15#dp1|0": {
       "example_frame": "*#4*2*15#1##",
@@ -672,7 +668,7 @@
     },
     "dimension_request|4|-|central|13|0": {
       "example_frame": "*#4*#0*13##",
-      "first_seen_in": "tests/fixtures/traces/f461_live_2026-10-15/myhome_trace_F461_live_2026-10-15.json"
+      "first_seen_in": "tests/fixtures/traces/discussion_770_f453_n4692/myhome_sweep_F453_all_2026-11-14T13-34-42.json"
     },
     "dimension_request|4|-|central|19|0": {
       "example_frame": "*#4*#0*19##",
@@ -895,8 +891,8 @@
       "first_seen_in": "tests/fixtures/traces/issue_619/myhome_trace_F453AV_who4_2026-10-11T10-29-57.json"
     },
     "dimension_response|4|-|general#wp1|20:st=1|1": {
-      "example_frame": "*#4*0#3*20*1##",
-      "first_seen_in": "tests/fixtures/traces/issue_466/myhome_sweep_MyHomeServer1_all_2026-09-29T18-20-22.json"
+      "example_frame": "*#4*0#1*20*1##",
+      "first_seen_in": "tests/fixtures/traces/issue_1038_mhs1_pump/myhome_trace_MyHomeServer1_all_2026-11-28T21-19-14.json"
     },
     "dimension_response|4|-|group_or_hash|14|2": {
       "example_frame": "*#4*#2*14*0280*1##",

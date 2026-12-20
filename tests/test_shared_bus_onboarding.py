@@ -11,12 +11,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from homeassistant import config_entries
-from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, STATE_UNAVAILABLE
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME
+from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.entity_platform import EntityPlatform
 from OWNd.message import OWNAutomationEvent
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -32,7 +31,6 @@ from custom_components.myhome.const import (
     ROLE_PRIMARY,
     ROLE_SECONDARY,
     ROLE_STANDBY,
-    SERVICE_CALIBRATE_COVER,
     TOPOLOGY_SHARED,
     TOPOLOGY_STANDALONE,
 )
@@ -370,7 +368,9 @@ async def test_button_setup_prunes_orphans_on_followers_only(hass: HomeAssistant
     assert await platform.async_setup_entry(entry_x)
     await hass.async_block_till_done()
     try:
-        assert all((registry.async_get(b) is None) is follower for b in orphans)
+        lock_orphans, cal_orphan = orphans[:2], orphans[2]
+        assert registry.async_get(cal_orphan) is None  # retired calibration buttons are always pruned
+        assert all((registry.async_get(b) is None) is follower for b in lock_orphans)
     finally:
         await platform.async_reset()
 
@@ -555,89 +555,4 @@ async def test_devices_with_binary_sensor_reads_the_follower_and_its_primary_onl
     assert devices_with_binary_sensor(hass, registry, entry_x.entry_id, PRI) == {f"{PRI}-25-344", f"{NEW}-25-77"}
     # the primary's entry is gone: only the follower's own contacts
     assert devices_with_binary_sensor(hass, registry, entry_x.entry_id, "00:03:50:aa:bb:99") == {f"{NEW}-25-77"}
-
-
-async def test_calibrate_all_button_reactive_availability_and_no_covers(
-    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The global button dynamically updates availability across gateway drops and cover registry changes (#525, #565)."""
-    from custom_components.myhome.button import CalibrateAllCoversButtonEntity
-
-    entry_p, entry_x = _follower(hass)
-    _actuator(hass, entry_p, PRI, "21")  # primary owns a cover; follower starts with 0 covers
-
-    btn = CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry_x, gateway=entry_x.runtime_data.gateway)
-    entry_x.runtime_data.gateway._available = True
-
-    platform = EntityPlatform(
-        hass=hass,
-        logger=logging.getLogger(__name__),
-        domain="button",
-        platform_name=DOMAIN,
-        platform=button,
-        scan_interval=timedelta(seconds=30),
-        entity_namespace=None,
-    )
-    platform.config_entry = entry_x
-    await platform.async_add_entities([btn])
-    await hass.async_block_till_done()
-
-    try:
-        # 1. Created with empty registry on follower: unavailable in state machine (#525)
-        assert btn.available is False
-        state = hass.states.get(btn.entity_id)
-        assert state is not None
-        assert state.state == STATE_UNAVAILABLE
-
-        # 2. Pressing while unavailable logs a warning and does not call service
-        await btn.async_press()
-        assert "Cannot calibrate covers: gateway unavailable or no covers present." in caplog.text
-        caplog.clear()
-
-        # 3. Covers populate after creation (e.g. late discovery / startup race #565)
-        _, cover, _ = _actuator(hass, entry_x, NEW, "21")
-        await hass.async_block_till_done()
-
-        # Registry listener fires -> button becomes available in state machine
-        assert btn.available is True
-        assert btn._cover_entity_ids() == [cover.entity_id]
-        state = hass.states.get(btn.entity_id)
-        assert state is not None
-        assert state.state != STATE_UNAVAILABLE
-
-        # 4. Pressing with covers dispatches calibration service
-        calls = []
-        hass.services.async_register(DOMAIN, SERVICE_CALIBRATE_COVER, callback(lambda call: calls.append(call)))
-        await btn.async_press()
-        await hass.async_block_till_done(wait_background_tasks=True)
-        assert len(calls) == 1
-        assert calls[0].data == {"entity_id": cover.entity_id}
-
-        # 5. Gateway drops -> availability listener fires -> state becomes unavailable
-        entry_x.runtime_data.gateway._available = False
-        async_dispatcher_send(hass, entry_x.runtime_data.gateway.availability_signal)
-        await hass.async_block_till_done()
-        assert btn.available is False
-        state = hass.states.get(btn.entity_id)
-        assert state is not None
-        assert state.state == STATE_UNAVAILABLE
-
-        # 6. Gateway restores -> state becomes available again
-        entry_x.runtime_data.gateway._available = True
-        async_dispatcher_send(hass, entry_x.runtime_data.gateway.availability_signal)
-        await hass.async_block_till_done()
-        assert btn.available is True
-        state = hass.states.get(btn.entity_id)
-        assert state is not None
-        assert state.state != STATE_UNAVAILABLE
-
-        # 7. Covers pruned from follower -> registry listener fires -> state returns to unavailable (#525)
-        er.async_get(hass).async_remove(cover.entity_id)
-        await hass.async_block_till_done()
-        assert btn.available is False
-        state = hass.states.get(btn.entity_id)
-        assert state is not None
-        assert state.state == STATE_UNAVAILABLE
-    finally:
-        await platform.async_reset()
 

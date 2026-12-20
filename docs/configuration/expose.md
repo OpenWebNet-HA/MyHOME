@@ -51,7 +51,7 @@ In Home Assistant, exposed bindings are configured as **Config Subentries** on y
 | **OpenWebNet Dimension** | `WHO = 13, 18` | Dropdown selector (`22`, `0`, `1` for clock; `113`, `51..54` for power/energy). *(Fixed to `0` on `WHO = 4`; hidden on `1, 2`)* | `113` |
 | **Cooldown** *(Optional)* | `WHO = 1, 2, 4, 18` | Rate-limiting debounce window in seconds (default: `1.0` s). | `1.0` |
 | **Minimum Delta** *(Optional)* | `WHO = 4, 18` | Deadband threshold; changes smaller than this value are not sent. | `0.5` |
-| **Periodic Broadcast Interval** *(Optional)* | All | Interval in seconds for recurring heartbeat broadcasts (`0` disables proactive clock sync on `WHO = 13`). | `60` |
+| **Periodic Broadcast Interval** *(Optional)* | All | Interval in seconds for recurring heartbeat broadcasts (`periodic_send`). When left blank, defaults per subsystem: `900` s (15 min) on `WHO = 4`, `86400` s (24 h daily sync) on `WHO = 13`, and `0` (disabled) on `WHO = 1, 2, 18`. Explicit `0` disables periodic broadcasts on any `WHO`. | `60` |
 | **Respond to Bus Queries** | All | Reply to incoming `*#WHO*WHERE...##` status and dimension read requests (default: `true`). | `true` |
 | **Bidirectional** | `WHO = 1, 2` | Act on incoming `WHO = 1` / `WHO = 2` bus commands and wall-switch presses (default: `true`). | `true` |
 | **Brightness Step (%)** | `WHO = 1` | Relative step size (`1..100%`) applied per `WHO = 1` dimmer step-up / step-down command (default: `10%`). | `25` |

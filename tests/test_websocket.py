@@ -1,10 +1,16 @@
 """Tests for MyHOME WebSocket API commands."""
+import ast
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from aiohttp.resolver import ThreadedResolver
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import Unauthorized
 from OWNd.message import OWNEvent
+from pytest_socket import socket_enabled  # noqa: F401 (socket plugin disabled in pyproject)
 
 from custom_components.myhome.bus_monitor import BusFrame, BusMonitor
 from custom_components.myhome.const import (
@@ -25,6 +31,7 @@ from custom_components.myhome.websocket import (
     ws_bus_monitor_info,
     ws_bus_monitor_send,
     ws_bus_monitor_stream,
+    ws_cover_calibration_trace,
 )
 
 
@@ -37,7 +44,73 @@ def mock_ws_connection():
     conn.send_error = MagicMock()
     conn.send_message = MagicMock()
     conn.subscriptions = {}
+    conn.user = SimpleNamespace(is_admin=True)
     return conn
+
+
+@pytest.mark.parametrize("user", [None, SimpleNamespace(is_admin=False)])
+@pytest.mark.parametrize(("handler", "command"), [
+    (ws_bus_monitor_history, "history"),
+    (ws_bus_monitor_stream, "stream"),
+    (ws_bus_monitor_send, "send"),
+    (ws_bus_monitor_clear, "clear"),
+    (ws_bus_monitor_info, "info"),
+])
+async def test_bus_diagnostics_reject_non_admins_before_access(
+    hass, mock_ws_connection, user, handler, command
+):
+    """No gateway lookup, stream, buffer access or transmission before authorization."""
+    mock_ws_connection.user = user
+    with patch("custom_components.myhome.websocket._get_gateway_and_monitor") as lookup:
+        with pytest.raises(Unauthorized):
+            handler(hass, mock_ws_connection, {
+                "id": 1, "type": f"myhome/bus_monitor/{command}", "frame": "*1*1*12##",
+            })
+        await hass.async_block_till_done()
+        lookup.assert_not_called()
+    mock_ws_connection.send_result.assert_not_called()
+    mock_ws_connection.send_message.assert_not_called()
+    assert mock_ws_connection.subscriptions == {}
+
+
+@pytest.mark.parametrize("admin", [True, False])
+async def test_bus_diagnostics_websocket_authorization(
+    hass, hass_ws_client, hass_access_token, hass_read_only_access_token, admin, attach_gateway
+):
+    """The actual WebSocket dispatcher reports unauthorized without bus side effects."""
+    gateway = MagicMock(send=AsyncMock())
+    monitor = MagicMock(spec=BusMonitor)
+    monitor.maxlen = 10
+    monitor.get_recent_frames.return_value = []
+    monitor.get_stats.return_value = {}
+    attach_gateway("00:03:50:00:00:01", gateway, monitor)
+    async_setup_websocket_api(hass)
+    token = hass_access_token if admin else hass_read_only_access_token
+    with patch("aiohttp.connector.DefaultResolver", ThreadedResolver):
+        client = await hass_ws_client(hass, access_token=token)
+        try:
+            for msg_id, command in enumerate(["history", "stream", "send", "clear", "info"], 1):
+                message = {
+                    "id": msg_id, "type": f"myhome/bus_monitor/{command}",
+                    "mac": "00:03:50:00:00:01",
+                }
+                if command == "send":
+                    message["frame"] = "*1*1*12##"
+                await client.send_json(message)
+                response = await client.receive_json()
+                assert response["id"] == msg_id
+                assert response["success"] is admin
+                if not admin:
+                    assert response["error"]["code"] == "unauthorized"
+        finally:
+            await client.close()
+    if admin:
+        gateway.send.assert_awaited_once()
+        monitor.subscribe.assert_called_once()
+        monitor.clear.assert_called_once()
+    else:
+        gateway.send.assert_not_called()
+        assert monitor.mock_calls == []
 
 
 async def test_websocket_registration_idempotent(hass: HomeAssistant):
@@ -670,6 +743,57 @@ async def test_all_ws_commands_require_admin(hass: HomeAssistant, attach_gateway
     assert admin.send_result.call_count == 5
 
 
+def test_ws_command_decorator_ordering_and_uniqueness() -> None:
+    """All websocket.py handlers use canonical @websocket_command -> @require_admin -> @async_response order."""
+    ws_source = Path(__file__).resolve().parent.parent / "custom_components" / "myhome" / "websocket.py"
+    tree = ast.parse(ws_source.read_text(encoding="utf-8"))
+
+    def _decorator_name(node: ast.expr) -> str:
+        target = node.func if isinstance(node, ast.Call) else node
+        if isinstance(target, ast.Name):
+            return target.id
+        if isinstance(target, ast.Attribute):
+            return target.attr
+        return ""
+
+    discovered: dict[str, list[str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.AsyncFunctionDef) and node.name.startswith("ws_"):
+            discovered[node.name] = [_decorator_name(dec) for dec in node.decorator_list]
+
+    expected_handlers = {
+        "ws_bus_monitor_history",
+        "ws_bus_monitor_stream",
+        "ws_bus_monitor_check_frame",
+        "ws_bus_monitor_send",
+        "ws_bus_monitor_clear",
+        "ws_bus_monitor_info",
+        "ws_cover_calibration_trace",
+    }
+    assert set(discovered) == expected_handlers
+    for name, decorators in discovered.items():
+        assert decorators == ["websocket_command", "require_admin", "async_response"], (
+            f"{name} has non-standard decorators: {decorators}"
+        )
+
+    for handler in (
+        ws_bus_monitor_history,
+        ws_bus_monitor_stream,
+        ws_bus_monitor_check_frame,
+        ws_bus_monitor_send,
+        ws_bus_monitor_clear,
+        ws_bus_monitor_info,
+        ws_cover_calibration_trace,
+    ):
+        assert hasattr(handler, "_ws_command")
+        assert hasattr(handler, "_ws_schema")
+        outer_code_name = handler.__code__.co_name
+        inner = getattr(handler, "__wrapped__", None)
+        assert outer_code_name == "with_admin"
+        assert inner is not None
+        assert inner.__code__.co_name == "schedule_handler"
+
+
 def test_cached_ownd_version_without_domain_data(hass: HomeAssistant):
     """The cached version helper never touches the filesystem, even when unset."""
     from custom_components.myhome.websocket import _cached_ownd_version
@@ -1199,3 +1323,41 @@ async def test_ws_myhomeserver1_display_casing_in_info_and_send_errors(
     assert "Refusing to send *22*33*3#1#1## on MyHomeServer1:" in err_msg
     assert "MYHOMESERVER1" not in err_msg
 
+
+async def test_ws_eui64_gateway_lookup_and_calibration_trace(
+    hass: HomeAssistant, mock_ws_connection, attach_gateway
+):
+    """8-octet IEEE EUI-64 serial gateways resolve under compact/dashed/colon spellings."""
+    from custom_components.myhome.websocket import (
+        _get_gateway_and_monitor,
+        ws_cover_calibration_trace,
+    )
+
+    eui = "00:12:4b:00:01:02:03:04"
+    gw = MagicMock()
+    gw.mac = "00124B0001020304"
+    gw.is_follower = False
+    attach_gateway(eui, gw)
+
+    found_gw, _ = _get_gateway_and_monitor(hass, "00-12-4B-00-01-02-03-04")
+    assert found_gw is gw
+
+    with patch(
+        "custom_components.myhome.cover.get_last_calibration_trace",
+        return_value=[{"raw": "*2*1*700920901#9##"}],
+    ) as trace:
+        ws_cover_calibration_trace(
+            hass,
+            mock_ws_connection,
+            {
+                "id": 78,
+                "type": "myhome/cover/calibration_trace",
+                "mac": "00124B0001020304",
+            },
+        )
+        await hass.async_block_till_done()
+    trace.assert_called_once_with(gateway_mac=eui, hass=hass)
+    mock_ws_connection.send_result.assert_called_once_with(
+        78,
+        {"mac": eui, "frames": [{"raw": "*2*1*700920901#9##"}]},
+    )

@@ -21,7 +21,7 @@ from homeassistant.const import (
     Platform,
 )
 from homeassistant.core import HomeAssistant, State, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
@@ -80,9 +80,9 @@ from .discovery import (
     prune_entity,
 )
 from .expose import is_exposed_on_bus
-from .gateway import MyHOMEGatewayHandler
+from .gateway import MyHOMEGatewayHandler, actuator_status_frame
 from .ignored import IgnoredAddresses
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .services import async_register_turn_on_timed_service
 from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
 from .typing_compat import device_info_to_dict
@@ -166,8 +166,13 @@ async def async_setup_entry(
         raw_icon_on = cfg.get(CONF_ICON_ON)
         icon_on = str(raw_icon_on) if raw_icon_on is not None else None
         device_class = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class") or SwitchDeviceClass.SWITCH
-        manufacturer = str(cfg.get(CONF_MANUFACTURER, "BTicino"))
-        model = str(cfg.get(CONF_DEVICE_MODEL, "Switch / Relay"))
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(runtime.gateway) == "zigbee"
+            else "BTicino"
+        )
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or default_mfg)
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Switch / Relay")
         return MyHOMESwitch(
             hass=hass,
             name=name,
@@ -248,7 +253,12 @@ async def async_setup_entry(
         raw_icon_on = cfg.get(CONF_ICON_ON)
         icon_on = str(raw_icon_on) if raw_icon_on is not None else None
         device_class = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class") or SwitchDeviceClass.SWITCH
-        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino")
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(runtime.gateway) == "zigbee"
+            else "BTicino"
+        )
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or default_mfg)
         model = str(cfg.get(CONF_DEVICE_MODEL) or "Thermo Actuator")
         device_id = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
         raw_sub_id = cfg.get("subentry_id")
@@ -531,8 +541,8 @@ async def async_setup_entry(
             where=bs_addr.key,
             device_id=str(dev_id),
             name=str(bs_cfg.get(CONF_NAME) or default_name),
-            manufacturer=str(bs_cfg.get(CONF_MANUFACTURER, "BTicino")),
-            model=str(bs_cfg.get(CONF_DEVICE_MODEL, default_model)),
+            manufacturer=str(bs_cfg.get(CONF_MANUFACTURER) or "BTicino"),
+            model=str(bs_cfg.get(CONF_DEVICE_MODEL) or default_model),
             cfg=bs_cfg,
         )
         if inv is None:
@@ -640,12 +650,9 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
         self._interface = interface
         self._full_where = f"{self._where}#4#{self._interface}" if self._interface is not None else self._where
 
-        self._attr_extra_state_attributes = {
-            "A": where[: len(where) // 2],
-            "PL": where[len(where) // 2 :],
-        }
-        if self._interface is not None:
-            self._attr_extra_state_attributes["Int"] = self._interface
+        self._attr_extra_state_attributes = extra_where_attributes(
+            where, self._interface, gateway
+        )
         if self._actuator_locked is not None:
             self._attr_extra_state_attributes["actuator_locked"] = self._actuator_locked
 
@@ -695,6 +702,8 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
             if self._interface is not None:
                 return False
             target_pt = msg_where
+        if self._is_zigbee:
+            return target_pt == self._where
         own_canon = canonical_point_spelling(normalize_where(self._where) or self._where)
         msg_canon = canonical_point_spelling(normalize_where(target_pt) or target_pt)
         return bool(own_canon) and msg_canon == own_canon
@@ -728,6 +737,15 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
             minutes=minutes,
             seconds=seconds,
         )
+        if self._is_zigbee and getattr(cmd, "dimension", None) == 2:
+            raise ServiceValidationError(
+                f"{self._display_name}: ZigBee timed turn-on supports only fixed presets "
+                "(0.5s, 30s, 1m, 2m, 3m, 4m, 5m, 15m; WHO=1 WHAT 11..18); "
+                "variable SCS Dimension 2 timers are not supported",
+                translation_domain=DOMAIN,
+                translation_key="zigbee_timed_dim2_unsupported",
+                translation_placeholders={"name": self._display_name},
+            )
         await self._gateway_handler.send(cmd)
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # pylint: disable=unused-argument
@@ -743,7 +761,10 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
         """Handle an event message."""
         if getattr(message, "is_translation", None) is True:
             return
-        if getattr(message, "what", None) in (30, 31, "30", "31"):
+        if (
+            getattr(message, "what", None) in (30, 31, 32, "30", "31", "32")
+            or getattr(message, "is_toggle", False) is True
+        ):
             return
         if self._actuator_locked is True and (
             getattr(message, "is_general", False) is True
@@ -965,19 +986,16 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
         """Request Dimension 20 actuator status from gateways that forward it."""
         # By the form the read takes: ``*#4*Z#N*20##`` is forwarded by more gateways than
         # ``*#4*Z*20##``, which an F455 refuses too (``actuator_read_refused``).
-        read_refused = getattr(self._gateway_handler, "actuator_read_refused", None)
-        refused = read_refused(self._full_where) if callable(read_refused) else None
-        if not isinstance(refused, bool):  # a gateway double without the method
-            refused = getattr(self._gateway_handler, "actuator_request_refused", False) is True
-        if refused:
-            return
         if (
             self._interface is not None
             and getattr(self._gateway_handler, "interface_zone_request_refused", False)
             is True
         ):
             return
-        cmd = cast(OWNCommand, OWNCommand.parse(f"*#4*{self._full_where}*20##"))
+        frame = actuator_status_frame(self._gateway_handler, self._full_where)
+        if frame is None:
+            return
+        cmd = cast(OWNCommand, OWNCommand.parse(frame))
         await self._gateway_handler.send_status_request(cmd)
 
     async def async_turn_on_timed(  # pylint: disable=unused-argument
@@ -1001,7 +1019,7 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
 
         The gateways do not route WHO 4 across an interface (``interface_zone_request_refused``,
         own-firmware-oracle ``findings/thermo-zone-requests.md``): the read form of this address
-        is cut at ``#`` and sent to the local bus (on an F450, F454, F459, F460, F461,
+        is cut at ``#`` and sent to the local bus (on an F450, F454, F459, F461,
         MyHomeServer1 and 3488 image ``*#4*2#1#4#01*20##`` puts the bytes of the zone read
         ``*#4*2*20##`` on the local bus, on the MH202 those of zone 4 actuator 1:
         ``thermo-zone-requests.tsv`` row 22 against rows 37 and 23), so the write may
@@ -1201,7 +1219,6 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
                 if dim20_active is None:
                     return
                 dim20_level = thermo_dim20_level(message)
-                prev_on = self._attr_is_on
                 self._actuator_states[pump_id] = dim20_active
                 if dim20_level is not None:
                     self._actuator_levels[pump_id] = dim20_level
@@ -1210,7 +1227,7 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
                         self._actuator_levels.pop(pump_id, None)
                     else:
                         self._actuator_levels[pump_id] = 0
-                if prev_on is True and not dim20_active:
+                if not dim20_active:
                     self._requesting_zones.clear()
                 self._active_source = "actuators"
                 self._bus_state_complete = True

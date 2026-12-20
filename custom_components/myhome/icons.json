@@ -1,5 +1,13 @@
 {
   "entity": {
+    "binary_sensor": {
+      "load_disconnected": {
+        "default": "mdi:power-plug-outline",
+        "state": {
+          "on": "mdi:power-plug-off-outline"
+        }
+      }
+    },
     "button": {
       "lock": {
         "default": "mdi:lock-alert"
@@ -7,17 +15,20 @@
       "unlock": {
         "default": "mdi:lock-open-variant-outline"
       },
-      "calibrate_travel_time": {
-        "default": "mdi:ruler-square-compass"
-      },
-      "calibrate_all_covers": {
-        "default": "mdi:window-shutter-settings"
-      },
       "tuner_seek_up": {
         "default": "mdi:fast-forward-outline"
       },
       "tuner_seek_down": {
         "default": "mdi:rewind-outline"
+      },
+      "load_control_enable": {
+        "default": "mdi:power-plug-outline"
+      },
+      "load_control_force": {
+        "default": "mdi:flash-alert-outline"
+      },
+      "load_control_end_force": {
+        "default": "mdi:flash-off-outline"
       }
     },
     "number": {
@@ -37,11 +48,30 @@
       },
       "actuator_output_level": {
         "default": "mdi:gauge"
+      },
+      "connected_since": {
+        "default": "mdi:clock-check-outline"
+      },
+      "event_connections": {
+        "default": "mdi:counter"
       }
     },
     "switch": {
       "invert_state": {
         "default": "mdi:swap-horizontal"
+      },
+      "zigbee_unit": {
+        "default": "mdi:toggle-switch"
+      }
+    },
+    "light": {
+      "zigbee_unit": {
+        "default": "mdi:lightbulb"
+      }
+    },
+    "cover": {
+      "zigbee_unit": {
+        "default": "mdi:window-shutter"
       }
     }
   },
@@ -105,6 +135,9 @@
     },
     "bus_recording_status": {
       "service": "mdi:clipboard-pulse-outline"
+    },
+    "announce": {
+      "service": "mdi:bullhorn-outline"
     }
   }
 }

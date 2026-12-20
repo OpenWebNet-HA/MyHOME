@@ -289,6 +289,9 @@ async def test_who1_illuminance_and_motion_discovery_guards_and_rename_reattach(
     sensors_added: list[Any] = []
     bs_added: list[Any] = []
     await sensor.async_setup_entry(hass, entry, sensors_added.extend)
+    sensors_added[:] = [
+        e for e in sensors_added if not isinstance(e, sensor.MyHOMEGatewayDiagnosticSensor)
+    ]
     await binary_sensor.async_setup_entry(hass, entry, bs_added.extend)
 
     # Empty status request, #6 write, foreign where_param, and invalid F422 never spawn phantom illuminance sensors.

@@ -96,16 +96,25 @@ jobs:
         run: |
           has_paired_ownd_branch() {
             case "$OWND_REF" in
-              ""|"master"|"main"|*[*?\[]*) return 1 ;;
+              ""|"master"|"main"|*..*|*[*?\[]*) return 1 ;;
             esac
+            if [[ ! "$OWND_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+              return 1
+            fi
             local out
             out=$(git ls-remote --heads https://github.com/OpenWebNet-HA/OWNd.git -- "refs/heads/${OWND_REF}" 2>/dev/null) || return 1
             printf '%s\n' "$out" | cut -f2 | grep -Fx -- "refs/heads/${OWND_REF}" >/dev/null
           }
           python -m pip install --upgrade pip
-          if ! pip install ".[test]" homeassistant python-dateutil pytz pytest-socket; then
+          # Install pytest-homeassistant-custom-component first so Home Assistant and
+          # HA_CONSTRAINTS match its pinned core release rather than a newer HA core
+          # whose package_constraints.txt conflicts with PHCC's exact pins.
+          pip install pytest-homeassistant-custom-component
+          HA_CONSTRAINTS=$(python -c "import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), 'package_constraints.txt'))")
+          if [ -f "$HA_CONSTRAINTS" ]; then export PIP_CONSTRAINT="$HA_CONSTRAINTS"; echo "PIP_CONSTRAINT=$HA_CONSTRAINTS" >> "$GITHUB_ENV"; fi
+          if ! pip install ".[test]" python-dateutil pytz pytest-socket pytest-freezer; then
             python -c 'import pathlib, sys, tomllib; p = tomllib.load(open("pyproject.toml", "rb"))["project"]; deps = [d for d in [*p.get("dependencies", ()), *p.get("optional-dependencies", {}).get("test", ())] if not d.lower().startswith("ownd")]; pathlib.Path(sys.argv[1]).write_text("\n".join(deps) + "\n", encoding="utf-8")' "$RUNNER_TEMP/test-reqs.txt"
-            pip install -r "$RUNNER_TEMP/test-reqs.txt" homeassistant python-dateutil pytz pytest-socket
+            pip install -r "$RUNNER_TEMP/test-reqs.txt" python-dateutil pytz pytest-socket pytest-freezer
             if has_paired_ownd_branch; then
               pip install --upgrade --force-reinstall "git+https://github.com/OpenWebNet-HA/OWNd.git@${OWND_REF}"
             else

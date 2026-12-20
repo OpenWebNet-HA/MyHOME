@@ -400,3 +400,61 @@ async def test_zone_player_rejects_seek(hass, mock_gateway):
         await player.async_seek_down()
     assert err_down.value.translation_key == "seek_not_supported"
 
+
+@pytest.mark.asyncio
+async def test_tuner_turn_off_evicts_source_activation_from_routing_recent(hass, mock_gateway):
+    """Bug 2: powering off a tuner (HA command, WHO=16 off, WHO=22 off) evicts *16*3*10S##."""
+    from custom_components.myhome.data import MyHOMERuntimeData
+    from custom_components.myhome.sound_source import MyHOMESoundSource
+    from tests.conftest import attach_platform
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    entry = MagicMock()
+    entry.entry_id = "tuner_entry"
+    entry.runtime_data = runtime
+
+    tuner = MyHOMESoundSource(
+        hass=hass,
+        name="Radio",
+        device_id="101#16",
+        who="16",
+        where="101",
+        manufacturer="BTicino",
+        model="Audio Source",
+        gateway=mock_gateway,
+    )
+    tuner.hass = hass
+    tuner.entity_id = "media_player.radio"
+    tuner.async_schedule_update_ha_state = MagicMock()
+
+    # Safe no-op when platform is not attached yet
+    tuner._evict_source_routing_recent()
+
+    attach_platform(tuner, entry)
+
+    # 1. HA async_turn_off evicts *16*3*101##
+    runtime.routing_recent["*16*3*101##"] = 123.0
+    await tuner.async_turn_off()
+    assert "*16*3*101##" not in runtime.routing_recent
+
+    # 2. Incoming WHO=16 *16*13*101## off event evicts *16*3*101##
+    runtime.routing_recent["*16*3*101##"] = 124.0
+    tuner.handle_event(
+        MagicMock(
+            spec=OWNSoundEvent,
+            dimension=None,
+            dimension_value=[],
+            is_on=False,
+            is_off=True,
+        )
+    )
+    assert "*16*3*101##" not in runtime.routing_recent
+
+    # 3. Incoming WHO=22 off event evicts *16*3*101##
+    runtime.routing_recent["*16*3*101##"] = 125.0
+    tuner.handle_who22_event(
+        MagicMock(what="0", what_param=[], dimension=None, dimension_value=[])
+    )
+    assert "*16*3*101##" not in runtime.routing_recent
+
+

@@ -8,7 +8,10 @@ This guide covers installing and updating the **MyHOME** integration in Home Ass
 
 - **Home Assistant**: Home Assistant Core 2026.8 or newer.
 - **Python Runtime**: Python 3.14+ (or official Home Assistant OS / Container).
-- **Physical Gateway**: An OpenWebNet IP gateway (F454, F455, F461, MyHomeServer1, MH200, MH200N, MH201, MH202, H4890/AM4890, H/L4684, F452/F453/F453AV) connected via local Ethernet.
+- **Physical Gateway**: An OpenWebNet IP gateway (F454, F455, F459, F461, MyHomeServer1, 3488, MH200, MH200N, MH201, MH202, H4890/AM4890, H/L4684, F452/F453/F453AV) connected via local Ethernet, or a USB/serial OpenZigBee coordinator dongle (`BTicino 3578` / `Legrand 088328`) connected locally or via a serial-to-IP bridge.
+
+> [!WARNING]
+> **BTicino F460 is NOT supported over LAN**: The **F460** is exclusively for the Legrand/BTicino **Home + Control** app and blocks remote LAN OpenWebNet subsystems (`BlockWho`, confirmed live on firmware `2.0.18`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). Use a **BTicino F461** (third-party OpenWebNet server — note that F460 and F461 cannot coexist on the same installation per BTicino `ST-00002702`) or another supported gateway listed in [Hardware Compatibility](hardware-compatibility.md).
 
 ---
 
@@ -29,10 +32,6 @@ From **Home Assistant 2026.11** on, HACS is integrated directly into Home Assist
     3. On the **MyHOME** repository page, select the desired release version and click **Download**.
     4. Restart Home Assistant when prompted.
 
-> [!NOTE]
-> **Installing `2.0.0bX` Pre-Releases Prior to Stable `v2.0.0`:**
-> Pre-release `2.0.0bX` builds published ahead of the `v2.0.0` merge on `master` should be installed via **Option 2 (Terminal & SSH or Manual Archive)** below, as Marketplace and HACS track the default branch by default.
-
 ---
 
 ## Option 2: Terminal & SSH or Manual ZIP Archive
@@ -43,7 +42,7 @@ If you have the **Terminal & SSH** add-on installed (or connect via SSH), paste 
 
 ```bash
 # Set target release version (check https://github.com/OpenWebNet-HA/MyHOME/releases)
-TAG="2.0.4"
+TAG="2.1.0"
 
 # Download, extract cleanly, verify, and restart Home Assistant
 mkdir -p /config/custom_components && cd /config/custom_components && \
@@ -54,6 +53,9 @@ rm myhome.zip && \
 grep '"version"' myhome/manifest.json && \
 ha core restart
 ```
+
+> [!NOTE]
+> Replace `TAG="2.1.0"` with any other published release tag from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) if you need a specific version.
 
 ---
 

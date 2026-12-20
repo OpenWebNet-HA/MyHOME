@@ -436,3 +436,346 @@ def test_sync_golden_corpus_live_and_staged_superset_contracts(tmp_path: Path) -
     assert sync_corpus._run_validate_corpus(no_js_dir, check_only=False) == 0
     assert (no_js_dir / "tests" / "golden" / "corpus.json").is_file()
     assert sync_corpus._run_validate_corpus(no_js_dir, check_only=True) == 0
+
+def test_zigbee_context_parsing_in_shape_gate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Context-aware shape gate passes Legrand3578Profile for context=zigbee traces and corpus."""
+    monkeypatch.setattr(shape_gate, "KNOWN_INVALID_OR_ADVERSARIAL_FRAMES", {})
+    monkeypatch.setattr(shape_gate, "UNIMPLEMENTED_PARSER_SHAPES", {})
+    zb_trace = tmp_path / "zigbee_trace.json"
+    zb_trace.write_text(
+        json.dumps(
+            {
+                "context": "zigbee",
+                "frames": [
+                    {"direction": "tx", "raw": "*13*66*##"},
+                    {"direction": "rx", "raw": "*1*1*12345601#9##"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    empty_baseline = tmp_path / "baseline.json"
+    empty_baseline.write_text(json.dumps({"shapes": {}}), encoding="utf-8")
+
+    # Without the zigbee corpus record, *13*66*## parses under zigbee context and flags as uncovered
+    audit = shape_gate.evaluate_trace_shape_coverage(
+        corpus_records=[],
+        baseline_path=empty_baseline,
+        fixtures_dir=tmp_path,
+        encyclopedia_evidence_dir=None,
+    )
+    assert not audit.ok
+    assert not audit.unexpected_invalid_frames
+
+    # Including the matching corpus records (with context=zigbee) covers both shapes cleanly
+    covered = shape_gate.evaluate_trace_shape_coverage(
+        corpus_records=[
+            {"frame": "*13*66*##", "context": "zigbee"},
+            {"frame": "*1*1*12345601#9##", "context": "zigbee"},
+        ],
+        baseline_path=empty_baseline,
+        fixtures_dir=tmp_path,
+        encyclopedia_evidence_dir=None,
+    )
+    assert covered.ok, shape_gate.format_audit_failures(covered)
+
+    empty_corpus = tmp_path / "empty_corpus.json"
+    empty_corpus.write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(shape_gate, "GOLDEN_CORPUS_JSON", empty_corpus)
+    assert shape_gate.suggest_for_trace(zb_trace) == 0
+    out = capsys.readouterr().out
+    parsed_yaml = yaml.safe_load(
+        "\n".join(line for line in out.splitlines() if not line.startswith("#"))
+    )
+    assert any(r["frame"] == "*13*66*##" and r["context"] == "zigbee" for r in parsed_yaml)
+
+
+def test_sync_golden_corpus_additive_schema_superset_and_drift_rejection(
+    tmp_path: Path,
+) -> None:
+    """`schema.json` accepts strict backwards-compatible additive supersets and rejects drift."""
+    import copy
+
+    new_schema = json.loads(
+        (REPO_ROOT / "tests" / "golden" / "schema.json").read_text(encoding="utf-8")
+    )
+    old_schema = copy.deepcopy(new_schema)
+    old_schema.pop("allOf", None)
+    old_schema["properties"]["source"]["enum"] = [
+        val for val in old_schema["properties"]["source"]["enum"] if val != "firmware-oracle"
+    ]
+    old_schema["properties"]["mcp_valid"] = {
+        "type": "boolean",
+        "description": "Whether openwebnet-mcp accepted this frame's grammar.",
+    }
+
+    rec_base = {
+        "id": "lighting.event.on.point11",
+        "frame": "*1*1*11##",
+        "direction": "event",
+        "who": 1,
+        "what": 1,
+        "where": "11",
+        "source": "legrand-spec",
+        "mcp_valid": True,
+        "roundtrip": True,
+    }
+    rec_oracle = {
+        "id": "thermo.oracle.central.holiday_return.1100",
+        "frame": "*4*3000#1100*#0##",
+        "direction": "event",
+        "who": 4,
+        "what": "3000#1100",
+        "where": "#0",
+        "source": "firmware-oracle",
+        "mcp_valid": None,
+        "mcp_notes": "F461 020011 oracle replay",
+        "roundtrip": True,
+    }
+
+    mh_dir = tmp_path / "mh_schema"
+    ow_dir = tmp_path / "ow_schema"
+    _seed_mini_repo(mh_dir, [rec_base, rec_oracle])
+    _seed_mini_repo(ow_dir, [rec_base])
+
+    # Pin OWNd synthetic repo to pre-OWNd#199 schema (like v2.1.0-b3) while MyHOME has OWNd@master schema.
+    ow_schema_path = ow_dir / "tests" / "golden" / "schema.json"
+    mh_schema_path = mh_dir / "tests" / "golden" / "schema.json"
+    ow_schema_path.write_text(json.dumps(old_schema, indent=2) + "\n", encoding="utf-8", newline="\n")
+    assert sync_corpus._run_validate_corpus(ow_dir, check_only=False) == 0
+
+    # 1. Valid additive superset (MyHOME >= OWNd): passes with explicit notice.
+    ok_superset, msgs_superset = sync_corpus.check_staged_superset(mh_dir, ow_dir, require_ownd=True)
+    assert ok_superset, "\n".join(msgs_superset)
+    assert any("Schema Staged-Superset OK" in m for m in msgs_superset)
+
+    # 2. Reverse direction (MyHOME behind OWNd): must FAIL loudly.
+    mh_behind_dir = tmp_path / "mh_behind"
+    ow_ahead_dir = tmp_path / "ow_ahead"
+    _seed_mini_repo(mh_behind_dir, [rec_base])
+    _seed_mini_repo(ow_ahead_dir, [rec_base])
+    (mh_behind_dir / "tests" / "golden" / "schema.json").write_text(
+        json.dumps(old_schema, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+    ok_behind, msgs_behind = sync_corpus.check_staged_superset(
+        mh_behind_dir, ow_ahead_dir, require_ownd=True
+    )
+    assert not ok_behind
+    assert any(
+        "Infrastructure drift between MyHOME and OWNd: tests/golden/schema.json" in m
+        for m in msgs_behind
+    )
+
+    # 3. Valid additive optional property + vacuous allOf requiring that new property: passes.
+    opt_schema = copy.deepcopy(old_schema)
+    opt_schema["properties"]["extra_tag"] = {"type": "string", "description": "Optional tag."}
+    opt_schema["allOf"] = [
+        {
+            "if": {"required": ["extra_tag"], "properties": {"extra_tag": {"type": "string"}}},
+            "then": {"properties": {"source": {"const": "legrand-spec"}}},
+        }
+    ]
+    assert sync_corpus._check_schema_superset(opt_schema, old_schema, [rec_base]) == []
+
+    # 4. Non-vacuous allOf (missing 'required' for new property -> triggers on absent key): rejected.
+    bad_allof_absent = copy.deepcopy(opt_schema)
+    bad_allof_absent["allOf"] = [
+        {
+            "if": {"properties": {"extra_tag": {"type": "string"}}},
+            "then": {"properties": {"source": {"const": "legrand-spec"}}},
+        }
+    ]
+    errs_absent = sync_corpus._check_schema_superset(bad_allof_absent, old_schema, [rec_base])
+    assert any("non-vacuous 'allOf'" in e for e in errs_absent)
+
+    # 5. Non-vacuous allOf targeting an already-allowed OWNd type: rejected.
+    bad_allof_active = copy.deepcopy(new_schema)
+    bad_allof_active["allOf"].append(
+        {
+            "if": {"properties": {"mcp_valid": {"type": "boolean"}}},
+            "then": {"properties": {"source": {"const": "legrand-spec"}}},
+        }
+    )
+    errs_active = sync_corpus._check_schema_superset(bad_allof_active, old_schema, [rec_base])
+    assert any("non-vacuous 'allOf'" in e for e in errs_active)
+
+    # 6. Narrowing changes (adding required field, dropping enum, changing description without widening,
+    #    or whitespace-only formatting drift) must all be rejected.
+    bad_req = copy.deepcopy(old_schema)
+    bad_req["required"].append("mcp_notes")
+    assert sync_corpus._check_schema_superset(bad_req, old_schema, [rec_base])
+
+    bad_enum = copy.deepcopy(old_schema)
+    bad_enum["properties"]["source"]["enum"].remove("conflict")
+    assert sync_corpus._check_schema_superset(bad_enum, old_schema, [rec_base])
+
+    bad_desc_only = copy.deepcopy(old_schema)
+    bad_desc_only["properties"]["id"]["description"] = "Cosmetic edit only."
+    assert any(
+        "changed description without widening schema" in e
+        for e in sync_corpus._check_schema_superset(bad_desc_only, old_schema, [rec_base])
+    )
+
+    assert any(
+        "without additive schema widening" in e
+        for e in sync_corpus._check_schema_superset(old_schema, old_schema, [rec_base])
+    )
+
+    # 7. Non-schema lockstep files (e.g. test_golden_privacy.py) remain strictly byte-identical.
+    mh_privacy = mh_dir / "tests" / "test_golden_privacy.py"
+    mh_privacy.write_text(
+        mh_privacy.read_text(encoding="utf-8") + "\n# stray local drift\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    ok_infra, msgs_infra = sync_corpus.check_staged_superset(mh_dir, ow_dir, require_ownd=True)
+    assert not ok_infra
+    assert any(
+        "Infrastructure drift between MyHOME and OWNd: tests/test_golden_privacy.py" in m
+        for m in msgs_infra
+    )
+    # 8. Malformed/invalid Draft-07 schema or non-object root fails closed.
+    assert sync_corpus._check_schema_superset("not-an-object", old_schema, [rec_base])
+    assert sync_corpus._check_schema_superset({"type": "bogus_type"}, old_schema, [rec_base])
+    assert mh_schema_path.is_file()
+
+
+def test_sync_golden_corpus_numeric_type_overlap_and_open_object_guards() -> None:
+    """Draft-07 integer/number overlap and open-object property additions fail closed."""
+    import copy
+
+    base_schema = json.loads(
+        (REPO_ROOT / "tests" / "golden" / "schema.json").read_text(encoding="utf-8")
+    )
+    base_schema.pop("allOf", None)
+    base_schema["properties"]["score"] = {"type": "integer", "description": "Integer metric."}
+    base_schema["required"] = [*base_schema["required"], "score"]
+
+    rec_int = {
+        "id": "lighting.event.on.point11",
+        "frame": "*1*1*11##",
+        "direction": "event",
+        "who": 1,
+        "what": 1,
+        "where": "11",
+        "source": "legrand-spec",
+        "mcp_valid": True,
+        "roundtrip": True,
+        "score": 1,
+    }
+
+    # 1. integer -> number is a valid Draft-07 widening, while number -> integer narrows
+    #    and number -> ["number", "integer"] is a redundant no-op (not a widening).
+    widened_num = copy.deepcopy(base_schema)
+    widened_num["properties"]["score"] = {"type": "number", "description": "Numeric metric."}
+    assert sync_corpus._check_schema_superset(widened_num, base_schema, [rec_int]) == []
+
+    narrowed_int = copy.deepcopy(widened_num)
+    narrowed_int["properties"]["score"] = {"type": "integer", "description": "Integer metric."}
+    errs_narrow = sync_corpus._check_schema_superset(narrowed_int, widened_num, [rec_int])
+    assert any("narrowed type" in e for e in errs_narrow)
+
+    redundant_alias = copy.deepcopy(widened_num)
+    redundant_alias["properties"]["score"] = {
+        "type": ["number", "integer"],
+        "description": "Numeric metric.",
+    }
+    errs_alias = sync_corpus._check_schema_superset(redundant_alias, widened_num, [rec_int])
+    assert any("without additive schema widening" in e for e in errs_alias)
+
+    # 2. _is_prop_cond_disjoint_from_ownd treats integer and number as overlapping in both
+    #    directions, while keeping numeric types disjoint from null/string.
+    assert not sync_corpus._is_prop_cond_disjoint_from_ownd(
+        {"type": "number"}, {"type": "integer"}
+    )
+    assert not sync_corpus._is_prop_cond_disjoint_from_ownd(
+        {"type": "integer"}, {"type": "number"}
+    )
+    assert sync_corpus._is_prop_cond_disjoint_from_ownd({"type": "null"}, {"type": "number"})
+    assert sync_corpus._is_prop_cond_disjoint_from_ownd({"type": "string"}, {"type": "integer"})
+
+    # allOf targeting `type: "number"` when OWNd allows `integer` is NOT vacuous.
+    bad_allof_num = copy.deepcopy(widened_num)
+    bad_allof_num["allOf"] = [
+        {
+            "if": {"properties": {"score": {"type": "number"}}},
+            "then": {"properties": {"source": {"const": "firmware-oracle"}}},
+        }
+    ]
+    errs_allof_num = sync_corpus._check_schema_superset(bad_allof_num, base_schema, [rec_int])
+    assert any("non-vacuous 'allOf'" in e for e in errs_allof_num)
+
+    # allOf targeting `type: "integer"` when OWNd allows `number` is NOT vacuous.
+    bad_allof_int = copy.deepcopy(widened_num)
+    bad_allof_int["properties"]["score"] = {
+        "type": ["number", "null"],
+        "description": "Numeric or null metric.",
+    }
+    bad_allof_int["allOf"] = [
+        {
+            "if": {"properties": {"score": {"type": "integer"}}},
+            "then": {"properties": {"source": {"const": "firmware-oracle"}}},
+        }
+    ]
+    errs_allof_int = sync_corpus._check_schema_superset(bad_allof_int, widened_num, [rec_int])
+    assert any("non-vacuous 'allOf'" in e for e in errs_allof_int)
+
+    # allOf targeting `type: "null"` when OWNd allows `number` IS vacuous and passes.
+    good_allof_null = copy.deepcopy(bad_allof_int)
+    good_allof_null["allOf"] = [
+        {
+            "if": {"properties": {"score": {"type": "null"}}},
+            "then": {"properties": {"source": {"const": "firmware-oracle"}}},
+        }
+    ]
+    assert sync_corpus._check_schema_superset(good_allof_null, widened_num, [rec_int]) == []
+
+    # 3. Adding top-level properties requires enclosing `additionalProperties: false`
+    #    and a schema mapping (not boolean `false`).
+    for open_ap in (None, True, {"type": "string"}):
+        ow_open = copy.deepcopy(base_schema)
+        if open_ap is None:
+            ow_open.pop("additionalProperties", None)
+        else:
+            ow_open["additionalProperties"] = open_ap
+        mh_open = copy.deepcopy(ow_open)
+        mh_open["properties"]["extra_tag"] = {"type": "integer", "description": "Constrained key."}
+        errs_open = sync_corpus._check_schema_superset(mh_open, ow_open, [rec_int])
+        assert any("without 'additionalProperties: false'" in e for e in errs_open)
+
+    mh_bool_prop = copy.deepcopy(base_schema)
+    mh_bool_prop["properties"]["extra_tag"] = False
+    errs_bool_prop = sync_corpus._check_schema_superset(mh_bool_prop, base_schema, [rec_int])
+    assert any("non-mapping schema property" in e for e in errs_bool_prop)
+
+    # 4. Adding nested properties (e.g. under `builder`) likewise requires enclosing
+    #    `additionalProperties: false` and a schema mapping.
+    mh_nested_ok = copy.deepcopy(base_schema)
+    mh_nested_ok["properties"]["builder"]["properties"]["extra_opt"] = {
+        "type": "boolean",
+        "description": "Optional builder flag.",
+    }
+    assert sync_corpus._check_schema_superset(mh_nested_ok, base_schema, [rec_int]) == []
+
+    mh_nested_bool = copy.deepcopy(base_schema)
+    mh_nested_bool["properties"]["builder"]["properties"]["extra_opt"] = False
+    errs_nested_bool = sync_corpus._check_schema_superset(mh_nested_bool, base_schema, [rec_int])
+    assert any("non-mapping nested key" in e for e in errs_nested_bool)
+
+    for open_nested_ap in (None, True, {"type": "string"}):
+        ow_nested_open = copy.deepcopy(base_schema)
+        if open_nested_ap is None:
+            ow_nested_open["properties"]["builder"].pop("additionalProperties", None)
+        else:
+            ow_nested_open["properties"]["builder"]["additionalProperties"] = open_nested_ap
+        mh_nested_open = copy.deepcopy(ow_nested_open)
+        mh_nested_open["properties"]["builder"]["properties"]["extra_opt"] = {
+            "type": "boolean",
+            "description": "Constrained nested key.",
+        }
+        errs_nested_open = sync_corpus._check_schema_superset(
+            mh_nested_open, ow_nested_open, [rec_int]
+        )
+        assert any("without 'additionalProperties: false'" in e for e in errs_nested_open)

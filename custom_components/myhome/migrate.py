@@ -22,12 +22,15 @@ from homeassistant.helpers import (
 
 from .const import (
     CONF_COVER_TRAVEL_TIMES,
+    CONF_SERIAL_PORT,
     CONF_WHERE,
     CONF_WHO,
     DOMAIN,
     LOGGER,
     SUBENTRY_TYPE_EXPOSE,
+    normalize_gateway_mac,
 )
+from .data import MyHOMEConfigEntry
 from .where_grammar import canonical_point_address, canonical_point_spelling
 
 
@@ -41,31 +44,219 @@ class GatewayProtocol(Protocol):
     def id(self) -> str | None: ...
 
 
-def preserve_legacy_compat_name(
+def _strip_name_prefix(entity_name: str, prefix: str) -> str | None:
+    """Strip ``prefix`` from ``entity_name`` at a separator boundary.
+
+    Returns ``""`` on an exact case-insensitive match, the trimmed suffix
+    when separated by whitespace/``-``/``:``, or ``None`` otherwise.
+    """
+    if (
+        not prefix
+        or len(entity_name) < len(prefix)
+        or entity_name[: len(prefix)].casefold() != prefix.casefold()
+    ):
+        return None
+    tail = entity_name[len(prefix) :]
+    stripped = tail.lstrip(" -:")
+    if not stripped:
+        return ""
+    if len(stripped) == len(tail):
+        return None
+    return stripped
+
+
+def _strip_name_suffix(entity_name: str, suffix: str) -> str | None:
+    """Strip ``suffix`` from ``entity_name`` at a separator boundary."""
+    if (
+        not suffix
+        or len(entity_name) <= len(suffix)
+        or entity_name[-len(suffix) :].casefold() != suffix.casefold()
+    ):
+        return None
+    head = entity_name[: -len(suffix)]
+    stripped = head.rstrip(" -:")
+    if not stripped or len(stripped) == len(head):
+        return None
+    return stripped
+
+
+def _can_clear_entity_own_name(
+    registry_entry: er.RegistryEntry,
+    device: dr.DeviceEntry,
+    *,
+    allow_area_move: bool,
+) -> bool:
+    """Return True when clearing the entity's own name satisfies HA 2026.11+ area rules.
+
+    Home Assistant 2026.11+ rejects clearing ``name`` on a device-attached entity
+    that still owns a distinct ``area_id`` (``_has_own_area_without_own_name``).
+    Clearing is safe when the entity has no own area, matches the device's area,
+    or (for sole-entity devices) the device has no area yet so the area moves to
+    the device.
+    """
+    return (
+        registry_entry.area_id is None
+        or device.area_id == registry_entry.area_id
+        or (allow_area_move and device.area_id is None)
+    )
+
+
+def _apply_cleared_own_name(
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+    entity_id: str,
+    registry_entry: er.RegistryEntry,
+    device: dr.DeviceEntry,
+    *,
+    target_entity_name: str | None,
+    target_device_name: str | None = None,
+    allow_area_move: bool = False,
+) -> tuple[er.RegistryEntry | None, dr.DeviceEntry | None]:
+    """Update device and entity registries via public APIs when clearing an entity's name."""
+    if not _can_clear_entity_own_name(
+        registry_entry, device, allow_area_move=allow_area_move
+    ):
+        return registry_entry, None
+
+    move_area_to_device = (
+        allow_area_move
+        and registry_entry.area_id is not None
+        and device.area_id is None
+    )
+    updated_device: dr.DeviceEntry | None = None
+    if target_device_name is not None and move_area_to_device:
+        updated_device = device_registry.async_update_device(
+            device.id,
+            name_by_user=target_device_name,
+            area_id=registry_entry.area_id,
+        )
+    elif target_device_name is not None:
+        updated_device = device_registry.async_update_device(
+            device.id,
+            name_by_user=target_device_name,
+        )
+    elif move_area_to_device:
+        updated_device = device_registry.async_update_device(
+            device.id,
+            area_id=registry_entry.area_id,
+        )
+
+    if registry_entry.area_id is not None:
+        updated_entry = entity_registry.async_update_entity(
+            entity_id,
+            name=target_entity_name,
+            area_id=None,
+        )
+    else:
+        updated_entry = entity_registry.async_update_entity(
+            entity_id,
+            name=target_entity_name,
+        )
+    return updated_entry, updated_device
+
+
+def migrate_legacy_entity_name(
     hass: HomeAssistant,
     entity_id: str,
     registry_entry: er.RegistryEntry | None,
     legacy_name: str | None,
-) -> er.RegistryEntry | None:
-    """Preserve a pre-v2 entity's full friendly name as ``compat_name`` on HA 2026.11+.
+    *,
+    is_primary_entity: bool | None = None,
+    allow_device_rename: bool = True,
+) -> tuple[er.RegistryEntry | None, dr.DeviceEntry | None]:
+    """Migrate a pre-v2 ``has_entity_name=False`` custom entity name via public APIs.
 
-    Legacy ``MAC-WHERE`` registry entries predated ``has_entity_name = True`` and
-    stored the user's full friendly name in ``entry.name`` without a device prefix.
-    When ``EntityPlatform`` attaches the entity to its v2 device and sets
-    ``has_entity_name = True``, Home Assistant 2026.11+ clears ``compat_name`` and
-    prefixes ``entry.name`` with the default device name unless ``compat_name`` is
-    restored once the entity is registered.
+    Pre-v2 entities stored their full friendly name in ``entry.name`` while their
+    auto-generated device carried a default name (e.g. ``Light 21``). When v2
+    attaches the entity to its device with ``has_entity_name = True``, Home
+    Assistant 2026.11+ dynamically computes ``"{device_name} {entry.name}"``.
+    Moving the legacy name onto ``device.name_by_user`` (for primary or standalone
+    single-entity devices) and clearing or unprefixing ``entry.name`` via public
+    ``DeviceRegistry.async_update_device`` and ``EntityRegistry.async_update_entity``
+    preserves the exact user-visible name across Home Assistant 2026.8 through
+    2026.12+ without calling private registry internals.
     """
     if (
         not legacy_name
         or registry_entry is None
-        or getattr(registry_entry, "compat_name", False) is not None
+        or not registry_entry.device_id
+        or registry_entry.name != legacy_name
     ):
-        return registry_entry
-    return er.async_get(hass)._async_update_entity(
-        entity_id,
-        compat_name=legacy_name,  # type: ignore[call-arg, unused-ignore]
+        return registry_entry, None
+
+    device_registry = dr.async_get(hass)
+    device = device_registry.async_get(registry_entry.device_id)
+    if not isinstance(device, dr.DeviceEntry):
+        return registry_entry, None
+
+    entity_registry = er.async_get(hass)
+    is_primary = (
+        not registry_entry.original_name
+        if is_primary_entity is None
+        else is_primary_entity
     )
+    is_sole_entity = allow_device_rename and (
+        is_primary
+        or not any(
+            other.entity_id != entity_id and other.entity_category is None
+            for other in er.async_entries_for_device(
+                entity_registry, device.id, include_disabled_entities=True
+            )
+        )
+    )
+
+    if is_sole_entity and device.name_by_user is None:
+        original_name = registry_entry.original_name
+        if is_primary:
+            target_device_name = legacy_name
+            target_entity_name: str | None = None
+        elif original_name and (
+            base_name := _strip_name_suffix(legacy_name, original_name)
+        ):
+            target_device_name = base_name
+            target_entity_name = None
+        else:
+            target_device_name = legacy_name
+            target_entity_name = ""
+
+        return _apply_cleared_own_name(
+            entity_registry,
+            device_registry,
+            entity_id,
+            registry_entry,
+            device,
+            target_entity_name=target_entity_name,
+            target_device_name=target_device_name,
+            allow_area_move=True,
+        )
+
+    effective_device_name = device.name_by_user or device.name or ""
+    stripped = _strip_name_prefix(legacy_name, effective_device_name)
+    if stripped is None:
+        return registry_entry, None
+
+    if stripped == "":
+        return _apply_cleared_own_name(
+            entity_registry,
+            device_registry,
+            entity_id,
+            registry_entry,
+            device,
+            target_entity_name=None if is_primary else "",
+            allow_area_move=is_sole_entity,
+        )
+
+    # On HA 2026.11+ (dynamic naming), strip the device-name prefix from entry.name
+    # so "{device_name} {entry.name}" keeps the legacy friendly name.
+    # On HA 2026.8-2026.10, entry.name is rendered verbatim without prefixing.
+    if hasattr(registry_entry, "compat_name") and registry_entry.area_id is None:
+        updated_entry = entity_registry.async_update_entity(
+            entity_id,
+            name=stripped,
+        )
+        return updated_entry, None
+
+    return registry_entry, None
 
 
 def _device_for_identifier(
@@ -114,14 +305,13 @@ def migrate_entry_and_registries(
 ) -> None:
     """Migrate config entry, entity registry, and device registry to modern canonical identifiers."""
     # Migrating the config entry's unique_id if it was not formatted to the recommended hass standard
-    if entry.unique_id != dr.format_mac(entry.unique_id):
-        hass.config_entries.async_update_entry(
-            entry, unique_id=dr.format_mac(entry.unique_id)
-        )
+    normalized_uid = normalize_gateway_mac(entry.unique_id)
+    if normalized_uid is not None and entry.unique_id != normalized_uid:
+        hass.config_entries.async_update_entry(entry, unique_id=normalized_uid)
         LOGGER.warning("Migrating config entry unique_id to %s", entry.unique_id)
 
     entity_registry = er.async_get(hass)
-    _mac = dr.format_mac(entry.data[CONF_MAC])
+    _mac = normalize_gateway_mac(entry.data[CONF_MAC]) or str(entry.data[CONF_MAC])
 
     _domain_to_who = {
         "light": "1",
@@ -142,7 +332,7 @@ def migrate_entry_and_registries(
             is_matching_mac = True
         elif mac_prefix:
             try:
-                is_matching_mac = dr.format_mac(mac_prefix) == _mac
+                is_matching_mac = normalize_gateway_mac(mac_prefix) == _mac
             except Exception:
                 is_matching_mac = False
 
@@ -259,9 +449,6 @@ def migrate_entry_and_registries(
                     reg_entry.domain, DOMAIN, new_unique_id
                 ):
                     try:
-                        legacy_name = (
-                            reg_entry.name if not reg_entry.has_entity_name else None
-                        )
                         entity_registry.async_update_entity(
                             reg_entry.entity_id, new_unique_id=new_unique_id
                         )
@@ -269,15 +456,7 @@ def migrate_entry_and_registries(
                             reg_entry.entity_id
                         )  # reload
                         if reloaded_entry is not None:
-                            reg_entry = (
-                                preserve_legacy_compat_name(
-                                    hass,
-                                    reloaded_entry.entity_id,
-                                    reloaded_entry,
-                                    legacy_name,
-                                )
-                                or reloaded_entry
-                            )
+                            reg_entry = reloaded_entry
                         LOGGER.info(
                             "Resurrecting orphaned MyHOME entity %s to new unique_id %s",
                             reg_entry.entity_id,
@@ -340,6 +519,82 @@ def migrate_entry_and_registries(
     except Exception as err:  # pylint: disable=broad-except  # a registry problem must not block the setup
         LOGGER.warning("Could not migrate 4-digit point addresses to their canonical spelling: %s", err)
 
+    prune_removed_cover_calibration_buttons(hass, entry)
+
+
+def prune_removed_cover_calibration_buttons(
+    hass: HomeAssistant,
+    entry: MyHOMEConfigEntry,
+    gateway_mac: str | None = None,
+) -> int:
+    """Remove retired cover calibration button entities from the entity registry.
+
+    v2.1.0 replaced ``button.<cover>_calibrate_travel_time`` and
+    ``button.<gateway>_calibrate_all_covers`` with device ``configuration_url``
+    deep-links to the MyHOME panel while keeping ``myhome.calibrate_cover`` and
+    ``myhome.stop_cover_calibration`` for automations.
+    """
+    entity_registry = er.async_get(hass)
+    if getattr(entity_registry, "entities", None) is None:
+        return 0
+    raw_mac = str(entry.data.get(CONF_MAC, "") or "")
+    candidates = [m for m in (raw_mac, gateway_mac or "") if m]
+    if not candidates:
+        return 0
+    formatted_macs: set[str] = set()
+    raw_macs: set[str] = set()
+    for candidate in candidates:
+        raw_macs.add(candidate.lower())
+        formatted = normalize_gateway_mac(candidate) or dr.format_mac(candidate)
+        formatted_macs.add(formatted.lower())
+        raw_macs.add(formatted.lower())
+
+    removed = 0
+    empty_device_candidates: set[str] = set()
+    for reg_entry in list(er.async_entries_for_config_entry(entity_registry, entry.entry_id)):
+        if (
+            reg_entry.domain != "button"
+            or reg_entry.platform != DOMAIN
+            or not reg_entry.unique_id
+        ):
+            continue
+        uid = reg_entry.unique_id
+        is_gateway_btn = False
+        is_cover_btn = False
+        if uid.endswith("-calibrate-all-covers"):
+            mac_part = uid[: -len("-calibrate-all-covers")]
+            if mac_part:
+                norm_mac = (normalize_gateway_mac(mac_part) or dr.format_mac(mac_part)).lower()
+                is_gateway_btn = mac_part.lower() in raw_macs or norm_mac in formatted_macs
+        elif uid.endswith("-calibrate"):
+            stem = uid[: -len("-calibrate")]
+            mac_part, sep, dev_part = stem.partition("-2-")
+            if sep and mac_part and dev_part:
+                norm_mac = (normalize_gateway_mac(mac_part) or dr.format_mac(mac_part)).lower()
+                is_cover_btn = mac_part.lower() in raw_macs or norm_mac in formatted_macs
+        if is_gateway_btn or is_cover_btn:
+            entity_registry.async_remove(reg_entry.entity_id)
+            if is_cover_btn and reg_entry.device_id:
+                empty_device_candidates.add(reg_entry.device_id)
+            LOGGER.info(
+                "Removed retired cover calibration button %s (%s)",
+                reg_entry.entity_id,
+                reg_entry.unique_id,
+            )
+            removed += 1
+    if empty_device_candidates:
+        device_registry = dr.async_get(hass)
+        for dev_id in empty_device_candidates:
+            dev = device_registry.async_get(dev_id)
+            if not can_remove_entry_device(dev, entry.entry_id):
+                continue
+            if er.async_entries_for_device(
+                entity_registry, dev_id, include_disabled_entities=True
+            ):
+                continue
+            device_registry.async_remove_device(dev_id)
+    return removed
+
 
 # Platforms whose unique ids may carry a WHO 1 / WHO 2 point address:
 # {mac}-{who}-{where}[#4#{iface}][-{suffix}]. The WHO in the id is the predicate: a WHO 1
@@ -358,6 +613,8 @@ _WHO1_SENSOR_ID = re.compile(r"^1-(?P<where>0[1-9](?:#[^-]*)?)(?P<suffix>-.+)$")
 def _canonical_point_id(after_mac: str) -> str | None:
     """``1-0004`` -> ``1-04`` (also ``2-0009#4#01``, ``1-0004-disable``); None when nothing is rewritten."""
     if (match := _POINT_ADDRESS_ID.match(after_mac)) is None:
+        return None
+    if match["tail"].startswith("#9"):
         return None
     # Silent: the registry spelling is not something the user can fix in myhome.yaml;
     # validate.py warns once about the yaml spelling itself.
@@ -378,11 +635,13 @@ def migrate_canonical_point_addresses(hass: HomeAssistant, entry: ConfigEntry) -
     another config entry is a collision: nothing is touched and a WARNING says so. Running the
     migration again finds nothing to do.
     """
+    if CONF_SERIAL_PORT in entry.data:
+        return
     entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
     area_registry = ar.async_get(hass)
     label_registry = lr.async_get(hass)
-    mac = dr.format_mac(entry.data[CONF_MAC])
+    mac = normalize_gateway_mac(entry.data[CONF_MAC]) or str(entry.data[CONF_MAC])
     prefix = f"{mac}-"
 
     for reg_entry in er.async_entries_for_config_entry(entity_registry, entry.entry_id):
@@ -447,13 +706,19 @@ def migrate_canonical_point_addresses(hass: HomeAssistant, entry: ConfigEntry) -
         }
         if not renamed:
             continue
-        twins = [
+        colliding = [
             other
             for new_ident in renamed.values()
             if (other := _device_for_identifier(device_registry, entry, new_ident)) is not None
             and other.id != device.id
-            and can_remove_entry_device(other, entry.entry_id)
         ]
+        if any(not can_remove_entry_device(other, entry.entry_id) for other in colliding):
+            LOGGER.warning(
+                "Could not migrate device %s to the canonical address: target identifier is held by a non-removable device",
+                device.id,
+            )
+            continue
+        twins = list({other.id: other for other in colliding}.values())
         # The registry refuses an identifier another device holds, so the bus-created twin
         # goes first: its entities move to the surviving device and it is removed, to come
         # back as it was (same id, area, labels, user-given name) if the rename is refused.
@@ -473,8 +738,21 @@ def migrate_canonical_point_addresses(hass: HomeAssistant, entry: ConfigEntry) -
         except Exception as err:  # pylint: disable=broad-except
             LOGGER.warning("Could not migrate device %s to the canonical address: %s", device.id, err)
             for other in twins:
+                via_device_id = (
+                    other.via_device_id
+                    if other.via_device_id
+                    and device_registry.async_get(other.via_device_id) is not None
+                    else None
+                )
                 restored = device_registry.async_get_or_create(
-                    config_entry_id=entry.entry_id, identifiers=set(other.identifiers)
+                    config_entry_id=entry.entry_id,
+                    config_subentry_id=other.config_subentry_id,
+                    connections=set(other.connections),
+                    identifiers=set(other.identifiers),
+                    manufacturer=other.manufacturer,
+                    model=other.model,
+                    name=other.name,
+                    via_device_id=via_device_id,
                 )
                 for entity_id in handed_over[other.id]:
                     entity_registry.async_update_entity(entity_id, device_id=restored.id)

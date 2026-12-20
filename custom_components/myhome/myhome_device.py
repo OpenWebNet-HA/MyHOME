@@ -27,10 +27,17 @@ from .actuator_lock import (
 from .const import CONF_ENTITIES, DOMAIN, LOGGER
 from .data import get_runtime_data
 from .device_health import DeviceHealth, Fault, FaultKind
-from .migrate import preserve_legacy_compat_name
+from .migrate import migrate_legacy_entity_name
 from .typing_compat import UNDEFINED
+from .where_grammar import parse_zigbee_where
 
-__all__ = ["Entity", "MyHOMEEntity", "bind_entity_lifecycle"]
+__all__ = [
+    "Entity",
+    "MyHOMEEntity",
+    "bind_entity_lifecycle",
+    "extra_where_attributes",
+    "gateway_address_family",
+]
 
 
 @dataclass
@@ -59,6 +66,57 @@ def bind_entity_lifecycle(
         entity.async_on_remove(unsub)
 
 
+_AUTO_ZIGBEE_NAME_PREFIXES = (
+    "Light ",
+    "Cover ",
+    "Gate ",
+    "Switch ",
+    "Motion Sensor ",
+    "Dry Contact ",
+    "Auxiliary Channel ",
+    "Illuminance ",
+    "Energy Meter ",
+)
+
+
+def gateway_address_family(gateway: Any) -> str | None:
+    """Return ``'zigbee'`` when ``gateway`` explicitly selects OpenZigBee addressing."""
+    if gateway is None:
+        return None
+    if getattr(gateway, "is_zigbee_address_family", False) is True:
+        return "zigbee"
+    profile = getattr(gateway, "profile", None)
+    if getattr(profile, "address_family", None) == "zigbee":
+        return "zigbee"
+    inner_gw = getattr(gateway, "gateway", None)
+    inner_profile = getattr(inner_gw, "profile", None)
+    if getattr(inner_profile, "address_family", None) == "zigbee":
+        return "zigbee"
+    return None
+
+
+def extra_where_attributes(
+    where: str,
+    interface: str | None,
+    gateway: Any,
+) -> dict[str, Any]:
+    """Return ZigBee node/unit or SCS A/PL extra state attributes for an entity."""
+    zb_parts = parse_zigbee_where(where, address_family=gateway_address_family(gateway))
+    if zb_parts is not None:
+        attrs: dict[str, Any] = {
+            "zigbee_device_id": zb_parts[0],
+            "zigbee_unit": zb_parts[1],
+        }
+    else:
+        attrs = {
+            "A": where[: len(where) // 2],
+            "PL": where[len(where) // 2 :],
+        }
+    if interface is not None:
+        attrs["Int"] = interface
+    return attrs
+
+
 class MyHOMEEntity(RestoreEntity):
     """Base of every MyHOME entity.
 
@@ -79,12 +137,14 @@ class MyHOMEEntity(RestoreEntity):
     _bus_state_complete: bool = False
     # Sensors / binary sensors: let Home Assistant name the entity after its device class.
     _name_from_device_class: bool = False
-    _legacy_compat_name: str | None = None
-    _legacy_compat_name_applied: bool = False
+    _legacy_entity_name: str | None = None
+    _legacy_entity_name_applied: bool = False
+    _owns_legacy_device_name: bool = True
     _actuator_locked: bool | None = None
     _actuator_lock_registered: bool = False
     _has_been_removed: bool = False
     _lifecycle_bindings: list[_LifecycleBinding] | None = None
+    _registry_removal_callbacks: tuple[Callable[[], None], ...] = ()
 
     _attr_has_entity_name = True
 
@@ -118,14 +178,56 @@ class MyHOMEEntity(RestoreEntity):
         self._availability_listener_registered = False
         self._has_been_removed = False
         self._lifecycle_bindings = None
-        self._device_name = name
+
+        zb_parts = parse_zigbee_where(
+            self._where,
+            address_family=gateway_address_family(gateway),
+        )
+        self._zb_parts: tuple[str, str] | None = zb_parts
+        self._is_zigbee: bool = zb_parts is not None
+        self._zb_addr: str | None = zb_parts[0] if zb_parts is not None else None
+        if zb_parts is not None:
+            zb_addr, _zb_unit = zb_parts
+            name_clean = str(name).strip() if isinstance(name, str) else ""
+            is_auto_name = not name_clean or (
+                name_clean.startswith(_AUTO_ZIGBEE_NAME_PREFIXES)
+                and str(self._where) in name_clean
+            )
+            device_name = f"ZigBee {zb_addr}" if is_auto_name else name_clean
+            identifiers = {(DOMAIN, f"{gateway.mac}-zigbee-{zb_addr}")}
+            inventory = getattr(gateway, "zigbee_inventory", None)
+            if inventory is not None:
+                self._poll_on_add = False
+            get_node_model = (
+                getattr(inventory, "get_node_model", None)
+                if inventory is not None
+                else None
+            )
+            inv_model = get_node_model(zb_addr) if callable(get_node_model) else None
+            if isinstance(inv_model, str) and inv_model:
+                self._model = inv_model
+        else:
+            device_name = name
+            identifiers = {(DOMAIN, f"{gateway.mac}-{self._who}-{clean_dev_id}")}
+
+        self._device_name = device_name
         if translation_key:
             self._attr_translation_key = translation_key
+        elif zb_parts is not None and not self._name_from_device_class:
+            if entity_name:
+                self._attr_name = entity_name
+            else:
+                self._attr_translation_key = "zigbee_unit"
+                self._attr_translation_placeholders = {"unit": str(int(zb_parts[1]))}
         elif not self._name_from_device_class:
             # The entity is the device: light, switch, cover, climate, audio zone, alarm
             # panel. entity_name has never named these and is ignored.
             self._attr_name = None
-        elif entity_name and entity_name.strip().lower() == str(name).strip().lower():
+        elif (
+            zb_parts is None
+            and entity_name
+            and entity_name.strip().lower() == str(name).strip().lower()
+        ):
             # Sensors / binary sensors with entity_name equal to the device name (the
             # old "same name twice" habit): the entity is the device.
             self._attr_name = None
@@ -138,11 +240,10 @@ class MyHOMEEntity(RestoreEntity):
         self._attr_should_poll = False
 
         # Link to the gateway device (via_device_id; via_device is gone since core 2026.8).
-        identifiers = {(DOMAIN, f"{gateway.mac}-{self._who}-{clean_dev_id}")}
         if gateway.device_registry_id:
             self._attr_device_info = DeviceInfo(
                 identifiers=identifiers,
-                name=name,
+                name=device_name,
                 manufacturer=self._manufacturer,
                 model=self._model,
                 via_device_id=gateway.device_registry_id,
@@ -150,7 +251,7 @@ class MyHOMEEntity(RestoreEntity):
         else:
             self._attr_device_info = DeviceInfo(
                 identifiers=identifiers,
-                name=name,
+                name=device_name,
                 manufacturer=self._manufacturer,
                 model=self._model,
             )
@@ -187,6 +288,8 @@ class MyHOMEEntity(RestoreEntity):
             compat_name = getattr(reg_entry, "compat_name", None)
             if isinstance(compat_name, str) and compat_name:
                 return compat_name
+            if reg_name == "":
+                return self._live_device_name
 
         device_name = self._live_device_name
         try:
@@ -286,10 +389,19 @@ class MyHOMEEntity(RestoreEntity):
     @property
     def available(self) -> bool:
         """Return True if entity is available."""
-        return self._gateway_handler.is_who_available(self._who)
+        if not self._gateway_handler.is_who_available(self._who):
+            return False
+        if self._zb_addr is not None:
+            inv = getattr(self._gateway_handler, "zigbee_inventory", None)
+            products = getattr(inv, "products", None)
+            if isinstance(products, dict) and self._zb_addr in products:
+                rec = products[self._zb_addr]
+                if isinstance(rec, dict) and not rec.get("reachable", True):
+                    return False
+        return True
 
     @callback
-    def handle_event(self, msg: Any) -> None:
+    def handle_event(self, msg: Any) -> bool | None:
         """Handle a message routed from the gateway bus."""
         raise NotImplementedError  # pragma: no cover
 
@@ -461,22 +573,30 @@ class MyHOMEEntity(RestoreEntity):
         if target_hass is None:
             return
         # Must run after EntityPlatform._async_add_entity_impl has attached device_id
-        # and set has_entity_name=True (which clears compat_name on HA 2026.11+),
-        # and before add_to_platform_finish() writes the initial state. Placing this
-        # here covers subclasses (media_player, advanced covers, alarm, sound_source)
-        # that override async_added_to_hass() without calling super().
+        # and set has_entity_name=True, and before add_to_platform_finish() writes the
+        # initial state. Placing this here covers subclasses (media_player, advanced
+        # covers, alarm, sound_source) that override async_added_to_hass() without
+        # calling super().
         if (
-            self._legacy_compat_name
-            and not self._legacy_compat_name_applied
+            self._legacy_entity_name
+            and not self._legacy_entity_name_applied
             and self.entity_id
         ):
-            self.registry_entry = preserve_legacy_compat_name(
+            is_primary_entity = (
+                getattr(self, "_attr_name", UNDEFINED) is None
+                and not getattr(self, "_attr_translation_key", None)
+            )
+            self.registry_entry, updated_device = migrate_legacy_entity_name(
                 target_hass,
                 self.entity_id,
                 self.registry_entry,
-                self._legacy_compat_name,
+                self._legacy_entity_name,
+                is_primary_entity=is_primary_entity,
+                allow_device_rename=self._owns_legacy_device_name,
             )
-            self._legacy_compat_name_applied = True
+            if updated_device is not None:
+                self.device_entry = updated_device
+            self._legacy_entity_name_applied = True
             self._cached_friendly_name = None
         unsub_avail = async_dispatcher_connect(
             target_hass,
@@ -559,7 +679,7 @@ class MyHOMEEntity(RestoreEntity):
 
     async def _async_poll_if_needed(self) -> None:
         """Poll initial status if requested, deferring until any active discovery sweep finishes."""
-        if not self._poll_on_add:
+        if not self._poll_on_add or self._poll_on_add_covered():
             return
         if self._poll_on_add_waits():
             target_hass = self.hass or self._hass
@@ -576,6 +696,10 @@ class MyHOMEEntity(RestoreEntity):
                 self.async_on_remove(_cancel_poll)
                 return
         await self.async_update()
+
+    def _poll_on_add_covered(self) -> bool:
+        """Whether a shared request already covers this entity's initial poll."""
+        return False
 
     def _poll_on_add_waits(self) -> bool:
         """Whether the poll on add is left to ``_async_poll_after_discovery``; platforms extend."""
@@ -607,8 +731,13 @@ class MyHOMEEntity(RestoreEntity):
             elif last_state.state == "off":
                 setattr(self, "_attr_is_on", False)
 
+    @callback
+    def async_on_registry_remove(self, func: Callable[[], None]) -> None:
+        """Register a callback invoked only when the entity is removed from the registry."""
+        self._registry_removal_callbacks = (*self._registry_removal_callbacks, func)
+
     async def async_removed_from_registry(self) -> None:
-        """Drop the device's fault issues when the owner deletes the entity.
+        """Drop the device's fault issues and discovery locks when the owner deletes the entity.
 
         Home Assistant calls this only for a real registry removal, so neither a reload
         nor an entity_id rename (which removes the old entity object) reaches it. The
@@ -618,3 +747,5 @@ class MyHOMEEntity(RestoreEntity):
         health, address = self._device_health(), self._health_address
         if health is not None and address is not None:
             health.forget_address(*address, owner=self._health_owner)
+        for cb in self._registry_removal_callbacks:
+            cb()

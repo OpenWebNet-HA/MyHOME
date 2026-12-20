@@ -33,6 +33,9 @@ from homeassistant.components.light import (  # type: ignore[attr-defined, unuse
 from homeassistant.components.lock import (  # type: ignore[attr-defined, unused-ignore]
     DOMAIN as LOCK,
 )
+from homeassistant.components.media_player import (  # type: ignore[attr-defined, unused-ignore]
+    DOMAIN as MEDIA_PLAYER,
+)
 from homeassistant.components.sensor import (
     DOMAIN as SENSOR,
 )
@@ -116,6 +119,7 @@ from .const import (
     CONF_MIN_POSITION_DELTA,
     CONF_ON_STATES,
     CONF_OPEN_TILT_POSITION,
+    CONF_OUTPUT_AREA,
     CONF_PERIODIC_SEND,
     CONF_PIN_CODE,
     CONF_PLATFORMS,
@@ -163,14 +167,21 @@ from .cover_motion import (
     resolve_tilt_geometry,
     validate_slat_pulse_budget,
 )
+from .load_control import normalize_load_control_where
 from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
     canonical_central_zone,
     canonical_point_spelling,
     canonical_thermo_zone,
     is_four_zone_central_where,
+    is_zigbee_where,
     parse_thermo_actuator_where,
+    parse_who22_zone_where,
+    parse_zigbee_group_where,
+    parse_zigbee_where,
     split_zone_routing,
     validate_thermo_trigger_command,
+    zone_number,
 )
 
 
@@ -180,14 +191,16 @@ def format_mac(address: object) -> str:
         for sep in (":", "-", "."):
             if sep in mac:
                 parts = mac.split(sep)
-                if len(parts) == 6 and all(1 <= len(p) <= 2 for p in parts):
+                if len(parts) in (6, 8) and all(1 <= len(p) <= 2 for p in parts):
                     mac = "".join(p.zfill(2) for p in parts)
                 break
         mac = re.sub("[.:-]", "", mac).upper()
     else:
         mac = ""
-    if len(mac) != 12 or not mac.isalnum() or re.search("[G-Z]", mac) is not None:
+    if len(mac) not in (12, 16) or not mac.isalnum() or re.search("[G-Z]", mac) is not None:
         return None  # type: ignore
+    if len(mac) == 16:
+        return ":".join(mac[i : i + 2].lower() for i in range(0, 16, 2))
     return ha_format_mac(mac)
 
 
@@ -206,14 +219,17 @@ class MacAddress(object):
 
 
 class General(object):
-    def __init__(self, msg=None):  # type: ignore
+    def __init__(self, msg: str | None = None, allow_zigbee: bool = True) -> None:
         self.msg = msg
+        self.allow_zigbee = allow_zigbee
 
     def __call__(self, v):  # type: ignore
-        if isinstance(v, str) and v == "0":
+        if isinstance(v, str) and (
+            v == "0"
+            or (self.allow_zigbee and ZIGBEE_BROADCAST_WHERE_RE.fullmatch(v) is not None)
+        ):
             return v
-        else:
-            raise Invalid(f"Invalid General WHERE {v}, it must be 0.")
+        raise Invalid(f"Invalid General WHERE {v}, it must be 0.")
 
     def __repr__(self):  # type: ignore
         return "Where(%s, msg=%r)" % ("String", self.msg)
@@ -234,14 +250,19 @@ class Area(object):
 
 
 class Group(object):
-    def __init__(self, msg=None):  # type: ignore
+    def __init__(self, msg: str | None = None, allow_zigbee: bool = True) -> None:
         self.msg = msg
+        self.allow_zigbee = allow_zigbee
 
     def __call__(self, v):  # type: ignore
-        if isinstance(v, str) and v.startswith("#") and v[1:].isascii() and v[1:].isdigit() and int(v[1:]) >= 1 and int(v[1:]) <= 255:
-            return f"#{int(v[1:])}"
-        else:
-            raise Invalid(f"Invalid Group WHERE {v}, it must be a string like '#[1-255]'.")
+        if isinstance(v, str):
+            if self.allow_zigbee and (
+                zb_grp := parse_zigbee_group_where(v, address_family="zigbee")
+            ) is not None:
+                return f"#{zb_grp}#9"
+            if v.startswith("#") and v[1:].isascii() and v[1:].isdigit() and 1 <= int(v[1:]) <= 255:
+                return f"#{int(v[1:])}"
+        raise Invalid(f"Invalid Group WHERE {v}, it must be a string like '#[1-255]'.")
 
     def __repr__(self):  # type: ignore
         return "Where(%s, msg=%r)" % ("String", self.msg)
@@ -275,24 +296,32 @@ def canonical_point_where(where: str) -> str:
 
 
 class PointToPoint:
-    def __init__(self, msg: str | None = None, canonical: bool = True) -> None:
+    def __init__(
+        self,
+        msg: str | None = None,
+        canonical: bool = True,
+        allow_zigbee: bool = True,
+    ) -> None:
         self.msg = msg
         self.canonical = canonical
+        self.allow_zigbee = allow_zigbee
 
     def __call__(self, v: typing.Any) -> typing.Any:
-        if isinstance(v, str) and v.isascii() and v.isdigit():
-            _length = len(v)
-            if _length == 2 or _length == 4:
-                _a = v[0 : _length // 2]
-                _pl = v[_length // 2 :]
-                if int(_a) >= 0 and int(_a) <= 10 and int(_pl) >= 0 and int(_pl) <= 15:
-                    return canonical_point_where(f"{_a}{_pl}") if self.canonical else f"{_a}{_pl}"
-                else:
+        if isinstance(v, str):
+            if self.allow_zigbee and (
+                zb := parse_zigbee_where(v, address_family="zigbee")
+            ) is not None:
+                return f"{zb[0]}{zb[1]}#9"
+            if v.isascii() and v.isdigit():
+                _length = len(v)
+                if _length == 2 or _length == 4:
+                    _a = v[0 : _length // 2]
+                    _pl = v[_length // 2 :]
+                    if int(_a) >= 0 and int(_a) <= 10 and int(_pl) >= 0 and int(_pl) <= 15:
+                        return canonical_point_where(f"{_a}{_pl}") if self.canonical else f"{_a}{_pl}"
                     raise Invalid(f"Invalid WHERE {v}, A must be [0-10] and PL must be [0-15].")
-            else:
                 raise Invalid(f"Invalid WHERE {v} length, it must be a string of 2 or 4 digits.")
-        else:
-            raise Invalid(f"Invalid WHERE {v}, it must be a string of 2 or 4 digits.")
+        raise Invalid(f"Invalid WHERE {v}, it must be a string of 2 or 4 digits.")
 
     def __repr__(self):  # type: ignore
         return "Where(%s, msg=%r)" % ("String", self.msg)
@@ -330,6 +359,41 @@ class BusInterface(object):
         return "BusInterface(%s, msg=%r)" % ("String", self.msg)
 
 
+def _is_eui64_mac(mac: object) -> bool:
+    """Return True when ``mac`` normalizes to an 8-octet IEEE EUI-64."""
+    formatted = format_mac(mac)
+    return isinstance(formatted, str) and formatted.count(":") == 7
+
+
+def _reject_zigbee_wheres_on_scs_gateway(
+    gateway_mac: str,
+    platforms: Mapping[str, Mapping[str, Mapping[str, typing.Any]]],
+) -> None:
+    """Reject OpenZigBee ``#9`` WHEREs / members inside non-EUI-64 wired SCS gateway blocks."""
+    for platform_devices in platforms.values():
+        for dev_cfg in platform_devices.values():
+            if str(dev_cfg.get(CONF_WHO, "")) not in ("1", "2", "5", "13"):
+                continue
+            where_val = dev_cfg.get(CONF_WHERE)
+            if isinstance(where_val, str) and is_zigbee_where(
+                where_val, address_family="zigbee"
+            ):
+                raise Invalid(
+                    f"OpenZigBee '#9' WHERE '{where_val}' is only valid under an "
+                    f"8-octet EUI-64 ZigBee gateway (got '{gateway_mac}')."
+                )
+            members_val = dev_cfg.get(CONF_MEMBERS)
+            if isinstance(members_val, list):
+                for member in members_val:
+                    if isinstance(member, str) and is_zigbee_where(
+                        member, address_family="zigbee"
+                    ):
+                        raise Invalid(
+                            f"OpenZigBee '#9' member WHERE '{member}' is only valid under an "
+                            f"8-octet EUI-64 ZigBee gateway (got '{gateway_mac}')."
+                        )
+
+
 class MyHomeConfigSchema(Schema):
     def __call__(self, data):  # type: ignore
         data = super().__call__(data)  # type: ignore
@@ -343,6 +407,11 @@ class MyHomeConfigSchema(Schema):
                     _rekeyed_data[gateway_mac][CONF_EXPOSE] = data[gateway][CONF_EXPOSE]
                 elif platform != CONF_MAC:
                     _rekeyed_data[gateway_mac][CONF_PLATFORMS][platform] = data[gateway][platform]
+
+            if not _is_eui64_mac(gateway_mac):
+                _reject_zigbee_wheres_on_scs_gateway(
+                    str(gateway_mac), _rekeyed_data[gateway_mac][CONF_PLATFORMS]
+                )
 
             if (
                 (LIGHT in _rekeyed_data[gateway_mac][CONF_PLATFORMS])
@@ -399,22 +468,30 @@ class MyHomeDeviceSchema(Schema):
                 _rekeyed_data[f"{data[device][CONF_WHO]}-{data[device][CONF_WHERE]}{routing}"] = data[device]
             elif CONF_ZONE in data[device]:
                 raw_base, raw_routing = split_zone_routing(str(data[device][CONF_ZONE]), routing)
-                _new_key = f"{data[device][CONF_WHO]}-{raw_base}{raw_routing}"
                 zone = str(data[device][CONF_ZONE])
-                if data[device][CONF_CENTRAL] or is_four_zone_central_where(zone):
-                    # 0, #0 and #0#0 are the 99-zone central unit (#0); #0#N / #0#0N is the
-                    # 4-zone one (canonicalized and marked central even when ``central: true``
-                    # is omitted); an interface written inside the zone (0#4#01) stays behind it.
+                if (
+                    data[device][CONF_CENTRAL]
+                    or is_four_zone_central_where(zone)
+                    or raw_base in ("0", "#0")
+                ):
+                    # Infer the central unit for 0 and #0, never for a broadcast 00
+                    # or hand-typed #0#0. Explicit central entries also accept #0#0.
+                    # Keep an inline interface behind the canonical address.
                     zone = canonical_central_zone(zone)
                     data[device][CONF_CENTRAL] = True
                 base_zone, eff_routing = split_zone_routing(zone, routing)
                 full_zone = f"{base_zone}{eff_routing}"
+                _new_key = (
+                    f"{data[device][CONF_WHO]}-{full_zone}"
+                    if base_zone == "#0"
+                    else f"{data[device][CONF_WHO]}-{raw_base}{raw_routing}"
+                )
                 data[device][CONF_ZONE] = base_zone if routing else full_zone
                 data[device][CONF_NAME] = (
                     data[device][CONF_NAME] if CONF_NAME in data[device] else "Central unit" if data[device][CONF_ZONE].startswith("#0") else f"Zone {data[device][CONF_ZONE]}"
                 )
                 _rekeyed_data[str(device)] = data[device]
-                clean_zone = base_zone.split("#")[-1]
+                clean_zone = base_zone.removeprefix("#0#") if base_zone.startswith("#0#") else zone_number(base_zone)
                 _rekeyed_data[full_zone] = data[device]
                 _zone_aliases = [_new_key, f"{clean_zone}{eff_routing}"]
                 if not eff_routing:
@@ -499,12 +576,27 @@ class MyHomeSensorSchema(Schema):
         return _rekeyed_data
 
 
+def _device_metadata(value: object) -> str | None:
+    """Preserve nulls for the platform defaults, including YAML's literal None."""
+    return None if value in (None, "None") else str(value)
+
+
+_manufacturer = All(Any(None, str), _device_metadata)
+
+
 light_schema = MyHomeDeviceSchema(
     {
         Required(str): {
             Optional(CONF_WHO, default="1"): All(Coerce(str), In(["1"])),
             Required(CONF_WHERE): All(
-                Coerce(str), Any(General(), Area(), Group(), PointToPoint(), msg="Invalid <WHERE>, expecting a valid General, Area, Group or Point-to-Point <WHERE>")  # type: ignore
+                Coerce(str),
+                Any(
+                    General(allow_zigbee=False),
+                    Area(),  # type: ignore[no-untyped-call]
+                    Group(),
+                    PointToPoint(),
+                    msg="Invalid <WHERE>, expecting a valid General, Area, Group or Point-to-Point <WHERE>",
+                ),
             ),
             Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
             Required(CONF_NAME): str,
@@ -520,8 +612,8 @@ light_schema = MyHomeDeviceSchema(
             Optional(CONF_RGB): Boolean(),
             Optional(CONF_HS): Boolean(),
             Optional(CONF_LOCK_FEATURES): Boolean(),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL): _device_metadata,
             Optional(CONF_MEMBERS): [All(Coerce(str), PointToPoint())],
         }
     }
@@ -539,9 +631,9 @@ light_schema = All(light_schema, _validate_light_members)  # type: ignore[assign
 
 
 _WHO1_WHERE_VALIDATOR = Any(
-    General(),  # type: ignore[no-untyped-call]
+    General(),
     Area(),  # type: ignore[no-untyped-call]
-    Group(),  # type: ignore[no-untyped-call]
+    Group(),
     PointToPoint(),
     msg="Invalid <WHERE>, expecting a valid General, Area, Group or Point-to-Point <WHERE>",
 )
@@ -614,8 +706,8 @@ switch_schema = MyHomeDeviceSchema(
                         SwitchDeviceClass.SWITCH,
                     ]
                 ),
-                Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-                Optional(CONF_DEVICE_MODEL): Coerce(str),
+                Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+                Optional(CONF_DEVICE_MODEL): _device_metadata,
             },
             _validate_switch_entry,
         )
@@ -753,8 +845,8 @@ cover_schema = MyHomeDeviceSchema(
             ),
             Optional(CONF_MIN_POSITION_DELTA): All(Coerce(int), Range(min=1, max=MAX_MIN_POSITION_DELTA)),
             Optional(CONF_STOP_BEFORE_MOVE): Boolean(),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL): _device_metadata,
             Optional(CONF_MEMBERS): [All(Coerce(str), PointToPoint())],
         }
     }
@@ -913,6 +1005,23 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
             device[CONF_BUS_INTERFACE] = norm_if
         return device
 
+    if who == "18":
+        if device.get(CONF_BUS_INTERFACE) is not None:
+            raise Invalid("WHO=18 load-control actuators do not support bus interface routing.")
+        norm_lc_where = normalize_load_control_where(device[CONF_WHERE])
+        if norm_lc_where is None:
+            raise Invalid(
+                "WHO=18 binary sensors only support load-control actuator addresses "
+                "71#0..763#0 (or 71..763)."
+            )
+        if device.get(CONF_INVERTED):
+            raise Invalid("WHO=18 load-control binary sensors do not support inverted state.")
+        raw_cls = device.get(CONF_DEVICE_CLASS) or device.get("device_class")
+        if raw_cls is None or raw_cls == SwitchDeviceClass.SWITCH:
+            device[CONF_DEVICE_CLASS] = BinarySensorDeviceClass.PROBLEM
+        device[CONF_WHERE] = norm_lc_where
+        return device
+
     raw_where = str(device[CONF_WHERE])
     inline_iface: str | None = None
     if BUS_ROUTING in raw_where:
@@ -944,7 +1053,7 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
 binary_sensor_schema = MyHomeDeviceSchema(
     {
         Required(str): All({
-            Optional(CONF_WHO, default="25"): All(Coerce(str), In(["1", "4", "9", "25"])),
+            Optional(CONF_WHO, default="25"): All(Coerce(str), In(["1", "4", "9", "18", "25"])),
             Required(CONF_WHERE): Coerce(str),
             Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
             Required(CONF_NAME): str,
@@ -1008,17 +1117,45 @@ binary_sensor_schema = MyHomeDeviceSchema(
                     BinarySensorDeviceClass.WINDOW,
                 ]
             ),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL): _device_metadata,
         }, _validate_binary_sensor_entry)
     }
 )
 
+def _validate_sensor_entry(device: dict[str, typing.Any]) -> dict[str, typing.Any]:
+    """Validate sensor WHERE and optional F422 bus interface routing (inline or ``interface:``)."""
+    raw_where = str(device[CONF_WHERE])
+    inline_iface: str | None = None
+    if BUS_ROUTING in raw_where:
+        base, _, tail = raw_where.partition(BUS_ROUTING)
+        if not base or "#" in base or "#" in tail:
+            raise Invalid(
+                f"Invalid WHERE {raw_where}, it must be '<digits>' or '<digits>#4#<interface>'."
+            )
+        raw_where = SpecialWhere()(base)  # type: ignore[no-untyped-call]
+        inline_iface = BusInterface()(tail)  # type: ignore[no-untyped-call]
+    else:
+        raw_where = SpecialWhere()(raw_where)  # type: ignore[no-untyped-call]
+
+    explicit_iface = device.get(CONF_BUS_INTERFACE)
+    if inline_iface is not None:
+        if explicit_iface is not None and explicit_iface != inline_iface:
+            raise Invalid(
+                f"Conflicting bus interface between where '{device[CONF_WHERE]}' and interface '{explicit_iface}'."
+            )
+        device[CONF_BUS_INTERFACE] = inline_iface
+
+    device[CONF_WHERE] = raw_where
+    return device
+
+
 sensor_schema = MyHomeSensorSchema(
     {
-        Required(str): {
+        Required(str): All({
             Optional(CONF_WHO): All(Coerce(str), In(["1", "4", "18"])),
-            Required(CONF_WHERE): All(Coerce(str), SpecialWhere()),  # type: ignore
+            Required(CONF_WHERE): Coerce(str),
+            Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore[no-untyped-call]
             Required(CONF_NAME): str,
             Required(CONF_DEVICE_CLASS): In(
                 [
@@ -1028,9 +1165,9 @@ sensor_schema = MyHomeSensorSchema(
                     SensorDeviceClass.ILLUMINANCE,
                 ]
             ),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL): Coerce(str),
-        }
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL): _device_metadata,
+        }, _validate_sensor_entry)
     }
 )
 
@@ -1043,12 +1180,12 @@ climate_schema = MyHomeDeviceSchema(
             Optional(CONF_NAME): str,
             Optional(CONF_HEATING_SUPPORT, default=True): Boolean(),
             Optional(CONF_COOLING_SUPPORT): Boolean(),
-            Optional(CONF_FAN_SUPPORT, default=False): Boolean(),
+            Optional(CONF_FAN_SUPPORT): Boolean(),
             Optional(CONF_HUMIDITY_SUPPORT, default=False): Boolean(),
             Optional(CONF_STANDALONE): Boolean(),
             Optional(CONF_CENTRAL, default=False): Boolean(),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL): _device_metadata,
         }
     }
 )
@@ -1057,11 +1194,20 @@ alarm_control_panel_schema = MyHomeDeviceSchema(
     {
         Required(str): {
             Optional(CONF_WHO, default="5"): All(Coerce(str), In(["5"])),
-            Required(CONF_WHERE): All(Coerce(str), Any(General(), Area(), Group(), PointToPoint(canonical=False), SpecialWhere())),  # type: ignore
+            Required(CONF_WHERE): All(
+                Coerce(str),
+                Any(
+                    General(allow_zigbee=False),
+                    Area(),  # type: ignore[no-untyped-call]
+                    Group(allow_zigbee=False),
+                    PointToPoint(canonical=False, allow_zigbee=False),
+                    SpecialWhere(),  # type: ignore[no-untyped-call]
+                ),
+            ),
             Required(CONF_NAME): str,
             Optional(CONF_ENTITY_NAME): str,
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL, default="F4201"): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL, default="F4201"): _device_metadata,
         }
     }
 )
@@ -1102,8 +1248,8 @@ lock_schema = MyHomeDeviceSchema(
             Optional(CONF_PULSE_DURATION, default=5.0): All(
                 Coerce(float), Range(min=0.1, max=10.0)
             ),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-            Optional(CONF_DEVICE_MODEL, default="Door Entry Lock"): Coerce(str),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
+            Optional(CONF_DEVICE_MODEL, default="Door Entry Lock"): _device_metadata,
         }
     }
 )
@@ -1120,6 +1266,59 @@ def _validate_locks(data: dict[str, typing.Any]) -> dict[str, typing.Any]:
 
 
 lock_schema = All(lock_schema, _validate_locks)  # type: ignore[assignment]
+
+
+def _validate_media_player_entry(entry: dict[str, typing.Any]) -> dict[str, typing.Any]:
+    """Validate WHO=16 or WHO=22 audio zone YAML entries."""
+    who = str(entry.get(CONF_WHO, "16"))
+    entry[CONF_WHO] = who
+    raw_where = str(entry[CONF_WHERE]).strip()
+    if who == "22":
+        parsed = parse_who22_zone_where(raw_where)
+        if parsed is not None:
+            entry[CONF_WHERE] = parsed
+            return entry
+        if (
+            len(raw_where) == 2
+            and raw_where.isascii()
+            and raw_where.isdigit()
+            and raw_where != "00"
+        ):
+            entry[CONF_WHERE] = raw_where
+            return entry
+        raise Invalid(
+            f"Invalid WHO=22 audio zone WHERE {raw_where!r}; expected '3#A#P' or two-digit '01'..'99'"
+        )
+    if CONF_OUTPUT_AREA in entry:
+        raise Invalid("output_area is only supported for WHO 22 media_player zones")
+    if (
+        raw_where.isascii()
+        and raw_where.isdigit()
+        and len(raw_where) <= 2
+        and 1 <= int(raw_where) <= 99
+    ):
+        entry[CONF_WHERE] = raw_where
+        return entry
+    raise Invalid(
+        f"Invalid WHO=16 audio zone WHERE {raw_where!r}; expected amplifier address '01'..'99'"
+    )
+
+
+media_player_schema = MyHomeDeviceSchema(
+    {
+        Required(str): All(
+            {
+                Optional(CONF_WHO, default="16"): All(Coerce(str), In(["16", "22"])),
+                Required(CONF_WHERE): Coerce(str),
+                Required(CONF_NAME): str,
+                Optional(CONF_OUTPUT_AREA): All(_non_bool_int, Range(min=1, max=9)),
+                Optional(CONF_MANUFACTURER, default="BTicino"): _manufacturer,
+                Optional(CONF_DEVICE_MODEL): _device_metadata,
+            },
+            _validate_media_player_entry,
+        )
+    }
+)
 
 
 def _finite_float(v: typing.Any) -> float:
@@ -1170,7 +1369,7 @@ def _validate_expose_action(val: typing.Any) -> list[dict[str, typing.Any]]:
 
 
 # Master probe Z of zone 1..99 (required for #0 temperature writes on bt_termo
-# gateways: F461 020011, F460 020012, and MyHomeServer1 028206 translate 1..99
+# gateways: F461 020011 and MyHomeServer1 028206 translate 1..99
 # to SCS D1 <ZZ> 03 02 F0 <TT> <TT> 00 and silently NACK >= 100), external probe
 # N00 (N = 1..9), or individual probe PZZ (P = 1..8, ZZ = 01..99).
 # 0 and 001..099 address all probes and all probes of a zone, and #Z addresses
@@ -1386,6 +1585,7 @@ gateway_schema = Schema(
         Optional(CLIMATE): lambda v: climate_schema(v),
         Optional(ALARM_CONTROL_PANEL): lambda v: alarm_control_panel_schema(v),
         Optional(LOCK): lambda v: lock_schema(v),
+        Optional(MEDIA_PLAYER): lambda v: media_player_schema(v),
         Optional(CONF_EXPOSE): lambda v: expose_schema(v),
     }
 )

@@ -124,9 +124,9 @@ async def test_initial_discovery_skips_non_delegated_on_secondary(hass: HomeAssi
     gw_primary.send_status_request = AsyncMock()
 
     await gw_primary.initial_discovery()
-    # Primary (MH201) queries WHO=1 (*#1*0##), WHO=2 (*#2*0##), WHO=4 (*#4*0#0*20## in place of
+    # Primary (MH201) queries WHO=1 (*#1*0##), WHO=2 (*#2*0##), WHO=4 (central status and actuators in place of
     # dropped *#4*0##), WHO=18 (*#18*51*51##, *#18*51*113##); MH201 omits WHO 16 sound.
-    assert gw_primary.send_status_request.call_count == 5
+    assert gw_primary.send_status_request.call_count == 6
 
     # Secondary (MH200N, supports WHO 16) with WHO=16 delegated only
     _, gw_secondary = _create_mock_gateway(
@@ -357,12 +357,14 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
     gw_b.send.reset_mock()
 
     # 3. sweep_bus filters queries: WHO=2/4/5/16/18 are delegated, so only the secondary sweeps them
+    gw_a.is_connected = True
     await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
-    # Primary sends RTC (*#13**0##), Model (*#13**15##), FW (*#13**16##), Kernel (*#13**23##), Distro (*#13**24##), WHO 1013 (*#1013**1##);
-    # covers/climate/audio/energy are delegated away, so its only general request is Lighting (*#1*0##). All are status requests.
+    # Primary sends Model (*#13**15##), FW (*#13**16##), RTC (*#13**0##), Kernel (*#13**23##), Distro (*#13**24##), WHO 1013 (*#1013**1##);
+    # covers/climate/audio/energy are delegated away, so it runs Lighting (*#1*0##) plus the per-area WHO=1 follow-up. All are status requests.
     gw_a.send.assert_not_called()
     assert [str(c.args[0]) for c in gw_a.send_status_request.call_args_list] == [
-        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##", "*#1*0##",
+        "*#13**15##", "*#13**16##", "*#13**0##", "*#13**23##", "*#13**24##", "*#1013**1##", "*#1*0##",
+        "*#1*00##", "*#1*1##", "*#1*2##", "*#1*3##", "*#1*4##", "*#1*5##", "*#1*6##", "*#1*7##", "*#1*8##", "*#1*9##", "*#1*100##",
     ]
     gw_b.send.assert_not_called()
     gw_b.send_status_request.assert_not_called()
@@ -379,13 +381,13 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
     gw_a.send.assert_not_called()
     gw_a.send_status_request.assert_not_called()
     # Secondary (MH202) sends 6 gateway queries, delegated WHO=2, 5, and 16 general requests
-    # (MH202 drops *#4*0## but ships bt_difson WHO 16), plus the 36 delegated WHO=18 energy queries = 45
+    # (MH202 drops *#4*0## but ships bt_difson WHO 16), plus the 45 delegated WHO=18 energy + actuator DIM 71 queries = 54
     gw_b.send.assert_not_called()
     calls_b = [str(c.args[0]) for c in gw_b.send_status_request.call_args_list]
-    assert len(calls_b) == 45
-    assert calls_b[:6] == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##"]
+    assert len(calls_b) == 54
+    assert calls_b[:6] == ["*#13**15##", "*#13**16##", "*#13**0##", "*#13**23##", "*#13**24##", "*#1013**1##"]
     assert calls_b[6:9] == ["*#2*0##", "*#5*0##", "*#16*0*5##"]
-    assert len(calls_b[9:]) == 36
+    assert len(calls_b[9:]) == 45
 
     # 4. _get_gateway_handler falls back to next(iter(gateways.values())) if no primary
     hass.config_entries.async_update_entry(
@@ -449,6 +451,8 @@ async def test_options_flow_multi_gateway(hass: HomeAssistant) -> None:
     opt_flow = MyhomeOptionsFlowHandler(entry_sec)
     opt_flow.hass = hass
     form = await opt_flow.async_step_init()
+    assert form["type"] == FlowResultType.MENU
+    form = await opt_flow.async_step_user()
     assert form["type"] == FlowResultType.FORM
 
     # 3. Post multi-gateway options and verify issue resolution and reload
@@ -1796,6 +1800,8 @@ async def test_options_flow_smart_defaults_inferred(hass: HomeAssistant) -> None
     sec_entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(sec_entry.entry_id)
+
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {"next_step_id": "user"})
     assert result["type"] == "form"
     schema = result["data_schema"]
 
@@ -1832,6 +1838,8 @@ async def test_options_flow_suggested_role_default_when_no_primary(hass: HomeAss
     solo_entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(solo_entry.entry_id)
+
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {"next_step_id": "user"})
     assert result["type"] == "form"
     schema = result["data_schema"]
     for k in schema.schema:
@@ -3714,9 +3722,9 @@ def test_f460_blockwho_never_wins_primary_and_directional_tx_rx_routing(hass: Ho
         peer_handles_who_tx,
     )
 
-    # 1. F460 is Tier 3 with only WHO 25 available over remote LAN TCP
+    # 1. Tier 3 election and LAN BlockWho exclusions
     assert gateway_tier("F460") == 3
-    assert gateway_supported_whos("F460") == {25}
+    assert gateway_supported_whos("F460").isdisjoint({0, 1, 2, 4, 9, 14, 15, 18, 22, 29})
     assert 9 not in gateway_supported_whos("H4684")
     assert 15 not in gateway_supported_whos("MH201")
     assert 8 in gateway_supported_whos("3488")
@@ -3767,7 +3775,7 @@ def test_f460_blockwho_never_wins_primary_and_directional_tx_rx_routing(hass: Ho
     assert peer_handles_who(gw_mh201, 15) is True
     assert peer_handles_who_tx(gw_mh201, 15) is False
 
-    # 4. Remote F460 standby rejects failover for BlockWho WHO 1, while localhost F460 accepts it
+    # 4. F460 standby rejects failover for blocked WHO 1.
     _, pri_f461 = _create_mock_gateway(hass, "000350bb0001", name="F461", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY)
     _, sb_f460 = _create_mock_gateway(
         hass, "000350bb0002", name="F460", topology=TOPOLOGY_SHARED, role=ROLE_STANDBY,
@@ -3780,11 +3788,6 @@ def test_f460_blockwho_never_wins_primary_and_directional_tx_rx_routing(hass: Ho
     sb_f460.gateway.host = "192.168.1.60"
     assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is None
     assert pri_f461.is_who_available(1) is False
-    assert pri_f461.is_who_available(25) is True
-    # Loopback F460 (SSH tunnel) bypasses BlockWho
-    sb_f460.gateway.host = "127.0.0.1"
-    assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is sb_f460
-    assert pri_f461.is_who_available(1) is True
 
     # 5. End-to-end _delegated_target blocks TX to H4684 (WHO 9) and MH201 (WHO 15)
     _, pri_aux = _create_mock_gateway(hass, "000350cc0001", name="F450", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY)
@@ -3842,7 +3845,7 @@ def test_brand_prefixed_models_enforce_rx_only_and_remote_blocked_who_without_mu
     assert peer_handles_who(gw_mh201, 15) is True
     assert peer_handles_who_tx(gw_mh201, 15) is False
 
-    # 4. BTicino F460 over remote LAN enforces BlockWho (and allows loopback)
+    # 4. Brand-prefixed BTicino F460 over LAN enforces BlockWho.
     _, pri_f461 = _create_mock_gateway(
         hass, "000350e30001", name="F461", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY
     )
@@ -3860,23 +3863,13 @@ def test_brand_prefixed_models_enforce_rx_only_and_remote_blocked_who_without_mu
     sb_f460.is_connected = True
     sb_f460._available = True
     sb_f460.gateway.host = "192.168.1.50"
-    for blocked in (1, 2, 4, 9, 14, 15, 18, 22):
+    for blocked in (0, 1, 2, 4, 9, 14, 15, 18, 22, 29):
         assert sb_f460.profile_supports_who(blocked) is False, blocked
         assert sb_f460.profile_supports_who_tx(blocked) is False, blocked
         assert peer_handles_who(sb_f460, blocked) is False, blocked
         assert peer_handles_who_tx(sb_f460, blocked) is False, blocked
-    assert sb_f460.profile_supports_who(25) is True
-    assert sb_f460.profile_supports_who_tx(25) is True
     assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is None
     assert pri_f461.is_who_available(1) is False
-    assert pri_f461.is_who_available(25) is True
-
-    sb_f460.gateway.host = "127.0.0.1"
-    assert sb_f460.profile_supports_who(1) is True
-    assert sb_f460.profile_supports_who_tx(1) is True
-    assert peer_handles_who(sb_f460, 1) is True
-    assert peer_handles_who_tx(sb_f460, 1) is True
-    assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is sb_f460
 
     # 5. Legrand 0 035 97 (F450): WHO 4 only
     _, gw_f450 = _create_mock_gateway(hass, "000350e40001", name="Legrand 0 035 97")

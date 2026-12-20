@@ -10,6 +10,18 @@
 
 This page is preserved for historical reference and documentation of the deprecated pre-v0.9 and v0.9.x YAML schemas.
 
+## Clear a gateway’s saved YAML configuration
+
+MyHOME keeps a copy of imported definitions for each gateway. Removing the file alone leaves this copy in use.
+
+1. Delete or rename `/config/myhome.yaml`, or remove just the matching gateway section. If a matching section is still present on reload, MyHOME imports it again.
+2. In **Settings → Devices & Services → MyHOME**, choose **Configure → Gateway settings** for that gateway.
+3. Select **Clear saved myhome.yaml configuration** and save. This checkbox appears only when the gateway has saved definitions.
+
+Home Assistant clears the copy and reloads just that gateway. Existing entities remain in the entity registry until you remove them there.
+
+## Historical examples
+
 Once your gateway is integrated in Home Assistant, you can start adding your different devices.  
 This configuration previously took place in your `configuration.yaml` file (pre-v0.9) or `/config/myhome.yaml` (v0.9.x).
 
@@ -163,7 +175,7 @@ Climate entities are developed for WHO 4
 > **Upgrading from `v2.0.0` / `v2.0.1` after deleting `myhome.yaml`:**
 > In `v2.0.0` and `v2.0.1`, omitting `cool` or `standalone` in `myhome.yaml` wrote `"cool": false` and `"standalone": false` into the gateway's imported options snapshot (`migrated_yaml_platforms`).
 > - If `/config/myhome.yaml` is still on disk, upgrading to `v2.0.2+` and reloading the integration refreshes `migrated_yaml_platforms` automatically.
-> - If you already deleted `/config/myhome.yaml` after the `legacy_yaml_imported` repair notice, those earlier injected `false` values remain baked into `migrated_yaml_platforms` (indistinguishable from explicit `false`, and unlike `standalone`, `cool` has no UI override). To clear them, either temporarily restore `myhome.yaml` without `cool`/`standalone` for one reload (then delete it again), or remove and re-add the gateway entry in Home Assistant.
+> - If you already deleted `/config/myhome.yaml` after the `legacy_yaml_imported` repair notice, those earlier injected `false` values remain baked into `migrated_yaml_platforms` (indistinguishable from explicit `false`, and unlike `standalone`, `cool` has no UI override). To clear them, either temporarily restore `myhome.yaml` without `cool`/`standalone` for one reload (then delete it again), or [clear the entire saved configuration](#clear-a-gateways-saved-yaml-configuration).
 
 There are 3 distinct ways to configure this part depending on your setup:
 

@@ -236,7 +236,11 @@ def _make_entity_adders(
                 hass.async_create_task(_add_entities_sync_safe(ent, eid, climates))
 
     def _add_sensors(entities: list[Any], update_before_add: bool = False) -> None:
+        from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+
         for idx, ent in enumerate(entities):
+            if isinstance(ent, MyHOMEGatewayDiagnosticSensor):
+                continue
             ent.hass = hass
             ent.platform = MagicMock()
             ent.entity_id = f"sensor.mock_sensor_{len(sensors) + idx}"
@@ -651,7 +655,7 @@ async def test_humidity_restore_detection_ha2026_10_2026_11_and_registry(
 async def test_exclusions_central_thermo_switch_expose_ignored_and_unconfirmed(
     hass: HomeAssistant,
 ) -> None:
-    """Central units, probe-less thermo switches, exposed probes, ignored & unconfirmed zones create zero companions."""
+    """99-zone central units, probe-less thermo switches, exposed probes, ignored & unconfirmed zones create zero companions."""
     gw = _make_gateway()
     entry = _make_entry(
         hass,
@@ -721,8 +725,9 @@ async def test_exclusions_central_thermo_switch_expose_ignored_and_unconfirmed(
     await climate_setup_entry(hass, entry, add_c)
     await hass.async_block_till_done()
 
-    # ONLY Real Zone 2 gets a companion temperature sensor!
-    assert [s.unique_id for s in sensors] == [f"{gw.mac}-4-2-temperature"]
+    # Only the 4695 probe and real Zone 2 get a temperature companion.
+    expected = [f"{gw.mac}-4-1-temperature", f"{gw.mac}-4-2-temperature"]
+    assert [s.unique_id for s in sensors] == expected
     # All stale entries were pruned
     for stale in (stale_7_t, stale_7_h, stale_8_h, stale_11_h, stale_12_h):
         assert ent_reg.async_get(stale.entity_id) is None
@@ -744,13 +749,13 @@ async def test_exclusions_central_thermo_switch_expose_ignored_and_unconfirmed(
         {"zone": "8", "current_humidity": 50.0},
     )
     await hass.async_block_till_done()
-    assert [s.unique_id for s in sensors] == [f"{gw.mac}-4-2-temperature"]
+    assert [s.unique_id for s in sensors] == expected
 
     # Unconfirmed single-frame actuator-only Zone 14 creates zero companions
     signal = f"myhome_message_{gw.mac}"
     async_dispatcher_send(hass, signal, OWNMessage.parse("*#4*14#1*20*1##"))
     await hass.async_block_till_done()
-    assert [s.unique_id for s in sensors] == [f"{gw.mac}-4-2-temperature"]
+    assert [s.unique_id for s in sensors] == expected
 
     # Non-WHO-4 climate registry entry (e.g. 1-15) is ignored by sensor companion scan
     assert await sensor_unload_entry(hass, entry)
@@ -1950,7 +1955,7 @@ async def test_runtime_dim15_non_probe_where_creates_no_collision(
         sensor_entries = [
             e
             for e in er.async_entries_for_config_entry(ent_reg, entry.entry_id)
-            if e.domain == "sensor"
+            if e.domain == "sensor" and "-gateway-" not in (e.unique_id or "")
         ]
         assert {e.unique_id for e in sensor_entries} == {
             f"{mac}-4-1-temperature",
@@ -2306,10 +2311,10 @@ async def test_four_zone_central_4695_coexists_with_bus_and_restored_zone_compan
     }
 
 
-async def test_four_zone_central_4695_unified_master_zone_creates_zero_companions(
+async def test_four_zone_central_4695_unified_master_zone_creates_only_temperature(
     hass: HomeAssistant,
 ) -> None:
-    """Without standalone_zones, 4-zone central #0#1 unifies master Zone 1 (#994) and creates zero companions."""
+    """A unified 4695 exposes only its built-in temperature probe, even after Dimension 60."""
     from custom_components.myhome.legacy_yaml import _apply_yaml_platforms
     from custom_components.myhome.validate import climate_schema
 
@@ -2328,7 +2333,8 @@ async def test_four_zone_central_4695_unified_master_zone_creates_zero_companion
     await hass.async_block_till_done()
 
     assert [c._where for c in climates] == ["#0#1"]
-    assert sensors == []
+    assert [s.unique_id for s in sensors] == [f"{gw.mac}-4-1-temperature"]
+    assert sensors[0]._device_id == "#0#1"
 
     signal = f"myhome_message_{gw.mac}"
     for raw in ("*#4*1*0*0216##", "*4*1*1##", "*#4*1*60*47##"):
@@ -2339,7 +2345,7 @@ async def test_four_zone_central_4695_unified_master_zone_creates_zero_companion
 
     assert [c._where for c in climates] == ["#0#1"]
     assert climates[0].current_temperature == 21.6
-    assert sensors == []
+    assert len(sensors) == 1 and sensors[0].native_value == 21.6
 
 
 async def test_unrelated_who18_and_who1_yaml_sensors_do_not_block_pruning_or_probe_gating(
@@ -2473,10 +2479,10 @@ async def test_follower_discarded_and_actuator_climates_not_tracked_in_runtime_e
     assert set(pri_entry.runtime_data.entities.get("climate", {})) == {"1"}
 
 
-async def test_legacy_yaml_zone_temperature_sensor_preserves_compat_name(
+async def test_legacy_yaml_zone_temperature_sensor_preserves_legacy_entity_name(
     hass: HomeAssistant,
 ) -> None:
-    """Legacy non-has_entity_name YAML zone temperature sensors preserve _legacy_compat_name before & after YAML removal."""
+    """Legacy non-has_entity_name YAML zone temperature sensors preserve _legacy_entity_name before & after YAML removal."""
     gw = _make_gateway(mac="00:03:50:00:09:74")
     entry = _make_entry(
         hass,
@@ -2512,7 +2518,7 @@ async def test_legacy_yaml_zone_temperature_sensor_preserves_compat_name(
     await hass.async_block_till_done()
     assert len(sensors_yaml) == 1
     assert isinstance(sensors_yaml[0], MyHOMETemperatureSensor)
-    assert sensors_yaml[0]._legacy_compat_name == "Salotto Storico"
+    assert sensors_yaml[0]._legacy_entity_name == "Salotto Storico"
 
     # Simulate direct upgrade where YAML entry is removed while registry still has has_entity_name=False
     gw2 = _make_gateway(mac="00:03:50:00:09:75")
@@ -2535,4 +2541,4 @@ async def test_legacy_yaml_zone_temperature_sensor_preserves_compat_name(
     await hass.async_block_till_done()
     assert len(sensors_comp) == 1
     assert isinstance(sensors_comp[0], MyHOMEClimateTemperatureSensor)
-    assert sensors_comp[0]._legacy_compat_name == "Camera Storica"
+    assert sensors_comp[0]._legacy_entity_name == "Camera Storica"

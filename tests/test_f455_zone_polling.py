@@ -91,6 +91,7 @@ def _zone(hass, handler, where: str = "2", interface: str | None = None) -> MyHO
     zone.hass = hass
     zone.entity_id = f"climate.zone_{where}"
     zone.async_write_ha_state = MagicMock()
+    handler.__dict__.setdefault("_test_zones", {})[zone._request_where] = zone
     return zone
 
 
@@ -117,8 +118,19 @@ async def _spin() -> None:
         await asyncio.sleep(0)
 
 
+def _answer_temperature(handler, command):
+    """Simulate a matching event-session report for a populated F455 probe."""
+    frame = str(command)
+    if frame.endswith("*0##") and handler.knob_read_in_silent_zone_poll:
+        where = frame.split("*")[2]
+        handler._test_zones[where].handle_event(OWNHeatingEvent(f"*#4*{where}*0*0239##"))
+
+
 def _ready(handler, side_effect=None) -> None:
     handler._initial_discovery_done.set()
+    if side_effect is None:
+        def side_effect(command):
+            _answer_temperature(handler, command)
     handler.send_status_request = AsyncMock(side_effect=side_effect)
 
 
@@ -212,7 +224,7 @@ def test_capture_backs_the_f455_refusing_the_zone_actuator_and_humidity_reads() 
         assert sent[frame]["ack"] is False and sent[frame]["replies"] is None and sent[frame]["dt"] < 0.05, frame
     for frame in ("*#4*2#1*20##", "*#4*4#1*20##"):
         assert sent[frame]["ack"] is True and sent[frame]["dt"] < 0.2, frame
-    assert "F455" in HUMIDITY_REQUEST_REFUSED and ZONE_ACTUATOR_REQUEST_REFUSED == {"F455", "MH201"}
+    assert "F455" in HUMIDITY_REQUEST_REFUSED and ZONE_ACTUATOR_REQUEST_REFUSED == {"F455", "L4686SDK", "MH201"}
     assert _sent(ZONE3)["*#4*3*20##"]["ack"] is False and _sent(ZONE3)["*#4*3#1*20##"]["ack"] is True
 
 
@@ -559,6 +571,7 @@ async def test_each_read_waits_for_the_previous_answer(hass) -> None:
     task = asyncio.ensure_future(_zone(hass, handler)._poll_if_silent(grace=0))
     await _spin()
     assert _queued(handler) == SILENT_READS[:1]
+    _answer_temperature(handler, "*#4*2*0##")
     futures[0].set_result(1.0)  # the F455 answered and ACKed
     await _spin()
     assert _queued(handler) == SILENT_READS[:1]  # the bus-quiet wait after the answer
