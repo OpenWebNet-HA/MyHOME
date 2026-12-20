@@ -229,6 +229,80 @@ describe("the section of disabled covers", () => {
     assert.equal(unlink("cover.bath_five").disabled, true);
   });
 
+  test("with the gateway disabled or not loaded «Scollega» is off: Home Assistant would refuse it", async () => {
+    for (const [gateway, off] of [[{ state: "not_loaded" }, true], [{ state: "setup_retry" }, true], [{ disabled_by: "user" }, true],
+      [{ state: "loaded", disabled_by: null }, false]]) {
+      const world = inventory();
+      Object.assign(world.gateways[0], gateway);
+      const { unlink } = await open({ mount: { inventory: world } });
+      assert.deepEqual([unlink("cover.study_four").disabled, unlink("cover.bath_five").disabled], [off, off], JSON.stringify(gateway));
+      reset();
+    }
+  });
+
+  test("numbers in the names count as numbers, as in the list above: 2 before 10", async () => {
+    const overview = withDisabled(), world = inventory();
+    for (const [id, name] of [["cover.study_four", "Shutter 10"], ["cover.bath_five", "shutter 2"]]) {
+      world.entities.find((entity) => entity.entity_id === id).original_name = name;
+      overview.covers.find((cover) => cover.entity_id === id).name = name;
+    }
+    const { rows } = await open({ mount: { overview, inventory: world } });
+    assert.deepEqual(rows().map((item) => item.querySelector(".cal-row-name strong").textContent), ["shutter 2", "Shutter 10"]);
+  });
+
+  test("the row leaves with its notice, before the data are read again; the next one is unlinked at once", async () => {
+    const { backend, tab, rows, unlink, confirm, section } = await open();
+    const callWS = backend.hass.callWS, waiting = [];
+    let held = false;
+    backend.hass.callWS = async (message) => {
+      if (message.type === "myhome/cover_profiles/write") held = true;
+      else if (held && message.type === "myhome/cover_profiles/overview") await new Promise((resolve) => waiting.push(resolve));
+      return callWS(message);
+    };
+    for (const [id, name, left] of [["cover.bath_five", "Bath shutter 5", ["cover.study_four"]], ["cover.study_four", "Study shutter 4", []]]) {
+      unlink(id).click(); await tick();
+      confirm().querySelector('[data-action="cal-tab-disabled-confirm"]').click(); await tick(10);
+      assert.ok(waiting.length, "the data are still being read");
+      assert.equal(tab().querySelector(".cal-tab-done").textContent, fill(it.wiz_T407, { cover: name }));
+      assert.deepEqual(rows().map((item) => item.dataset.entity), left);
+    }
+    assert.deepEqual(backend.calls.filter((message) => message.type === "myhome/cover_profiles/write").map((message) => message.revision), [7, 8],
+      "the second one on the revision the first one gave");
+    held = false;
+    waiting.forEach((resolve) => resolve()); await tick(10);
+    assert.equal(section(), null, "the same once read");
+  });
+
+  test("the answer of the write never takes back data newer than it, read meanwhile", async () => {
+    const { panel, backend, unlink, confirm } = await open();
+    const callWS = backend.hass.callWS;
+    let answer, held = false;
+    backend.hass.callWS = async (message) => {
+      if (held && message.type === "myhome/cover_profiles/overview") await new Promise(() => {});
+      const result = await callWS(message);
+      if (message.type === "myhome/cover_profiles/write") await new Promise((resolve) => { answer = resolve; });
+      return result;
+    };
+    const revision = () => panel._calibrationTab._rows.get("one").data.revision;
+    unlink("cover.bath_five").click(); await tick();
+    confirm().querySelector('[data-action="cal-tab-disabled-confirm"]').click(); await tick(10);
+    // Another change saved, and read, before the answer arrives.
+    backend.publishOverview(); await tick(10);
+    assert.equal(revision(), 9);
+    held = true;
+    answer(); await tick(10);
+    assert.equal(revision(), 9);
+    unlink("cover.study_four").click(); await tick();
+    confirm().querySelector('[data-action="cal-tab-disabled-confirm"]').click(); await tick(10);
+    assert.equal(backend.calls.filter((message) => message.type === "myhome/cover_profiles/write").at(-1).revision, 9);
+  });
+
+  test("only the question's own confirmation writes", async () => {
+    const { panel, backend, unlink } = await open();
+    await panel._calibrationTab._unlinkAction("cal-tab-disabled-other", unlink("cover.study_four").dataset.id); await tick();
+    assert.equal(backend.calls.some((message) => message.type === "myhome/cover_profiles/write"), false);
+  });
+
   test("on one axis: the title and its number, the chips, «Scollega»'s icon and label, the question's buttons", async () => {
     const { section, row, unlink, confirm } = await open();
     const title = section().querySelector(".cal-disabled-title");

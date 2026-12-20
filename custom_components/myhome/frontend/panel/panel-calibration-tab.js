@@ -259,6 +259,12 @@ export function disabledCovers(data) {
   return (data?.covers || []).filter((cover) => cover.disabled_by != null && profiles.has(cover.profile_id) && !timed.has(cover));
 }
 
+/** Names in the order of the language, numbers by their value («2» before «10»). */
+function nameCollator(language) {
+  const options = { sensitivity: "base", numeric: true };
+  try { return new Intl.Collator(normalizeLocale(language), options); } catch { return new Intl.Collator("en", options); }
+}
+
 /**
  * What the details'
  * «Posizionamento» and the procedure «Controlla il posizionamento» show for a cover, read from the overview only. One
@@ -810,6 +816,7 @@ export class CalibrationTab {
    */
   _disabledItems() {
     const { gateways, inventory, hass } = this._context;
+    const collator = nameCollator(hass.language);
     return gateways.flatMap((entry) => {
       const row = this._rows.get(entry.entry_id);
       if (!row?.data) return [];
@@ -821,19 +828,18 @@ export class CalibrationTab {
         const named = entity ? model.entityName(entity, hass) : "";
         const device = entity?.device_id ? inventory.devices.find((item) => item.id === entity.device_id) : null;
         const name = named && named !== cover.entity_id ? named : device?.name_by_user || device?.name || cover.name || cover.entity_id;
-        // A calibration open (or reserved) on the gateway holds every write there: «Scollega» waits, off.
+        // A calibration open (or reserved) on the gateway holds every write there, and a gateway disabled or not loaded
+        // takes none: «Scollega» waits, off.
         return { entry, cover, entity, profile: row.data.profiles.find((item) => item.id === cover.profile_id), revision: row.data.revision,
-          blocked: !!(row.session || row.reserved), name,
+          blocked: !!(row.session || row.reserved) || entry.state !== "loaded" || entry.disabled_by != null, name,
           area: inventory.areas.find((area) => area.id === areaId)?.name || "" };
       });
-    }).sort((a, b) => a.name.localeCompare(b.name));
+    }).sort((a, b) => collator.compare(a.name, b.name) || collator.compare(a.area, b.area));
   }
 
   /** The rows in the chosen order: running covers first, then by the column; ties by name, then room. */
   _sorted(items, language) {
-    let collator;
-    try { collator = new Intl.Collator(normalizeLocale(language), { sensitivity: "base", numeric: true }); }
-    catch { collator = new Intl.Collator("en", { sensitivity: "base", numeric: true }); }
+    const collator = nameCollator(language);
     const { key, dir } = this._sort, sign = dir === "desc" ? -1 : 1;
     const byName = (a, b) => collator.compare(a.name, b.name) || collator.compare(a.area, b.area);
     const compare = (a, b) => {
@@ -1307,14 +1313,16 @@ export class CalibrationTab {
       this._context.host.querySelector('.cal-unlink-confirm[role="group"]')?.scrollIntoView?.({ block: "nearest" });
       return;
     }
+    if (action !== "cal-tab-disabled-confirm") return;
     const { hass, t } = this._context, generation = this._generation;
     this._unlink = { key, asking: true, busy: true };
     this._render();
     try {
-      await hass.callWS({ type: "myhome/cover_profiles/write", entry_id: item.entry.entry_id, entity_id: item.cover.entity_id,
+      const saved = await hass.callWS({ type: "myhome/cover_profiles/write", entry_id: item.entry.entry_id, entity_id: item.cover.entity_id,
         revision: item.revision, action: "assign", profile_id: null });
       if (generation !== this._generation) return;
       this._unlink = null;
+      this._unlinked(item, saved);
       this._done = fill(t("wiz_T407"), { cover: item.name });
       this._render();
       this.refresh();
@@ -1326,6 +1334,18 @@ export class CalibrationTab {
       this._render();
       if (error?.code === "revision_conflict") this._read(item.entry.entry_id, generation);
     }
+  }
+
+  /**
+   * The unlinking just saved, applied to the data it was made on: the row leaves together with its notice, and the next
+   * write carries the new revision, without waiting for the data to be read again. Data of another revision, read
+   * meanwhile, already hold it: they stay as they are.
+   */
+  _unlinked(item, saved) {
+    const row = this._rows.get(item.entry.entry_id);
+    if (row?.data?.revision !== item.revision || !(saved?.revision > item.revision)) return;
+    row.data = { ...row.data, revision: saved.revision,
+      covers: row.data.covers.map((cover) => (cover.entity_id === item.cover.entity_id ? { ...cover, profile_id: null } : cover)) };
   }
 
   /**
