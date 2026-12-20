@@ -8,7 +8,8 @@ from typing import Any
 from homeassistant.components.binary_sensor import (  # type: ignore[attr-defined, unused-ignore]
     BinarySensorDeviceClass,
 )
-from homeassistant.const import CONF_NAME
+from homeassistant.const import CONF_MAC, CONF_NAME
+from homeassistant.helpers import entity_registry as er
 
 from .const import (
     BUS_ROUTING,
@@ -26,6 +27,8 @@ from .const import (
     MIN_MOTION_TIMEOUT,
     SUBENTRY_TYPE_MOTION_SENSOR,
 )
+from .data import get_runtime_data
+from .discovery import prune_entity
 from .where_grammar import encode_apl_where, parse_apl_where
 
 _VALID_BUS_INTERFACE_INTS: frozenset[int] = frozenset((*range(1, 10), *range(11, 16)))
@@ -66,7 +69,7 @@ def parse_motion_sensor_where(
 
     Returns ``(canonical_where, normalized_interface)``.
     """
-    if raw_where is None or isinstance(raw_where, bool) or isinstance(raw_interface, bool):
+    if raw_where is None or isinstance(raw_where, bool):
         raise ValueError(f"Invalid WHO=1 motion sensor WHERE address: {raw_where!r}")
 
     clean = str(raw_where).strip()
@@ -252,3 +255,95 @@ def has_motion_sensor_subentry(
         if (sub_where, sub_if) == (norm_where, norm_if):
             return True
     return False
+
+
+def motion_sensor_subentry_addresses(
+    config_entry: Any,
+) -> dict[str, tuple[str, str | None]]:
+    """Return ``{subentry_id: (canonical_where, interface)}`` for valid ``motion_sensor`` subentries."""
+    subentries = getattr(config_entry, "subentries", None) or {}
+    if not hasattr(subentries, "items"):
+        return {}
+    result: dict[str, tuple[str, str | None]] = {}
+    for sub_id, subentry in subentries.items():
+        if getattr(subentry, "subentry_type", None) != SUBENTRY_TYPE_MOTION_SENSOR:
+            continue
+        data = dict(getattr(subentry, "data", None) or {})
+        try:
+            result[str(sub_id)] = parse_motion_sensor_where(
+                data.get(CONF_WHERE), data.get(CONF_BUS_INTERFACE)
+            )
+        except ValueError:
+            continue
+    return result
+
+
+def prune_motion_sensor_subentry_entity(
+    hass: Any,
+    config_entry: Any,
+    where: Any,
+    interface: Any = None,
+    *,
+    subentry_id: str | None = None,
+) -> bool:
+    """Prune a subentry-created WHO=1 motion sensor row when its subentry moves or is deleted.
+
+    Preserves bus-discovered sensors (``{mac}-{where}-motion``), explicit YAML WHO=1
+    declarations, and sibling ``motion_sensor`` subentries targeting the same address.
+    Also removes any stale in-memory runtime entry owned by ``subentry_id``.
+    """
+    try:
+        norm_where, norm_if = parse_motion_sensor_where(where, interface)
+    except ValueError:
+        return False
+
+    target_pair = (norm_where, norm_if)
+    full_key = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
+    runtime = get_runtime_data(config_entry)
+    if runtime is not None:
+        bs_cfgs = runtime.platforms.get("binary_sensor", {})
+        for cfg_key, cfg in list(bs_cfgs.items()):
+            if not isinstance(cfg, dict) or str(cfg.get(CONF_WHO, "25")) != "1":
+                continue
+            if subentry_id is not None and cfg.get("subentry_id") == subentry_id:
+                bs_cfgs.pop(cfg_key, None)
+                continue
+            try:
+                c_pair = parse_motion_sensor_where(
+                    cfg.get(CONF_WHERE), cfg.get(CONF_BUS_INTERFACE)
+                )
+            except ValueError:
+                continue
+            if c_pair == target_pair:
+                return False
+
+    for other_id, other_pair in motion_sensor_subentry_addresses(config_entry).items():
+        if other_id != subentry_id and other_pair == target_pair:
+            return False
+
+    macs: set[str] = set()
+    for raw_mac in (
+        getattr(config_entry, "data", {}).get(CONF_MAC),
+        getattr(runtime, "mac", None) if runtime is not None else None,
+        getattr(getattr(runtime, "gateway", None), "mac", None)
+        if runtime is not None
+        else None,
+    ):
+        if isinstance(raw_mac, str) and raw_mac:
+            macs.add(raw_mac.lower())
+    target_uids = {f"{m}-1-{full_key}-motion".lower() for m in macs}
+
+    ent_reg = er.async_get(hass)
+    pruned = False
+    for reg_entry in list(
+        er.async_entries_for_config_entry(ent_reg, config_entry.entry_id)
+    ):
+        if reg_entry.domain != "binary_sensor":
+            continue
+        uid_lower = (reg_entry.unique_id or "").lower()
+        if uid_lower in target_uids or (
+            subentry_id is not None and reg_entry.config_subentry_id == subentry_id
+        ):
+            prune_entity(hass, ent_reg, reg_entry, config_entry.entry_id)
+            pruned = True
+    return pruned

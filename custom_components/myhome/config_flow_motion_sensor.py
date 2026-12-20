@@ -31,6 +31,7 @@ from .motion_sensor import (
 from .motion_sensor import (
     parse_motion_sensor_timeout,
     parse_motion_sensor_where,
+    prune_motion_sensor_subentry_entity,
 )
 from .typing_compat import flow_schema
 from .where_grammar import diagnose_apl_where
@@ -266,6 +267,22 @@ class MotionSensorSubentryFlowHandler(ConfigSubentryFlow):
                 user_input, exclude_subentry_id=subentry.subentry_id
             )
             if not errors:
+                old_data = dict(getattr(subentry, "data", None) or {})
+                try:
+                    old_pair: tuple[str, str | None] | None = parse_motion_sensor_where(
+                        old_data.get(CONF_WHERE), old_data.get(CONF_BUS_INTERFACE)
+                    )
+                except ValueError:
+                    old_pair = None
+                new_pair = (cleaned[CONF_WHERE], cleaned.get(CONF_BUS_INTERFACE))
+                if old_pair is not None and old_pair != new_pair:
+                    prune_motion_sensor_subentry_entity(
+                        self.hass,
+                        entry,
+                        old_pair[0],
+                        old_pair[1],
+                        subentry_id=subentry.subentry_id,
+                    )
                 return self.async_update_reload_and_abort(
                     entry, subentry, title=title, data=cleaned
                 )

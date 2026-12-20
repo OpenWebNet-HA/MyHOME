@@ -119,7 +119,7 @@ from .gateway import MyHOMEGatewayHandler
 from .gateway_sessions import RECENT_ACKED_DIMENSION_WINDOW_S
 from .ignored import IgnoredAddresses
 from .migrate import _carry_entity_customisations
-from .motion_sensor import load_motion_sensor_subentries
+from .motion_sensor import has_motion_sensor_subentry, load_motion_sensor_subentries
 from .myhome_device import (
     MyHOMEEntity,
     bind_entity_lifecycle,
@@ -1812,6 +1812,16 @@ async def async_setup_entry(
         classified = classify_binary_sensor_registry_entry(ent, gateway.mac, entry_mac)
         if classified is None or classified[0] != "1":
             continue
+        ent_sub_id = getattr(ent, "config_subentry_id", None)
+        if isinstance(ent_sub_id, str) and ent_sub_id:
+            ent_addr = Address.from_device_id(classified[1])
+            if not has_motion_sensor_subentry(
+                config_entry,
+                ent_addr.clean_where,
+                ent_addr.interface,
+                subentry_id=ent_sub_id,
+            ):
+                continue
         _maybe_probe_motion_illuminance(classified[1])
 
     configured_binary_sensors = runtime.platforms.get("binary_sensor", {})

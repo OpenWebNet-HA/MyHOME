@@ -371,13 +371,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
                     err,
                 )
         raw_sub_id = cfg.get("subentry_id")
-        subentries = getattr(config_entry, "subentries", None)
-        subentry_id = (
-            str(raw_sub_id)
-            if raw_sub_id
-            and (not isinstance(subentries, Mapping) or str(raw_sub_id) in subentries)
-            else None
-        )
+        subentry_id = str(raw_sub_id) if raw_sub_id else None
         motion = MyHOMEMotionSensor(
             hass=hass,
             device_id=device_id,
@@ -1477,7 +1471,11 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         )
 
         self._inverted = inverted
-        self._subentry_id: str | None = subentry_id
+        # Store as metadata only (not ``_subentry_id``): WHO=1 devices (``{mac}-1-{where}``)
+        # are shared across motion, illuminance, and optional #777 lights, so all WHO=1
+        # entities stay on the parent gateway config entry (``config_subentry_id=None``)
+        # to comply with HA 2026.10+ single-subentry-per-device ownership.
+        self._motion_subentry_id: str | None = subentry_id
         self._timeout_override: timedelta | None = (
             timedelta(seconds=timeout) if timeout is not None else None
         )

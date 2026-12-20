@@ -52,7 +52,11 @@ from .media_player_announce import (
     async_register_announce_audio_view,
 )
 from .migrate import migrate_entry_and_registries, prune_stale_devices
-from .motion_sensor import load_motion_sensor_subentries
+from .motion_sensor import (
+    load_motion_sensor_subentries,
+    motion_sensor_subentry_addresses,
+    prune_motion_sensor_subentry_entity,
+)
 from .panel import async_remove_panel_if_last_entry, async_setup_panel, panel_gateway_url
 from .services import async_setup_services
 from .thermo_switch import load_thermo_switch_subentries
@@ -470,6 +474,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         # HA's config_subentry_delete dispatches SIGNAL_CONFIG_ENTRY_CHANGED without reloading,
         # while OptionsFlowWithReload forbids entry.add_update_listener() (HA 2026.12).
         known_subentry_ids: set[str] = set(getattr(entry, "subentries", None) or ())
+        known_motion_subentries: dict[str, tuple[str, str | None]] = (
+            motion_sensor_subentry_addresses(entry)
+        )
 
         @callback
         def _on_config_entry_changed(
@@ -484,6 +491,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
             removed_ids = known_subentry_ids - current_ids
             known_subentry_ids.clear()
             known_subentry_ids.update(current_ids)
+            for removed_id in removed_ids:
+                if (old_addr := known_motion_subentries.pop(removed_id, None)) is not None:
+                    prune_motion_sensor_subentry_entity(
+                        hass,
+                        changed_entry,
+                        old_addr[0],
+                        old_addr[1],
+                        subentry_id=removed_id,
+                    )
+            known_motion_subentries.clear()
+            known_motion_subentries.update(
+                motion_sensor_subentry_addresses(changed_entry)
+            )
             if removed_ids and changed_entry.state is ConfigEntryState.LOADED:
                 hass.config_entries.async_schedule_reload(entry.entry_id)
 

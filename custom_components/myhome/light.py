@@ -93,7 +93,7 @@ from .gateway_confirm import ECHO_CONFIRM_DELAY_S
 from .light_dali import DaliFeatureLock
 from .light_fade import DEFAULT_FIRST_ECHO_TIMEOUT, SoftwareFadeEngine
 from .light_group import MyHOMELightGroup, _color_modes_from_flags
-from .motion_sensor import load_motion_sensor_subentries
+from .motion_sensor import has_motion_sensor_subentry, load_motion_sensor_subentries
 from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .services import async_register_turn_on_timed_service
 from .typing_compat import (
@@ -554,7 +554,21 @@ class _ForeignAddresses:
                     dev = after_mac.removesuffix("-motion").removesuffix("-illuminance")
                 else:
                     continue
-                self._add_sensor(Address.from_device_id(dev), dev)
+                addr = Address.from_device_id(dev)
+                entry_sub_id = getattr(entry, "config_subentry_id", None)
+                if (
+                    entry.domain == "binary_sensor"
+                    and isinstance(entry_sub_id, str)
+                    and entry_sub_id
+                    and not has_motion_sensor_subentry(
+                        config_entry,
+                        addr.clean_where,
+                        addr.interface,
+                        subentry_id=entry_sub_id,
+                    )
+                ):
+                    continue
+                self._add_sensor(addr, dev)
 
     def _add_cover(self, dev_id: str, address: Address) -> None:
         if address.interface:

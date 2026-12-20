@@ -36,12 +36,14 @@ import voluptuous as vol
 from homeassistant.components.binary_sensor import (  # type: ignore[attr-defined, unused-ignore]
     BinarySensorDeviceClass,
 )
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_MAC, CONF_NAME, STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.entity_platform import EntityPlatform
 from homeassistant.util import dt as dt_util
 from OWNd.exceptions import OWNNackError
 from OWNd.message import OWNCommand, OWNEvent, OWNMessage
@@ -82,14 +84,20 @@ from custom_components.myhome.const import (
 from custom_components.myhome.data import MyHOMERuntimeData
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.gateway_events import GatewayEventDispatcher
-from custom_components.myhome.gateway_sessions import CommandWorkerPool
+from custom_components.myhome.gateway_sessions import (
+    CommandWorkerPool,
+    _has_matching_dimension_reply,
+    _is_matching_anonymous_who1_dim_reply,
+)
 from custom_components.myhome.light import MyHOMELight
 from custom_components.myhome.light import async_setup_entry as light_setup_entry
 from custom_components.myhome.motion_sensor import (
     has_motion_sensor_subentry,
     load_motion_sensor_subentries,
+    motion_sensor_subentry_addresses,
     parse_motion_sensor_timeout,
     parse_motion_sensor_where,
+    prune_motion_sensor_subentry_entity,
 )
 from custom_components.myhome.sensor import MyHOMEIlluminanceSensor
 from custom_components.myhome.sensor import async_setup_entry as sensor_setup_entry
@@ -287,7 +295,10 @@ def test_parse_motion_sensor_where_and_timeout_helpers() -> None:
         ("1015", "16"),
         ("1015#4#02", "03"),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(
+            ValueError,
+            match=r"Invalid|required|Conflicting|must be",
+        ):
             parse_motion_sensor_where(bad_where, bad_if)
 
     assert parse_motion_sensor_timeout(None) is None
@@ -313,7 +324,10 @@ def test_parse_motion_sensor_where_and_timeout_helpers() -> None:
         float("nan"),
         object(),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(
+            ValueError,
+            match=r"Invalid motion sensor timeout|must be between",
+        ):
             parse_motion_sensor_timeout(bad_timeout)
 
 
@@ -423,9 +437,9 @@ def test_yaml_binary_sensor_schema_who1_motion_and_timeout() -> None:
                 }
             )
 
-    # Broadcast 0 / 00 rejected for who="1"
-    for broadcast in ("0", "00"):
-        with pytest.raises(vol.Invalid):
+    # Broadcast 0 / 00 / 0000 (and F422-routed broadcast) rejected for who="1"
+    for broadcast in ("0", "00", "0000", "0#4#02", "00#4#02", "0000#4#02"):
+        with pytest.raises(vol.Invalid, match="broadcast addresses 0 and 00"):
             binary_sensor_schema(
                 {"bcast": {"who": "1", "where": broadcast, "name": "Broadcast"}}
             )
@@ -1003,11 +1017,13 @@ async def test_motion_sensor_subentry_upgrades_bus_discovered_entity_and_prunes_
     assert set(by_where) == {"1015", "1014", "1011", "1013", "1009"}
     assert len(added) == 5  # ZERO duplicates!
 
-    # 1015 upgraded in place: preserved unique_id, applied subentry timeout/inverted & linked subentry
+    # 1015 upgraded in place: preserved unique_id, applied subentry timeout/inverted,
+    # kept on parent entry (config_subentry_id=None) so shared WHO=1 devices never collide
     assert by_where["1015"].unique_id == bus_reg_1015.unique_id
     assert by_where["1015"]._timeout_override == timedelta(seconds=60)
     assert by_where["1015"]._inverted is True
-    assert subentry_links[bus_reg_1015.unique_id] == "sub_1015"
+    assert by_where["1015"]._motion_subentry_id == "sub_1015"
+    assert subentry_links[bus_reg_1015.unique_id] is None
 
     # 1014 upgraded via symbolic YAML: preserved unique_id, applied timeout=90, no subentry_id
     assert by_where["1014"].unique_id == bus_reg_1014.unique_id
@@ -1019,10 +1035,11 @@ async def test_motion_sensor_subentry_upgrades_bus_discovered_entity_and_prunes_
     assert by_where["1011"].unique_id == bus_reg_1011.unique_id
     assert subentry_links[bus_reg_1011.unique_id] is None
 
-    # Moved subentry: old 1012 pruned, new 1013 created and linked to sub_moved
+    # Moved subentry: old 1012 pruned, new 1013 created on parent entry with metadata sub_moved
     assert ent_reg.async_get(stale_moved_1012.entity_id) is None
     assert by_where["1013"]._timeout_override == timedelta(seconds=45)
-    assert subentry_links[str(by_where["1013"].unique_id)] == "sub_moved"
+    assert by_where["1013"]._motion_subentry_id == "sub_moved"
+    assert subentry_links[str(by_where["1013"].unique_id)] is None
 
     # Temporarily invalid subentry row preserved
     assert ent_reg.async_get(preserved_invalid.entity_id) is not None
@@ -1957,3 +1974,729 @@ async def test_where0_and_where00_dimension_replies_never_trigger_general_light_
     assert gw._schedule_resync.call_count == 0
     assert living_light.is_on is True
     assert len(added_lights) == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Real HA EntityPlatform shared-device ownership, move/delete lifecycle & 100% branch coverage
+# ---------------------------------------------------------------------------
+
+
+def _make_real_platform(
+    hass: HomeAssistant, entry: MockConfigEntry, domain: str
+) -> EntityPlatform:
+    """Create a real Home Assistant EntityPlatform wired to ``entry``."""
+    plat = EntityPlatform(
+        hass=hass,
+        logger=logging.getLogger(f"test.{domain}"),
+        domain=domain,
+        platform_name=DOMAIN,
+        platform=None,
+        scan_interval=timedelta(seconds=30),
+        entity_namespace=None,
+    )
+    plat.config_entry = entry
+    return plat
+
+
+@pytest.mark.asyncio
+async def test_real_entity_platform_shared_who1_device_zero_warnings_and_no_deletion(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify real HA EntityPlatform across all 4 shared-device scenarios with 0 frame warnings.
+
+    Covers:
+    (a) Fresh motion_sensor subentry + dynamic Dim 6 (0 lx) MyHOMEIlluminanceSensor + reload.
+    (b) Upgrading pre-existing bus-discovered WHO=1 device (with existing illuminance sensor).
+    (c) Shared #777 YAML light + motion_sensor subentry (both together AND YAML light added later).
+    (d) Reconfigure WHERE move (1015 -> 1014) + subentry delete pruning via __init__.py.
+    """
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    created_platforms: list[EntityPlatform] = []
+
+    def _plat(entry_obj: MockConfigEntry, domain: str) -> EntityPlatform:
+        p = _make_real_platform(hass, entry_obj, domain)
+        created_platforms.append(p)
+        return p
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="homeassistant.helpers.frame"):
+            # --- (a) Fresh motion_sensor subentry on unused 1015 + dynamic Dim 6 0 lx + reload ---
+            gw_a, pool_a = _make_pool_gateway(hass, MAC)
+            entry_a = _mock_entry(
+                hass,
+                gw_a,
+                subentries=[
+                    {
+                        "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                        "subentry_id": "sub_1015",
+                        "title": "Hallway PIR (WHO 1 / WHERE 1015)",
+                        "unique_id": None,
+                        "data": {CONF_WHO: "1", CONF_WHERE: "1015", CONF_TIMEOUT: 60},
+                    }
+                ],
+            )
+            bs_plat_a = _plat(entry_a, "binary_sensor")
+            sens_plat_a = _plat(entry_a, "sensor")
+            await binary_sensor_setup_entry(
+                hass, entry_a, bs_plat_a._async_schedule_add_entities_for_entry
+            )
+            await sensor_setup_entry(
+                hass, entry_a, sens_plat_a._async_schedule_add_entities_for_entry
+            )
+            await hass.async_block_till_done()
+
+            # Simulate HS4659 dynamic Dim 6 0 lx reply correlated via in-flight query
+            pool_a._in_flight_messages.append(OWNMessage.parse("*#1*1015*6##"))
+            async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse("*#1*0*6*0##"))
+            await hass.async_block_till_done()
+
+            bs_id_a = ent_reg.async_get_entity_id("binary_sensor", DOMAIN, f"{MAC}-1-1015-motion")
+            lux_id_a = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{MAC}-1015-illuminance")
+            assert bs_id_a is not None
+            assert lux_id_a is not None
+            bs_row_a = ent_reg.async_get(bs_id_a)
+            lux_row_a = ent_reg.async_get(lux_id_a)
+            assert bs_row_a is not None and lux_row_a is not None
+            assert bs_row_a.device_id == lux_row_a.device_id
+            assert bs_row_a.config_subentry_id is None
+            assert lux_row_a.config_subentry_id is None
+            dev_a = dev_reg.async_get(bs_row_a.device_id) if bs_row_a.device_id else None
+            assert dev_a is not None and dev_a.config_subentry_id is None
+
+            # Simulate reload + adding a #777 YAML light: on the SAME 1015 device later! (Scenario c2)
+            entry_a.runtime_data = MyHOMERuntimeData(
+                gateway=gw_a,
+                platforms={
+                    **{p: {} for p in PLATFORMS},
+                    "light": {"1-1015": {CONF_WHERE: "1015", CONF_NAME: "Hallway Light"}},
+                },
+                entities={p: {} for p in PLATFORMS},
+            )
+            light_plat_a = _plat(entry_a, "light")
+            bs_plat_a2 = _plat(entry_a, "binary_sensor")
+            sens_plat_a2 = _plat(entry_a, "sensor")
+            with patch("custom_components.myhome.light.async_register_turn_on_timed_service"):
+                await light_setup_entry(
+                    hass, entry_a, light_plat_a._async_schedule_add_entities_for_entry
+                )
+            await binary_sensor_setup_entry(
+                hass, entry_a, bs_plat_a2._async_schedule_add_entities_for_entry
+            )
+            await sensor_setup_entry(
+                hass, entry_a, sens_plat_a2._async_schedule_add_entities_for_entry
+            )
+            await hass.async_block_till_done()
+
+            assert ent_reg.async_get(bs_id_a) is not None
+            assert ent_reg.async_get(lux_id_a) is not None
+            light_id_a = ent_reg.async_get_entity_id("light", DOMAIN, f"{MAC}-1-1015")
+            assert light_id_a is not None
+            light_row_a = ent_reg.async_get(light_id_a)
+            assert light_row_a is not None and light_row_a.device_id == bs_row_a.device_id
+
+            # --- (b) Upgrading pre-existing bus-discovered device (motion + illuminance) ---
+            mac_b = "00:03:50:11:58:02"
+            gw_b = _mock_gateway(mac_b)
+            entry_b = _mock_entry(
+                hass,
+                gw_b,
+                subentries=[
+                    {
+                        "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                        "subentry_id": "sub_bus_upgrade",
+                        "title": "Upgraded PIR (WHO 1 / WHERE 1015)",
+                        "unique_id": None,
+                        "data": {CONF_WHO: "1", CONF_WHERE: "1015", CONF_TIMEOUT: 90, CONF_INVERTED: True},
+                    }
+                ],
+            )
+            bus_dev = dev_reg.async_get_or_create(
+                config_entry_id=entry_b.entry_id,
+                identifiers={(DOMAIN, f"{mac_b}-1-1015")},
+                name="Motion Sensor 1015",
+            )
+            bus_bs = ent_reg.async_get_or_create(
+                "binary_sensor",
+                DOMAIN,
+                f"{mac_b}-1015-motion",
+                config_entry=entry_b,
+                device_id=bus_dev.id,
+                original_device_class=BinarySensorDeviceClass.MOTION,
+            )
+            bus_lux = ent_reg.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                f"{mac_b}-1015-illuminance",
+                config_entry=entry_b,
+                device_id=bus_dev.id,
+            )
+            bs_plat_b = _plat(entry_b, "binary_sensor")
+            sens_plat_b = _plat(entry_b, "sensor")
+            await binary_sensor_setup_entry(
+                hass, entry_b, bs_plat_b._async_schedule_add_entities_for_entry
+            )
+            await sensor_setup_entry(
+                hass, entry_b, sens_plat_b._async_schedule_add_entities_for_entry
+            )
+            await hass.async_block_till_done()
+
+            bs_entries_b = [
+                e
+                for e in er.async_entries_for_config_entry(ent_reg, entry_b.entry_id)
+                if e.domain == "binary_sensor"
+            ]
+            assert len(bs_entries_b) == 1
+            assert bs_entries_b[0].entity_id == bus_bs.entity_id
+            assert ent_reg.async_get(bus_lux.entity_id) is not None
+
+            # Moving sub_bus_upgrade away from bus-discovered 1015 -> 1014 preserves bus_bs!
+            reconf_b = MotionSensorSubentryFlowHandler()
+            reconf_b.hass = hass
+            reconf_b.handler = (entry_b.entry_id, SUBENTRY_TYPE_MOTION_SENSOR)
+            reconf_b.context = {"source": "reconfigure", "subentry_id": "sub_bus_upgrade"}
+            with patch.object(hass.config_entries, "async_schedule_reload"):
+                res_move_b = await reconf_b.async_step_reconfigure({CONF_WHERE: "1014"})
+                assert res_move_b["type"] == FlowResultType.ABORT
+            assert ent_reg.async_get(bus_bs.entity_id) is not None
+
+            # --- (c1) #777 YAML light + motion_sensor subentry created together ---
+            mac_c = "00:03:50:11:58:03"
+            gw_c = _mock_gateway(mac_c)
+            entry_c = _mock_entry(
+                hass,
+                gw_c,
+                platforms={"light": {"1-1015": {CONF_WHERE: "1015", CONF_NAME: "Coexist Light"}}},
+                subentries=[
+                    {
+                        "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                        "subentry_id": "sub_c",
+                        "title": "Coexist PIR",
+                        "unique_id": None,
+                        "data": {CONF_WHO: "1", CONF_WHERE: "1015", CONF_TIMEOUT: 60},
+                    }
+                ],
+            )
+            light_plat_c = _plat(entry_c, "light")
+            bs_plat_c = _plat(entry_c, "binary_sensor")
+            with patch("custom_components.myhome.light.async_register_turn_on_timed_service"):
+                await light_setup_entry(
+                    hass, entry_c, light_plat_c._async_schedule_add_entities_for_entry
+                )
+            await binary_sensor_setup_entry(
+                hass, entry_c, bs_plat_c._async_schedule_add_entities_for_entry
+            )
+            await hass.async_block_till_done()
+            assert ent_reg.async_get_entity_id("light", DOMAIN, f"{mac_c}-1-1015") is not None
+            assert (
+                ent_reg.async_get_entity_id("binary_sensor", DOMAIN, f"{mac_c}-1-1015-motion")
+                is not None
+            )
+
+            # --- (d) Reconfiguring a subentry-created unused 1015 -> 1014 prunes old 1015 cleanly ---
+            mac_d = "00:03:50:11:58:04"
+            gw_d = _mock_gateway(mac_d)
+            entry_d = _mock_entry(
+                hass,
+                gw_d,
+                subentries=[
+                    {
+                        "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                        "subentry_id": "sub_d",
+                        "title": "Unused 1015",
+                        "unique_id": None,
+                        "data": {CONF_WHO: "1", CONF_WHERE: "1015", CONF_TIMEOUT: 45},
+                    },
+                    {
+                        "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                        "subentry_id": "sub_d_corrupt",
+                        "title": "Corrupt",
+                        "unique_id": None,
+                        "data": {CONF_WHO: "1", CONF_WHERE: "0"},
+                    },
+                ],
+            )
+            bs_plat_d = _plat(entry_d, "binary_sensor")
+            await binary_sensor_setup_entry(
+                hass, entry_d, bs_plat_d._async_schedule_add_entities_for_entry
+            )
+            await hass.async_block_till_done()
+            sub_bs_d = ent_reg.async_get_entity_id(
+                "binary_sensor", DOMAIN, f"{mac_d}-1-1015-motion"
+            )
+            assert sub_bs_d is not None
+
+            reconf_d = MotionSensorSubentryFlowHandler()
+            reconf_d.hass = hass
+            reconf_d.handler = (entry_d.entry_id, SUBENTRY_TYPE_MOTION_SENSOR)
+            reconf_d.context = {"source": "reconfigure", "subentry_id": "sub_d"}
+            with patch.object(hass.config_entries, "async_schedule_reload"):
+                res_d = await reconf_d.async_step_reconfigure({CONF_WHERE: "1014"})
+                assert res_d["type"] == FlowResultType.ABORT
+            assert ent_reg.async_get(sub_bs_d) is None
+
+            # Reconfiguring a corrupt stored subentry (where="0" -> "1012") skips pruning cleanly
+            reconf_corrupt_d = MotionSensorSubentryFlowHandler()
+            reconf_corrupt_d.hass = hass
+            reconf_corrupt_d.handler = (entry_d.entry_id, SUBENTRY_TYPE_MOTION_SENSOR)
+            reconf_corrupt_d.context = {"source": "reconfigure", "subentry_id": "sub_d_corrupt"}
+            with patch.object(hass.config_entries, "async_schedule_reload"):
+                res_cd = await reconf_corrupt_d.async_step_reconfigure({CONF_WHERE: "1012"})
+                assert res_cd["type"] == FlowResultType.ABORT
+    finally:
+        for plat in created_platforms:
+            await plat.async_reset()
+        await hass.async_block_till_done()
+
+    frame_warnings = [
+        r.message
+        for r in caplog.records
+        if r.levelno >= logging.WARNING and r.name.startswith("homeassistant.helpers.frame")
+    ]
+    assert frame_warnings == []
+
+
+@pytest.mark.asyncio
+async def test_moved_subentry_light_setup_before_binary_sensor_preserves_real_light_and_skips_sensor_probe(
+    hass: HomeAssistant,
+) -> None:
+    """Blocker #2: light_setup_entry & sensor_setup_entry before binary_sensor_setup_entry skip moved subentry rows."""
+    gw = _mock_gateway()
+    entry = _mock_entry(
+        hass,
+        gw,
+        platforms={
+            "binary_sensor": {
+                "door_31": {CONF_WHO: "25", CONF_WHERE: "31", CONF_NAME: "Door"},
+                "weird_who1": {
+                    CONF_WHO: "1",
+                    CONF_WHERE: "1007",
+                    CONF_NAME: "Non Motion",
+                    CONF_DEVICE_CLASS: BinarySensorDeviceClass.DOOR,
+                },
+            }
+        },
+        subentries=[
+            {
+                "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                "subentry_id": "sub_1",
+                "title": "PIR 1014",
+                "unique_id": None,
+                "data": {CONF_WHO: "1", CONF_WHERE: "1014"},
+            }
+        ],
+    )
+    ent_reg = er.async_get(hass)
+    # Stale binary_sensor row from before sub_1 moved 1015 -> 1014
+    stale_bs = ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}-1-1015-motion",
+        config_entry=entry,
+        config_subentry_id="sub_1",
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    # Pre-existing real discovered light at 1015
+    real_light = ent_reg.async_get_or_create(
+        "light", DOMAIN, f"{MAC}-1015", config_entry=entry
+    )
+
+    added_lights: list[Any] = []
+    added_sensors: list[Any] = []
+    added_bs: list[Any] = []
+    with patch("custom_components.myhome.light.async_register_turn_on_timed_service"):
+        await light_setup_entry(hass, entry, added_lights.extend)
+    await sensor_setup_entry(hass, entry, added_sensors.extend)
+    await binary_sensor_setup_entry(hass, entry, added_bs.extend)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    # Real light at 1015 was NOT pruned and was restored immediately!
+    assert ent_reg.async_get(real_light.entity_id) is not None
+    assert len(added_lights) == 1 and added_lights[0]._where == "1015"
+    # Stale 1015 motion sensor row was pruned by binary_sensor_setup_entry
+    assert ent_reg.async_get(stale_bs.entity_id) is None
+
+    # sensor_setup_entry probed 1014 (active subentry) and NEVER probed stale 1015 or non-motion 1007!
+    probed_frames = [str(c.args[0]) for c in gw.send_status_request.call_args_list]
+    assert "*#1*1014*6##" in probed_frames
+    assert "*#1*1015*6##" not in probed_frames
+    assert "*#1*1007*6##" not in probed_frames
+
+    # Also verify a brand-new real light at 1015 discovers on *1*1*1015## when no pre-existing light existed
+    mac2 = "00:03:50:11:58:05"
+    gw2 = _mock_gateway(mac2)
+    entry2 = _mock_entry(
+        hass,
+        gw2,
+        subentries=[
+            {
+                "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                "subentry_id": "sub_2",
+                "title": "PIR 1014",
+                "unique_id": None,
+                "data": {CONF_WHO: "1", CONF_WHERE: "1014"},
+            }
+        ],
+    )
+    ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{mac2}-1-1015-motion",
+        config_entry=entry2,
+        config_subentry_id="sub_2",
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    added_lights2: list[Any] = []
+    with patch("custom_components.myhome.light.async_register_turn_on_timed_service"):
+        await light_setup_entry(hass, entry2, added_lights2.extend)
+    async_dispatcher_send(hass, f"myhome_message_{mac2}", OWNEvent.parse("*1*1*1015##"))
+    await hass.async_block_till_done()
+    assert len(added_lights2) == 1 and added_lights2[0]._where == "1015"
+
+
+@pytest.mark.asyncio
+async def test_init_subentry_delete_listener_prunes_motion_sensor_and_reloads(
+    hass: HomeAssistant,
+    enable_custom_integrations: None,
+) -> None:
+    """Verify __init__.py _on_config_entry_changed prunes removed motion_sensor subentry before reload."""
+    mac = "00:03:50:11:58:06"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: mac, "host": "192.0.2.106", "port": 20000, "password": "12345"},
+        unique_id=mac,
+        subentries_data=[
+            {
+                "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                "subentry_id": "sub_del",
+                "title": "Delete Me PIR",
+                "unique_id": None,
+                "data": {CONF_WHO: "1", CONF_WHERE: "1015"},
+            }
+        ],
+    )
+    entry.add_to_hass(hass)
+    ent_reg = er.async_get(hass)
+    sub_ent = ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{mac}-1-1015-motion",
+        config_entry=entry,
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+
+    with (
+        patch(
+            "custom_components.myhome.gateway.MyHOMEGatewayHandler.test",
+            new_callable=AsyncMock,
+            return_value={"Success": True, "Message": None},
+        ),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.sending_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.initial_discovery"),
+        patch.object(
+            hass.config_entries, "async_forward_entry_setups", AsyncMock(return_value=True)
+        ),
+        patch.object(
+            hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id) is True
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.LOADED
+
+        with patch.object(hass.config_entries, "async_schedule_reload") as mock_reload:
+            hass.config_entries.async_remove_subentry(entry, "sub_del")
+            await hass.async_block_till_done()
+            assert ent_reg.async_get(sub_ent.entity_id) is None
+            mock_reload.assert_called_once_with(entry.entry_id)
+
+        assert await hass.config_entries.async_unload(entry.entry_id) is True
+        await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_motion_sensor_helpers_binary_sensor_and_gateway_100pct_coverage(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Exercise all remaining defensive branches in motion_sensor, binary_sensor, gateway, and gateway_sessions."""
+    # 1. motion_sensor_subentry_addresses & prune_motion_sensor_subentry_entity branches
+    assert motion_sensor_subentry_addresses(MagicMock(subentries=123)) == {}
+    mixed_entry = _mock_entry(
+        hass,
+        _mock_gateway("00:03:50:11:58:07"),
+        platforms={
+            "binary_sensor": {
+                "door_25": {CONF_WHO: "25", CONF_WHERE: "31", CONF_NAME: "Door"},
+                "bad_who1": {CONF_WHO: "1", CONF_WHERE: "0", CONF_NAME: "Bad"},
+                "yaml_1015": {CONF_WHO: "1", CONF_WHERE: "1015", CONF_NAME: "YAML PIR"},
+                "1-1014": {
+                    CONF_WHO: "1",
+                    CONF_WHERE: "1014",
+                    CONF_NAME: "Sub 1014",
+                    "subentry_id": "sub_1014",
+                },
+            }
+        },
+        subentries=[
+            {
+                "subentry_type": "other",
+                "subentry_id": "s_other",
+                "title": "Other",
+                "unique_id": None,
+                "data": {},
+            },
+            {
+                "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                "subentry_id": "s_bad",
+                "title": "Bad",
+                "unique_id": None,
+                "data": {CONF_WHERE: "0"},
+            },
+            {
+                "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                "subentry_id": "s_sib_a",
+                "title": "Sib A",
+                "unique_id": None,
+                "data": {CONF_WHERE: "1013"},
+            },
+            {
+                "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                "subentry_id": "s_sib_b",
+                "title": "Sib B",
+                "unique_id": None,
+                "data": {CONF_WHERE: "1013"},
+            },
+        ],
+    )
+    assert motion_sensor_subentry_addresses(mixed_entry) == {
+        "s_sib_a": ("1013", None),
+        "s_sib_b": ("1013", None),
+    }
+    assert prune_motion_sensor_subentry_entity(hass, mixed_entry, "0") is False
+    assert prune_motion_sensor_subentry_entity(hass, mixed_entry, "1015") is False  # YAML-protected
+    assert (
+        prune_motion_sensor_subentry_entity(
+            hass, mixed_entry, "1013", subentry_id="s_sib_a"
+        )
+        is False
+    )  # sibling-subentry protected
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "light", DOMAIN, "00:03:50:11:58:07-1014", config_entry=mixed_entry
+    )
+    sub_bs_1014 = ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        "00:03:50:11:58:07-1-1014-motion",
+        config_entry=mixed_entry,
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    assert (
+        prune_motion_sensor_subentry_entity(
+            hass, mixed_entry, "1014", subentry_id="sub_1014"
+        )
+        is True
+    )
+    assert ent_reg.async_get(sub_bs_1014.entity_id) is None
+    assert "1-1014" not in mixed_entry.runtime_data.platforms["binary_sensor"]
+
+    # 2. binary_sensor.py: _motion_config_for (key hit & non-WHO=1 skip), reject duplicate,
+    #    YAML-over-subentry return False, and build_motion invalid timeout warning
+    mac_bs = "00:03:50:11:58:08"
+    gw_bs = _mock_gateway(mac_bs)
+    entry_bs = _mock_entry(
+        hass,
+        gw_bs,
+        platforms={
+            "binary_sensor": {
+                "door_25": {CONF_WHO: "25", CONF_WHERE: "31", CONF_NAME: "Door"},
+                "1-1015": {
+                    CONF_WHO: "1",
+                    CONF_WHERE: "1015",
+                    CONF_NAME: "YAML Overrides Sub",
+                    CONF_TIMEOUT: "not_a_number",
+                },
+                "sym_04": {
+                    CONF_WHO: "1",
+                    CONF_WHERE: "04",
+                    CONF_NAME: "Symbolic 04",
+                },
+            }
+        },
+        subentries=[
+            {
+                "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                "subentry_id": "sub_overridden",
+                "title": "Overridden",
+                "unique_id": None,
+                "data": {CONF_WHO: "1", CONF_WHERE: "1014"},
+            }
+        ],
+    )
+    # Registry row with config_subentry_id on 1015 (now backed by non-subentry YAML 1-1015 -> preserved!)
+    yaml_sub_row = ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{mac_bs}-1-1015-motion",
+        config_entry=entry_bs,
+        config_subentry_id="sub_overridden",
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    # Duplicate registry spellings for 04 (04 and 0004 -> second triggers duplicate() True!)
+    ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{mac_bs}-04-motion",
+        config_entry=entry_bs,
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    dup_0004 = ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{mac_bs}-0004-motion",
+        config_entry=entry_bs,
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    added_bs: list[Any] = []
+    with caplog.at_level(logging.WARNING, logger="custom_components.myhome"):
+        await binary_sensor_setup_entry(hass, entry_bs, added_bs.extend)
+    assert ent_reg.async_get(yaml_sub_row.entity_id) is not None
+    assert ent_reg.async_get(dup_0004.entity_id) is None
+    assert any("Ignoring invalid motion sensor timeout" in r.message for r in caplog.records)
+
+    # 3. gateway.py:4151,4154 (claim_in_flight_dimension_where with omitted interface, with/without request_frame)
+    gw_p, pool_p = _make_pool_gateway(hass, "00:03:50:11:58:09")
+    assert (
+        MyHOMEGatewayHandler.claim_in_flight_dimension_where(
+            gw_p, 1, 5, request_frame="*#1*1015*5##"
+        )
+        == "1015"
+    )
+    assert MyHOMEGatewayHandler.claim_in_flight_dimension_where(gw_p, 1, 5) is None
+
+    # 3b. binary_sensor.py:461-464 & sensor.py:851-854 (legacy 3-arg & 2-arg claim mock fallbacks)
+    for idx, claim_fn in enumerate(
+        (
+            lambda who, dim, *, interface=None: "1015",
+            lambda who, dim: "1015",
+        )
+    ):
+        mac_fb = f"00:03:50:11:58:1{idx}"
+        gw_fb = _mock_gateway(mac_fb)
+        gw_fb.claim_in_flight_dimension_where = claim_fn
+        entry_fb = _mock_entry(
+            hass,
+            gw_fb,
+            subentries=[
+                {
+                    "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                    "subentry_id": f"sub_fb_{idx}",
+                    "title": "Fallback PIR",
+                    "unique_id": None,
+                    "data": {CONF_WHO: "1", CONF_WHERE: "1015"},
+                }
+            ],
+        )
+        fb_bs: list[Any] = []
+        fb_sens: list[Any] = []
+        await binary_sensor_setup_entry(hass, entry_fb, fb_bs.extend)
+        await sensor_setup_entry(hass, entry_fb, fb_sens.extend)
+        async_dispatcher_send(hass, f"myhome_message_{mac_fb}", OWNEvent.parse("*#1*0*5*3##"))
+        async_dispatcher_send(hass, f"myhome_message_{mac_fb}", OWNEvent.parse("*#1*0*6*0##"))
+        await hass.async_block_till_done()
+        assert fb_bs[0].extra_state_attributes["Sensitivity"] == "very high"
+        assert any(
+            isinstance(s, MyHOMEIlluminanceSensor) and s._where == "1015"
+            for s in fb_sens
+        )
+
+    # 4. gateway_sessions.py negative & edge branches
+    assert _has_matching_dimension_reply(OWNMessage.parse("*1*1*11##"), [OWNEvent.parse("*#1*0*5*3##")]) is False
+    assert (
+        _has_matching_dimension_reply(
+            SimpleNamespace(is_dimension_request=True, who=None, dimension=None),
+            [OWNEvent.parse("*#1*0*5*3##")],
+        )
+        is False
+    )
+    assert (
+        _has_matching_dimension_reply(
+            OWNMessage.parse("*#1*1015*5##"),
+            [None, OWNMessage.parse("*#1*1015*5##"), OWNEvent.parse("*#1*0*7*0*0*30##")],
+        )
+        is False
+    )
+    assert _is_matching_anonymous_who1_dim_reply(OWNMessage.parse("*#1*1015*5##"), "raw") is False
+    assert (
+        _is_matching_anonymous_who1_dim_reply(
+            OWNMessage.parse("*#4*1*0##"), OWNEvent.parse("*#1*0*5*3##")
+        )
+        is False
+    )
+
+    # Invalid F422 interface guards in claim_in_flight_dimension_where (both request_frame and in_flight)
+    bad_who1_iface = OWNMessage.parse("*#1*41#4#02*5##")
+    assert bad_who1_iface is not None
+    bad_who1_iface._where_param = ["4", "99"]
+    bad_who1_iface._interface = "99"
+    bad_who4_iface = OWNMessage.parse("*#4*1*0##")
+    assert bad_who4_iface is not None
+    bad_who4_iface._where_param = ["4", "99"]
+    with patch(
+        "custom_components.myhome.gateway_sessions.OWNMessage.parse",
+        return_value=bad_who1_iface,
+    ):
+        assert (
+            pool_p.claim_in_flight_dimension_where(1, 5, request_frame="*#1*41#4#99*5##")
+            is None
+        )
+    with patch(
+        "custom_components.myhome.gateway_sessions.OWNMessage.parse",
+        return_value=bad_who4_iface,
+    ):
+        assert (
+            pool_p.claim_in_flight_dimension_where(4, 0, request_frame="*#4*1#4#99*0##")
+            is None
+        )
+    pool_p._in_flight_messages.extend([bad_who1_iface, bad_who4_iface])
+    assert pool_p.claim_in_flight_dimension_where(1, 5) is None
+    assert pool_p.claim_in_flight_dimension_where(4, 0) is None
+    pool_p._in_flight_messages.clear()
+
+    # _pause_status_for_anonymous_reply(0.0) early return
+    pool_p._pause_status_for_anonymous_reply(0.0)
+    assert pool_p.send_buffer.status_paused is False
+
+    # Empty-list ACK (collected=[]) on WHO=1 Dim 5 opens remaining correlation window
+    clock = [9000.0]
+    fake_time = SimpleNamespace(
+        monotonic=lambda: clock[0],
+        monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+        time=time.time,
+    )
+    fake_session = MagicMock()
+    fake_session.connect = AsyncMock(return_value={"Success": True})
+    fake_session.close = AsyncMock()
+    fake_session.last_error = None
+
+    async def fake_send_empty_list(message: Any, is_status_request: bool = False) -> Any:
+        clock[0] += 0.10
+        return []
+
+    fake_session.send = AsyncMock(side_effect=fake_send_empty_list)
+    with (
+        patch("custom_components.myhome.gateway.OWNCommandSession", return_value=fake_session),
+        patch("custom_components.myhome.gateway._session_is_open", return_value=True),
+        patch("custom_components.myhome.gateway_sessions.time", fake_time),
+    ):
+        worker = asyncio.create_task(pool_p.sending_loop(0))
+        try:
+            await pool_p.send_status_request(OWNCommand.parse("*#1*1015*5##"))  # type: ignore[arg-type]
+            await asyncio.wait_for(pool_p.send_buffer.join(), timeout=2.0)
+            assert len(pool_p._recent_acked_dimension_requests) == 1
+            assert pool_p.send_buffer.status_paused is True
+        finally:
+            pool_p.close()
+            await asyncio.wait_for(worker, timeout=2.0)

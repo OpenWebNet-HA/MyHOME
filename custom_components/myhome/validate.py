@@ -1052,7 +1052,7 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
         raise Invalid("WHO=9 auxiliary channels do not support bus interface routing.")
 
     if who == "1":
-        if raw_where in ("0", "00"):
+        if set(raw_where) == {"0"}:
             raise Invalid(
                 f"Invalid WHO=1 motion sensor WHERE {raw_where}: broadcast addresses 0 and 00 are not allowed."
             )
