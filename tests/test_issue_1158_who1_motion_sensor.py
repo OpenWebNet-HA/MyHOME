@@ -40,8 +40,10 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_MAC, CONF_NAME, STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import label_registry as lr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.entity_platform import EntityPlatform
 from homeassistant.helpers.restore_state import RestoredExtraData
@@ -71,6 +73,7 @@ from custom_components.myhome.const import (
     CONF_BUS_INTERFACE,
     CONF_DEVICE_CLASS,
     CONF_ENTITIES,
+    CONF_FILE_PATH,
     CONF_IGNORED_ADDRESSES,
     CONF_INVERTED,
     CONF_SERIAL_PORT,
@@ -90,6 +93,7 @@ from custom_components.myhome.gateway_sessions import (
     _has_matching_dimension_reply,
     _is_matching_anonymous_who1_dim_reply,
 )
+from custom_components.myhome.legacy_yaml import load_legacy_myhome_yaml
 from custom_components.myhome.light import MyHOMELight
 from custom_components.myhome.light import async_setup_entry as light_setup_entry
 from custom_components.myhome.motion_sensor import (
@@ -2536,6 +2540,7 @@ async def test_moved_subentry_light_setup_before_binary_sensor_preserves_real_li
     entry = _mock_entry(
         hass,
         gw,
+        options={CONF_MOTION_SUBENTRY_ADDRESSES: ["1015"]},
         platforms={
             "binary_sensor": {
                 "door_31": {CONF_WHO: "25", CONF_WHERE: "31", CONF_NAME: "Door"},
@@ -2614,6 +2619,7 @@ async def test_moved_subentry_light_setup_before_binary_sensor_preserves_real_li
     entry2 = _mock_entry(
         hass,
         gw2,
+        options={CONF_MOTION_SUBENTRY_ADDRESSES: ["1015"]},
         subentries=[
             {
                 "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
@@ -3222,6 +3228,12 @@ async def test_motion_sensor_helpers_binary_sensor_and_gateway_100pct_coverage(
     )
     loaded_entry.mock_state(hass, ConfigEntryState.LOADED)
     assert prune_stale_configured_motion_sensors(hass, loaded_entry) is False
+    for exc in (AttributeError, KeyError, RuntimeError):
+        with patch(
+            "custom_components.myhome.motion_sensor.er.async_get",
+            side_effect=exc("registry unavailable"),
+        ):
+            assert prune_stale_configured_motion_sensors(hass, loaded_entry) is False
 
     mixed_mac = "00:03:50:11:58:07"
     mixed_entry = _mock_entry(
@@ -3624,3 +3636,127 @@ async def test_issue_1158_illuminance_recent_acked_staleness_window(
         assert lux._fallback_read_refused is False
         assert len(lux._empty_ack_refusal_handles) == 1
         lux._cancel_empty_ack_refusal_timers()
+
+
+@pytest.mark.asyncio
+async def test_unrelated_subentry_preserves_untracked_and_yaml_parse_error_motion_sensors(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Regression (#1162 review): unrelated subentries must never prune untracked WHO=1 rows."""
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    area_reg = ar.async_get(hass)
+    label_reg = lr.async_get(hass)
+    hallway = area_reg.async_create("Hallway")
+    motion_label = label_reg.async_create("Motion")
+
+    # Case 1: Former-YAML sensor at 1015 survives adding an unrelated UI subentry at 1014.
+    mac1 = "00:03:50:11:58:21"
+    entry1 = _mock_entry(
+        hass,
+        _mock_gateway(mac1),
+        subentries=[
+            {
+                "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                "subentry_id": "sub_garage_1",
+                "title": "Garage PIR 1014",
+                "unique_id": None,
+                "data": {CONF_WHO: "1", CONF_WHERE: "1014"},
+            }
+        ],
+    )
+    dev1 = dev_reg.async_get_or_create(
+        config_entry_id=entry1.entry_id,
+        identifiers={(DOMAIN, f"{mac1}-1-1015")},
+        name="Motion Sensor 1015",
+    )
+    dev_reg.async_update_device(
+        dev1.id,
+        name_by_user="Hallway PIR",
+        area_id=hallway.id,
+        labels={motion_label.label_id},
+    )
+    bs1 = ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{mac1}-1-1015-motion",
+        config_entry=entry1,
+        device_id=dev1.id,
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    lux1 = ent_reg.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{mac1}-1015-illuminance",
+        config_entry=entry1,
+        device_id=dev1.id,
+    )
+    load_motion_sensor_subentries(entry1, entry1.runtime_data.platforms)
+    assert prune_stale_configured_motion_sensors(hass, entry1, entry1.runtime_data.platforms) is False
+    assert ent_reg.async_get(bs1.entity_id) is not None
+    assert ent_reg.async_get(lux1.entity_id) is not None
+    surviving_dev1 = dev_reg.async_get(dev1.id)
+    assert surviving_dev1 is not None
+    assert surviving_dev1.name_by_user == "Hallway PIR"
+    assert surviving_dev1.area_id == hallway.id
+    assert surviving_dev1.labels == {motion_label.label_id}
+    assert entry1.options[CONF_MOTION_SUBENTRY_ADDRESSES] == ["1014"]
+
+    # Case 2: Transient myhome.yaml syntax error alongside unrelated subentry 1014 preserves 1015.
+    bad_yaml = tmp_path / "myhome.yaml"
+    bad_yaml.write_text("binary_sensor:\n  - [unclosed\n", encoding="utf-8")
+    mac2 = "00:03:50:11:58:22"
+    entry2 = _mock_entry(
+        hass,
+        _mock_gateway(mac2),
+        options={CONF_FILE_PATH: str(bad_yaml)},
+        subentries=[
+            {
+                "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                "subentry_id": "sub_garage_2",
+                "title": "Garage PIR 1014",
+                "unique_id": None,
+                "data": {CONF_WHO: "1", CONF_WHERE: "1014"},
+            }
+        ],
+    )
+    dev2 = dev_reg.async_get_or_create(
+        config_entry_id=entry2.entry_id,
+        identifiers={(DOMAIN, f"{mac2}-1-1015")},
+        name="Motion Sensor 1015",
+    )
+    dev_reg.async_update_device(
+        dev2.id,
+        name_by_user="Entryway PIR",
+        area_id=hallway.id,
+        labels={motion_label.label_id},
+    )
+    bs2 = ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{mac2}-1-1015-motion",
+        config_entry=entry2,
+        device_id=dev2.id,
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    lux2 = ent_reg.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{mac2}-1015-illuminance",
+        config_entry=entry2,
+        device_id=dev2.id,
+    )
+    platforms2: dict[str, dict[str, Any]] = {p: {} for p in PLATFORMS}
+    await load_legacy_myhome_yaml(hass, entry2, platforms2)
+    assert platforms2["binary_sensor"] == {}
+    load_motion_sensor_subentries(entry2, platforms2)
+    assert prune_stale_configured_motion_sensors(hass, entry2, platforms2) is False
+    assert ent_reg.async_get(bs2.entity_id) is not None
+    assert ent_reg.async_get(lux2.entity_id) is not None
+    surviving_dev2 = dev_reg.async_get(dev2.id)
+    assert surviving_dev2 is not None
+    assert surviving_dev2.name_by_user == "Entryway PIR"
+    assert surviving_dev2.area_id == hallway.id
+    assert surviving_dev2.labels == {motion_label.label_id}
+    assert entry2.options[CONF_MOTION_SUBENTRY_ADDRESSES] == ["1014"]

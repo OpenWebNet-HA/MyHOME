@@ -459,11 +459,7 @@ def prune_stale_configured_motion_sensors(
             ):
                 surviving_motion_pairs.add(pair)
                 continue
-            if (
-                pair in stored_subentry_pairs
-                or has_sub_link
-                or bool(active_subentry_pairs)
-            ):
+            if pair in stored_subentry_pairs or has_sub_link:
                 stale_bs_by_pair.setdefault(pair, []).append(reg_entry)
             else:
                 surviving_motion_pairs.add(pair)
