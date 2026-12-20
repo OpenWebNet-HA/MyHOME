@@ -387,7 +387,7 @@ async def async_setup_entry(
         except Exception:
             return None, []
 
-    def _apply_legacy_compat_name(
+    def _apply_legacy_entity_name(
         sensor: MyHOMEEntity, reg: er.EntityRegistry | None
     ) -> None:
         eid = (
@@ -397,7 +397,7 @@ async def async_setup_entry(
         )
         ent = reg.async_get(eid) if reg is not None and eid is not None else None
         if ent is not None and not ent.has_entity_name and ent.name:
-            sensor._legacy_compat_name = ent.name
+            sensor._legacy_entity_name = ent.name
 
     reg_obj, reg_entries = _safe_registry_entries()
 
@@ -763,7 +763,7 @@ async def async_setup_entry(
                 manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
                 model=cfg.get(CONF_DEVICE_MODEL) or "Temperature Probe", gateway=gateway,
             )
-            _apply_legacy_compat_name(sensor, reg_obj)
+            _apply_legacy_entity_name(sensor, reg_obj)
             return sensor
         where = ctx.address.where
         clean = where.split("-")[-1].split("#")[0]
@@ -1268,7 +1268,7 @@ async def async_setup_entry(
             initial_value=initial_value,
             is_superseded=partial(_has_central_climate_config, zone, iface, temperature=True),
         )
-        _apply_legacy_compat_name(sensor, reg)
+        _apply_legacy_entity_name(sensor, reg)
         zkey = _zone_key(zone, iface)
         temp_key = f"4-{zkey}-temperature"
         route_key = f"climate_sensor_zone:{zkey}"
@@ -2129,6 +2129,7 @@ class MyHOMESensorEntity(MyHOMEEntity, RestoreSensor):
 class MyHOMEPowerSensor(MyHOMESensorEntity):
     _name_from_device_class = True
     _integral_native_value = True
+    _owns_legacy_device_name = False
 
     def __init__(
         self,
@@ -2285,6 +2286,7 @@ class MyHOMEPowerSensor(MyHOMESensorEntity):
 class MyHOMEEnergySensor(MyHOMESensorEntity):
     _name_from_device_class = True
     _integral_native_value = True
+    _owns_legacy_device_name = False
 
     def __init__(
         self,
@@ -3149,6 +3151,7 @@ class _MyHOMEClimateZoneSensor(MyHOMESensorEntity):
     """Base class for passive companion sensors attached to a WHO=4 climate zone (#981)."""
 
     _name_from_device_class = True
+    _owns_legacy_device_name = False
     _unique_id_suffix: str
 
     def __init__(

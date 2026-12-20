@@ -122,6 +122,11 @@ def test_display_name_prefers_registry_and_device_user_renames() -> None:
     cover.registry_entry = SimpleNamespace(name=None)
     assert cover._display_name == "Gordijn Woonkamer"
 
+    # Empty string registry_entry.name (HA 2026.11+ device-only name on a device-class sensor)
+    # resolves to the live device name without appending the device-class suffix
+    sensor.registry_entry = SimpleNamespace(name="", compat_name=None)
+    assert sensor._display_name == "Living Room"
+
 
 async def test_device_health_updates_name_on_startup_and_live_device_rename(hass: HomeAssistant) -> None:
     """DeviceHealth picks up name_by_user on startup and refreshes live on device registry renames."""

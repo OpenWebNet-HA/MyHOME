@@ -27,7 +27,7 @@ from .actuator_lock import (
 from .const import CONF_ENTITIES, DOMAIN, LOGGER
 from .data import get_runtime_data
 from .device_health import DeviceHealth, Fault, FaultKind
-from .migrate import preserve_legacy_compat_name
+from .migrate import migrate_legacy_entity_name
 from .typing_compat import UNDEFINED
 from .where_grammar import parse_zigbee_where
 
@@ -137,8 +137,9 @@ class MyHOMEEntity(RestoreEntity):
     _bus_state_complete: bool = False
     # Sensors / binary sensors: let Home Assistant name the entity after its device class.
     _name_from_device_class: bool = False
-    _legacy_compat_name: str | None = None
-    _legacy_compat_name_applied: bool = False
+    _legacy_entity_name: str | None = None
+    _legacy_entity_name_applied: bool = False
+    _owns_legacy_device_name: bool = True
     _actuator_locked: bool | None = None
     _actuator_lock_registered: bool = False
     _has_been_removed: bool = False
@@ -287,6 +288,8 @@ class MyHOMEEntity(RestoreEntity):
             compat_name = getattr(reg_entry, "compat_name", None)
             if isinstance(compat_name, str) and compat_name:
                 return compat_name
+            if reg_name == "":
+                return self._live_device_name
 
         device_name = self._live_device_name
         try:
@@ -570,22 +573,30 @@ class MyHOMEEntity(RestoreEntity):
         if target_hass is None:
             return
         # Must run after EntityPlatform._async_add_entity_impl has attached device_id
-        # and set has_entity_name=True (which clears compat_name on HA 2026.11+),
-        # and before add_to_platform_finish() writes the initial state. Placing this
-        # here covers subclasses (media_player, advanced covers, alarm, sound_source)
-        # that override async_added_to_hass() without calling super().
+        # and set has_entity_name=True, and before add_to_platform_finish() writes the
+        # initial state. Placing this here covers subclasses (media_player, advanced
+        # covers, alarm, sound_source) that override async_added_to_hass() without
+        # calling super().
         if (
-            self._legacy_compat_name
-            and not self._legacy_compat_name_applied
+            self._legacy_entity_name
+            and not self._legacy_entity_name_applied
             and self.entity_id
         ):
-            self.registry_entry = preserve_legacy_compat_name(
+            is_primary_entity = (
+                getattr(self, "_attr_name", UNDEFINED) is None
+                and not getattr(self, "_attr_translation_key", None)
+            )
+            self.registry_entry, updated_device = migrate_legacy_entity_name(
                 target_hass,
                 self.entity_id,
                 self.registry_entry,
-                self._legacy_compat_name,
+                self._legacy_entity_name,
+                is_primary_entity=is_primary_entity,
+                allow_device_rename=self._owns_legacy_device_name,
             )
-            self._legacy_compat_name_applied = True
+            if updated_device is not None:
+                self.device_entry = updated_device
+            self._legacy_entity_name_applied = True
             self._cached_friendly_name = None
         unsub_avail = async_dispatcher_connect(
             target_hass,

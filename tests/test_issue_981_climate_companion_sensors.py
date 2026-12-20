@@ -2479,10 +2479,10 @@ async def test_follower_discarded_and_actuator_climates_not_tracked_in_runtime_e
     assert set(pri_entry.runtime_data.entities.get("climate", {})) == {"1"}
 
 
-async def test_legacy_yaml_zone_temperature_sensor_preserves_compat_name(
+async def test_legacy_yaml_zone_temperature_sensor_preserves_legacy_entity_name(
     hass: HomeAssistant,
 ) -> None:
-    """Legacy non-has_entity_name YAML zone temperature sensors preserve _legacy_compat_name before & after YAML removal."""
+    """Legacy non-has_entity_name YAML zone temperature sensors preserve _legacy_entity_name before & after YAML removal."""
     gw = _make_gateway(mac="00:03:50:00:09:74")
     entry = _make_entry(
         hass,
@@ -2518,7 +2518,7 @@ async def test_legacy_yaml_zone_temperature_sensor_preserves_compat_name(
     await hass.async_block_till_done()
     assert len(sensors_yaml) == 1
     assert isinstance(sensors_yaml[0], MyHOMETemperatureSensor)
-    assert sensors_yaml[0]._legacy_compat_name == "Salotto Storico"
+    assert sensors_yaml[0]._legacy_entity_name == "Salotto Storico"
 
     # Simulate direct upgrade where YAML entry is removed while registry still has has_entity_name=False
     gw2 = _make_gateway(mac="00:03:50:00:09:75")
@@ -2541,4 +2541,4 @@ async def test_legacy_yaml_zone_temperature_sensor_preserves_compat_name(
     await hass.async_block_till_done()
     assert len(sensors_comp) == 1
     assert isinstance(sensors_comp[0], MyHOMEClimateTemperatureSensor)
-    assert sensors_comp[0]._legacy_compat_name == "Camera Storica"
+    assert sensors_comp[0]._legacy_entity_name == "Camera Storica"
