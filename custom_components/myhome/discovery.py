@@ -2054,7 +2054,7 @@ class PlatformDiscovery:
             and ctx.registry_entry.name
         ):
             for entity in created:
-                entity._legacy_compat_name = ctx.registry_entry.name
+                entity._legacy_entity_name = ctx.registry_entry.name
         self.known.add(*keys)
         sub_keys = (
             list(self.subscribe_keys(ctx)) if self.subscribe_keys is not None else keys

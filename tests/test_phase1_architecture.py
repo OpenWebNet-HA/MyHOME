@@ -20,6 +20,8 @@ from homeassistant.const import (
     CONF_PORT,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from OWNd.connection import (
     OWNCommandSession,
@@ -999,12 +1001,17 @@ class TestEntityRegistryMigrationSafety:
             assert await hass.config_entries.async_setup(entry.entry_id)
             await hass.async_block_till_done()
 
-        # Check migrated unique IDs: MAC-WHO-WHERE, verifying custom entity IDs and names are preserved in registry
+        # Check migrated unique IDs: MAC-WHO-WHERE, verifying custom entity IDs and names
+        # migrated cleanly to device.name_by_user via public registry APIs
+        dev_reg = dr.async_get(hass)
         migrated_light = entity_registry.async_get("light.keuken_lamp")
         assert migrated_light is not None
         assert migrated_light.unique_id == f"{mac}-1-21"
         assert migrated_light.entity_id == "light.keuken_lamp"
-        assert migrated_light.name == "Keuken Plafond"
+        assert migrated_light.name is None
+        assert migrated_light.device_id is not None
+        assert dev_reg.async_get(migrated_light.device_id).name_by_user == "Keuken Plafond"
+        assert er.async_get_full_entity_name(hass, migrated_light) == "Keuken Plafond"
         assert entity_registry.async_get("light.light_21") is None
 
         migrated_light_no_name = entity_registry.async_get("light.gang_lamp")
@@ -1018,21 +1025,30 @@ class TestEntityRegistryMigrationSafety:
         assert migrated_cover is not None
         assert migrated_cover.unique_id == f"{mac}-2-31"
         assert migrated_cover.entity_id == "cover.rolluik_salon"
-        assert migrated_cover.name == "Zijraam Rolluik"
+        assert migrated_cover.name is None
+        assert migrated_cover.device_id is not None
+        assert dev_reg.async_get(migrated_cover.device_id).name_by_user == "Zijraam Rolluik"
+        assert er.async_get_full_entity_name(hass, migrated_cover) == "Zijraam Rolluik"
         assert entity_registry.async_get("cover.cover_31") is None
 
         migrated_switch = entity_registry.async_get("switch.socket_tuin")
         assert migrated_switch is not None
         assert migrated_switch.unique_id == f"{mac}-1-41"
         assert migrated_switch.entity_id == "switch.socket_tuin"
-        assert migrated_switch.name == "Tuin Stopcontact"
+        assert migrated_switch.name is None
+        assert migrated_switch.device_id is not None
+        assert dev_reg.async_get(migrated_switch.device_id).name_by_user == "Tuin Stopcontact"
+        assert er.async_get_full_entity_name(hass, migrated_switch) == "Tuin Stopcontact"
         assert entity_registry.async_get("switch.switch_41") is None
 
         migrated_audio = entity_registry.async_get("media_player.zone_living")
         assert migrated_audio is not None
         assert migrated_audio.unique_id == f"{mac}-16-1"
         assert migrated_audio.entity_id == "media_player.zone_living"
-        assert migrated_audio.name == "Woonkamer Audio"
+        assert migrated_audio.name is None
+        assert migrated_audio.device_id is not None
+        assert dev_reg.async_get(migrated_audio.device_id).name_by_user == "Woonkamer Audio"
+        assert er.async_get_full_entity_name(hass, migrated_audio) == "Woonkamer Audio"
         assert entity_registry.async_get("media_player.media_player_1") is None
 
         # Verify active runtime state machine retains custom entity IDs and names
@@ -1141,11 +1157,16 @@ class TestEntityRegistryMigrationSafety:
             assert await hass.config_entries.async_setup(entry.entry_id)
             await hass.async_block_till_done()
 
-        # Custom entity_id and name are preserved, unique_id migrated to MAC-1-45#4#s
+        # Custom entity_id and friendly name are preserved via public device/entity APIs
         migrated = entity_registry.async_get("light.custom_light_spot")
         assert migrated is not None
         assert migrated.unique_id == f"{mac}-1-45#4#s"
-        assert migrated.name == "Custom Spot"
+        assert migrated.name is None
+        assert migrated.device_id is not None
+        migrated_device = dr.async_get(hass).async_get(migrated.device_id)
+        assert migrated_device is not None
+        assert migrated_device.name_by_user == "Custom Spot"
+        assert er.async_get_full_entity_name(hass, migrated) == "Custom Spot"
         # Confirm it was NOT forcibly renamed to default light.light_45
         assert entity_registry.async_get("light.light_45") is None
 
@@ -1200,7 +1221,12 @@ class TestEntityRegistryMigrationSafety:
         assert migrated is not None
         assert migrated.unique_id == "00:03:50:00:12:34-1-21"
         assert migrated.entity_id == "light.eetkamer_lamp"
-        assert migrated.name == "Eetkamer Lamp"
+        assert migrated.name is None
+        assert migrated.device_id is not None
+        migrated_device = dr.async_get(hass).async_get(migrated.device_id)
+        assert migrated_device is not None
+        assert migrated_device.name_by_user == "Eetkamer Lamp"
+        assert er.async_get_full_entity_name(hass, migrated) == "Eetkamer Lamp"
         assert entity_registry.async_get("light.light_21") is None
 
         state_eetkamer = hass.states.get("light.eetkamer_lamp")
@@ -1210,35 +1236,387 @@ class TestEntityRegistryMigrationSafety:
         await hass.config_entries.async_unload(entry.entry_id)
 
     @pytest.mark.asyncio
-    async def test_preserve_legacy_compat_name_on_ha_2026_11(self, hass: HomeAssistant):
-        """Verify preserve_legacy_compat_name sets compat_name when RegistryEntry supports it (HA 2026.11+)."""
+    async def test_migrate_legacy_entity_name_uses_public_apis(self, hass: HomeAssistant):
+        """Verify legacy pre-v2 entity names migrate via public device/entity registry APIs."""
         from types import SimpleNamespace
 
-        from custom_components.myhome.migrate import preserve_legacy_compat_name
-
-        fake_entry = SimpleNamespace(entity_id="light.keuken_lamp", compat_name=None)
-        updated_entry = SimpleNamespace(entity_id="light.keuken_lamp", compat_name="Keuken Plafond")
-
-        assert preserve_legacy_compat_name(hass, "light.keuken_lamp", None, "Keuken Plafond") is None
-        assert preserve_legacy_compat_name(hass, "light.keuken_lamp", fake_entry, None) is fake_entry
-        assert preserve_legacy_compat_name(hass, "light.keuken_lamp", updated_entry, "Keuken Plafond") is updated_entry
-
-        with patch.object(
-            er.async_get(hass),
-            "_async_update_entity",
-            return_value=updated_entry,
-        ) as mock_update:
-            res = preserve_legacy_compat_name(
-                hass, "light.keuken_lamp", fake_entry, "Keuken Plafond"
-            )
-            assert res is updated_entry
-            mock_update.assert_called_once_with(
-                "light.keuken_lamp", compat_name="Keuken Plafond"
-            )
-
-        # Subclasses that override async_added_to_hass() without super() (such as
-        # MyHOMEMediaPlayer) still restore _legacy_compat_name via _register_availability_listener().
         from custom_components.myhome.media_player import MyHOMEMediaPlayer
+        from custom_components.myhome.migrate import (
+            _strip_name_prefix,
+            _strip_name_suffix,
+            migrate_legacy_entity_name,
+        )
+
+        # No production file may call private EntityRegistry._async_update_entity
+        comp_dir = Path("custom_components/myhome")
+        for py_file in comp_dir.rglob("*.py"):
+            assert "_async_update_entity" not in py_file.read_text(encoding="utf-8"), py_file
+
+        # Prefix / suffix helper boundary checks
+        assert _strip_name_prefix("Eetkamer Lamp", "") is None
+        assert _strip_name_prefix("Eet", "Eetkamer") is None
+        assert _strip_name_prefix("Keuken Lamp", "Eetkamer") is None
+        assert _strip_name_prefix("Eetkamerlamp", "Eetkamer") is None
+        assert _strip_name_prefix("eetkamer", "Eetkamer") == ""
+        assert _strip_name_prefix("Eetkamer - Lamp", "Eetkamer") == "Lamp"
+        assert _strip_name_suffix("Temperature", "") is None
+        assert _strip_name_suffix("Temperature", "Temperature") is None
+        assert _strip_name_suffix("Salotto Humidity", "Temperature") is None
+        assert _strip_name_suffix("SalottoTemperature", "Temperature") is None
+        assert _strip_name_suffix(" - Temperature", "Temperature") is None
+        assert _strip_name_suffix("Salotto Temperature", "Temperature") == "Salotto"
+
+        entry = MockConfigEntry(domain=DOMAIN, unique_id="00:03:50:00:12:34")
+        entry.add_to_hass(hass)
+        dev_reg = dr.async_get(hass)
+        ent_reg = er.async_get(hass)
+        area_reg = ar.async_get(hass)
+        kitchen = area_reg.async_create("Kitchen")
+        hall = area_reg.async_create("Hall")
+
+        # Guard no-ops: None entry, None legacy_name, no device_id, mismatched name, missing device
+        no_dev_ent = ent_reg.async_get_or_create(
+            "light", DOMAIN, "00:03:50:00:12:34-1-90", config_entry=entry
+        )
+        assert migrate_legacy_entity_name(hass, no_dev_ent.entity_id, None, "X") == (None, None)
+        assert migrate_legacy_entity_name(hass, no_dev_ent.entity_id, no_dev_ent, None) == (
+            no_dev_ent,
+            None,
+        )
+        assert migrate_legacy_entity_name(hass, no_dev_ent.entity_id, no_dev_ent, "X") == (
+            no_dev_ent,
+            None,
+        )
+
+        # 1. Primary entity with own area and unrenamed device -> moves name & area to device
+        dev_primary = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, "00:03:50:00:12:34-1-11")},
+            name="Light 11",
+        )
+        ent_primary = ent_reg.async_get_or_create(
+            "light",
+            DOMAIN,
+            "00:03:50:00:12:34-1-11",
+            config_entry=entry,
+            device_id=dev_primary.id,
+            has_entity_name=True,
+            original_name=None,
+        )
+        ent_primary = ent_reg.async_update_entity(
+            ent_primary.entity_id, name="Keuken Plafond", area_id=kitchen.id
+        )
+        assert migrate_legacy_entity_name(
+            hass, ent_primary.entity_id, ent_primary, "Different Name"
+        ) == (ent_primary, None)
+        missing_dev_proxy = SimpleNamespace(
+            entity_id=ent_primary.entity_id,
+            device_id="missing-device-id",
+            name="Keuken Plafond",
+        )
+        assert migrate_legacy_entity_name(
+            hass, ent_primary.entity_id, missing_dev_proxy, "Keuken Plafond"  # type: ignore[arg-type]
+        ) == (missing_dev_proxy, None)
+
+        updated_ent, updated_dev = migrate_legacy_entity_name(
+            hass, ent_primary.entity_id, ent_primary, "Keuken Plafond"
+        )
+        assert updated_ent is not None and updated_ent.name is None and updated_ent.area_id is None
+        assert updated_dev is not None
+        assert updated_dev.name_by_user == "Keuken Plafond"
+        assert updated_dev.area_id == kitchen.id
+        assert er.async_get_full_entity_name(hass, updated_ent) == "Keuken Plafond"
+
+        # 2. Primary entity with conflicting area_id vs device.area_id -> safely left untouched
+        dev_conflict = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, "00:03:50:00:12:34-1-12")},
+            name="Light 12",
+        )
+        dev_reg.async_update_device(dev_conflict.id, area_id=hall.id)
+        ent_conflict = ent_reg.async_get_or_create(
+            "light",
+            DOMAIN,
+            "00:03:50:00:12:34-1-12",
+            config_entry=entry,
+            device_id=dev_conflict.id,
+            has_entity_name=True,
+            original_name=None,
+        )
+        ent_conflict = ent_reg.async_update_entity(
+            ent_conflict.entity_id, name="Keuken Spot", area_id=kitchen.id
+        )
+        res_ent, res_dev = migrate_legacy_entity_name(
+            hass, ent_conflict.entity_id, ent_conflict, "Keuken Spot"
+        )
+        assert res_ent == ent_conflict and res_dev is None
+        assert ent_reg.async_get(ent_conflict.entity_id).name == "Keuken Spot"
+
+        # 3. Primary entity with matching area_id == device.area_id -> clears redundant entity area
+        ent_same_area = ent_reg.async_update_entity(
+            ent_conflict.entity_id, name="Hal Spot", area_id=hall.id
+        )
+        res_ent, res_dev = migrate_legacy_entity_name(
+            hass, ent_same_area.entity_id, ent_same_area, "Hal Spot"
+        )
+        assert res_ent is not None and res_ent.name is None and res_ent.area_id is None
+        assert res_dev is not None and res_dev.name_by_user == "Hal Spot" and res_dev.area_id == hall.id
+
+        # 4. Standalone sole sensor ending with original_name -> device gets base, entity cleared to None
+        dev_temp_suffix = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, "00:03:50:00:12:34-4-01")},
+            name="Probe 01",
+        )
+        ent_temp_suffix = ent_reg.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            "00:03:50:00:12:34-4-01-temperature",
+            config_entry=entry,
+            device_id=dev_temp_suffix.id,
+            has_entity_name=True,
+            original_name="Temperature",
+        )
+        ent_temp_suffix = ent_reg.async_update_entity(
+            ent_temp_suffix.entity_id, name="Salotto Temperature"
+        )
+        res_ent, res_dev = migrate_legacy_entity_name(
+            hass, ent_temp_suffix.entity_id, ent_temp_suffix, "Salotto Temperature"
+        )
+        assert res_ent is not None and res_ent.name is None
+        assert res_dev is not None and res_dev.name_by_user == "Salotto"
+        assert er.async_get_full_entity_name(hass, res_ent) == "Salotto Temperature"
+
+        # 5. Standalone sole sensor without original_name suffix -> device gets legacy_name, entity set to ""
+        dev_temp_custom = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, "00:03:50:00:12:34-4-02")},
+            name="YAML Salotto",
+        )
+        ent_temp_custom = ent_reg.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            "00:03:50:00:12:34-4-02-temperature",
+            config_entry=entry,
+            device_id=dev_temp_custom.id,
+            has_entity_name=True,
+            original_name="Temperature",
+        )
+        ent_temp_custom = ent_reg.async_update_entity(
+            ent_temp_custom.entity_id, name="Salotto Storico"
+        )
+        res_ent, res_dev = migrate_legacy_entity_name(
+            hass, ent_temp_custom.entity_id, ent_temp_custom, "Salotto Storico"
+        )
+        assert res_ent is not None and res_ent.name == ""
+        assert res_dev is not None and res_dev.name_by_user == "Salotto Storico"
+        assert er.async_get_full_entity_name(hass, res_ent) == "Salotto Storico"
+        assert er.async_get_legacy_friendly_name(hass, res_ent, original_name="Temperature") == "Salotto Storico"
+
+        # 6. Pre-existing device.name_by_user: exact match moves area on sole entity & clears name
+        dev_named = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, "00:03:50:00:12:34-1-13")},
+            name="Light 13",
+        )
+        dev_reg.async_update_device(dev_named.id, name_by_user="Eetkamer")
+        ent_named = ent_reg.async_get_or_create(
+            "light",
+            DOMAIN,
+            "00:03:50:00:12:34-1-13",
+            config_entry=entry,
+            device_id=dev_named.id,
+            has_entity_name=True,
+            original_name=None,
+        )
+        ent_named = ent_reg.async_update_entity(
+            ent_named.entity_id, name="Eetkamer", area_id=kitchen.id
+        )
+        res_ent, res_dev = migrate_legacy_entity_name(
+            hass, ent_named.entity_id, ent_named, "Eetkamer"
+        )
+        assert res_ent is not None and res_ent.name is None and res_ent.area_id is None
+        assert res_dev is not None and res_dev.area_id == kitchen.id
+
+        # 7. Shared device companion sensor:
+        #    - device with empty name -> no-op
+        entry_nameless = MockConfigEntry(domain=DOMAIN, unique_id="00:03:50:00:12:35", title="")
+        entry_nameless.add_to_hass(hass)
+        dev_nameless = dev_reg.async_get_or_create(
+            config_entry_id=entry_nameless.entry_id,
+            identifiers={(DOMAIN, "00:03:50:00:12:35-4-99")},
+            name=None,
+        )
+        assert not dev_nameless.name
+        ent_nameless = ent_reg.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            "00:03:50:00:12:35-4-99-temperature",
+            config_entry=entry_nameless,
+            device_id=dev_nameless.id,
+            has_entity_name=True,
+            original_name="Temperature",
+        )
+        ent_nameless = ent_reg.async_update_entity(ent_nameless.entity_id, name="Probe 99")
+        assert migrate_legacy_entity_name(
+            hass,
+            ent_nameless.entity_id,
+            ent_nameless,
+            "Probe 99",
+            allow_device_rename=False,
+        ) == (ent_nameless, None)
+
+        #    - device with another non-config entity (even with allow_device_rename=True) -> shared
+        dev_multi = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, "00:03:50:00:12:34-4-11")},
+            name="Zone 11",
+        )
+        ent_reg.async_get_or_create(
+            "climate",
+            DOMAIN,
+            "00:03:50:00:12:34-4-11",
+            config_entry=entry,
+            device_id=dev_multi.id,
+            has_entity_name=True,
+            original_name=None,
+        )
+        ent_multi_sensor = ent_reg.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            "00:03:50:00:12:34-4-11-temperature",
+            config_entry=entry,
+            device_id=dev_multi.id,
+            has_entity_name=True,
+            original_name="Temperature",
+        )
+        ent_multi_sensor = ent_reg.async_update_entity(
+            ent_multi_sensor.entity_id, name="Camera 11"
+        )
+        assert migrate_legacy_entity_name(
+            hass, ent_multi_sensor.entity_id, ent_multi_sensor, "Camera 11"
+        ) == (ent_multi_sensor, None)
+        assert dev_reg.async_get(dev_multi.id).name_by_user is None
+
+        #    - device-class companion sensor whose original_name is still None before
+        #      translations resolve (allow_device_rename=False, is_primary_entity=False)
+        #      must NEVER rename or move area onto the shared device
+        dev_untranslated = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, "00:03:50:00:12:34-4-12")},
+            name="Old zone",
+        )
+        ent_untranslated = ent_reg.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            "00:03:50:00:12:34-4-12-temperature",
+            config_entry=entry,
+            device_id=dev_untranslated.id,
+            has_entity_name=True,
+            original_name=None,
+        )
+        ent_untranslated = ent_reg.async_update_entity(
+            ent_untranslated.entity_id, name="Office probe", area_id=kitchen.id
+        )
+        assert migrate_legacy_entity_name(
+            hass,
+            ent_untranslated.entity_id,
+            ent_untranslated,
+            "Office probe",
+            is_primary_entity=False,
+            allow_device_rename=False,
+        ) == (ent_untranslated, None)
+        assert dev_reg.async_get(dev_untranslated.id).name_by_user is None
+        assert dev_reg.async_get(dev_untranslated.id).area_id is None
+
+        #    - unrelated name on shared device -> does not rename device
+        dev_shared = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, "00:03:50:00:12:34-4-10")},
+            name="Zone 10",
+        )
+        ent_shared = ent_reg.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            "00:03:50:00:12:34-4-10-temperature",
+            config_entry=entry,
+            device_id=dev_shared.id,
+            has_entity_name=True,
+            original_name="Temperature",
+        )
+        ent_shared = ent_reg.async_update_entity(ent_shared.entity_id, name="Camera Storica")
+        assert migrate_legacy_entity_name(
+            hass,
+            ent_shared.entity_id,
+            ent_shared,
+            "Camera Storica",
+            allow_device_rename=False,
+        ) == (ent_shared, None)
+        assert dev_reg.async_get(dev_shared.id).name_by_user is None
+
+        #    - exact device-name match on shared device without area -> sets name="" without moving area
+        ent_shared_exact = ent_reg.async_update_entity(ent_shared.entity_id, name="Zone 10")
+        res_ent, res_dev = migrate_legacy_entity_name(
+            hass,
+            ent_shared_exact.entity_id,
+            ent_shared_exact,
+            "Zone 10",
+            allow_device_rename=False,
+        )
+        assert res_ent is not None and res_ent.name == "" and res_dev is None
+
+        #    - prefix match on HA 2026.8-2026.10 (no compat_name) or when entity has own area_id
+        #      stays verbatim; on HA 2026.11+ without own area_id strips prefix via public API
+        ent_shared_pref = ent_reg.async_update_entity(ent_shared.entity_id, name="Zone 10 Temp")
+        ha2611_proxy_with_area = SimpleNamespace(
+            entity_id=ent_shared_pref.entity_id,
+            device_id=dev_shared.id,
+            name="Zone 10 Temp",
+            original_name="Temperature",
+            area_id=kitchen.id,
+            compat_name=None,
+        )
+        assert migrate_legacy_entity_name(
+            hass,
+            ent_shared_pref.entity_id,
+            ha2611_proxy_with_area,  # type: ignore[arg-type]
+            "Zone 10 Temp",
+            allow_device_rename=False,
+        ) == (ha2611_proxy_with_area, None)
+        ha2611_proxy = SimpleNamespace(
+            entity_id=ent_shared_pref.entity_id,
+            device_id=dev_shared.id,
+            name="Zone 10 Temp",
+            original_name="Temperature",
+            area_id=None,
+            compat_name=None,
+        )
+        res_ent, res_dev = migrate_legacy_entity_name(
+            hass,
+            ent_shared_pref.entity_id,
+            ha2611_proxy,  # type: ignore[arg-type]
+            "Zone 10 Temp",
+            allow_device_rename=False,
+        )
+        assert res_ent is not None and res_ent.name == "Temp" and res_dev is None
+
+        # 8. Subclasses overriding async_added_to_hass() without super() (MyHOMEMediaPlayer)
+        #    still migrate _legacy_entity_name via _register_availability_listener()
+        dev_mp = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, "00:03:50:00:12:34-16-1")},
+            name="Audio Zone 1",
+        )
+        ent_mp = ent_reg.async_get_or_create(
+            "media_player",
+            DOMAIN,
+            "00:03:50:00:12:34-16-1",
+            config_entry=entry,
+            device_id=dev_mp.id,
+            has_entity_name=True,
+            original_name=None,
+        )
+        ent_mp = ent_reg.async_update_entity(ent_mp.entity_id, name="Woonkamer Audio")
 
         fake_gw = SimpleNamespace(
             mac="00:03:50:00:12:34",
@@ -1258,22 +1636,14 @@ class TestEntityRegistryMigrationSafety:
             gateway=fake_gw,
         )
         mp.hass = hass
-        mp.entity_id = "media_player.zone_living"
-        mp.registry_entry = SimpleNamespace(entity_id="media_player.zone_living", compat_name=None)
-        mp._legacy_compat_name = "Woonkamer Audio"
-        updated_mp_entry = SimpleNamespace(
-            entity_id="media_player.zone_living", compat_name="Woonkamer Audio"
-        )
-        with patch.object(
-            er.async_get(hass),
-            "_async_update_entity",
-            return_value=updated_mp_entry,
-        ) as mock_mp_update:
-            await mp.async_added_to_hass()
-            assert mp.registry_entry is updated_mp_entry
-            mock_mp_update.assert_called_once_with(
-                "media_player.zone_living", compat_name="Woonkamer Audio"
-            )
+        mp.entity_id = ent_mp.entity_id
+        mp.registry_entry = ent_mp
+        mp.device_entry = dev_mp
+        mp._legacy_entity_name = "Woonkamer Audio"
+        await mp.async_added_to_hass()
+        assert mp.registry_entry is not None and mp.registry_entry.name is None
+        assert mp.device_entry is not None and mp.device_entry.name_by_user == "Woonkamer Audio"
+        assert er.async_get_full_entity_name(hass, mp.registry_entry) == "Woonkamer Audio"
 
 class TestPhase1GoldenPlantSampleIssue247:
     """End-to-end golden plant conformance tests using real production data from Issue #247.

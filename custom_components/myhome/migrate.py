@@ -44,31 +44,219 @@ class GatewayProtocol(Protocol):
     def id(self) -> str | None: ...
 
 
-def preserve_legacy_compat_name(
+def _strip_name_prefix(entity_name: str, prefix: str) -> str | None:
+    """Strip ``prefix`` from ``entity_name`` at a separator boundary.
+
+    Returns ``""`` on an exact case-insensitive match, the trimmed suffix
+    when separated by whitespace/``-``/``:``, or ``None`` otherwise.
+    """
+    if (
+        not prefix
+        or len(entity_name) < len(prefix)
+        or entity_name[: len(prefix)].casefold() != prefix.casefold()
+    ):
+        return None
+    tail = entity_name[len(prefix) :]
+    stripped = tail.lstrip(" -:")
+    if not stripped:
+        return ""
+    if len(stripped) == len(tail):
+        return None
+    return stripped
+
+
+def _strip_name_suffix(entity_name: str, suffix: str) -> str | None:
+    """Strip ``suffix`` from ``entity_name`` at a separator boundary."""
+    if (
+        not suffix
+        or len(entity_name) <= len(suffix)
+        or entity_name[-len(suffix) :].casefold() != suffix.casefold()
+    ):
+        return None
+    head = entity_name[: -len(suffix)]
+    stripped = head.rstrip(" -:")
+    if not stripped or len(stripped) == len(head):
+        return None
+    return stripped
+
+
+def _can_clear_entity_own_name(
+    registry_entry: er.RegistryEntry,
+    device: dr.DeviceEntry,
+    *,
+    allow_area_move: bool,
+) -> bool:
+    """Return True when clearing the entity's own name satisfies HA 2026.11+ area rules.
+
+    Home Assistant 2026.11+ rejects clearing ``name`` on a device-attached entity
+    that still owns a distinct ``area_id`` (``_has_own_area_without_own_name``).
+    Clearing is safe when the entity has no own area, matches the device's area,
+    or (for sole-entity devices) the device has no area yet so the area moves to
+    the device.
+    """
+    return (
+        registry_entry.area_id is None
+        or device.area_id == registry_entry.area_id
+        or (allow_area_move and device.area_id is None)
+    )
+
+
+def _apply_cleared_own_name(
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+    entity_id: str,
+    registry_entry: er.RegistryEntry,
+    device: dr.DeviceEntry,
+    *,
+    target_entity_name: str | None,
+    target_device_name: str | None = None,
+    allow_area_move: bool = False,
+) -> tuple[er.RegistryEntry | None, dr.DeviceEntry | None]:
+    """Update device and entity registries via public APIs when clearing an entity's name."""
+    if not _can_clear_entity_own_name(
+        registry_entry, device, allow_area_move=allow_area_move
+    ):
+        return registry_entry, None
+
+    move_area_to_device = (
+        allow_area_move
+        and registry_entry.area_id is not None
+        and device.area_id is None
+    )
+    updated_device: dr.DeviceEntry | None = None
+    if target_device_name is not None and move_area_to_device:
+        updated_device = device_registry.async_update_device(
+            device.id,
+            name_by_user=target_device_name,
+            area_id=registry_entry.area_id,
+        )
+    elif target_device_name is not None:
+        updated_device = device_registry.async_update_device(
+            device.id,
+            name_by_user=target_device_name,
+        )
+    elif move_area_to_device:
+        updated_device = device_registry.async_update_device(
+            device.id,
+            area_id=registry_entry.area_id,
+        )
+
+    if registry_entry.area_id is not None:
+        updated_entry = entity_registry.async_update_entity(
+            entity_id,
+            name=target_entity_name,
+            area_id=None,
+        )
+    else:
+        updated_entry = entity_registry.async_update_entity(
+            entity_id,
+            name=target_entity_name,
+        )
+    return updated_entry, updated_device
+
+
+def migrate_legacy_entity_name(
     hass: HomeAssistant,
     entity_id: str,
     registry_entry: er.RegistryEntry | None,
     legacy_name: str | None,
-) -> er.RegistryEntry | None:
-    """Preserve a pre-v2 entity's full friendly name as ``compat_name`` on HA 2026.11+.
+    *,
+    is_primary_entity: bool | None = None,
+    allow_device_rename: bool = True,
+) -> tuple[er.RegistryEntry | None, dr.DeviceEntry | None]:
+    """Migrate a pre-v2 ``has_entity_name=False`` custom entity name via public APIs.
 
-    Legacy ``MAC-WHERE`` registry entries predated ``has_entity_name = True`` and
-    stored the user's full friendly name in ``entry.name`` without a device prefix.
-    When ``EntityPlatform`` attaches the entity to its v2 device and sets
-    ``has_entity_name = True``, Home Assistant 2026.11+ clears ``compat_name`` and
-    prefixes ``entry.name`` with the default device name unless ``compat_name`` is
-    restored once the entity is registered.
+    Pre-v2 entities stored their full friendly name in ``entry.name`` while their
+    auto-generated device carried a default name (e.g. ``Light 21``). When v2
+    attaches the entity to its device with ``has_entity_name = True``, Home
+    Assistant 2026.11+ dynamically computes ``"{device_name} {entry.name}"``.
+    Moving the legacy name onto ``device.name_by_user`` (for primary or standalone
+    single-entity devices) and clearing or unprefixing ``entry.name`` via public
+    ``DeviceRegistry.async_update_device`` and ``EntityRegistry.async_update_entity``
+    preserves the exact user-visible name across Home Assistant 2026.8 through
+    2026.12+ without calling private registry internals.
     """
     if (
         not legacy_name
         or registry_entry is None
-        or getattr(registry_entry, "compat_name", False) is not None
+        or not registry_entry.device_id
+        or registry_entry.name != legacy_name
     ):
-        return registry_entry
-    return er.async_get(hass)._async_update_entity(
-        entity_id,
-        compat_name=legacy_name,  # type: ignore[call-arg, unused-ignore]
+        return registry_entry, None
+
+    device_registry = dr.async_get(hass)
+    device = device_registry.async_get(registry_entry.device_id)
+    if not isinstance(device, dr.DeviceEntry):
+        return registry_entry, None
+
+    entity_registry = er.async_get(hass)
+    is_primary = (
+        not registry_entry.original_name
+        if is_primary_entity is None
+        else is_primary_entity
     )
+    is_sole_entity = allow_device_rename and (
+        is_primary
+        or not any(
+            other.entity_id != entity_id and other.entity_category is None
+            for other in er.async_entries_for_device(
+                entity_registry, device.id, include_disabled_entities=True
+            )
+        )
+    )
+
+    if is_sole_entity and device.name_by_user is None:
+        original_name = registry_entry.original_name
+        if is_primary:
+            target_device_name = legacy_name
+            target_entity_name: str | None = None
+        elif original_name and (
+            base_name := _strip_name_suffix(legacy_name, original_name)
+        ):
+            target_device_name = base_name
+            target_entity_name = None
+        else:
+            target_device_name = legacy_name
+            target_entity_name = ""
+
+        return _apply_cleared_own_name(
+            entity_registry,
+            device_registry,
+            entity_id,
+            registry_entry,
+            device,
+            target_entity_name=target_entity_name,
+            target_device_name=target_device_name,
+            allow_area_move=True,
+        )
+
+    effective_device_name = device.name_by_user or device.name or ""
+    stripped = _strip_name_prefix(legacy_name, effective_device_name)
+    if stripped is None:
+        return registry_entry, None
+
+    if stripped == "":
+        return _apply_cleared_own_name(
+            entity_registry,
+            device_registry,
+            entity_id,
+            registry_entry,
+            device,
+            target_entity_name=None if is_primary else "",
+            allow_area_move=is_sole_entity,
+        )
+
+    # On HA 2026.11+ (dynamic naming), strip the device-name prefix from entry.name
+    # so "{device_name} {entry.name}" keeps the legacy friendly name.
+    # On HA 2026.8-2026.10, entry.name is rendered verbatim without prefixing.
+    if hasattr(registry_entry, "compat_name") and registry_entry.area_id is None:
+        updated_entry = entity_registry.async_update_entity(
+            entity_id,
+            name=stripped,
+        )
+        return updated_entry, None
+
+    return registry_entry, None
 
 
 def _device_for_identifier(
@@ -261,9 +449,6 @@ def migrate_entry_and_registries(
                     reg_entry.domain, DOMAIN, new_unique_id
                 ):
                     try:
-                        legacy_name = (
-                            reg_entry.name if not reg_entry.has_entity_name else None
-                        )
                         entity_registry.async_update_entity(
                             reg_entry.entity_id, new_unique_id=new_unique_id
                         )
@@ -271,15 +456,7 @@ def migrate_entry_and_registries(
                             reg_entry.entity_id
                         )  # reload
                         if reloaded_entry is not None:
-                            reg_entry = (
-                                preserve_legacy_compat_name(
-                                    hass,
-                                    reloaded_entry.entity_id,
-                                    reloaded_entry,
-                                    legacy_name,
-                                )
-                                or reloaded_entry
-                            )
+                            reg_entry = reloaded_entry
                         LOGGER.info(
                             "Resurrecting orphaned MyHOME entity %s to new unique_id %s",
                             reg_entry.entity_id,
