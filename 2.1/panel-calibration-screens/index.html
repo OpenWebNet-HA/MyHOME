@@ -1,0 +1,3366 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Modern async Home Assistant integration for Legrand & BTicino MyHOME SCS bus systems via OpenWebNet.">
+      
+      
+        <meta name="author" content="OpenWebNet-HA Community">
+      
+      
+        <link rel="canonical" href="https://openwebnet-ha.github.io/MyHOME/2.1/panel-calibration-screens/">
+      
+      
+        <link rel="prev" href="../cover-guided-geometry/">
+      
+      
+        <link rel="next" href="../panel-calibration-open-cover/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Calibration Screens - MyHOME for Home Assistant</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="light-blue" data-md-color-accent="blue">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#calibration-tab-and-wizard" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="MyHOME for Home Assistant" class="md-header__button md-logo" aria-label="MyHOME for Home Assistant" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            MyHOME for Home Assistant
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Calibration Screens
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="light-blue" data-md-color-accent="blue"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="light-blue" data-md-color-accent="blue"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/OpenWebNet-HA/MyHOME" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    OpenWebNet-HA/MyHOME
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../configuration/" class="md-tabs__link">
+          
+  
+  
+  Getting Started
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../configuration/gateways/" class="md-tabs__link">
+          
+  
+  
+  Device Configuration
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../sidepanel/" class="md-tabs__link">
+          
+  
+  
+  Diagnostics & Monitoring
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../architecture/anti-drift-safeguards/" class="md-tabs__link">
+          
+  
+  
+  Architecture
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../panel-status/" class="md-tabs__link">
+          
+  
+  
+  Panel Architecture & Specs
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../migration/upgrade-from-094/" class="md-tabs__link">
+          
+  
+  
+  Migration & Legacy
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../roadmap/" class="md-tabs__link">
+          
+  
+  
+  Roadmap
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="MyHOME for Home Assistant" class="md-nav__button md-logo" aria-label="MyHOME for Home Assistant" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    MyHOME for Home Assistant
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/OpenWebNet-HA/MyHOME" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    OpenWebNet-HA/MyHOME
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started/installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started/hardware-compatibility/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware Compatibility
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started/removal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Removal & Clean Uninstall
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Device Configuration
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Device Configuration
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/gateways/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateways & Connection
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/gateway-identification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Identification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/openzigbee/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenZigBee USB Gateways (3578)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/lights/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lights & Dimmers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/covers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Covers & Shutters
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/climate/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Climate & Heating
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/media_player/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sound System (Diffusione Sonora)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/intercom/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Intercom & Door Entry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/cen_cenplus/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenario Buttons (CEN / CEN+)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/switches/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Switches & Relays
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sensors & Energy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/binary-sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Binary Sensors & Contacts
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/alarm/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Burglar Alarm
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/expose/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Expose to SCS Bus
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/services/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Integration Services
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Diagnostics & Monitoring
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Diagnostics & Monitoring
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../sidepanel/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Administration Sidepanel
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/bus_monitor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lovelace Bus Monitor Card
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../diagnostics/repair-issues/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home Assistant Repairs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/lovelace_recipes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard Recipes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../recipes/adaptive_lighting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Adaptive Lighting Recipe
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../guides/hardware-coupled-sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware-Coupled Sensors & Curfew
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/known_limitations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known Limitations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/use_cases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Use Cases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/anti-drift-safeguards/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Anti-Drift Sentinel System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/runtime_behaviour/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime Behaviour
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/supported_functions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Supported Functions Matrix
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../openwebnet-who-specifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenWebNet Protocol & WHO Archive
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../protocol_conformance_matrix/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Protocol Conformance Matrix
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../trace-availability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware Trace Availability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quality_scale_plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quality Scale Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Panel Architecture & Specs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Panel Architecture & Specs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../panel-status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Implementation Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../panel-shared-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Shared Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../panel-websocket-api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    WebSocket API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-flow-review/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Flow Review
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-calibration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Calibration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-calibration-reservation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Calibration Reservation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-guided-geometry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guided Geometry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Calibration Screens
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Calibration Screens
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#current-behaviour" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Current behaviour
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#historical-mockup-mapping" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Historical mockup mapping
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Files
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#calibration-view-t-01t-05-t-09" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Calibration view (T-01…T-05, T-09)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#wizard-layout" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Wizard layout
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#path-a-first-cover-of-its-type" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Path A — first cover of its type
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#path-b-like-a-cover-already-measured-preview" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Path B — like a cover already measured (preview)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#path-c-has-a-profile-but-stops-at-the-wrong-point" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Path C — has a profile but stops at the wrong point
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#states" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        States
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#preview-steps-and-the-backend-they-wait-for" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Preview steps and the backend they wait for
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#texts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Texts
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tests" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tests
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../panel-calibration-open-cover/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Open a Calibration Card
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-nonlinear-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Nonlinear Model
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-nonlinear-runtime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Nonlinear Runtime
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-settings-backend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Settings Backend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cover-travel-scaling/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Travel Scaling
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migration & Legacy
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Migration & Legacy
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration/upgrade-from-094/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrade from v0.9.4 to v2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration/sdomotica_to_myhome/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migrating from SDomotica
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration/legacy-yaml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Legacy YAML Configuration (< v0.9)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Roadmap
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Project Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#current-behaviour" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Current behaviour
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#historical-mockup-mapping" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Historical mockup mapping
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Files
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#calibration-view-t-01t-05-t-09" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Calibration view (T-01…T-05, T-09)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#wizard-layout" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Wizard layout
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#path-a-first-cover-of-its-type" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Path A — first cover of its type
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#path-b-like-a-cover-already-measured-preview" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Path B — like a cover already measured (preview)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#path-c-has-a-profile-but-stops-at-the-wrong-point" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Path C — has a profile but stops at the wrong point
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#states" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        States
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#preview-steps-and-the-backend-they-wait-for" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Preview steps and the backend they wait for
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#texts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Texts
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tests" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tests
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="calibration-tab-and-wizard">Calibration tab and wizard<a class="headerlink" href="#calibration-tab-and-wizard" title="Permanent link">&para;</a></h1>
+<h2 id="current-behaviour">Current behaviour<a class="headerlink" href="#current-behaviour" title="Permanent link">&para;</a></h2>
+<p>Shipped in <strong><code>v2.1.0</code></strong>
+(<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/374">PR #374</a> and follow-ups
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1077">#1077</a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1085">#1085</a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1091">#1091</a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1101">#1101</a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1109">#1109</a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1114">#1114</a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1116">#1116</a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1118">#1118</a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1137">#1137</a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1151">#1151</a>, and
+<a href="https://github.com/OpenWebNet-HA/MyHOME/pull/1159">#1159</a>). See
+<a href="../panel-status/">panel status</a> for integration history, validation and remaining work.</p>
+<ul>
+<li><strong>Direct deep-links (<code>#1109</code>)</strong>: Timed WHO 2 cover devices expose
+  <code>homeassistant://myhome?entry_id=&lt;config_entry_id&gt;&amp;tab=calibration&amp;cover=&lt;entity_id&gt;</code>
+  as their Home Assistant <code>configuration_url</code>, while cutoff Repair dialogs emit
+  the root-relative
+  <code>/myhome?entry_id=&lt;config_entry_id&gt;&amp;tab=calibration&amp;cover=&lt;entity_id&gt;</code> path
+  (required by Home Assistant's <code>ha-markdown</code> sanitizer); both open straight
+  into that cover's Overview/Details frame (multi-unit OpenZigBee shutter
+  devices with multiple enabled timed units link to
+  <code>homeassistant://myhome?entry_id=&lt;config_entry_id&gt;&amp;tab=calibration</code>). Closing
+  or replacing a deep-linked overlay cleans up the <code>?cover=</code> parameter and its
+  synthetic history layer cleanly.</li>
+<li>The Calibration list offers one suggested action per cover and secondary
+  actions in its menu. A cover opens in an Overview/Details frame, with travel,
+  slats, effective values, history and its profile. Change profile assigns or
+  unlinks from this frame; transient failures can be retried without reopening it.
+  Filter chips refit on resize/late fonts, stale revisions refresh cleanly, and
+  the phone <strong>Sort by</strong> bar uses 44 px touch targets (<code>#1091</code>).</li>
+<li>Basic calibration measures both directions and, for covers with slats, a
+  separate lift-off step. Tape refinement is live, including the <code>keep_times</code>
+  path on saved times. The full tape path performs the half ascent before the
+  half descent; saved-time refinement performs them in the opposite order.</li>
+<li>New measurements save into a new profile, or into the followed profile when
+  the cover is its source. Shared review loads the impact preview automatically.
+  Save stays disabled while the preview is absent/stale; a refused preview offers
+  Retry, which never saves. After a valid preview is displayed, one fresh Save
+  tap commits (saving on the session's revision under the backend lock even
+  past unrelated edits, <code>#1091</code>). The notice explicitly distinguishes changed
+  and unchanged followers.</li>
+<li>On phones the wizard opens as a bottom sheet (below 512 px); medium windows
+  use a 480 px dialog, and desktop windows from 1024 px use an 880 px dialog
+  with the steps beside the content. If the bar truncates a cover name, the
+  steps sheet shows it in full, measured again each time the sheet opens.</li>
+<li>The Calibration tab's old sequence-selection UI is removed. Batch sessions
+  started from the existing profile dialog remain supported separately.</li>
+<li><strong>Unified wizard exit flow &amp; session recovery (<code>#1091</code>, <code>#1101</code>)</strong>: Session
+  ownership, read-only observers, Stop, cancellation and reconnection use the
+  live session engine. Every way out of the wizard (header <strong>✕</strong>, Escape, Back,
+  tab/gateway switch, or leaving to another Home Assistant page) routes through
+  one guarded exit table (<code>leave(door)</code>): a running motor receives <strong>Stop</strong>
+  before leaving, the user's red Stop always takes priority, exits wait at most
+  10 seconds for Home Assistant's response, cancel requests carry a control
+  epoch so stale exits never cancel a resumed session, and closes requested
+  during an in-flight save wait for the write to settle (<code>SAVE_CLOSE_SECONDS = 10</code>).
+  A suspended session left to resume later is held for <strong>at most 10 minutes</strong>
+  (<code>ABSENT_LEASE_SECONDS = 600</code>, never past its idle lease). Start refused
+  because the cover is moving returns to the briefing with its error, allowing
+  a retry.</li>
+<li>Development-only profile-check/points-only previews are disabled by default.
+  They are distinct from the implemented Change profile flow and the positioning
+  check within geometry calibration. A standalone check-only flow remains follow-up work.</li>
+</ul>
+<p>Current regression coverage includes <code>calibration-wizard-base.test.mjs</code>,
+<code>calibration-wizard-refine.test.mjs</code>, <code>calibration-profile-sheet.test.mjs</code>,
+<code>calibration-wizard-screens.test.mjs</code>, <code>calibration-texts.test.mjs</code>,
+<code>calibration-exits.test.mjs</code>, <code>calibration-closing.test.mjs</code>, and
+<code>panel-deep-links.test.mjs</code>.</p>
+<h2 id="historical-mockup-mapping">Historical mockup mapping<a class="headerlink" href="#historical-mockup-mapping" title="Permanent link">&para;</a></h2>
+<p>The following tables preserve the original screen-design mapping. They include
+superseded layouts, removed sequence controls and capabilities that were previews
+at that time; they are not the current feature-availability or UI contract.
+The current overview above takes precedence.</p>
+<blockquote>
+<p>Texts no screen draws any more were removed from the panel in the final review (0.43.0): calTabBusy, calTabEmptyTitle, calTabIntro, wizTopReached, T038, T083, T086, T100, T112, T123, T170, T173, T177, T201, T262, T268, T281, T282, T283, T285, T286, T289, T323, T324, T325, T326, T327, T328, T329, T330, T331, T332, T333, T334, T335, T336, T337, T338, T339, T340, T341, T342, T343, T344, T345, T346, T347, T348, T349, T350, T351, T352, T353, T354, T355, T356, T357, T358, T359, T360, T361, T362, T363, T367, T375, T376, T380, T389, T393, T394, T396, T397, T398, T421, T449, T451, T462, T508, T527, T528, T547. Where the tables below still name one of them, it is the mockup's text, not the panel's.</p>
+</blockquote>
+<p>Panel 0.43.0 adds a <strong>Calibration</strong> view to WHO 2 covers, next to <strong>Devices</strong> and <strong>Profiles</strong>, and a calibration
+wizard that opens inside it. The backend is unchanged: every step that exists today runs on the current session
+API (<a href="../panel-websocket-api/">WebSocket API</a>); the steps whose verbs do not exist yet run as a local <strong>preview</strong>
+that sends nothing to Home Assistant and says so on screen. The profile dialog keeps its calibration section and
+adds <strong>New guided measurement</strong>, which opens the wizard on the same cover.</p>
+<p>This page maps each screen of the design mockups (boards T-xx, A-xx, B-xx, C-xx, S-xx) to the code that draws it,
+the texts it uses and the message it sends.</p>
+<h2 id="files">Files<a class="headerlink" href="#files" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>File</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>panel-calibration-tab.js</code></td>
+<td>The Calibration view: list, filters, Overview/Details dialog, row menu, Change profile, and open session</td>
+</tr>
+<tr>
+<td><code>panel-calibration-wizard.js</code></td>
+<td>The wizard: layout, events, sessions, automatic continuation, unified exit flow (<code>leave(door)</code>)</td>
+</tr>
+<tr>
+<td><code>panel-calibration-screens.js</code></td>
+<td><code>buildScreen()</code>: which board a moment is, as plain data (no DOM, no messages)</td>
+</tr>
+<tr>
+<td><code>panel-calibration-gateway.js</code></td>
+<td><code>LiveCalibrationGateway</code> (the existing session) and <code>PreviewCalibrationGateway</code> (local)</td>
+</tr>
+<tr>
+<td><code>panel-calibration-layout.js</code></td>
+<td>Responsive dialog/sheet layout, focus management, keyboard tracking (<code>followKeyboard</code>), filter/chip fitting, scroll locking, and drag-to-close</td>
+</tr>
+<tr>
+<td><code>panel-calibration-morph.js</code></td>
+<td>DOM morphing that preserves focus, scroll state, and active form inputs across wizard and tab updates</td>
+</tr>
+<tr>
+<td><code>panel-calibration-visual.js</code></td>
+<td>Shared cover, slat, and roll visual-state helpers consumed by the calibration screens and profile dialog</td>
+</tr>
+<tr>
+<td><code>panel-calibration-illustration.js</code></td>
+<td>The wizard's drawings, one per illustration id (<code>window-closed</code>, <code>two-runs</code>, <code>lift-sequence</code>, <code>descent-sequence</code>, <code>ascent-sequence</code>, <code>lift-zoom</code>, <code>curtain-open-tape</code>, <code>curtain-partial-tape</code>, <code>check</code>); <code>buildScreen()</code> picks the id and its place (<code>before-body</code>: under the title, steps and briefings; <code>after-body</code>: between the text and the field, tape readings) from the board code (none on A-09, which shows only its wait box; A-16 uses <code>curtain-partial-tape</code>). Each id is an inline SVG from <code>panel-calibration-illustrations-svg.js</code> (generated from the Figma exports, data only), drawn at the Figma size (shrinks with the column); its colours are <code>--wiz-ill-*</code> properties of the wizard, light by default and dark when the wizard has <code>data-theme="dark"</code> (from <code>hass.themes.darkMode</code>, else the system preference)</td>
+</tr>
+<tr>
+<td><code>panel-calibration-text.js</code></td>
+<td><code>**bold**</code> and paragraphs from escaped text, localized numbers, dates and lists</td>
+</tr>
+<tr>
+<td><code>panel-profile-assign.js</code></td>
+<td>Shared profile-assignment sublines, cover search/selection helpers, and assignment error formatting</td>
+</tr>
+<tr>
+<td><code>panel-translations.js</code></td>
+<td><code>calTab…</code> (view), <code>wiz_T001…</code> (wizard catalog), <code>wiz…</code> (screen-only) in English (<code>en</code>) and Italian (<code>it</code>)</td>
+</tr>
+<tr>
+<td><code>panel-calibration.css</code></td>
+<td>Stylesheet for the Calibration tab, Overview/Details dialog, Change profile sheet, and responsive wizard</td>
+</tr>
+</tbody>
+</table>
+<p>The wizard never builds a WebSocket message itself. <code>LiveCalibrationGateway</code> extends the <code>CoverCalibration</code> engine of
+the profile dialog and only replaces its drawing, so subscriptions, heartbeats, reconnection, take control (two taps
+while the owner is present), Cancel and the per-tab identity are the ones already documented and tested.</p>
+<h2 id="calibration-view-t-01t-05-t-09">Calibration view (T-01…T-05, T-09)<a class="headerlink" href="#calibration-view-t-01t-05-t-09" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Board</th>
+<th>What is shown</th>
+<th>Data</th>
+<th>Texts</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>T-01 list</td>
+<td>Timed covers (no position sensor): name, room and bus address (<code>Address: 86 · A: 8 · PL: 6</code>), status, profile (the date of the last measurement is in the details, and on phones under the name); the Roller shutter, Status and Profile headers sort the list (ascending, descending, back to the default: name ascending; a running cover always first; Status from to measure to times and roll; covers without a profile last in both orders; the order is kept per browser in <code>localStorage</code> <code>myhome-panel-calibration-sort-v1</code> and applies with the active filter; on phones a <em>Sort by</em> bar, T379–T382); Measure / Fine-tune; ⋮ with every secondary action (Fine-tune, Measure or Remeasure, Assign profile, Details); the whole row opens its details</td>
+<td><code>cover_profiles/overview</code> per gateway</td>
+<td><code>calTabTitle</code>, <code>calTabIntro</code>, <code>calTabCol*</code>, <code>calTabStatus_*</code>, <code>calTabMeasuredOn</code>, T363</td>
+</tr>
+<tr>
+<td>T-02 filter</td>
+<td>All / To measure / Calibrated / With profile, with counts as grey badges; help note on To measure</td>
+<td>same</td>
+<td><code>calTabFilter_*</code>, <code>calTabCount*</code>, <code>calTabToMeasureHelp</code></td>
+</tr>
+<tr>
+<td>T-03 session</td>
+<td>The covers of the open session marked In progress (a tab guides it / no tab guides it / paused / waiting for the stop) with Open session; new measurements disabled</td>
+<td><code>cover_profiles/read</code> on one cover: its <code>calibration</code> is the gateway's single session</td>
+<td><code>calTabRunning_*</code>, <code>calTabBusy</code>, <code>calOpenSession</code></td>
+</tr>
+<tr>
+<td>T-04 empty</td>
+<td>No timed cover</td>
+<td>overview</td>
+<td><code>calTabEmpty*</code>, <code>calTabHowItWorks*</code></td>
+</tr>
+<tr>
+<td>T-05 details</td>
+<td>Row expanded in place: three blocks of at most 360 px (values in use, last measurement and method, profile and who else follows it), in columns while they fit; notes in one shared style (<code>.cal-note</code>), including where the times of a never measured cover come from (defaults or YAML); each block ends with its own action, left-aligned 20 px under its content: values → Fine-tune (only with measured rolls), last measurement → Remeasure or Measure, profile → Assign profile</td>
+<td>overview <code>effective</code> values, origin and provenance</td>
+<td><code>calTabValues</code>, <code>calTabSlats*</code>, <code>calTabMethod_*</code>, <code>calTabFollowers*</code>, <code>wiz_T093</code>, <code>wiz_T094</code>, <code>wiz_T041</code>, <code>wiz_T105</code>, <code>wiz_T106</code>, T377, T378</td>
+</tr>
+<tr>
+<td>T-09 disabled</td>
+<td>Covers disabled in Home Assistant that still follow a profile, in their own section always at the bottom of the list (every gateway, by name, 2 before 10; filters, sort, search and counts ignore them; hidden when empty): greyed name, Disabled status, the profile chip and one action, Unlink, which asks in line under the row (Cancel / Unlink profile) and then shows the usual unlinked notice; also on the profile's source cover; off while a calibration holds the gateway, or while the gateway is disabled or not loaded</td>
+<td>overview <code>disabled_by</code>, <code>profile_id</code>; write <code>assign</code> with <code>profile_id: null</code></td>
+<td><code>calTabDisabled*</code>, <code>calTabUnlink*</code>, <code>wiz_T406</code>, <code>wiz_T407</code></td>
+</tr>
+</tbody>
+</table>
+<p>The session is read from one cover (up to three are tried in turn if a read fails); when none answers but the
+overview reports the gateway reserved (<code>assignment_reason: calibration_busy</code>), new measurements stay disabled.</p>
+<p>Status comes from the saved evidence: <strong>To measure</strong> without a guided or automatic measurement, <strong>Times measured</strong>
+with one, <strong>Times and roll</strong> with roll coefficients. <em>Measure several covers in sequence</em> replaces the list with the
+selection view T-06 (no dialog): <em>Back to the list</em>, the note on the automatic cycle, <em>Select: All · To measure · None</em>,
+the gateway's <code>cover_calibration/targets</code> as the list's rows (checkbox, place in the sequence, icon, name, room and
+address, status, profile), sorted by the headers as the list (same stored choice, <em>Sort by</em> bar on phones), with the backend's <code>max_batch</code>;
+covers run in the order they are ticked, whatever the order of the rows.
+An action bar is fixed to the bottom of the window over the width of the view (summary, Cancel, <em>Start the sequence</em>;
+<code>position: fixed</code>, placed from the view's box, since inside Home Assistant the panel's own box is not the one that
+scrolls), with a fade above it while the list continues. The note is the warning variant of <code>.cal-note</code>. Start sends <code>batch_start</code> once, with that order and the targets' revision; the run itself is, for
+now, the existing view in a dialog (T-07/T-08 next) (T363–T366, T383–T391). <em>Assign profile</em> opens a dialog listing the gateway's profiles as on B-01
+(type with or without slats, where and when measured, reference travel, how many covers follow it) and assigns the
+chosen one with <code>cover_profiles/write</code> <code>assign</code> (T368–T376); it never opens the Travel profile dialog. <em>Open session</em>
+opens the wizard for a <code>geometry</code> session and the existing view, in the same dialog, for guided, automatic and
+sequence sessions. Above 1024 px the rows are columns (cover, status, profile, actions; the three blocks of the details
+sit under the first three), below they are cards. Rendering the view sends no calibration message.</p>
+<h2 id="wizard-layout">Wizard layout<a class="headerlink" href="#wizard-layout" title="Permanent link">&para;</a></h2>
+<p>Desktop (≥ 1024 px): header with the cover name, its address and <strong>Discard calibration</strong>; stepper (left), instruction
+(centre), actions (right). Phone: a full screen with the header and ✕, a one-line stepper with <strong>Steps</strong> (a sheet with
+the whole stepper), the instruction scrolling, the actions anchored at the bottom. The stepper shows the phases of the
+path, the current one half filled, under the introduction the path chosen (T026 <em>Ⓐ first of its type</em>, T169, T200,
+T231, T236) and under each other reached phase its measured values. The stopwatch appears only in
+the timed runs. Every wait has a progress bar: its duration comes from the times in use (a positioning from the
+closing or opening time in use, the integration's default included, times the share of the travel still ahead from the
+cover's <code>current_position</code> when the run starts (already there: 2 s until the bus confirms; unknown position: the full
+time; the estimate is only as good as times not yet measured), a half run from the measured times, a simulated step from its stages), with the time left
+under it (T402, provisional); when the duration is unknown (no time at all, or a check run Home Assistant stops) the bar
+moves back and forth and the time left is omitted. Stages carry ✓ when done and ◐ while running. In the runs the user confirms (A-05, A-10, the full ascent A-11 and descent A-14, the
+return to the top, the guided runs of C) Stop is offered only while the motor runs: once the view says <code>motor_stopped</code>
+the stopwatch stays at <code>stopped_elapsed</code> (T257), a wait's bar is shown complete and only the confirmation is left; the
+lift-off run A-07 is unchanged (a stop there still ends the session). The positionings to an end stop (A-04, A-09, the returns to the top) offer the end stop as the primary from the
+start (T032, or T432 towards the top), since the estimate comes from times not yet measured. Stop is a red filled
+button when it is a wait's only action and a red text link beside a step's buttons (the timed runs); text actions
+(<em>Continue anyway</em>, A-34's <em>Close</em>) are red text; <em>Close</em> keeps each mockup's style elsewhere (B-09 red filled, C-34 and
+S-06 red outlined); radios are plain rows and the advised path's badge is accent blue. Every new step moves the focus
+to its title; the Steps sheet and the Discard dialog keep Tab inside and close with Escape, and closing the dialog
+returns the focus to the screen's confirming button (or its title). After every change of screen or of its buttons the
+confirming buttons stay disabled for <code>CONFIRM_GUARD_MS</code> (700 ms), so a slow double tap never confirms an end stop the
+cover has not reached nor skips the second tap of <em>Take control</em>; Stop is never held back.</p>
+<h2 id="path-a-first-cover-of-its-type">Path A — first cover of its type<a class="headerlink" href="#path-a-first-cover-of-its-type" title="Permanent link">&para;</a></h2>
+<p>Live: <code>myhome/cover_calibration/start</code> with <code>mode: "geometry"</code> (and <code>slats: false</code> for a cover without slats), then
+<code>myhome/cover_calibration/action</code>. "Auto" marks the <code>next</code> the wizard sends after the user's previous press, because
+the mockups show that movement without a press. <strong>The rule</strong> (<code>CalibrationWizard._autoNext</code>): an automatic verb is
+sent only on the view that immediately follows a press of the user in this tab (through the movement and the stop
+that press started, never past a stop that waits for the user), once per <code>sequence</code>, and never after a replayed
+subscription (a new <code>attachment</code>: Home Assistant reconnected), a reconnection, a claim, a lost connection, a refused
+verb or a view this tab does not own. When it does not happen, the screen offers the same <code>next</code> as a button.</p>
+<table>
+<thead>
+<tr>
+<th>Board</th>
+<th>Session (<code>phase</code> / <code>step</code>)</th>
+<th>Texts</th>
+<th>Sent</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A-01</td>
+<td>before the session: the covers as the sequence view's rows (name, room, bus address, status, profile) with one radio each, the list's filter chips and shared order (drawn by <code>CalibrationTab._pickerMarkup</code>); the chosen row opens with one warning note, T413 (already calibrated, with the profile it follows) or T414 (no profile); a cover that only follows a profile shows T395</td>
+<td>T001, T003–T006, T392, T395, T413, T414</td>
+<td>nothing</td>
+</tr>
+<tr>
+<td>A-02</td>
+<td>before the session: the cover's context as an information box (T395 profile followed, T399 calibrated, T418 never measured); advice (<code>pathAdvice</code>): calibrated → badge Ⓒ; never measured with a saved travel within ±5 % of a profile's reference → badge Ⓑ with the matches under it (T422, closest first); never measured with profiles → no badge, nothing preselected, the profiles listed under Ⓑ (name · slats · reference travel); no profile → badge Ⓐ. Under Ⓑ the count (T419/T420, T401 when none); Ⓒ disabled on a never measured cover (T423). The intro always ends with T421 naming the advised path. On a calibrated cover another choice shows its warning under it (T415 Ⓐ, T416/T417 Ⓑ)</td>
+<td>T015–T019, T395, T399–T401, T415–T423</td>
+<td>nothing</td>
+</tr>
+<tr>
+<td>A-03</td>
+<td>before the session</td>
+<td>T021–T024, T198, T199 (no Cancel T025: the header's <em>Abandon the calibration</em> does the same)</td>
+<td><code>start</code> on «Understood, begin»</td>
+</tr>
+<tr>
+<td>A-04</td>
+<td><code>briefing</code>/<code>starting_close</code> · <code>home</code></td>
+<td>T027, T029, T032 (primary from the start, pressable once the motor runs), T028 (red link)</td>
+<td><code>next</code> (auto), <code>endpoint</code></td>
+</tr>
+<tr>
+<td>A-05</td>
+<td><code>closing</code> · <code>home</code></td>
+<td>T030–T033, T028</td>
+<td>shown once the positioning is over (A-04 stays until <code>motor_stopped</code> or the closing time in use, default included, has passed); <code>endpoint</code> and T033 (outlined) are active at once, the red Stop link stays until <code>motor_stopped</code>; T033 sends <code>stop</code> and opens S-01, nothing measured yet is lost. A-09/A-10 and the return to the top follow the same rule; A-10 never has T033 (a stop there discards the lift-off)</td>
+</tr>
+<tr>
+<td>A-06</td>
+<td><code>briefing</code> · <code>lift</code> (local briefing)</td>
+<td>T035–T037</td>
+<td>nothing</td>
+</tr>
+<tr>
+<td>A-07</td>
+<td><code>briefing</code>/<code>opening</code> · <code>lift</code></td>
+<td>T042–T046, T028</td>
+<td><code>next</code>, then <code>lift</code></td>
+</tr>
+<tr>
+<td>A-08</td>
+<td><code>reading</code> · <code>lift</code>; <code>briefing</code> · <code>reset</code> with <code>gap_warning</code></td>
+<td>T047–T051, <code>calGapWarning</code></td>
+<td><code>reading</code>; <code>next</code> or <code>repeat</code> after a wide gap</td>
+</tr>
+<tr>
+<td>A-09 / A-10</td>
+<td><code>reset</code></td>
+<td>T027, T052; T053, T054, T032</td>
+<td><code>next</code> (auto), <code>endpoint</code></td>
+</tr>
+<tr>
+<td>A-11</td>
+<td><code>briefing</code>/<code>opening</code> · <code>opening</code></td>
+<td>T055 (T040 without slats), T056, T045, T057</td>
+<td><code>next</code>, <code>endpoint</code></td>
+</tr>
+<tr>
+<td>A-11 / A-14 ended by the bus</td>
+<td><code>motor_stopped</code> in the full ascent or descent</td>
+<td>T444, T445</td>
+<td>② within 2 s of the stop frame (time since the frame = <code>elapsed</code> − <code>stopped_elapsed</code>) gives the frame's time, valid; no ② within 2 s: the panel sends <code>endpoint</code> itself and A-12/A-15 show the result not valid (T444) with only <em>Repeat the measurement</em>; a frame at 59–65 s (actuator timer) without ② before it is not valid either (T445). A press before the frame is valid as before; the lift-off and half runs are not affected</td>
+</tr>
+<tr>
+<td>A-12</td>
+<td><code>reading</code> · <code>opening</code> (local): result tiles «Lift-off s · cm» and «Full ascent s» above the text (T039, T040)</td>
+<td>T058–T061</td>
+<td><code>repeat</code></td>
+</tr>
+<tr>
+<td>A-13</td>
+<td><code>reading</code> · <code>opening</code></td>
+<td>T062–T066</td>
+<td><code>reading</code> (travel, 20–500 cm, saved travel offered)</td>
+</tr>
+<tr>
+<td>A-14</td>
+<td><code>briefing</code>/<code>closing</code> · <code>closing</code></td>
+<td>T068–T070</td>
+<td><code>next</code>, <code>endpoint</code></td>
+</tr>
+<tr>
+<td>A-15 / A-16</td>
+<td><code>briefing</code> · <code>half_open</code> (local); A-15 with result tiles «Full descent s» and «Curtain travel cm» (T068, T041)</td>
+<td>T071, T072, T060, T061; T074–T076</td>
+<td><code>repeat</code>; <code>next</code></td>
+</tr>
+<tr>
+<td>A-17 / A-18</td>
+<td><code>opening</code> · <code>half_open</code>; <code>reading</code></td>
+<td>T027, T079, T080; T081, T082, <code>calReadingRange</code>, T051, T033</td>
+<td><code>reading</code>, <code>repeat</code></td>
+</tr>
+<tr>
+<td>A-19</td>
+<td><code>top</code>, then <code>closing</code> · <code>half_close</code></td>
+<td>T086, T084, T085, T432 (primary from the start)</td>
+<td><code>next</code> (auto), <code>endpoint</code> (auto on <code>motor_stopped</code> or after the measured opening time + 3 s; the button is a shortcut), <code>next</code> (auto)</td>
+</tr>
+<tr>
+<td>A-20</td>
+<td><code>reading</code> · <code>half_close</code></td>
+<td>T087, T088, <code>calReadingRange</code></td>
+<td><code>reading</code>, <code>repeat</code></td>
+</tr>
+<tr>
+<td>A-30 / A-31</td>
+<td><code>check</code>: briefing, run, <code>reading</code> (the step «Verifica», started from A-21v with <code>direction: "closing"</code> and half the travel)</td>
+<td>T027, T086; T138, T139, T123, T051, T033</td>
+<td><code>next</code>, Stop; <code>reading</code> (0.1 cm to the travel), <code>repeat</code></td>
+</tr>
+<tr>
+<td>A-21 / A-21c / A-21d</td>
+<td><code>review</code></td>
+<td>T091, T092/T107, T093–T106, T108–T112, T280, T281/T289, <code>wizTable*</code>, <code>wizTechnical</code></td>
+<td><code>save</code> (<code>save_mode: "new"</code>, <code>name</code>)</td>
+</tr>
+<tr>
+<td>A-22…A-33</td>
+<td>preview <code>refine</code>, opened by A-34's <em>Continue with fine-tuning</em> on the values just saved (the tab's <em>Fine-tune</em> opens C-01, C-02 instead)</td>
+<td>T113–T152</td>
+<td>nothing (preview)</td>
+</tr>
+<tr>
+<td>A-34</td>
+<td>after <code>saved</code></td>
+<td>T153–T158; after a real save the body adds T319 as its second paragraph and <em>Continue with fine-tuning</em> (T103) is the primary action, then <em>Assign this profile to other covers</em> (T426, outlined, when a profile was created or updated: the maintainer's Assign dialog, <code>ProfileCatalogueEditor</code> action <code>assign</code>, on that profile), then <em>Calibrate another</em>, <em>Open the roller shutter page</em>, <em>Close</em> (red text); the stepper leaves <em>Fine-tuning (optional)</em> unticked</td>
+<td>nothing; <em>Continue with fine-tuning</em> opens A-22 at once (same wizard, stepper at Fine-tuning)</td>
+</tr>
+</tbody>
+</table>
+<p>The intermediate readings (A-18, A-20) use the session's <code>reading_band</code> and <code>reading_range</code> (0.43.0, L-9/L-30): the
+hint gives the heights the model explains («di solito fra … e … cm», <code>model_min_cm</code>–<code>model_max_cm</code>); a value above
+<code>reading_range</code> (the travel plus 3 cm) is refused in the field (T531, Home Assistant's <code>reading_over_travel</code>) before
+anything is sent; a value outside <code>reading_band</code> is accepted with a warning under the field (T530) and reported in the
+summary (<code>reading_discrepancy</code>). As in the profile dialog, the intermediate runs show
+no elapsed time (Home Assistant stops them); their wait card keeps the stages and a progress bar. A check run, which
+Home Assistant stops in the same way, is shown alike.</p>
+<p>The summary has one <strong>Save</strong> and the destination selector: in shipped <code>0.43.0</code>, both <code>guided</code> and <code>geometry</code> sessions
+save into a new profile (<code>save_mode: "new"</code>) or, when the measured cover is the followed profile's source, update that
+shared profile (<code>save_mode: "shared"</code> after a revision-bound impact preview); follower covers save into a new profile of
+their own, and <code>cover_only</code> is not offered as a calibration save destination. In the historical A-34 flow, <em>Continue
+with fine-tuning</em> (T103) opened the local preview A-22…A-34 on the values just saved (whereas shipped saved-time tape
+refinement runs live via <code>mode: "geometry", keep_times: true</code>).</p>
+<h2 id="path-b-like-a-cover-already-measured-preview">Path B — like a cover already measured (preview)<a class="headerlink" href="#path-b-like-a-cover-already-measured-preview" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Board</th>
+<th>Preview state</th>
+<th>Texts</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>B-01</td>
+<td>before</td>
+<td>T161–T165 (one radio row per profile: name · where it was measured · how many covers follow it)</td>
+</tr>
+<tr>
+<td>B-02</td>
+<td>before</td>
+<td>T167, T168, T076</td>
+</tr>
+<tr>
+<td>B-03 / B-04</td>
+<td><code>positioning</code> · <code>open_full</code>; <code>reading</code> · <code>travel</code> (skipped when the cover's travel is already saved: B starts at B-05 with that travel)</td>
+<td>T027, T170; T062–T066</td>
+</tr>
+<tr>
+<td>B-05 / B-06</td>
+<td><code>positioning</code> · <code>check</code>; <code>reading</code> · <code>check</code></td>
+<td>T171, T172, T086; T138, T173, T123</td>
+</tr>
+<tr>
+<td>B-07 / B-07b</td>
+<td><code>check_result</code></td>
+<td>T141, T175, T060, T143; T144, T176, T177 (opens path C)</td>
+</tr>
+<tr>
+<td>B-08 / B-09</td>
+<td><code>review</code>; <code>saved</code></td>
+<td>T179–T181, T280, T284; T154, T182, T158</td>
+</tr>
+</tbody>
+</table>
+<h2 id="path-c-has-a-profile-but-stops-at-the-wrong-point">Path C — has a profile but stops at the wrong point<a class="headerlink" href="#path-c-has-a-profile-but-stops-at-the-wrong-point" title="Permanent link">&para;</a></h2>
+<p>C-01 (T184–T188) shows what the cover uses (a box with a bold title and one line per value); C-02 (T189–T196) chooses the case:</p>
+<table>
+<thead>
+<tr>
+<th>Case</th>
+<th>Runs on</th>
+<th>Boards</th>
+<th>Save</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Everything</td>
+<td>live <code>geometry</code>, as path A</td>
+<td>C-03…C-21 (T197, T201–T203, T205, T210, T285), fine-tuning preview C-22…C-33 (T226, T286), C-34 (T228)</td>
+<td>new profile live; on the cover only waits for the backend</td>
+</tr>
+<tr>
+<td>Times only</td>
+<td>live <code>guided</code> (both directions)</td>
+<td>C-35 (T230, T231), C-05 · C-11 · C-12 · C-14 with <code>calPhase_*</code>, C-36 (T179, T233, T287)</td>
+<td><code>save_mode: "cover"</code></td>
+</tr>
+<tr>
+<td>Tape readings only (preselected, as in the mockup)</td>
+<td>preview <code>rolls</code></td>
+<td>C-37 (T235, T236), C-22…C-32, C-38 (T149, T238, T239, T288), C-34</td>
+<td>preview</td>
+</tr>
+</tbody>
+</table>
+<h2 id="states">States<a class="headerlink" href="#states" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Board</th>
+<th>When</th>
+<th>Texts</th>
+<th>Actions</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>S-01…S-05</td>
+<td>the session ended with a reason (<code>interrupted</code>)</td>
+<td>titles T240, T244, T248, T252, T254 by family; body <code>calReason_&lt;reason&gt;</code></td>
+<td>Start over (T261), Close</td>
+</tr>
+<tr>
+<td>S-01…S-05</td>
+<td>a published <code>problem</code> (future): the motor state as plain lines under the text, S-05 also the stopped stopwatch (T257, from <code>problem.elapsed_s</code> when L2 sends it)</td>
+<td>T240–T258</td>
+<td><code>repeat_step</code>, Stop</td>
+</tr>
+<tr>
+<td>S-06</td>
+<td><code>expired</code></td>
+<td>T259, T260</td>
+<td>Start over, Close</td>
+</tr>
+<tr>
+<td>S-07</td>
+<td>read-only view: in the actions column T262 and T263 as plain text, then Take control (outlined while the owner is present)</td>
+<td>T262–T265, <code>calConfirmTakeControl</code>; no reading field</td>
+<td>Take control (two taps while the owner is present); Stop while it may move</td>
+</tr>
+<tr>
+<td>—</td>
+<td>Leaving the tab (another tab, gateway, category, cover view, link, type or area filter) while this tab owns a live session: <em>Calibration in progress</em> asks through the shell's <code>setBeforeLeave</code> guard; the browser's <code>beforeunload</code> warning while it is open</td>
+<td>T408, T409 ({minutes} from <code>held_if_left_seconds</code> / <code>recovery_seconds</code>, capped at 10 minutes via <code>ABSENT_LEASE_SECONDS = 600</code>), T410, T411, T269</td>
+<td><em>Continue calibration</em> stays; <em>Leave and resume later</em> leaves it open (the list shows it first with <em>Open session</em>); <em>Leave without saving</em> sends <code>cancel</code> first</td>
+</tr>
+<tr>
+<td>S-08</td>
+<td>Discard during a session: <em>Exit without saving</em> as red text on the left, <em>Continue the calibration</em> (primary) on the right</td>
+<td>T267, T269, T270, <code>wizExitBodyLive</code> (live) / T268 (preview)</td>
+<td><code>cancel</code> (two buttons only: Stop stays on the page)</td>
+</tr>
+</tbody>
+</table>
+<p>A session reopened from the list is drawn as path C (remeasure everything) when its cover already follows a profile,
+otherwise as path A; its slat choice comes from the view.</p>
+<h2 id="preview-steps-and-the-backend-they-wait-for">Preview steps and the backend they wait for<a class="headerlink" href="#preview-steps-and-the-backend-they-wait-for" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Preview</th>
+<th>Status / Backend</th>
+<th>Where connected</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Multi-point post-save <code>refine</code> (A-22…A-33)</td>
+<td>Local preview (<code>PreviewCalibrationGateway</code> plan <code>"refine"</code>); single-cover saved-time tape refinement is <strong>shipped live</strong> via <code>mode: "geometry", keep_times: true</code></td>
+<td><code>CalibrationWizard._startRefine</code> vs <code>_refineTape</code></td>
+</tr>
+<tr>
+<td>Path B <code>profile</code></td>
+<td>Local preview (<code>previewPathsEnabled()</code> disabled by default); assigning a profile is <strong>shipped live</strong> via <em>Change profile</em></td>
+<td><code>CalibrationWizard._begin</code>, <code>_save</code></td>
+</tr>
+<tr>
+<td>Path C <code>rolls</code> (points-only preview)</td>
+<td>Local preview (<code>previewPathsEnabled()</code> disabled by default); saved-time tape refinement runs live via <code>mode: "geometry", keep_times: true</code></td>
+<td><code>CalibrationWizard._begin</code></td>
+</tr>
+<tr>
+<td>Save target <code>profile_update</code> in <code>geometry</code></td>
+<td><strong>Shipped live</strong> for source covers via <code>save_mode: "shared"</code> + <code>preview_save</code>; <code>cover_only</code> is intentionally omitted for calibration saves</td>
+<td><code>LiveCalibrationGateway.supports</code>, <code>save</code></td>
+</tr>
+<tr>
+<td>Session in the overview</td>
+<td>Read via <code>cover_profiles/read</code> probe + <code>kind: "session"</code> events on <code>cover_profiles/subscribe</code></td>
+<td><code>CalibrationTab._read</code>, <code>_subscribe</code></td>
+</tr>
+<tr>
+<td>Verified status (<code>check_*</code>)</td>
+<td><strong>Shipped live</strong>: <code>check_cm</code>, <code>check_measured_cm</code>, <code>check_expected_cm</code>, <code>check_at</code> stored in <code>covers.&lt;cover&gt;</code> and exposed in <code>cover_profiles/overview</code> (<code>precision: "verified"</code>)</td>
+<td><code>coverStatus</code>, <code>CalibrationTab</code></td>
+</tr>
+<tr>
+<td>Problems as steps</td>
+<td>Future (<code>problem</code> + <code>repeat_step</code>)</td>
+<td>already drawn by <code>buildScreen</code></td>
+</tr>
+</tbody>
+</table>
+<p>The preview is announced before it starts: a line (T318) under path B on A-02, under the start of B-02 and C-37. The end of a
+preview is titled <em>Preview of the summary</em> (T320) and says that nothing was saved (T321) or that only the calibration before the
+fine-tuning was (T322).</p>
+<p>The local preview check (<code>PreviewCalibrationGateway</code>) rounds the gap half up to the whole centimetre and passes up to 4 cm
+(<code>roundHalfUp</code>, <code>CHECK_THRESHOLD_CM</code>), using a rough linear model only meant to fill preview screens; by contrast, live
+backend geometry checks (<code>cover_calibration_check.py</code>) quantize <code>deviation_cm</code> and <code>check_cm</code> to <strong>a tenth of a centimetre
+(<code>0.1</code> cm)</strong> against the nonlinear <code>CoverMotionModel</code>.</p>
+<h2 id="texts">Texts<a class="headerlink" href="#texts" title="Permanent link">&para;</a></h2>
+<p><code>wiz_T…</code> keys live in <code>panel-translations.js</code> (English <code>en</code> and Italian <code>it</code> catalogs, originally imported from the
+design translation table): the example names and numbers of the mockups become placeholders (<code>{cover}</code>, <code>{profile}</code>, <code>{seconds}</code>, <code>{cm}</code>, <code>{gap}</code>,
+<code>{travel}</code>, …), <code>**…**</code> marks bold text, blank lines separate paragraphs. Texts with a count have zero and one forms
+(rows T305–T317, chosen by <code>counted()</code> in <code>panel-calibration-screens.js</code>); the tab summary uses <code>calTabCount*</code> and
+<code>calTabCount*_one</code>. Rows that only describe the mockups (example
+names, scrims, phone annotations), the phase lines (built from <code>wizPhaseLine</code>) and copies of identical texts are
+left out. <code>calTab…</code> and the few <code>wiz…</code> keys without a <code>_T</code> number are screen texts not in the sheet yet.</p>
+<h2 id="tests">Tests<a class="headerlink" href="#tests" title="Permanent link">&para;</a></h2>
+<p><code>tests/frontend/calibration-tab.test.mjs</code>, <code>calibration-wizard.test.mjs</code>, <code>calibration-path-b.test.mjs</code> and
+<code>calibration-path-c.test.mjs</code> drive the panel with <code>fake-calibration.mjs</code>, a stand-in for Home Assistant whose
+<code>geometry</code> and <code>guided</code> transitions follow the backend modules; bus events are explicit calls, so each test decides
+when the cover moves and checks the exact messages sent.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; 2020–2026 OpenWebNet-HA Community &mdash; Licensed under Apache-2.0
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.instant", "navigation.tracking", "navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.suggest", "search.highlight", "content.code.copy", "content.code.annotate"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

@@ -1,0 +1,2966 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Modern async Home Assistant integration for Legrand & BTicino MyHOME SCS bus systems via OpenWebNet.">
+      
+      
+        <meta name="author" content="OpenWebNet-HA Community">
+      
+      
+        <link rel="canonical" href="https://openwebnet-ha.github.io/MyHOME/2.1/getting-started/hardware-compatibility/">
+      
+      
+        <link rel="prev" href="../installation/">
+      
+      
+        <link rel="next" href="../removal/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Hardware Compatibility - MyHOME for Home Assistant</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="light-blue" data-md-color-accent="blue">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#hardware-compatibility-matrix" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="MyHOME for Home Assistant" class="md-header__button md-logo" aria-label="MyHOME for Home Assistant" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            MyHOME for Home Assistant
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Hardware Compatibility
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="light-blue" data-md-color-accent="blue"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="light-blue" data-md-color-accent="blue"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/OpenWebNet-HA/MyHOME" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    OpenWebNet-HA/MyHOME
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../../configuration/" class="md-tabs__link">
+          
+  
+  
+  Getting Started
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../configuration/gateways/" class="md-tabs__link">
+          
+  
+  
+  Device Configuration
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../sidepanel/" class="md-tabs__link">
+          
+  
+  
+  Diagnostics & Monitoring
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../architecture/anti-drift-safeguards/" class="md-tabs__link">
+          
+  
+  
+  Architecture
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../panel-status/" class="md-tabs__link">
+          
+  
+  
+  Panel Architecture & Specs
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../migration/upgrade-from-094/" class="md-tabs__link">
+          
+  
+  
+  Migration & Legacy
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../roadmap/" class="md-tabs__link">
+          
+  
+  
+  Roadmap
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="MyHOME for Home Assistant" class="md-nav__button md-logo" aria-label="MyHOME for Home Assistant" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    MyHOME for Home Assistant
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/OpenWebNet-HA/MyHOME" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    OpenWebNet-HA/MyHOME
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware Compatibility
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware Compatibility
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#supported-gateways" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Supported Gateways
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#supported-bus-subsystems-who" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Supported Bus Subsystems (WHO)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#gateway-startup-discovery-capabilities" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gateway Startup Discovery Capabilities
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../removal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Removal & Clean Uninstall
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Device Configuration
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Device Configuration
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/gateways/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateways & Connection
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/gateway-identification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Identification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/openzigbee/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenZigBee USB Gateways (3578)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/lights/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lights & Dimmers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/covers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Covers & Shutters
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/climate/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Climate & Heating
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/media_player/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sound System (Diffusione Sonora)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/intercom/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Intercom & Door Entry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/cen_cenplus/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenario Buttons (CEN / CEN+)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/switches/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Switches & Relays
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sensors & Energy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/binary-sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Binary Sensors & Contacts
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/alarm/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Burglar Alarm
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/expose/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Expose to SCS Bus
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/services/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Integration Services
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Diagnostics & Monitoring
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Diagnostics & Monitoring
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../sidepanel/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Administration Sidepanel
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/bus_monitor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lovelace Bus Monitor Card
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../diagnostics/repair-issues/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home Assistant Repairs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/lovelace_recipes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard Recipes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../recipes/adaptive_lighting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Adaptive Lighting Recipe
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../guides/hardware-coupled-sensors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware-Coupled Sensors & Curfew
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/known_limitations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known Limitations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/use_cases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Use Cases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../architecture/anti-drift-safeguards/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Anti-Drift Sentinel System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/runtime_behaviour/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime Behaviour
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/supported_functions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Supported Functions Matrix
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../openwebnet-who-specifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenWebNet Protocol & WHO Archive
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../protocol_conformance_matrix/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Protocol Conformance Matrix
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../trace-availability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware Trace Availability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../quality_scale_plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quality Scale Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Panel Architecture & Specs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Panel Architecture & Specs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panel-status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Implementation Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panel-shared-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Shared Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panel-websocket-api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    WebSocket API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-flow-review/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Flow Review
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-calibration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Calibration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-calibration-reservation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Calibration Reservation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-guided-geometry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guided Geometry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panel-calibration-screens/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Calibration Screens
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panel-calibration-open-cover/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Open a Calibration Card
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-nonlinear-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Nonlinear Model
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-nonlinear-runtime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Nonlinear Runtime
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-settings-backend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Settings Backend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cover-travel-scaling/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cover Travel Scaling
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migration & Legacy
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Migration & Legacy
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration/upgrade-from-094/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrade from v0.9.4 to v2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration/sdomotica_to_myhome/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migrating from SDomotica
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration/legacy-yaml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Legacy YAML Configuration (< v0.9)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Roadmap
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Project Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#supported-gateways" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Supported Gateways
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#supported-bus-subsystems-who" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Supported Bus Subsystems (WHO)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#gateway-startup-discovery-capabilities" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gateway Startup Discovery Capabilities
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="hardware-compatibility-matrix">Hardware Compatibility Matrix<a class="headerlink" href="#hardware-compatibility-matrix" title="Permanent link">&para;</a></h1>
+<p>The MyHOME integration supports official BTicino and Legrand OpenWebNet SCS bus gateways communicating via TCP/IP sockets, as well as USB/serial OpenZigBee coordinators (<code>BTicino 3578</code> / <code>Legrand 088328</code> — see the <a href="../../configuration/openzigbee/">OpenZigBee Guide</a>).</p>
+<hr />
+<h2 id="supported-gateways">Supported Gateways<a class="headerlink" href="#supported-gateways" title="Permanent link">&para;</a></h2>
+<!-- GATEWAY_PROFILES_START -->
+<table>
+<thead>
+<tr>
+<th>Gateway Model</th>
+<th>Protocol Support</th>
+<th>Max Command Workers</th>
+<th>Inter-Frame Delay</th>
+<th>UPnP Discovery</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>F454</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>50 ms</td>
+<td>✅ Port 49153</td>
+<td>Full high-speed multi-session support</td>
+</tr>
+<tr>
+<td><strong>F459</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>Web server gateway (F454 successor; WHO 4 humidity DIM 60, WHO 5/8/16/22)</td>
+</tr>
+<tr>
+<td><strong>F455</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>50 ms</td>
+<td>✅ Port 80</td>
+<td>Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN)</td>
+</tr>
+<tr>
+<td><strong>F450</strong></td>
+<td>OpenWebNet</td>
+<td>1 worker</td>
+<td>100 ms</td>
+<td>❌ Manual</td>
+<td>BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient)</td>
+</tr>
+<tr>
+<td><strong>F460</strong> <em>(Unsupported over LAN)</em></td>
+<td>HMAC / identification only</td>
+<td>—</td>
+<td>—</td>
+<td>❌ Manual</td>
+<td>❌ <strong>Not supported over LAN</strong> — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (<code>BlockWho</code>, confirmed live on fw 2.0.18, #1080). Use <strong>F461</strong> instead (F460 &amp; F461 are mutually exclusive).</td>
+</tr>
+<tr>
+<td><strong>F461</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>Compact DIN Ethernet Web Server</td>
+</tr>
+<tr>
+<td><strong>3488 / 067259</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>2 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000)</td>
+</tr>
+<tr>
+<td><strong>MH202</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>2 workers</td>
+<td>100 ms</td>
+<td>✅ Port 49153</td>
+<td>Modern scenario programmer gateway</td>
+</tr>
+<tr>
+<td><strong>MH201</strong></td>
+<td>OpenWebNet</td>
+<td>1 worker</td>
+<td>100 ms</td>
+<td>✅ Port 80</td>
+<td>Second-generation scenario programmer</td>
+</tr>
+<tr>
+<td><strong>MyHomeServer1</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>20 ms</td>
+<td>✅ SSDP</td>
+<td>Cloud/local hybrid gateway</td>
+</tr>
+<tr>
+<td><strong>MH200N</strong></td>
+<td>OpenWebNet</td>
+<td>1 worker</td>
+<td>150 ms</td>
+<td>✅ SSDP</td>
+<td>Second-generation scenario programmer</td>
+</tr>
+<tr>
+<td><strong>MH200</strong> <em>(Legacy)</em></td>
+<td>OpenWebNet</td>
+<td>1 worker</td>
+<td>150 ms</td>
+<td>✅ SSDP</td>
+<td>Strict single-session pacing; watchdog hardened</td>
+</tr>
+<tr>
+<td><strong>H4890 / AM4890</strong></td>
+<td>OpenWebNet</td>
+<td>1 worker</td>
+<td>50 ms</td>
+<td>✅ SSDP</td>
+<td>3.5" Touch screen display IP gateway (Axolute / Livinglight)</td>
+</tr>
+<tr>
+<td><strong>F452 / F453 / F453AV</strong></td>
+<td>OpenWebNet</td>
+<td>1 worker</td>
+<td>150 ms</td>
+<td>✅ Port 49153</td>
+<td>Audio/video &amp; web server gateway</td>
+</tr>
+<tr>
+<td><strong>H4684 / H/L4684</strong></td>
+<td>OpenWebNet</td>
+<td>1 worker</td>
+<td>50 ms</td>
+<td>✅ SSDP</td>
+<td>Colour touch screen IP gateway (Axolute / LivingLight)</td>
+</tr>
+<tr>
+<td><strong>Legrand 3578 / BTicino 3578</strong></td>
+<td>Serial (USB)</td>
+<td>1 worker</td>
+<td>50 ms</td>
+<td>❌ Serial (USB)</td>
+<td>OpenZigBee USB coordinator (<code>19200 8N1</code>, <code>WHO 1, 2, 13</code>; <code>Legrand 088328</code>)</td>
+</tr>
+</tbody>
+</table>
+<!-- GATEWAY_PROFILES_END -->
+
+<div class="admonition warning">
+<p class="admonition-title">Warning</p>
+<p><strong>BTicino F460 (<code>MyHOME Server</code>) is NOT supported over LAN</strong>: Per BTicino official documentation and developer support, the <strong>F460</strong> is exclusively for the <strong>Home + Control</strong> app and is incompatible with third-party OpenWebNet over LAN. Stock F460 firmware configures <code>cfg/openserver</code> with <code>BlockWho=0,1,2,9,4,14,15,18,22,29</code> for all non-localhost TCP clients (verified on emulated firmware <code>2.0.12</code> and confirmed live on physical firmware <code>2.0.18</code> in <a href="https://github.com/OpenWebNet-HA/MyHOME/issues/1080">#1080</a>). Even though TCP port <code>20000</code>, HMAC-SHA256 authentication, and gateway identification (<code>WHO=1013</code> <code>OBJECT_MODEL = 132</code>) succeed, all lighting, shutter, climate, energy, and audio requests are rejected with <code>*#*0##</code> (<code>NACK</code>) and omitted from the event stream. When MyHOME recognizes an F460 over LAN, it shows a setup warning and raises the <code>unsupported_gateway_remote_blocked</code> repair issue. For Home Assistant, replace it with a <strong>BTicino F461</strong> (third-party OpenWebNet server — per BTicino <code>ST-00002702</code>, <strong>F460 and F461 are mutually exclusive and cannot be used together on the same installation</strong>) or another supported OpenWebNet gateway.</p>
+</div>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Gateways with only <strong>1 concurrent command session</strong> (such as the MH200N, MH200, or MH201) are automatically tuned with command pacing (100–150 ms) to avoid queue flooding. Modern multi-session gateways (F454, F455, MyHomeServer1) use 20–50 ms pacing with worker pools (up to 4 workers).</p>
+</div>
+<hr />
+<h2 id="supported-bus-subsystems-who">Supported Bus Subsystems (<code>WHO</code>)<a class="headerlink" href="#supported-bus-subsystems-who" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Subsystem</th>
+<th style="text-align: center;">WHO Code</th>
+<th style="text-align: left;">Home Assistant Platform</th>
+<th style="text-align: left;">Typical Hardware Modules</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Lighting</strong></td>
+<td style="text-align: center;"><code>1</code></td>
+<td style="text-align: left;"><code>light</code>, <code>switch</code>, <code>binary_sensor</code>, <code>sensor</code>, <code>cover</code></td>
+<td style="text-align: left;">F411/1, F411/2, F411/4, F418 (dimmer), F429 (DALI), 3560, L4652, BMSE1001 / K4659 (PIR motion / illuminance), impulse gate/garage relays</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Automation / Covers</strong></td>
+<td style="text-align: center;"><code>2</code></td>
+<td style="text-align: left;"><code>cover</code>, <code>number</code></td>
+<td style="text-align: left;">F401, F411, LN4672M2, 67557 (plus <code>Minimum position step</code> <code>number</code> on native <code>Dimension 10</code> covers)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Thermoregulation</strong></td>
+<td style="text-align: center;"><code>4</code></td>
+<td style="text-align: left;"><code>climate</code>, <code>sensor</code>, <code>switch</code>, <code>binary_sensor</code></td>
+<td style="text-align: left;">3550, 4695 (Central Units), 3455, L4691, L4577, F430/2, F430/4 (including towel-warmer <code>switch</code> and zone-0 circulation pump <code>binary_sensor</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Burglar Alarm</strong></td>
+<td style="text-align: center;"><code>5</code></td>
+<td style="text-align: left;"><code>alarm_control_panel</code></td>
+<td style="text-align: left;">3485, 3486 (Central Units), 3480</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Door Entry</strong></td>
+<td style="text-align: center;"><code>6</code></td>
+<td style="text-align: left;"><code>lock</code>, event bus</td>
+<td style="text-align: left;">Entrance panel door locks (<code>4000</code>–<code>4099</code>) and indoor-unit releases — <em>requires a gateway that routes <code>WHO 6</code> and sees the door-entry riser (<code>MH200</code>, <code>MH202</code>, <code>F453</code>, <code>F453AV</code>, <code>H4684</code>, <code>MH200N</code>, <code>L4686SDK</code>; unverified: <code>F452</code>, <code>F452V</code>, <code>H4890</code>); <code>F454</code> / <code>F459</code> / <code>3488</code> route only <code>WHO 8</code>; <code>F450</code> / <code>F455</code> / <code>F460</code> / <code>F461</code> / <code>MH201</code> / <code>MyHomeServer1</code> lack WHO 6</em></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Video Door Entry / Intercom</strong></td>
+<td style="text-align: center;"><code>8</code></td>
+<td style="text-align: left;">event bus</td>
+<td style="text-align: left;">2-wire entrance panels (<code>PE1</code>–<code>PE4</code>) — <em>requires a gateway that sees the door-entry riser (<code>F454</code>, <code>F459</code>, <code>3488</code>; unverified: <code>F453AV</code>, <code>F452</code>, <code>F452V</code>; or <code>MH200</code>/<code>MH200N</code>/<code>MH202</code> when the riser reaches their bus)</em></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Auxiliary Channels</strong></td>
+<td style="text-align: center;"><code>9</code></td>
+<td style="text-align: left;"><code>binary_sensor</code>, <code>switch</code></td>
+<td style="text-align: left;">Burglar alarm auxiliary channels (<code>AUX 0</code>–<code>AUX 9</code>), technical contacts (<code>myhome.yaml</code>), plus UI <code>Invert state</code> <code>switch</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Gateway Diagnostics</strong></td>
+<td style="text-align: center;"><code>13</code></td>
+<td style="text-align: left;"><code>diagnostics</code>, <code>repair</code></td>
+<td style="text-align: left;">Gateway internal RTC clock, firmware, uptime, device types</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Actuator Lock / Special Commands</strong></td>
+<td style="text-align: center;"><code>14</code></td>
+<td style="text-align: left;"><code>button</code></td>
+<td style="text-align: left;">Per-device <code>Lock</code> (<code>*14*0*&lt;WHERE&gt;##</code>) and <code>Unlock</code> (<code>*14*1*&lt;WHERE&gt;##</code>) controls for <code>WHO 1</code> / <code>WHO 2</code> actuators (omitted on <code>F450</code>, <code>F455</code>, <code>L4686SDK</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Scenario Control (CEN)</strong></td>
+<td style="text-align: center;"><code>15</code></td>
+<td style="text-align: left;"><code>device_trigger</code>, event bus</td>
+<td style="text-align: left;">3477, L4651/2, L4652/2 (Short / Long press; <code>myhome_cen_event</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Sound System</strong></td>
+<td style="text-align: center;"><code>16</code></td>
+<td style="text-align: left;"><code>media_player</code>, <code>number</code>, <code>button</code></td>
+<td style="text-align: left;">F441, F441M (Audio matrix), L4561N / L4561, L4560, 3482, 3495 (Audio source interfaces &amp; isolator), H4562, L4562, F502, 3484, 3487 (Room amplifiers), F500, F500N, F500COAX (FM RDS Tuners)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Scenario Programmer</strong></td>
+<td style="text-align: center;"><code>17</code></td>
+<td style="text-align: left;">event bus</td>
+<td style="text-align: left;">MH200N, MH201, MH202, F420 stored scenario lifecycle events (<code>myhome_scene_event</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Energy Management</strong></td>
+<td style="text-align: center;"><code>18</code></td>
+<td style="text-align: left;"><code>sensor</code>, <code>binary_sensor</code>, <code>button</code></td>
+<td style="text-align: left;">F520, F521, F522, F523, 3522 (including F522/F523 load-control <code>Dimension 71</code> status <code>binary_sensor</code> and Enable/Force/End-force <code>button</code> controls)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Sound Diffusion</strong></td>
+<td style="text-align: center;"><code>22</code></td>
+<td style="text-align: left;"><code>media_player</code>, <code>number</code>, <code>button</code></td>
+<td style="text-align: left;">Full room amplifier zone discovery, control, Dynamic Proxy streaming, speaker groups, and announcements on <code>WHO 22</code>-only gateways (<code>MyHomeServer1</code>, <code>F461</code>, <code>3488</code>), plus F500/F500N/F500COAX FM RDS tuners (<code>5#2#S</code> / <code>2#S</code>) and active-source area tracking (<code>4#&lt;area&gt;</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Scenario Control (CEN+) &amp; Dry Contacts</strong></td>
+<td style="text-align: center;"><code>25</code></td>
+<td style="text-align: left;"><code>device_trigger</code>, <code>binary_sensor</code>, <code>switch</code>, event bus</td>
+<td style="text-align: left;">L4652/3, LN4652, H4652 (Rotary dials, pushbuttons, Scenario Plus; <code>myhome_cenplus_event</code> / <code>myhome_scenario_plus_event</code>), 3477 / F428 / 3480 (<code>3xxx</code> dry contact <code>binary_sensor</code> + UI <code>Invert state</code> <code>switch</code>)</td>
+</tr>
+</tbody>
+</table>
+<div class="admonition important">
+<p class="admonition-title">Important</p>
+<p><strong>Door Entry &amp; Intercom (<code>WHO = 6 / 8</code>) — <code>MH</code> vs <code>AV</code> Bus Separation</strong>: BTicino 2-wire door entry (<code>AV</code> SCS riser) and home automation (<code>MH</code> SCS bus) are physically separate buses unless bridged through an <code>F422</code> SCS/SCS interface; an A/V gateway (<code>F454</code>, <code>F459</code>, <code>F453AV</code>) connects to the <code>AV</code> riser itself. Dual-bus indoor touchscreens such as <strong>HomeTouch <code>3488</code></strong> (Legrand <code>067259</code>, <code>SMARTDES</code> firmware) have isolated <code>MH SCS BUS</code> and <code>AV SCS BUS</code> terminals (they do <strong>not</strong> bridge door-entry frames onto <code>MH</code>); while <code>3488</code> does run a local HMAC-authenticated OpenWebNet server on TCP port <code>20000</code> for <code>MH</code> automation, climate, energy, and <code>WHO 22</code> (<code>IsGateway=1</code>, <code>ForceHMAC=1</code>, verified live on firmware <code>3.2.5</code>), its <code>bt_vct</code> translator handles <code>WHO 8</code> only and rejects <code>WHO 6</code>. Gateways without the <code>bt_vct</code> door-entry translator (<strong><code>MyHomeServer1</code></strong>, <strong><code>F455</code></strong>, <strong><code>F461</code></strong>, <strong><code>F450</code></strong>, <strong><code>F460</code></strong>) NACK <code>*6*10*&lt;where&gt;##</code> with <code>*#*0##</code>, and so do <strong><code>3488</code></strong>, <strong><code>F454</code></strong>, and <strong><code>F459</code></strong>, whose <code>bt_vct</code> handles <code>WHO 8</code> only. On such plants, either drive gates/strikes via an <code>MH</code>-bus dry-contact relay (<code>F411/2</code>, <code>F411/1N</code>, or <code>F411/4</code> with interposing relays; <code>WHO = 1</code> impulse cover) or add a gateway that routes <code>WHO 6</code> and sees the riser (<code>MH200</code>, <code>MH202</code>, <code>F453</code>) in <strong>Shared Bus → Secondary</strong> mode with <code>WHO 6</code> (and <code>WHO 8</code> for doorbells) delegated to it.</p>
+</div>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p><strong>Sound System (<code>WHO = 16</code> / <code>WHO = 22</code>) Wiring</strong>: The 2-wire SCS bus carries both digital commands (amplifier power, volume, and input routing via OpenWebNet <code>WHO = 16</code>, plus FM tuner control and active-source area telemetry on <code>WHO = 16</code> / <code>WHO = 22</code>) and modulated stereo audio simultaneously over the same 2-wire bus. External audio streamers connect their stereo analog line-out to an audio source interface (e.g. Legrand / BTicino L4561N, L4560, or 3482), which modulates the audio onto the 2-wire SCS bus into the F441/F441M matrix inputs S1–S4. For full details and the official wiring schematic, see the <a href="../../configuration/media_player/">Sound System / Media Player Guide</a>.</p>
+</div>
+<hr />
+<h2 id="gateway-startup-discovery-capabilities">Gateway Startup Discovery Capabilities<a class="headerlink" href="#gateway-startup-discovery-capabilities" title="Permanent link">&para;</a></h2>
+<p>During startup initial discovery, status queries are gated by the gateway profile (the WHOs it advertises) and then by what the gateway firmware actually forwards: a general request the firmware drops before the bus (<code>*#4*0##</code>, <code>*#16*0*5##</code> on the models noted below) is left out even though the profile advertises its WHO, and the climate zones of the SCS-only models among them ask <code>*#4*&lt;WHERE&gt;*0##</code> themselves. The second column shows the profile’s discovery subsystems after LAN restrictions. The third shows what the sweep sends.</p>
+<!-- GATEWAY_DISCOVERY_START -->
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Gateway Model</th>
+<th style="text-align: left;">Profile Subsystems (advertised)</th>
+<th style="text-align: left;">Startup Sweep Requests (sent)</th>
+<th style="text-align: left;">Profile Support Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>MH202</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16, 18 (firmware drops <code>*#4*0##</code>)</td>
+<td style="text-align: left;">On firmware <code>010024</code>, after a cold boot on an empty bus, <code>*#4*#0##</code> returned only <code>*#*1##</code> in 2.018 s. With a 3550, it returned <code>*4*1101*#0##</code>, <code>*4*21*#0##</code> and <code>*#*1##</code> in 116 ms. After removal, <code>coso</code> replayed <code>#0</code> state retained in RAM, returning <code>*4*1100*#0##</code>, <code>*4*21*#0##</code> and <code>*#*1##</code> in 106 ms. Automatic <code>#0</code> probing remains disabled. Known central units are still polled. Burglar Alarm (<code>*#5*0##</code>), Sound (<code>bt_difson</code> firmware-verified, own-firmware-oracle), and Energy (<code>*#18*51*...</code>) queries. The <code>010024</code> firmware drops <code>*#4*0##</code> (own-firmware-oracle), so climate zones are polled with <code>*#4*&lt;WHERE&gt;##</code> (#866).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>H4890 / AM4890</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">Supports Burglar Alarm, Sound (<code>*#16*0*5##</code>), and Energy meter 51 queries.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F454</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16, 18 (firmware drops <code>*#4*0##</code>; inline <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>)</td>
+<td style="text-align: left;">Firmware before 2.0 defers the central status request. Full lighting, cover, burglar alarm (<code>cosoai</code> on <code>scsai:21001</code>, confirmed in live corpus), sound (<code>bt_difson</code> firmware-verified), and energy meter 51 queries. The <code>020051</code> firmware drops <code>*#4*0##</code> (own-firmware-oracle), so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>); zones are polled with <code>*#4*&lt;WHERE&gt;##</code> (#629, #866).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F459</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16, 18 (firmware drops <code>*#4*0##</code>; inline <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>, <code>*#4*0*60##</code>)</td>
+<td style="text-align: left;">Lighting, cover, burglar alarm (<code>cosoai</code> on <code>scsai:21001</code>), sound (<code>bt_difson</code> firmware-verified, own-firmware-oracle), and energy meter 51 queries. The <code>020105</code> firmware drops <code>*#4*0##</code> (own-firmware-oracle), so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>); zones are polled with <code>*#4*&lt;WHERE&gt;*0##</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F452 / F452V</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 4, 16, 18</td>
+<td style="text-align: left;">Lighting, cover, climate, sound (unmeasured class default), and energy meter 51 queries. Alarm query omitted.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F453 / F453AV</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16, 18 (firmware drops <code>*#4*0##</code>; deferred <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>)</td>
+<td style="text-align: left;">Lighting, cover, climate, burglar alarm (<code>bt_alarm</code> firmware-verified on F453/F453AV), sound (<code>bt_difson</code> firmware-verified on F453/F453AV), and energy meter 51 queries. On Gen B (<code>F453</code>/<code>F453AV</code>), <code>*#4*0##</code> polls non-existent zone 0 point-to-point (own-firmware-oracle <code>findings/bt-termo.md</code> QUIRK-15) and stalls with 0 replies on physical plants, so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>) and each climate zone asks <code>*#4*&lt;WHERE&gt;*0##</code> itself.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>3488 / 067259</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 18</td>
+<td style="text-align: left;">WHO 1, 2, 18 (firmware drops <code>*#4*0##</code>; inline <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>, <code>*#4*0*60##</code>)</td>
+<td style="text-align: left;">HOMETOUCH 7" touch screen (SMARTDES, local HMAC OpenWebNet server on TCP port 20000): lighting, cover, climate, and energy meter 51 queries. Sound is WHO 22 only (no <code>bt_difson</code>; WHO 16 refused, own-firmware-oracle <code>030205</code>). The firmware drops <code>*#4*0##</code>, so the sweep asks the central unit's status (<code>*#4*#0##</code>) and every actuator (<code>*#4*0#0*20##</code>) in its place; zones are polled with <code>*#4*&lt;WHERE&gt;##</code> (confirmed live on fw 3.2.5). Alarm query omitted.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F460</strong> <em>(Unsupported over LAN)</em></td>
+<td style="text-align: left;">none</td>
+<td style="text-align: left;">none</td>
+<td style="text-align: left;">❌ <strong>Not supported over LAN</strong>: BTicino restricts F460 exclusively to Home + Control — stock <code>cfg/openserver</code> sets <code>BlockWho=0,1,2,9,4,14,15,18,22,29</code> on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN. Replace with <strong>F461</strong> (mutually exclusive with F460 per <code>ST-00002702</code>) or another supported OpenWebNet gateway.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F461</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 18</td>
+<td style="text-align: left;">WHO 1, 2, 18 (firmware drops <code>*#4*0##</code>; inline <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>, <code>*#4*0*60##</code>)</td>
+<td style="text-align: left;">Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only (no <code>bt_difson</code>; every WHO 16 frame refused, own-firmware-oracle <code>020011</code>, confirmed live on 2.0.11). The firmware also drops <code>*#4*0##</code>, so the sweep asks the central unit's status (<code>*#4*#0##</code>) and every actuator (<code>*#4*0#0*20##</code>) in its place; zones are polled with <code>*#4*&lt;WHERE&gt;##</code>. Alarm query omitted.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F455</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 18</td>
+<td style="text-align: left;">WHO 1, 2, 18 (firmware drops <code>*#4*0##</code>; inline <code>*#4*0#0*20##</code>; deferred <code>*#4*#0##</code>)</td>
+<td style="text-align: left;">Entry-level bare-metal gateway (<code>F455_1_1_2.bin</code> disassembly + live 1.0.76): lighting, cover, and energy meter 51 queries. A physical F455 1.0.76 ACKed <code>*#4*0##</code> after 9.1 s with no zone frame although its zones answer single reads (<code>tests/fixtures/traces/issue_466</code>), so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>); a climate zone that stays silent is asked read by read after the sweep (#466, #932). Sound (WHO 16/22) absent; Alarm (WHO 5) omitted from sweep.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F450</strong></td>
+<td style="text-align: left;">WHO 4</td>
+<td style="text-align: left;">none (firmware drops <code>*#4*0##</code>; inline <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>)</td>
+<td style="text-align: left;">BACnet / OpenWebNet thermoregulation gateway (<code>020010</code> via <code>bacclient</code>): routes WHO 4 (<code>bt_termo</code>) and WHO 13/10xx (<code>bt_device</code>) only. Drops <code>*#4*0##</code> (own-firmware-oracle), so the sweep asks every actuator (<code>*#4*0#0*20##</code>) in its place; lighting, cover, alarm, sound, and energy are absent.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>MyHomeServer1</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 18</td>
+<td style="text-align: left;">WHO 1, 2, 18 (firmware drops <code>*#4*0##</code>; inline <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>, <code>*#4*0*60##</code>)</td>
+<td style="text-align: left;">Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only (no <code>bt_difson</code>; every WHO 16 frame refused, own-firmware-oracle <code>028206</code>, confirmed live on 3.87.13). The firmware also drops <code>*#4*0##</code>, so the sweep asks the central unit's status (<code>*#4*#0##</code>) and every actuator (<code>*#4*0#0*20##</code>) in its place; zones are polled with <code>*#4*&lt;WHERE&gt;##</code>. Alarm query omitted.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>MH201</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 18</td>
+<td style="text-align: left;">WHO 1, 2, 18 (firmware drops <code>*#4*0##</code>; inline <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>)</td>
+<td style="text-align: left;">Bare-metal scenario programmer (<code>MH201_3_6_44_signed.bin</code> disassembly + live 3.3.6 / 3.6.43): lighting, cover, climate, and energy meter 51 queries. <code>*#4*0##</code> returns no zone frames (<code>tests/fixtures/traces/issue_466</code>), so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>, <code>0x08044eb2</code>) and each climate zone asks <code>*#4*&lt;WHERE&gt;*0##</code> itself. Sound (WHO 16/22) and Alarm (WHO 5) are absent from firmware.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>MH200</strong> <em>(Legacy)</em></td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16 (firmware drops <code>*#4*0##</code>; deferred <code>*#4*#0##</code>)</td>
+<td style="text-align: left;">Lighting, cover, climate, burglar alarm (<code>bt_alarm</code> firmware-verified), and sound queries (<code>bt_difson</code> hardware and firmware-verified). The <code>020102</code> firmware drops <code>*#4*0##</code> (own-firmware-oracle), so its climate zones ask <code>*#4*&lt;WHERE&gt;*0##</code> themselves. Energy query omitted.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>MH200N</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16, 18 (firmware drops <code>*#4*0##</code>; deferred <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>)</td>
+<td style="text-align: left;">Lighting, cover, climate, burglar alarm (<code>bt_alarm</code> firmware-verified), sound (<code>bt_difson</code> hardware and firmware-verified), and energy meter 51 queries (<code>bt_supervisione</code> in the <code>010108</code> image; a physical MH200N 1.1.8 answers <code>*#18*51*51##</code>, <code>tests/fixtures/traces/issue_466</code>). On Gen B (<code>MH200N</code>), <code>*#4*0##</code> polls non-existent zone 0 point-to-point (own-firmware-oracle <code>findings/bt-termo.md</code> QUIRK-15) and stalls with 0 replies on physical plants, so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>) and each climate zone asks <code>*#4*&lt;WHERE&gt;*0##</code> itself.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>H4684 / H/L4684</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16 (firmware drops <code>*#4*0##</code>; deferred <code>*#4*#0##</code>)</td>
+<td style="text-align: left;">Automatic central discovery is unverified and disabled from firmware 6.0 onward. Lighting, cover, climate, burglar alarm (<code>bt_alarm</code> firmware-verified), and sound queries (<code>bt_multi</code> WHO 22 also enabled on firmware &gt;= <code>6.0.0</code>). Both <code>020054</code> (own-firmware-oracle) and live <code>6.0.11</code> (<code>tests/fixtures/traces/issue_466</code>) drop <code>*#4*0##</code>, so each climate zone asks <code>*#4*&lt;WHERE&gt;*0##</code> itself; the SSDP spellings <code>H/L4684</code> and <code>HL4684</code> resolve to <code>H4684Profile</code>. Energy (WHO 18) is absent (<code>bt_supervisione</code> not shipped).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>L4686SDK</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 16, 18 (firmware drops <code>*#4*0##</code>; inline <code>*#4*#0##</code>, <code>*#4*0#0*20##</code>)</td>
+<td style="text-align: left;">Serial SCS interface (PIC18 <code>012001</code>). The general query targets nonexistent zone 0. Startup reads central status and all actuators. Each zone requests temperature (<code>*#4*Z*0##</code>) because <code>*#4*Z##</code> returns temperature alone. Local pumps, individually addressed actuators and fan speeds are supported. Central status does not establish support for central writes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Legrand 3578 / BTicino 3578</strong></td>
+<td style="text-align: left;">WHO 1, 2</td>
+<td style="text-align: left;">WHO 1, 2</td>
+<td style="text-align: left;">OpenZigBee USB coordinator (<code>WHO 1, 2, 13</code>): boots from cached <code>.storage</code> inventory (<code>0</code> RF frames) and runs yield-aware <code>*13*65*##</code> / <code>*#13**66*&lt;p&gt;##</code> mesh scans with unicast <code>WHO 1 / 2</code> polling.</td>
+</tr>
+</tbody>
+</table>
+<!-- GATEWAY_DISCOVERY_END -->
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; 2020–2026 OpenWebNet-HA Community &mdash; Licensed under Apache-2.0
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.instant", "navigation.tracking", "navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.suggest", "search.highlight", "content.code.copy", "content.code.annotate"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
