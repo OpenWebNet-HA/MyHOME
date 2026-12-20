@@ -10,8 +10,8 @@
     "version": "2.1",
     "title": "v2.1 (latest)",
     "aliases": [
-      "latest",
-      "stable"
+      "stable",
+      "latest"
     ]
   },
   {
@@ -23,8 +23,8 @@
     "version": "0.9.4",
     "title": "v0.9.4 (legacy)",
     "aliases": [
-      "v0.9",
-      "legacy"
+      "legacy",
+      "v0.9"
     ]
   }
 ]
