@@ -265,6 +265,17 @@ describe("Bus Monitor WCAG AA contrast in HA light and dark themes", () => {
 });
 
 describe("Panel light/dark theme contrast, hover states, --panel-text, and floating toast", () => {
+  test("the number beside «Disabled in Home Assistant» achieves >= 4.5:1 on its own fill across themes", () => {
+    const host = dom.window.document.createElement("div");
+    host.innerHTML = '<section class="cal-disabled"><h4 class="cal-disabled-title"><span>Disabled</span><span class="count">2</span></h4></section>';
+    const count = host.querySelector(".count");
+    for (const [themeName, haVars] of Object.entries(HA_THEMES)) {
+      const env = { ...haVars, ...PANEL_VARS };
+      const ratio = contrastRatio(resolveColor(winner(count, "color"), env), resolveColor(winner(count, "background"), env));
+      assert.ok(ratio >= 4.5, `${themeName} number of disabled covers: ${ratio.toFixed(2)}:1 < 4.5:1`);
+    }
+  });
+
   test("panel semantic ink tokens, active .count pills, .cover-view-tabs, and .cal-current-chip achieve >= 4.5:1 across themes", () => {
     for (const [themeName, haVars] of Object.entries(HA_THEMES)) {
       const env = { ...haVars, ...PANEL_VARS };

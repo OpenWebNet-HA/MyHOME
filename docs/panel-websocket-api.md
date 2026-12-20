@@ -812,7 +812,10 @@ An unavailable bound cover may still expose timing values; non-null timing does
 not imply writability. Advanced covers are readable but return
 `writable:false, reason:"advanced_cover"`; their displayed timed values do not
 control hardware position feedback. Offline, unloaded and disabled targets are
-read-only with `cover_unavailable`.
+read-only with `cover_unavailable`, with one exception: a cover disabled in Home
+Assistant, on a loaded and enabled gateway, accepts `action: "assign"` with
+`profile_id: null`, so that the profile it still follows can be deleted. Every
+other write on it, assigning a profile included, keeps `cover_unavailable`.
 
 ## Per-direction provenance (0.16.0)
 
@@ -890,7 +893,8 @@ two equal times. Mixing legacy and directional fields is invalid.
 {"id":6,"type":"myhome/cover_profiles/write","entry_id":"ENTRY","entity_id":"cover.bedroom","revision":7,"action":"assign","profile_id":null}
 ```
 
-A non-null ID must exist on this gateway. Null removes the target assignment and
+A non-null ID must exist on this gateway. Null removes the target assignment (also
+on a cover disabled in Home Assistant, see above) and
 restores any stored `native_fallbacks` entry (from `myhome.calibrate_cover` /
 `myhome.set_cover_travel_time`), or otherwise its YAML/default `travel_time` in
 both directions. Neither action deletes a profile. Personal directional overrides

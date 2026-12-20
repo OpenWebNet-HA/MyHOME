@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import voluptuous as vol
 from aiohttp.resolver import ThreadedResolver
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import CoreState
 from homeassistant.exceptions import (
     HomeAssistantError,
@@ -628,14 +628,14 @@ async def test_disabled_and_offline_covers_remain_protected_and_rejected_by_writ
             hass,
             message(plant, 3, index=0, profile_id=profile_id, profile={"name": "Edited", "travel_time": 45}),
         )
-    # Unlinking a disabled cover (bound or unloaded) remains rejected by write_profile.
-    with pytest.raises(ProfileError, match="cover_unavailable"):
-        await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=None))
+    # Unlinking a disabled cover (bound or unloaded) is the one write it accepts; the profile stays as it was.
+    profile_before = copy.deepcopy(store.data["profiles"][profile_id])
+    await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=None))
     store.covers.pop(plant.records[1].unique_id)
-    with pytest.raises(ProfileError, match="cover_unavailable"):
-        await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=None))
-    assert store.data["assignments"][plant.records[1].unique_id] == profile_id
-    assert store.data["covers"][plant.records[1].unique_id]["check_cm"] == 0.4
+    await write_profile(hass, message(plant, 4, index=1, action="assign", profile_id=None))
+    assert plant.records[1].unique_id not in store.data["assignments"]
+    assert "check_cm" not in store.data["covers"][plant.records[1].unique_id]
+    assert store.data["profiles"][profile_id] == profile_before
     # Offline and advanced covers remain rejected by write_profile as well.
     plant.gateways[0].available = False
     with pytest.raises(ProfileError, match="cover_unavailable"):
@@ -1087,3 +1087,138 @@ async def test_version_three_migration_preserves_recorded_evidence(hass, plant):
     await bind_cover(hass, plant.covers[0])
     assert get_store(hass, entry_id).data == before
     assert plant.covers[0]._travel_time_up == 42.5
+
+
+async def _disabled_follower(hass, plant):
+    """Cover 0 measures a profile, cover 1 follows it with a check of its own, then cover 1 is disabled and unloaded."""
+    first = await write_profile(hass, message(plant))
+    profile_id = first["assigned_profile_id"]
+    await write_profile(hass, message(plant, 1, index=1, action="assign", profile_id=profile_id))
+    store = get_store(hass, plant.entries[0].entry_id)
+    store.data["covers"].setdefault(plant.records[1].unique_id, {})["check_cm"] = 0.4
+    er.async_get(hass).async_update_entity(plant.records[1].entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    store.covers.pop(plant.records[1].unique_id)
+    return store, profile_id
+
+
+async def test_disabled_cover_is_unlinked_and_the_profile_stays_whole(hass, plant):
+    store, profile_id = await _disabled_follower(hass, plant)
+    unique = plant.records[1].unique_id
+    profile_before = copy.deepcopy(store.data["profiles"][profile_id])
+    result = await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    assert result["revision"] == 3
+    assert result["assigned_profile_id"] is None
+    assert unique not in store.data["assignments"]
+    assert "check_cm" not in store.data["covers"].get(unique, {})
+    assert store.data["profiles"][profile_id] == profile_before
+    # The cover that measured it still follows it; once alone there, the profile can be deleted from it.
+    assert store.data["assignments"][plant.records[0].unique_id] == profile_id
+    await write_profile(hass, message(plant, 3, index=0, action="assign", profile_id=None))
+    deleted = await write_profile(hass, message(plant, 4, index=0, action="delete", profile_id=profile_id))
+    assert deleted["profiles"] == []
+
+
+async def test_disabled_source_of_a_profile_can_be_unlinked(hass, plant):
+    # Cover 1 measures the profile, cover 0 follows it; cover 1 is then disabled.
+    first = await write_profile(hass, message(plant, 0, index=1))
+    profile_id = first["assigned_profile_id"]
+    await write_profile(hass, message(plant, 1, index=0, action="assign", profile_id=profile_id))
+    store = get_store(hass, plant.entries[0].entry_id)
+    assert store.data["profiles"][profile_id]["provenance"]["opening"]["origin_unique_id"] == plant.records[1].unique_id
+    er.async_get(hass).async_update_entity(plant.records[1].entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    store.covers.pop(plant.records[1].unique_id)
+    profile_before = copy.deepcopy(store.data["profiles"][profile_id])
+    await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    assert plant.records[1].unique_id not in store.data["assignments"]
+    assert store.data["assignments"][plant.records[0].unique_id] == profile_id
+    assert store.data["profiles"][profile_id] == profile_before
+
+
+@pytest.mark.parametrize(("action", "extra"), [
+    ("assign", {}),
+    ("save", {"profile_id": None}),
+    ("save", {}),
+    ("overrides", {"overrides": {"opening": 19}}),
+    ("travel", {"travel_cm": 150}),
+    ("manual_travel", {"travel_cm": 150}),
+    ("manual_slats", {"slats": True}),
+    ("update_shared", {}),
+    ("preview", {}),
+    ("delete", {}),
+])
+async def test_disabled_cover_refuses_every_other_write(hass, plant, action, extra):
+    store, profile_id = await _disabled_follower(hass, plant)
+    before = copy.deepcopy(store.data)
+    fields = {"profile_id": profile_id, **extra}
+    with pytest.raises(ProfileError, match="cover_unavailable"):
+        await write_profile(hass, message(plant, 2, index=1, action=action, **fields))
+    assert store.data == before
+
+
+async def test_disabled_cover_unlink_keeps_the_gateway_checks(hass, plant):
+    store, profile_id = await _disabled_follower(hass, plant)
+    unique = plant.records[1].unique_id
+    # Another change saved meanwhile.
+    with pytest.raises(ProfileError, match="revision_conflict"):
+        await write_profile(hass, message(plant, 1, index=1, action="assign", profile_id=None))
+    # A calibration open or reserved on the gateway.
+    store.calibration = SimpleNamespace(active=True, client_id=None, closed=False, reservation=SimpleNamespace(pending=False))
+    with pytest.raises(ProfileError, match="calibration_busy"):
+        await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    store.calibration = SimpleNamespace(active=False, client_id=None, closed=False, reservation=SimpleNamespace(pending=True))
+    with pytest.raises(ProfileError, match="calibration_busy"):
+        await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    store.calibration = None
+    # Still bound (just disabled), its own runtime is asked too.
+    store.covers[unique] = plant.covers[1]
+    with patch.object(plant.covers[1], "native_calibration_busy", return_value=True):
+        with pytest.raises(ProfileError, match="calibration_busy"):
+            await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    store.covers.pop(unique)
+    # A gateway that is not loaded.
+    plant.entries[0].mock_state(hass, ConfigEntryState.NOT_LOADED)
+    with pytest.raises(ProfileError, match="cover_unavailable"):
+        await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    plant.entries[0].mock_state(hass, ConfigEntryState.LOADED)
+    # A gateway disabled in Home Assistant, whatever its state.
+    object.__setattr__(plant.entries[0], "disabled_by", ConfigEntryDisabler.USER)
+    with pytest.raises(ProfileError, match="cover_unavailable"):
+        await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    object.__setattr__(plant.entries[0], "disabled_by", None)
+    assert store.data["assignments"][unique] == profile_id
+    assert store.data["revision"] == 2
+    await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    assert unique not in store.data["assignments"]
+
+
+async def test_disabled_advanced_cover_refuses_unlinking_while_still_bound(hass, plant):
+    store, profile_id = await _disabled_follower(hass, plant)
+    unique, cover = plant.records[1].unique_id, plant.covers[1]
+    before = copy.deepcopy(store.data)
+    # Just disabled, its runtime object still there: the hardware gives its position, no profile is applied to it.
+    store.covers[unique] = cover
+    cover._advanced = True
+    with patch.object(cover, "async_apply_cover_profile") as apply, pytest.raises(ProfileError, match="advanced_cover"):
+        await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    apply.assert_not_called()
+    assert store.data == before
+    assert store.data["assignments"][unique] == profile_id
+    # Once unloaded it is unlinked as any other disabled cover.
+    store.covers.pop(unique)
+    await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    assert unique not in store.data["assignments"]
+
+
+async def test_enabled_but_offline_cover_still_refuses_unlinking(hass, plant):
+    first = await write_profile(hass, message(plant))
+    plant.gateways[0].available = False
+    with pytest.raises(ProfileError, match="cover_unavailable"):
+        await write_profile(hass, message(plant, 1, action="assign", profile_id=None))
+    plant.gateways[0].available = True
+    result = await write_profile(hass, message(plant, 1, action="assign", profile_id=None))
+    assert result["assigned_profile_id"] is None
+    assert first["assigned_profile_id"] in store_profiles(hass, plant)
+
+
+def store_profiles(hass, plant):
+    return get_store(hass, plant.entries[0].entry_id).data["profiles"]
