@@ -32,10 +32,6 @@ From **Home Assistant 2026.11** on, HACS is integrated directly into Home Assist
     3. On the **MyHOME** repository page, select the desired release version and click **Download**.
     4. Restart Home Assistant when prompted.
 
-> [!NOTE]
-> **Installing `2.1.0bX` Pre-Releases Prior to Stable `v2.1.0`:**
-> Pre-release `2.1.0bX` builds published ahead of stable `v2.1.0` on `master` can be installed by selecting the pre-release tag in Marketplace (`⋮ → Install another version`) / HACS (with **Show beta versions** enabled), or directly via **Option 2 (Terminal & SSH or Manual Archive)** below.
-
 ---
 
 ## Option 2: Terminal & SSH or Manual ZIP Archive
@@ -46,7 +42,7 @@ If you have the **Terminal & SSH** add-on installed (or connect via SSH), paste 
 
 ```bash
 # Set target release version (check https://github.com/OpenWebNet-HA/MyHOME/releases)
-TAG="2.1.0b1"
+TAG="2.1.0"
 
 # Download, extract cleanly, verify, and restart Home Assistant
 mkdir -p /config/custom_components && cd /config/custom_components && \
@@ -59,7 +55,7 @@ ha core restart
 ```
 
 > [!NOTE]
-> `TAG="2.1.0b1"` applies once the `2.1.0b1` pre-release tag is published on [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) (at which point it can also be installed via Marketplace or HACS with pre-releases enabled). Until `2.1.0b1` is published, set `TAG` to the latest published release tag (for example `TAG="2.0.4"`).
+> Replace `TAG="2.1.0"` with any other published release tag from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) if you need a specific version.
 
 ---
 

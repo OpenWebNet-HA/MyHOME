@@ -2,16 +2,19 @@
 
 ## Current behaviour
 
-Merged on **`chore/release-2.1.0`** (`v2.1.0` integration line:
-[PR #374](https://github.com/OpenWebNet-HA/MyHOME/pull/374) and follow-ups
+Shipped in **`v2.1.0`**
+([PR #374](https://github.com/OpenWebNet-HA/MyHOME/pull/374) and follow-ups
 [#1077](https://github.com/OpenWebNet-HA/MyHOME/pull/1077),
 [#1085](https://github.com/OpenWebNet-HA/MyHOME/pull/1085),
 [#1091](https://github.com/OpenWebNet-HA/MyHOME/pull/1091),
 [#1101](https://github.com/OpenWebNet-HA/MyHOME/pull/1101),
 [#1109](https://github.com/OpenWebNet-HA/MyHOME/pull/1109),
 [#1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114),
-[#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116), and
-[#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118)). See
+[#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116),
+[#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118),
+[#1137](https://github.com/OpenWebNet-HA/MyHOME/pull/1137),
+[#1151](https://github.com/OpenWebNet-HA/MyHOME/pull/1151), and
+[#1159](https://github.com/OpenWebNet-HA/MyHOME/pull/1159)). See
 [panel status](panel-status.md) for integration history, validation and remaining work.
 
 - **Direct deep-links (`#1109`)**: Timed WHO 2 cover devices expose

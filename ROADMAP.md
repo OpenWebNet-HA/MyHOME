@@ -6,9 +6,9 @@ Our overarching mission is to provide the most reliable, complete, and high-perf
 
 ---
 
-## 🗺️ Current Delivery Status (v2.0.x Stable & v2.1.0 Integration Line)
+## 🗺️ Current Delivery Status (v2.1.0 Stable on `master`)
 
-Through intense community collaboration and engineering, the major architectural milestones originally planned across Phases 1 through 4 shipped across **`v2.0.0` – `v2.0.4`** on `master`, and the **`v2.1.0` integration line** (`chore/release-2.1.0`, pinned to `OWNd==2.1.0`) delivers the dedicated **MyHOME Administration Sidepanel**, **Native Intercom (`MEDIA_ANNOUNCE` / `myhome.announce`) & `WHO = 22`-only Room Audio Zones**, **USB/Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**, and **`WHO = 18` `F522`/`F523` Load Control** — all validated with **100% statement test coverage**. Furthermore, **Phase 5 (Home Assistant Integration Quality Scale)** remains satisfied at the **🏆 Platinum Quality Scale** with strict `mypy` typing enforced with zero errors across all modules.
+Through intense community collaboration and engineering, the major architectural milestones originally planned across Phases 1 through 4 shipped across **`v2.0.0` – `v2.0.4`**, and **`v2.1.0`** on `master` (pinned to `OWNd==2.1.0`) delivers the dedicated **MyHOME Administration Sidepanel**, **Native Intercom (`MEDIA_ANNOUNCE` / `myhome.announce`) & `WHO = 22`-only Room Audio Zones**, **USB/Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**, **`WHO = 18` `F522`/`F523` Load Control**, **`WHO = 4` Central-Unit & Dial Hardening**, **Firmware-Aware `WHO = 1` Area Discovery**, and **Read-Only Gateway Capability Probing** — all validated with **100% statement test coverage**. Furthermore, **Phase 5 (Home Assistant Integration Quality Scale)** remains satisfied at the **🏆 Platinum Quality Scale** with strict `mypy` typing enforced with zero errors across all modules.
 
 ```mermaid
 gantt
@@ -54,21 +54,21 @@ gantt
     WHO 14 Lock Tracking, 4695 4-Zone CU & Climate Companions (#977, #995, #1000) :done, 2026-11-18, 2026-11-26
     Lossless Gzipped Bus Trace Recorder, 3488 Gateway & Zone-0 Pumps (#1039, #1040, #1046) :done, 2026-11-27, 2026-12-02
     HA 2026.12 Cover Slat Tilt Geometry & Security Hardening (#1072, v2.0.4) :done, 2026-12-03, 2026-12-08
-    section Delivered in v2.1.0 Integration Line
-    MyHOME Administration Sidepanel & Cover Deep-Links (#374, #1077, #1085, #1109) :done, 2026-11-22, 2026-12-14
+    section Delivered in v2.1.0
+    MyHOME Administration Sidepanel & Cover Deep-Links (#374, #1077, #1085, #1109, #1159) :done, 2026-11-22, 2026-12-20
     Native Intercom (MEDIA_ANNOUNCE / myhome.announce) & WHO 22 Room Zones (#1078, #1079, #1081) :done, 2026-12-08, 2026-12-14
     USB / Serial OpenZigBee Gateways — BTicino 3578 / Legrand 088328 (#233, #956) :done, 2026-12-08, 2026-12-14
-    WHO 18 F522/F523 Load Control, F460 LAN Guard & Standalone Lux (#1083, #1099, #1100) :done, 2026-12-09, 2026-12-14
+    WHO 18 F522/F523 Load Control, F460 LAN Guard & Standalone Lux (#1083, #1099, #1100, #1152) :done, 2026-12-09, 2026-12-19
     section Release Milestones
     Stable v2.0.0 – v2.0.4 on master (PR #232)                      :done, 2026-11-17, 2026-12-08
-    v2.1.0 Integration Line & GA Stabilization (chore/release-2.1.0) :active, 2026-12-09, 2026-12-20
+    Stable v2.1.0 on master (PR #1082)                              :done, 2026-12-09, 2026-12-20
 ```
 
 ---
 
 ## 📦 What is Shipped & Operational (v2.0.x & v2.1.0)
 
-The following table summarizes the completed architectural features and protocol subsystems verified across the `v2.0.x` stable releases and the `v2.1.0` integration line:
+The following table summarizes the completed architectural features and protocol subsystems verified across the `v2.0.x` and `v2.1.0` stable releases:
 
 | Priority / Feature | Subsystem | Implementation Status | Highlights |
 |---|---|---|---|
@@ -135,8 +135,8 @@ Legrand advanced shutter actuators (such as the `067557`, `LN4672M2`, and `F401`
 * **Interactive Live Bus Calibration Engine (#302, #319, #1035, #1077, #1109)**: Built-in `myhome.calibrate_cover` and `myhome.stop_cover_calibration` service actions with automatic stopwatch timing directly from on-wire frames, 1-click device (`homeassistant://`) and cutoff Repair (`/myhome?...`) deep-links straight into the MyHOME panel's **Calibration** view (replacing the legacy calibration `button` entities retired in `#1109`), reusable cover travel profiles across identical shutters, and a 60-second hardware cutoff safety guard with built-in Repairs fallback.
 * **Delivery Failure Motion Abort (#380)**: Immediately stops virtual movement and prevents phantom position advance when a cover frame is rejected or unconfirmed by the gateway.
 
-#### Delivered Administration Panel (#374, #1077, #1085, #1091, #1101, #1109):
-The dedicated **MyHOME Administration Sidepanel** is merged and shipped on the **`v2.1.0` integration line** (`chore/release-2.1.0`). See the [MyHOME Administration Sidepanel guide](docs/sidepanel.md) and [panel implementation status](docs/panel-status.md).
+#### Delivered Administration Panel (#374, #1077, #1085, #1091, #1101, #1109, #1137, #1151, #1159):
+The dedicated **MyHOME Administration Sidepanel** is shipped in **`v2.1.0`** on `master`. See the [MyHOME Administration Sidepanel guide](docs/sidepanel.md) and [panel implementation status](docs/panel-status.md).
 
 * **Asymmetric & Nonlinear Travel Profiles**: Configurable independent opening and closing durations plus optional tape-measure nonlinear curve refinement per cover or shared profile.
 * **Guided Calibration & Profiles**: Guided **Basic calibration**, tape refinement using saved times, reusable shared profiles with impact previews before saving, and unified wizard exit handling with 10-minute suspended-session retention (`#1101`).
@@ -201,14 +201,12 @@ graph LR
 
     subgraph Release["🌐 Release Lines"]
         U2["Stable v2.0.0 – v2.0.4 on master<br/>(Marketplace & HACS)"]
-        U3["v2.1.0 Integration Line<br/>(Sidepanel, Intercom, OpenZigBee 3578)"]
+        U3["Stable v2.1.0 on master<br/>(Sidepanel, Intercom, OpenZigBee 3578)"]
         P --> U2 --> U3
     end
 
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff;
-    classDef pending fill:#0277bd,stroke:#01579b,color:#ffffff;
-    class B,S,G,P,U2 done;
-    class U3 pending;
+    class B,S,G,P,U2,U3 done;
 ```
 
 ### 📋 Detailed Quality Scale Audit Summary
@@ -242,10 +240,10 @@ graph LR
 * **`inject-websession`**: Formally exempt (all communication operates over raw OpenWebNet binary/text TCP streams; no HTTP websession required).
 * **`strict-typing`**: Enforces `mypy --strict` with **0 errors across all integration modules**. Cascading type errors were eliminated alongside `OWNd`'s PEP 561 `py.typed` marker (PR #393), guarded in CI by `scripts/typing_ratchet.py`.
 
-#### 5. 🌐 Release Status: Stable v2.0.x & v2.1.0 Integration Line
+#### 5. 🌐 Release Status: Stable v2.1.0 on `master`
 
 * **Branding Assets (`brands`)**: Already in place. Light and dark local brand assets (`icon.png`, `icon@2x.png`, `logo.png`, `logo@2x.png`, and `dark_*.png`) are bundled in `custom_components/myhome/brand/` for Home Assistant 2026.8+ and the Home Assistant Marketplace (2026.11+), and the MyHOME icon and logo were also merged into `home-assistant/brands` in [`#2052`](https://github.com/home-assistant/brands/pull/2052); nothing is pending.
-* **Stable `v2.0.x` (`master`) & `v2.1.0` (`chore/release-2.1.0`)**: `PR #232` merged v2 into `master` for `v2.0.0` (`2026-11-17`), followed by `v2.0.1`–`v2.0.4` stability, protocol, and security releases. The active `chore/release-2.1.0` pre-release integration line (`OWNd==2.1.0`; requires Home Assistant 2026.8 or newer / Python 3.14) brings the MyHOME Administration Sidepanel, Native Intercom & `WHO = 22` room zones, USB/Serial OpenZigBee (`3578` / `088328`), and `WHO = 18` `F522`/`F523` load control toward `v2.1.0` GA.
+* **Stable `v2.0.x` & `v2.1.0` (`master`)**: `PR #232` merged v2 into `master` for `v2.0.0` (`2026-11-17`), followed by `v2.0.1`–`v2.0.4` stability, protocol, and security releases. **`v2.1.0`** (`PR #1082`, `OWNd==2.1.0`; requires Home Assistant 2026.8 or newer / Python 3.14) ships on `master` with the MyHOME Administration Sidepanel, Native Intercom & `WHO = 22` room zones, USB/Serial OpenZigBee (`3578` / `088328`), `WHO = 18` `F522`/`F523` load control, `WHO = 4` central-unit/dial hardening, firmware-aware `WHO = 1` area discovery, legacy `myhome.yaml` Repair diagnostics, and read-only gateway capability probing.
 
 ---
 

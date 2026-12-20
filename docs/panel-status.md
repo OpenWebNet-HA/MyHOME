@@ -8,16 +8,19 @@ and its upstream follow-up PRs
 [#1101](https://github.com/OpenWebNet-HA/MyHOME/pull/1101),
 [#1109](https://github.com/OpenWebNet-HA/MyHOME/pull/1109),
 [#1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114),
-[#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116), and
-[#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118)) are **merged on
-`chore/release-2.1.0`** (the `v2.1.0` integration line).
+[#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116),
+[#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118),
+[#1137](https://github.com/OpenWebNet-HA/MyHOME/pull/1137),
+[#1151](https://github.com/OpenWebNet-HA/MyHOME/pull/1151), and
+[#1159](https://github.com/OpenWebNet-HA/MyHOME/pull/1159)) are **shipped in
+`v2.1.0`** on `master`.
 Panel asset version: **0.43.0** (`PANEL_VERSION` in `custom_components/myhome/panel.py`).
 
-This page is the current implementation and validation status reference for the
-`v2.1.0` integration line. Versioned notes and mockup tables in older guides
+This page is the current implementation and validation status reference for
+`v2.1.0`. Versioned notes and mockup tables in older guides
 describe their stated historical baselines.
 
-## Implemented on `chore/release-2.1.0`
+## Implemented in `v2.1.0`
 
 | Area | Current behaviour |
 | --- | --- |
@@ -39,11 +42,11 @@ shared profile, not to a cover-only calibration destination.
 
 ## Merged work
 
-### Upstream integration (`OpenWebNet-HA/MyHOME`, `chore/release-2.1.0`)
+### Upstream integration (`OpenWebNet-HA/MyHOME`, `v2.1.0`)
 
 | PR | Delivered |
 | --- | --- |
-| [#374](https://github.com/OpenWebNet-HA/MyHOME/pull/374) | Dedicated MyHOME administration panel merged onto `chore/release-2.1.0` (consolidating fork PRs `#15`–`#24`, upstream `#977` alignment, and updated Figma cover illustrations). |
+| [#374](https://github.com/OpenWebNet-HA/MyHOME/pull/374) | Dedicated MyHOME administration panel shipped in `v2.1.0` (consolidating fork PRs `#15`–`#24`, upstream `#977` alignment, and updated Figma cover illustrations). |
 | [#1077](https://github.com/OpenWebNet-HA/MyHOME/pull/1077) | Hardened cover cutoff calibration guards, panel-governed cutoff Repair clearing, gateway-wide panel calibration contention guards, and panel-targeted cutoff Repair links. |
 | [#1085](https://github.com/OpenWebNet-HA/MyHOME/pull/1085) | Preserved Bus Monitor trace across tab switches and refreshes (500-frame UI buffer), WCAG 2.1 AA contrast across light/dark themes, **Gateway & hub** grouping, **All** category pill with search auto-expansion, locale normalization, and orphan cover-profile cleanup. |
 | [#1091](https://github.com/OpenWebNet-HA/MyHOME/pull/1091) | Calibration tab `#374` review follow-ups: motor stop before leaving, refused-start retries, revision-locked saves past unrelated edits, stale-revision refresh, filter-chip refit, and 44 px touch targets. |
@@ -52,6 +55,9 @@ shared profile, not to a cover-only calibration destination.
 | [#1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114) | Dedicated panel calibration session WHO 14 start/refusal and mid-session lock interruption guards, shared-bus `WHO = 2` calibration delegation, unload save-in-flight awaiting, `M >= 2` multi-minute cutoff window sync, and `myhome.stop_cover_calibration` hardening. |
 | [#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116) | Cover runtime hardening for nonlinear restore (`tilt` / relay-hold), `slat_tilt` `is_closed` preservation, and stop-before-nonlinear-move handling. |
 | [#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118) | Panel frontend lifecycle hygiene: deterministic `followKeyboard` listener teardown, `WeakRef`-backed calibration view registry cleanup, and scoped `<myhome-bus-card>` compatibility registration and versioning. |
+| [#1137](https://github.com/OpenWebNet-HA/MyHOME/pull/1137) | Hardened cutoff Repairs root-relative `/myhome?...` deep-links, fixed cached `<myhome-panel>` warm re-attach `_start()` ordering and `popstate` reconnect layer management, and verified `panel-tests` CI gates. |
+| [#1151](https://github.com/OpenWebNet-HA/MyHOME/pull/1151) | Scoped pending cover deep-link synthetic history layer pops to the exact URL and cold mounts, preventing URL-sync `popstate` Back-button traps. |
+| [#1159](https://github.com/OpenWebNet-HA/MyHOME/pull/1159) | Listed Home Assistant disabled covers that still reference a shared travel profile in the Calibration tab and allowed unlinking them cleanly so unused profiles can be deleted. |
 
 ### Fork development history (`xtimmy86x/MyHOME`, consolidated into `#374`)
 
@@ -75,8 +81,8 @@ not a PR intended for merge.
 
 ## Validation evidence
 
-- Every merged upstream PR on `chore/release-2.1.0` (`#374`, `#1077`, `#1085`,
-  `#1091`, `#1101`, `#1109`, `#1114`, `#1116`, `#1118`) passed CI across backend pytest (100%
+- Every merged upstream PR in `v2.1.0` (`#374`, `#1077`, `#1085`,
+  `#1091`, `#1101`, `#1109`, `#1114`, `#1116`, `#1118`, `#1137`, `#1151`, `#1159`) passed CI across backend pytest (100%
   line coverage), frontend JSDOM panel suites (including WCAG 2.1 AA contrast,
   Bus Monitor persistence, unified exit state matrices, and deep-link routing),
   strict typing, Ruff, hassfest, HACS validation, and Home Assistant
@@ -91,15 +97,14 @@ not a PR intended for merge.
   corrected source-travel case.
 - Automated and simulated results do not by themselves establish positioning
   accuracy across every physical installation; combined real-hardware validation
-  continues during the `v2.1.0bX` pre-release cycle.
+  continues across field deployments.
 
 ## Remaining work and scope limits
 
-1. **Combined physical validation (`v2.1.0` beta pass):** validate basic
+1. **Ongoing physical validation:** continue validating basic
    calibration with/without slats, tape refinement, profile assignment/unlinking,
    source/follower behaviour, shared updates, Stop, reconnect, deep-link
-   navigation, and intermediate-position accuracy on physical installations
-   ahead of `v2.1.0` GA.
+   navigation, and intermediate-position accuracy across physical installations.
 2. **Independent verification and preview-only flows:** the check performed inside
    geometry calibration is implemented. A separate check-only workflow is still
    follow-up work. The old path B profile-check and path C points-only designs
