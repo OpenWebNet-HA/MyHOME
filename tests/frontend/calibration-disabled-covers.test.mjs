@@ -324,6 +324,18 @@ describe("the section of disabled covers", () => {
     assert.equal(winner(row("cover.study_four").querySelector(".cal-row-main"), "cursor"), "default");
   });
 
+  test("the pointer over the row leaves «Scollega»'s border as it is; only the one on the button changes it", async () => {
+    const { row, unlink } = await open();
+    const css = cascadeCss.replace(/:hover\b/g, "[data-sim-hover]");
+    const border = (button) => winner(button, "border-color", css) || winner(button, "border", css).split(" solid ")[1];
+    const button = unlink("cover.study_four"), main = row("cover.study_four").querySelector(".cal-row-main");
+    const rest = border(button);
+    main.setAttribute("data-sim-hover", "");
+    assert.equal(border(button), rest);
+    button.setAttribute("data-sim-hover", "");
+    assert.equal(border(button), "var(--panel-accent)", "its own hover, as every button");
+  });
+
   test("a disabled cover without a name of its own is named by its device, in the row, the question and the notice", async () => {
     // Home Assistant names such an entity by its device (no registry name, no original name) and a disabled entity has no
     // state to give a friendly name: the overview's name is then its entity id.

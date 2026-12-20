@@ -2031,13 +2031,15 @@ details.cal-fold.is-closing[open] > summary .cal-help-chevron { transform: none;
 .cal-badge[data-status="verified"]:not([data-tone="warning"]) { color: var(--panel-success-text); }
 
 /* The covers disabled in Home Assistant that still use a profile: a section of their own, always the last of the list.
-   Its title is in line with the rows' icons (12 px in), its number drawn as the filter chips' count, the caption under it. */
+   Its title is in line with the rows' icons (12 px in), its number drawn as the filter chips' count (its grey taken
+   towards the text, to read well on its own fill in light and dark), the caption under it. */
 .cal-disabled:not(:first-child) { border-top: 1px solid var(--panel-border); }
 .cal-disabled-head { display: grid; gap: var(--cal-sp-4); padding: var(--cal-sp-16) var(--cal-sp-12) var(--cal-sp-12); border-bottom: 1px solid var(--panel-border); }
 .cal-disabled-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--cal-sp-8); margin: 0;
   font-size: var(--cal-fs-14); line-height: var(--cal-lh-14); font-weight: 600; color: var(--primary-text-color, #182b37); }
 .cal-disabled-title .count { padding: 0 6px; border-radius: 999px; font-size: var(--cal-fs-12); font-weight: 500; line-height: 14px;
-  background: color-mix(in srgb, var(--panel-text-2) 16%, var(--panel-surface)); color: var(--panel-text-2); }
+  background: color-mix(in srgb, var(--panel-text-2) 16%, var(--panel-surface));
+  color: color-mix(in srgb, var(--panel-text-2) 70%, var(--primary-text-color, #182b37)); }
 .cal-disabled-caption { margin: 0; }
 /* A disabled cover's row never opens: no pointer, no tint under it; its name and icon in the secondary grey. */
 .cal-row.is-disabled .cal-row-main { cursor: default; }
@@ -2045,6 +2047,7 @@ details.cal-fold.is-closing[open] > summary .cal-help-chevron { transform: none;
   .cal-row.is-disabled .cal-row-main:hover { background: transparent; }
   .cal-row.is-disabled .cal-row-main:hover .cal-profile-chip { border-color: color-mix(in srgb, var(--cal-chip) 20%, var(--panel-surface)); }
   .cal-row.is-disabled .cal-row-main:hover .cal-badge { border-color: var(--panel-border); }
+  .cal-row.is-disabled .cal-row-main:hover .cal-row-action:not(:hover, :disabled) { border-color: var(--panel-border); }
 }
 .cal-row.is-disabled .cal-row-name strong { color: var(--panel-text-2); }
 .cal-row.is-disabled .cal-row-icon { background: color-mix(in srgb, var(--panel-text-2) 10%, var(--panel-surface)); color: var(--panel-text-2); }

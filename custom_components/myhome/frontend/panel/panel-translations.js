@@ -622,7 +622,7 @@ export const translations = {
     calTabDisabledStatus: "Disabled",
     calTabUnlink: "Unlink",
     calTabUnlinkConfirm: "The cover {cover} will no longer use the profile “{profile}”. The profile remains available for the other covers. If you enable the cover again in Home Assistant, you will find it in this list.",
-    calTabUnlinkConflict: "Something changed in the meantime. I read the data again: press “Unlink” again.",
+    calTabUnlinkConflict: "Something changed in the meantime. The list is up to date now: press “Unlink” again.",
     calTabToMeasureHelp: "These covers estimate their position from default travel times: the estimate can be far off until you measure them.",
     calTabEmptyBody: "Calibration applies to covers whose position is estimated from travel times; those with a position sensor do not need it.",
     calTabHowItWorks: "How it works",
