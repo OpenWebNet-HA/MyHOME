@@ -2,7 +2,7 @@
 
 The **MyHOME** integration provides monitoring for dry contact interfaces, PIR motion sensors, security auxiliary contacts, zone-0 thermoregulation circulation pump actuators, and energy load-control actuators across OpenWebNet **WHO = 25**, **WHO = 1**, **WHO = 9**, **WHO = 4**, and **WHO = 18**.
 
-`WHO = 25` dry contacts (`3xxx`), `WHO = 1` motion detectors, and `WHO = 18` load-control actuators (`71#0`..`763#0`) are **automatically discovered from SCS bus traffic**, whereas `WHO = 9` auxiliary channels (`WHERE = 0..9`) require declaration in `/config/myhome.yaml` and `WHO = 4` zone-0 circulation pumps (`WHERE = 0#1`..`0#9`) are configured via the UI subentry flow or `/config/myhome.yaml`. Device presentation (such as choosing between a door sensor, window contact, or motion detector) can be configured directly in Home Assistant's UI settings.
+`WHO = 25` dry contacts (`3xxx`), `WHO = 1` motion detectors, and `WHO = 18` load-control actuators (`71#0`..`763#0`) are **automatically discovered from SCS bus traffic** (`WHO = 1` motion sensors can also be declared upfront or given a per-entity timeout override via the UI subentry flow or `/config/myhome.yaml`), whereas `WHO = 9` auxiliary channels (`WHERE = 0..9`) require declaration in `/config/myhome.yaml` and `WHO = 4` zone-0 circulation pumps (`WHERE = 0#1`..`0#9`) are configured via the UI subentry flow or `/config/myhome.yaml`. Device presentation (such as choosing between a door sensor, window contact, or motion detector) can be configured directly in Home Assistant's UI settings.
 
 ---
 
@@ -14,13 +14,36 @@ The **MyHOME** integration provides monitoring for dry contact interfaces, PIR m
 * **Auto-Discovery**: Automatically discovered from SCS bus events and registered `3xxx` startup sweeps (`*#25*3xxx##`).
 * **Address spelling**: an F455 (firmware 1.0.76) writes contacts 1 and 2 as `301` / `302` where an F461 (firmware 2.0.11) on the same bus and the WHO 25 specification write `31` / `32`; captures of an F454, an MH200N and an MH202 carry the short form, and the other gateway models have no capture of these contacts. `30N` is read as `3N`: new contacts are created as `31`, and a contact an F455 registered earlier as `301` keeps its entity and follows both spellings. On a shared bus a standby F455 therefore updates the primary's contact during a failover, and a follower's `301` that duplicates the primary's `31` is pruned at startup like any other duplicate. The status request is always written with the short spelling (`*#25*31##`), because the F461 answered the padded one with NACK while the F455 relays the short one.
 
-### 2. Motion / PIR Sensors (WHO = 1)
-* **Hardware**: Legrand `048822` / `067226`, BTicino `BMSE1001` / `K4659`, or standard SCS ceiling/wall motion sensors.
+### 2. Motion / PIR Sensors (WHO = 1 — Auto-Discovered, UI Subentry, or `myhome.yaml`)
+* **Hardware**: BTicino `HS4659` / `HC4659` / `HD4659` / `L4659N` / `N4659N` / `NT4659N` / `AM5659` / `K4659` (`OWN-DEV-0016`), `BMSE1001`, Legrand `048822` / `067225` / `067226` / `078485`, or standard SCS ceiling/wall motion sensors.
 * **Auto-Discovery**: Automatically discovered when movement broadcasts an event frame on `WHO = 1` (`*1*34*WHERE##` / `*1*39*WHERE##`).
-* **Occupancy Clearing**:
-  * **Stand-alone mode (`WHAT = 39`)**: Detectors that emit end-of-movement (`*1*39*WHERE##`, #777) clear immediately on `WHAT = 39` and use a 10-minute safety fallback during continuous occupancy so multi-minute gaps between `WHAT = 34` frames do not drop the state early.
-  * **Scenarios mode (no `WHAT = 39`)**: Detectors configured in Scenarios mode (such as the BTicino `K4659` Object `128`/`165`, #941) repeat `*1*34*WHERE##` once per configured `DIMENSION 7` time delay and go silent when movement stops; they clear via an exact timer at `DIMENSION 7 + 3 s` (default `303 s` before `DIMENSION 7` is reported) and adapt automatically if a longer repeat cycle is observed.
-* **Address**: a WHO 1 point address; an area-0 point with PL 1..9 is spelled in two digits (`04`), so `where: "0004"` in `myhome.yaml` is resolved to `04` and a `…-1-0004-motion` entity is moved to `…-1-04-motion` at startup (#147).
+* **Standalone Motion Sensors on Dedicated Unused Addresses (#1158)**: A PIR sensor such as a BTicino `HS4659` / `HC/HS/HD4659` / `L/N/NT4659N` configured in MyHOME_Suite as a *local presence sensor* (*Sensore di presenza locale* / *Stand alone presence sensor*) can be pointed point-to-point to an unused `WHO = 1` address where no light actuator exists (for example `A=10, PL=15` → `WHERE = 1015`) so it acts purely as a Home Assistant motion trigger. You can declare it upfront (or attach a custom timeout override to an already bus-discovered `WHO = 1` motion sensor) in two ways:
+  * **UI Configuration (Recommended)**: Navigate to **Settings → Devices & Services → MyHOME**, select your gateway entry, and click **Add motion sensor (WHO 1)**. Enter the `WHERE` address (e.g. `1015`, or `1015#4#02` behind an F422 bus interface), an optional friendly `name`, an optional `timeout` override in seconds (`5–3600`; leave blank for automatic device/fallback timing), and optional `inverted` polarity. Use **Reconfigure** on the subentry at any time to adjust or clear `timeout`. Adding a subentry for an address that was already auto-discovered from the bus attaches the configuration to the existing entity without duplicating it.
+  * **YAML Configuration (`/config/myhome.yaml`)**: Declare the sensor under `binary_sensor:` (`class: motion` is optional and defaulted automatically when `who: "1"`):
+
+```yaml
+# /config/myhome.yaml
+binary_sensor:
+  hallway_presence:
+    who: "1"
+    where: "1015"
+    name: Hallway Presence
+    class: motion
+    timeout: 60      # Optional: 5–3600 s override (wins over Dim 7 and fallback timers)
+    inverted: false  # Optional: default false
+```
+
+* **Occupancy Clearing & Timeout Precedence**:
+  * **Explicit `timeout` override (`5–3600` s)**: When set via the UI subentry or `myhome.yaml`, the configured `timeout` always wins over the device's `DIMENSION 7` value (`+3 s`), over the 10-minute `WHAT = 39` safety timeout, and over the 5-minute (`303 s`) default fallback — serving as a deterministic safety net if an end-of-movement frame is missed. If the gateway emits `WHAT = 39` (`*1*39*WHERE##`), the sensor still clears immediately without waiting for the override timer.
+  * **Stand-alone mode (`WHAT = 39`, no override)**: Detectors that emit end-of-movement (`*1*39*WHERE##`, #777) clear immediately on `WHAT = 39` and use a 10-minute safety fallback during continuous occupancy so multi-minute gaps between `WHAT = 34` frames do not drop the state early.
+  * **Scenarios mode (no `WHAT = 39`, no override)**: Detectors configured in Scenarios mode (such as the BTicino `K4659` Object `128`/`165`, #941) repeat `*1*34*WHERE##` once per configured `DIMENSION 7` time delay and go silent when movement stops; they clear via an exact timer at `DIMENSION 7 + 3 s` (default `303 s` before `DIMENSION 7` is reported) and adapt automatically if a longer repeat cycle is observed.
+* **Discovery Exclusion & `WHERE = 0` / `00` Replies on Unused Addresses**:
+  * Once a `WHO = 1` address is configured as a motion sensor (via the UI subentry or `myhome.yaml`), light discovery never proposes that address as a new `light` entity (unless a `light:` entry is also explicitly declared at the same address in `myhome.yaml`, preserving shared-address light + detector setups #777).
+  * Stand-alone PIR sensors on an address with no actuator answer point-to-point `DIMENSION 5` (PIR sensitivity), `DIMENSION 6` (illuminance), and `DIMENSION 7` (motion timeout) queries on the event session with an anonymous `WHERE = 0` or `WHERE = 00` address (or `00#4#<IF>` behind an F422 interface; `MH202` strips `#4#<IF>` and emits bare `WHERE = 0`), while the gateway returns an expected `NACK` (`*#*0##`) on the command session (or an immediate `ACK` on `L4686SDK`, `MH201`, and `MH202` before the ~140–170 ms event-session reply arrives). MyHOME attributes those anonymous replies back to the queried sensor, never treats them as general or area light on/off events, and handles the expected `NACK` at debug level without retries or error logs.
+* **Gateway & Hardware Caveats**:
+  * Legacy gateways `F453`, `F453AV`, and `MH200` (as well as `F450` and `H4684`) do **not** emit `WHAT = 39` (end of movement), making an explicit `timeout` override especially useful on those gateways. (`MH200` also translates presence as `WHAT = 32` and shifts illuminotecnica dimensions; `F450` and `H4684` drop `DIMENSION 5/6/7` queries.)
+  * An `HS4659` (`OWN-DEV-0016`) configured specifically as a *local presence sensor* (Object `119`, without daylight sensing) reports `0 lx` for `DIMENSION 6` (`*#1*0*6*0##`). If you also need live lux readings from the same sensor, configure it as a *Stand-alone daylight and presence sensor* (Object `168`) or *Scenarios daylight and presence sensor* (Object `128`); see [Sensors & Energy → Illuminance Lux Sensors](sensors.md#illuminance-lux-sensors-who-1).
+* **Address**: A `WHO = 1` point address (`APL`, or `APL#4#<IF>` behind an F422 bus interface); an area-0 point with PL `1..9` is spelled in two digits (`04`), so `where: "0004"` in `myhome.yaml` is resolved to `04` and a `…-1-0004-motion` entity is moved to `…-1-04-motion` at startup (#147). Broadcast addresses (`0` / `00`) are rejected.
 
 ### 3. Auxiliary Alarm Channels (WHO = 9 — Requires `myhome.yaml`)
 * **Hardware**: Auxiliary channels (`AUX 0`–`AUX 9`), technical transmitters (water leak, methane gas), or peripheral contacts linked to the burglar alarm central unit.
@@ -111,4 +134,4 @@ Every WHO = 25 dry contact and WHO = 9 auxiliary device exposes a per-device **I
 ## 🔄 Legacy YAML Note
 
 > [!NOTE]
-> `WHO = 25` dry contacts, `WHO = 1` motion sensors, and `WHO = 18` load-control actuators (`Dimension 71`) are discovered dynamically from the SCS bus, `WHO = 9` auxiliary channels are declared under `binary_sensor:` in `/config/myhome.yaml` (and cached into the gateway's config entry options on startup), and `WHO = 4` zone-0 circulation pumps (`0#1`..`0#9`) are added via the UI subentry flow or under `binary_sensor:` in `/config/myhome.yaml`. For migrating pre-v0.9 `configuration.yaml` files, see the [Legacy YAML Migration Guide](../migration/legacy-yaml.md).
+> `WHO = 25` dry contacts, `WHO = 1` motion sensors, and `WHO = 18` load-control actuators (`Dimension 71`) are discovered dynamically from the SCS bus (`WHO = 1` motion sensors can also be added or configured with a custom timeout override via the **Add motion sensor (WHO 1)** UI subentry flow or under `binary_sensor:` in `/config/myhome.yaml`), `WHO = 9` auxiliary channels are declared under `binary_sensor:` in `/config/myhome.yaml` (and cached into the gateway's config entry options on startup), and `WHO = 4` zone-0 circulation pumps (`0#1`..`0#9`) are added via the UI subentry flow or under `binary_sensor:` in `/config/myhome.yaml`. For migrating pre-v0.9 `configuration.yaml` files, see the [Legacy YAML Migration Guide](../migration/legacy-yaml.md).
