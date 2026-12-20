@@ -4091,7 +4091,7 @@ version (<strong>0.43.0</strong>) are independent version numbers.</p>
 </table>
 <p>The last row abbreviates the six full <code>myhome/bus_monitor/*</code> command names.
 This document specifies inventory, cover profiles, and cover calibration; bus schemas remain in
-<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/websocket.py"><code>websocket.py</code></a>. Sending a bus frame
+<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/master/custom_components/myhome/websocket.py"><code>websocket.py</code></a>. Sending a bus frame
 is a physical operation and is not governed by the profile-write guarantees below.</p>
 <h2 id="inventory">Inventory<a class="headerlink" href="#inventory" title="Permanent link">&para;</a></h2>
 <div class="language-json highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="p">{</span><span class="nt">"id"</span><span class="p">:</span><span class="mi">1</span><span class="p">,</span><span class="nt">"type"</span><span class="p">:</span><span class="s2">"myhome/panel/inventory"</span><span class="p">}</span>
@@ -4585,13 +4585,13 @@ responses. Closing the dialog does not cancel an accepted storage write. Native
 registry subscriptions and the bus stream have their own cleanup functions.</p>
 <h2 id="evidence-and-verification">Evidence and verification<a class="headerlink" href="#evidence-and-verification" title="Permanent link">&para;</a></h2>
 <p>The source of truth for this reference is
-<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/cover_profiles.py"><code>cover_profiles.py</code></a>,
-<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/panel.py"><code>panel.py</code></a> and the
-<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/custom_components/myhome/frontend/panel/panel-cover-profiles.js">profile editor</a>.
+<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/master/custom_components/myhome/cover_profiles.py"><code>cover_profiles.py</code></a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/master/custom_components/myhome/panel.py"><code>panel.py</code></a> and the
+<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/master/custom_components/myhome/frontend/panel/panel-cover-profiles.js">profile editor</a>.
 Existing executable examples and regressions are in
-<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/tests/test_cover_profiles.py"><code>test_cover_profiles.py</code></a>,
-<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/tests/test_panel.py"><code>test_panel.py</code></a> and
-<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/tests/frontend/panel.test.mjs"><code>panel.test.mjs</code></a>.</p>
+<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/master/tests/test_cover_profiles.py"><code>test_cover_profiles.py</code></a>,
+<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/master/tests/test_panel.py"><code>test_panel.py</code></a> and
+<a href="https://github.com/OpenWebNet-HA/MyHOME/blob/master/tests/frontend/panel.test.mjs"><code>panel.test.mjs</code></a>.</p>
 <p>They cover authenticated WebSocket validation, actual storage migration/failure,
 gateway ownership, revision races, profile deletion, rename/restart persistence,
 directional timing, in-flight stops and editor drafts/lifecycle. They do not yet

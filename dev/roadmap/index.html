@@ -2374,10 +2374,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#current-delivery-status-v20x-stable-v210-integration-line" class="md-nav__link">
+  <a href="#current-delivery-status-v210-stable-on-master" class="md-nav__link">
     <span class="md-ellipsis">
       
-        🗺️ Current Delivery Status (v2.0.x Stable &amp; v2.1.0 Integration Line)
+        🗺️ Current Delivery Status (v2.1.0 Stable on master)
       
     </span>
   </a>
@@ -2566,10 +2566,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#current-delivery-status-v20x-stable-v210-integration-line" class="md-nav__link">
+  <a href="#current-delivery-status-v210-stable-on-master" class="md-nav__link">
     <span class="md-ellipsis">
       
-        🗺️ Current Delivery Status (v2.0.x Stable &amp; v2.1.0 Integration Line)
+        🗺️ Current Delivery Status (v2.1.0 Stable on master)
       
     </span>
   </a>
@@ -2743,8 +2743,8 @@
 <p>For release-by-release changelogs, download assets, and direct GitHub compare links across published versions, see <a href="https://github.com/OpenWebNet-HA/MyHOME/releases"><strong>GitHub Releases</strong></a>.</p>
 </div>
 <hr />
-<h2 id="current-delivery-status-v20x-stable-v210-integration-line">🗺️ Current Delivery Status (v2.0.x Stable &amp; v2.1.0 Integration Line)<a class="headerlink" href="#current-delivery-status-v20x-stable-v210-integration-line" title="Permanent link">&para;</a></h2>
-<p>The major architectural milestones originally planned across Phases 1 through 4 shipped across <strong><code>v2.0.0</code> – <code>v2.0.4</code></strong> on <code>master</code>, and the <strong><code>v2.1.0</code> integration line</strong> (<code>chore/release-2.1.0</code>, pinned to <code>OWNd==2.1.0</code>) delivers the dedicated <strong>MyHOME Administration Sidepanel</strong>, <strong>Native Intercom (<code>MEDIA_ANNOUNCE</code> / <code>myhome.announce</code>) &amp; <code>WHO = 22</code>-only Room Audio Zones</strong>, <strong>USB/Serial OpenZigBee Gateways (<code>BTicino 3578</code> / <code>Legrand 088328</code>)</strong>, and <strong><code>WHO = 18</code> <code>F522</code>/<code>F523</code> Load Control</strong> — all validated with <strong>100% statement test coverage</strong>.</p>
+<h2 id="current-delivery-status-v210-stable-on-master">🗺️ Current Delivery Status (v2.1.0 Stable on <code>master</code>)<a class="headerlink" href="#current-delivery-status-v210-stable-on-master" title="Permanent link">&para;</a></h2>
+<p>The major architectural milestones originally planned across Phases 1 through 4 shipped across <strong><code>v2.0.0</code> – <code>v2.0.4</code></strong>, and <strong><code>v2.1.0</code></strong> on <code>master</code> (pinned to <code>OWNd==2.1.0</code>) delivers the dedicated <strong>MyHOME Administration Sidepanel</strong>, <strong>Native Intercom (<code>MEDIA_ANNOUNCE</code> / <code>myhome.announce</code>) &amp; <code>WHO = 22</code>-only Room Audio Zones</strong>, <strong>USB/Serial OpenZigBee Gateways (<code>BTicino 3578</code> / <code>Legrand 088328</code>)</strong>, <strong><code>WHO = 18</code> <code>F522</code>/<code>F523</code> Load Control</strong>, <strong><code>WHO = 4</code> Central-Unit &amp; Dial Hardening</strong>, <strong>Firmware-Aware <code>WHO = 1</code> Area Discovery</strong>, and <strong>Read-Only Gateway Capability Probing</strong> — all validated with <strong>100% statement test coverage</strong>.</p>
 <pre class="mermaid"><code>gantt
     title MyHOME Integration Status &amp; Roadmap
     dateFormat  YYYY-MM-DD
@@ -2800,17 +2800,17 @@
     WHO 14 Lock Tracking, 4695 4-Zone CU &amp; Climate Companions (#977, #995, #1000) :done, 2026-11-18, 2026-11-26
     Lossless Gzipped Bus Trace Recorder, 3488 Gateway &amp; Zone-0 Pumps (#1039, #1040, #1046) :done, 2026-11-27, 2026-12-02
     HA 2026.12 Cover Slat Tilt Geometry &amp; Security Hardening (#1072, v2.0.4) :done, 2026-12-03, 2026-12-08
-    section Delivered in v2.1.0 Integration Line
-    MyHOME Administration Sidepanel &amp; Cover Deep-Links (#374, #1077, #1085, #1109) :done, 2026-11-22, 2026-12-14
+    section Delivered in v2.1.0
+    MyHOME Administration Sidepanel &amp; Cover Deep-Links (#374, #1077, #1085, #1109, #1159) :done, 2026-11-22, 2026-12-20
     Native Intercom (MEDIA_ANNOUNCE / myhome.announce) &amp; WHO 22 Room Zones (#1078, #1079, #1081) :done, 2026-12-08, 2026-12-14
     USB / Serial OpenZigBee Gateways — BTicino 3578 / Legrand 088328 (#233, #956) :done, 2026-12-08, 2026-12-14
-    WHO 18 F522/F523 Load Control, F460 LAN Guard &amp; Standalone Lux (#1083, #1099, #1100) :done, 2026-12-09, 2026-12-14
+    WHO 18 F522/F523 Load Control, F460 LAN Guard &amp; Standalone Lux (#1083, #1099, #1100, #1152) :done, 2026-12-09, 2026-12-19
     section Release Milestones
     Stable v2.0.0 – v2.0.4 on master :done, 2026-11-17, 2026-12-08
-    v2.1.0 Integration Line &amp; GA Stabilization (chore/release-2.1.0) :active, 2026-12-09, 2026-12-20</code></pre>
+    Stable v2.1.0 on master (PR #1082) :done, 2026-12-09, 2026-12-20</code></pre>
 <hr />
 <h2 id="what-is-shipped-operational-v20x-v210">📦 What is Shipped &amp; Operational (v2.0.x &amp; v2.1.0)<a class="headerlink" href="#what-is-shipped-operational-v20x-v210" title="Permanent link">&para;</a></h2>
-<p>The following table summarizes the completed architectural features and protocol subsystems verified across the <code>v2.0.x</code> stable releases and the <code>v2.1.0</code> integration line:</p>
+<p>The following table summarizes the completed architectural features and protocol subsystems verified across the <code>v2.0.x</code> and <code>v2.1.0</code> stable releases:</p>
 <table>
 <thead>
 <tr>
