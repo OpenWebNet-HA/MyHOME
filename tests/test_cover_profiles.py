@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import voluptuous as vol
 from aiohttp.resolver import ThreadedResolver
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import CoreState
 from homeassistant.exceptions import (
     HomeAssistantError,
@@ -1180,6 +1180,11 @@ async def test_disabled_cover_unlink_keeps_the_gateway_checks(hass, plant):
     with pytest.raises(ProfileError, match="cover_unavailable"):
         await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
     plant.entries[0].mock_state(hass, ConfigEntryState.LOADED)
+    # A gateway disabled in Home Assistant, whatever its state.
+    object.__setattr__(plant.entries[0], "disabled_by", ConfigEntryDisabler.USER)
+    with pytest.raises(ProfileError, match="cover_unavailable"):
+        await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    object.__setattr__(plant.entries[0], "disabled_by", None)
     assert store.data["assignments"][unique] == profile_id
     assert store.data["revision"] == 2
     await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
