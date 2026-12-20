@@ -155,11 +155,13 @@ Translation catalogs (`custom_components/myhome/translations/`) are subject to t
 ### Crowdin Integration & Continuous Localization
 Community translations are managed through **Crowdin** and synchronized via `.github/workflows/crowdin.yml`:
 
-* **Required Repository Secrets**:
+* **Required Repository Secrets & Settings**:
     * `CROWDIN_PROJECT_ID`: The numeric Crowdin project identifier.
-    * `CROWDIN_PERSONAL_TOKEN`: An account personal access token with translation project permissions.
-* **One-Time Translation Seeding**: On initial repository setup, maintainers trigger `workflow_dispatch` with `upload_translations: true`. This populates Crowdin's translation memory with the existing base translations from `nl.json`, `fr.json`, and `it.json`.
+    * `CROWDIN_PERSONAL_TOKEN`: A Crowdin Personal Access Token with project/translation permissions.
+    * `CROWDIN_GH_TOKEN` *(optional, recommended)*: A fine-grained GitHub PAT scoped solely to `OpenWebNet-HA/MyHOME` (`Contents: Read and write`, `Pull requests: Read and write`). When set, `crowdin/github-action` uses it via `GH_TOKEN` so automated translation PRs immediately trigger all required status checks on `master`; when omitted, the workflow falls back to `GITHUB_TOKEN` (requiring a maintainer to close and reopen the PR to run required checks).
+    * **Workflow PR Permission**: Enable **Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to create and approve pull requests"**.
+* **One-Time Translation Seeding**: On initial repository setup, maintainers trigger `workflow_dispatch` with `upload_sources: true`, `upload_translations: true`, and `download_translations: false`. The workflow passes `auto_approve_imported: true` and `import_eq_suggestions: true` during seeding so existing `nl.json`, `fr.json`, and `it.json` translations — including terms identical to English such as `MyHOME`, `Gateway`, `Password`, and `Port` — are imported as approved strings.
 * **Push to Branch (`master`)**: Pushing changes to `strings.json` or `en.json` on `master` automatically uploads updated English sources to Crowdin.
-* **Scheduled / Dispatch Pull Requests**: Weekly scheduled jobs (Sundays at 02:00 UTC) download only **approved** translations (`export_only_approved: true`) and omit incomplete strings (`skip_untranslated_strings: true`). This ensures untranslated keys cleanly fall back to Home Assistant's runtime English fallback rather than overwriting catalogs with English source duplicates. Downloads push to a scoped branch (`l10n_crowdin_v2`) and open clean PRs targeting `master`.
+* **Scheduled / Dispatch Pull Requests**: Weekly scheduled jobs (Sundays at 02:00 UTC) download only complete catalogs (`skip_untranslated_files: true`) with `export_only_approved: true` and `skip_untranslated_strings: false`. Skipping incomplete files prevents partially translated new languages from failing the strict 100% key-parity CI gate (`scripts/manage_translations.py check` and `scripts/verify_ha_standards.py`), while `crowdin.yml` maps Home Assistant's regional/script codes (`en-GB`, `es-419`, `pt-BR`, `sr-Latn`, `zh-Hans`, `zh-Hant`) so regional locales never collide with base files like `en.json`. Downloads push to `l10n_crowdin_v2` and open clean PRs targeting `master`.
 
 

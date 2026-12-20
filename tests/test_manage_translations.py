@@ -7,8 +7,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from scripts.manage_translations import (
+    REPO_ROOT,
     audit_status,
     extract_key_paths,
     extract_leaf_values,
@@ -412,3 +414,59 @@ def test_main_cli_dispatch() -> None:
         "scripts.manage_translations.sync_en", return_value=True
     ), patch("scripts.manage_translations.audit_status", return_value=0):
         assert main() == 0
+
+
+def test_crowdin_config_maps_ha_regional_locales() -> None:
+    """crowdin.yml preserves HA regional/script codes and never collides with en.json."""
+    config = yaml.safe_load((REPO_ROOT / "crowdin.yml").read_text(encoding="utf-8"))
+    assert config["project_id_env"] == "CROWDIN_PROJECT_ID"
+    assert config["api_token_env"] == "CROWDIN_PERSONAL_TOKEN"
+
+    files = config["files"]
+    assert len(files) == 1
+    entry = files[0]
+    assert entry["source"] == "/custom_components/myhome/translations/en.json"
+    assert entry["translation"] == "/custom_components/myhome/translations/%two_letters_code%.json"
+    assert entry["languages_mapping"]["two_letters_code"] == {
+        "en-GB": "en-GB",
+        "es-419": "es-419",
+        "pt-BR": "pt-BR",
+        "sr-CS": "sr-Latn",
+        "zh-CN": "zh-Hans",
+        "zh-TW": "zh-Hant",
+    }
+
+
+def test_crowdin_workflow_hardening_invariants() -> None:
+    """Crowdin workflow seeds safely, respects 100% parity CI, and supports GH_TOKEN."""
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "crowdin.yml").read_text(encoding="utf-8")
+    )
+    triggers = workflow.get("on", workflow.get(True))
+    assert triggers["push"]["branches"] == ["master"]
+    assert triggers["workflow_dispatch"]["inputs"]["download_translations"]["default"] is False
+
+    steps = workflow["jobs"]["crowdin"]["steps"]
+    checkout_step = next(step for step in steps if step["name"] == "Checkout repository")
+    assert checkout_step["with"]["persist-credentials"] is False
+
+    crowdin_step = next(step for step in steps if step["name"] == "Crowdin Action")
+    crowdin_with = crowdin_step["with"]
+    assert (
+        crowdin_with["auto_approve_imported"]
+        == "${{ github.event_name == 'workflow_dispatch' && inputs.upload_translations }}"
+    )
+    assert (
+        crowdin_with["import_eq_suggestions"]
+        == "${{ github.event_name == 'workflow_dispatch' && inputs.upload_translations }}"
+    )
+    assert crowdin_with["skip_untranslated_files"] is True
+    assert crowdin_with["skip_untranslated_strings"] is False
+    assert crowdin_with["export_only_approved"] is True
+    assert crowdin_with["pull_request_base_branch_name"] == "master"
+
+    crowdin_env = crowdin_step["env"]
+    assert crowdin_env["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    assert crowdin_env["GH_TOKEN"] == "${{ secrets.CROWDIN_GH_TOKEN }}"
+    assert crowdin_env["CROWDIN_PROJECT_ID"] == "${{ secrets.CROWDIN_PROJECT_ID }}"
+    assert crowdin_env["CROWDIN_PERSONAL_TOKEN"] == "${{ secrets.CROWDIN_PERSONAL_TOKEN }}"

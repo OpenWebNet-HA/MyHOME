@@ -9,3 +9,13 @@ preserve_hierarchy: true
 files:
   - source: /custom_components/myhome/translations/en.json
     translation: /custom_components/myhome/translations/%two_letters_code%.json
+    languages_mapping:
+      two_letters_code:
+        # Preserve Home Assistant regional/script codes so regional translations
+        # never overwrite en.json or emit hassfest-invalid filenames (e.g. zh.json).
+        en-GB: en-GB
+        es-419: es-419
+        pt-BR: pt-BR
+        sr-CS: sr-Latn
+        zh-CN: zh-Hans
+        zh-TW: zh-Hant
