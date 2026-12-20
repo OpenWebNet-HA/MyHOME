@@ -463,13 +463,16 @@ async def write_profile(hass: Any, msg: dict[str, Any], *, calibration: Any=None
             raise ProfileError("cover_unavailable")
         current = snapshot(hass, store, entry, entity)
         # A cover disabled in Home Assistant can only be unlinked from its profile, so that the profile can be
-        # deleted; every other write on it stays refused. Its gateway must be loaded and enabled.
+        # deleted; every other write on it stays refused. Its gateway must be loaded and enabled. An advanced cover
+        # still bound keeps its own refusal: no profile is ever applied to it.
         unlink_disabled = bool(msg["action"] == "assign" and msg.get("profile_id") is None
-                               and entity.disabled_by is not None
+                               and entity.disabled_by is not None and current["reason"] == "cover_unavailable"
                                and entry.state is ConfigEntryState.LOADED and entry.disabled_by is None)
         if not current["writable"] and not unlink_disabled:
             raise ProfileError(current["reason"])
-        # A disabled cover usually has no runtime object: then there is nothing of its own to ask.
+        # This asks the calibration hub of the whole gateway, through the cover's runtime object. A disabled cover
+        # usually has none: the check is skipped, and its unlinking is safe, as a native calibration saves its times
+        # under this same lock, on the data as they are then.
         cover = store.covers.get(entity.unique_id)
         if cover is not None and cover.native_calibration_busy():
             raise ProfileError("calibration_busy")

@@ -1186,6 +1186,24 @@ async def test_disabled_cover_unlink_keeps_the_gateway_checks(hass, plant):
     assert unique not in store.data["assignments"]
 
 
+async def test_disabled_advanced_cover_refuses_unlinking_while_still_bound(hass, plant):
+    store, profile_id = await _disabled_follower(hass, plant)
+    unique, cover = plant.records[1].unique_id, plant.covers[1]
+    before = copy.deepcopy(store.data)
+    # Just disabled, its runtime object still there: the hardware gives its position, no profile is applied to it.
+    store.covers[unique] = cover
+    cover._advanced = True
+    with patch.object(cover, "async_apply_cover_profile") as apply, pytest.raises(ProfileError, match="advanced_cover"):
+        await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    apply.assert_not_called()
+    assert store.data == before
+    assert store.data["assignments"][unique] == profile_id
+    # Once unloaded it is unlinked as any other disabled cover.
+    store.covers.pop(unique)
+    await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    assert unique not in store.data["assignments"]
+
+
 async def test_enabled_but_offline_cover_still_refuses_unlinking(hass, plant):
     first = await write_profile(hass, message(plant))
     plant.gateways[0].available = False
