@@ -4264,7 +4264,10 @@ Clients must use the new entity ID after a rename; the old request target is inv
 not imply writability. Advanced covers are readable but return
 <code>writable:false, reason:"advanced_cover"</code>; their displayed timed values do not
 control hardware position feedback. Offline, unloaded and disabled targets are
-read-only with <code>cover_unavailable</code>.</p>
+read-only with <code>cover_unavailable</code>, with one exception: a cover disabled in Home
+Assistant, on a loaded and enabled gateway, accepts <code>action: "assign"</code> with
+<code>profile_id: null</code>, so that the profile it still follows can be deleted. Every
+other write on it, assigning a profile included, keeps <code>cover_unavailable</code>.</p>
 <h2 id="per-direction-provenance-0160">Per-direction provenance (0.16.0)<a class="headerlink" href="#per-direction-provenance-0160" title="Permanent link">&para;</a></h2>
 <p>Each profile includes <code>provenance.opening</code> and <code>provenance.closing</code>. Each contains:</p>
 <table>
@@ -4343,7 +4346,8 @@ two equal times. Mixing legacy and directional fields is invalid.</p>
 </span></code></pre></div>
 <div class="language-json highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="p">{</span><span class="nt">"id"</span><span class="p">:</span><span class="mi">6</span><span class="p">,</span><span class="nt">"type"</span><span class="p">:</span><span class="s2">"myhome/cover_profiles/write"</span><span class="p">,</span><span class="nt">"entry_id"</span><span class="p">:</span><span class="s2">"ENTRY"</span><span class="p">,</span><span class="nt">"entity_id"</span><span class="p">:</span><span class="s2">"cover.bedroom"</span><span class="p">,</span><span class="nt">"revision"</span><span class="p">:</span><span class="mi">7</span><span class="p">,</span><span class="nt">"action"</span><span class="p">:</span><span class="s2">"assign"</span><span class="p">,</span><span class="nt">"profile_id"</span><span class="p">:</span><span class="kc">null</span><span class="p">}</span>
 </span></code></pre></div>
-<p>A non-null ID must exist on this gateway. Null removes the target assignment and
+<p>A non-null ID must exist on this gateway. Null removes the target assignment (also
+on a cover disabled in Home Assistant, see above) and
 restores any stored <code>native_fallbacks</code> entry (from <code>myhome.calibrate_cover</code> /
 <code>myhome.set_cover_travel_time</code>), or otherwise its YAML/default <code>travel_time</code> in
 both directions. Neither action deletes a profile. Personal directional overrides

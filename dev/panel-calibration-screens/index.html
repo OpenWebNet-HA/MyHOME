@@ -2035,10 +2035,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#calibration-view-t-01t-05" class="md-nav__link">
+  <a href="#calibration-view-t-01t-05-t-09" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Calibration view (T-01…T-05)
+        Calibration view (T-01…T-05, T-09)
       
     </span>
   </a>
@@ -2583,10 +2583,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#calibration-view-t-01t-05" class="md-nav__link">
+  <a href="#calibration-view-t-01t-05-t-09" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Calibration view (T-01…T-05)
+        Calibration view (T-01…T-05, T-09)
       
     </span>
   </a>
@@ -2848,7 +2848,7 @@ the texts it uses and the message it sends.</p>
 <p>The wizard never builds a WebSocket message itself. <code>LiveCalibrationGateway</code> extends the <code>CoverCalibration</code> engine of
 the profile dialog and only replaces its drawing, so subscriptions, heartbeats, reconnection, take control (two taps
 while the owner is present), Cancel and the per-tab identity are the ones already documented and tested.</p>
-<h2 id="calibration-view-t-01t-05">Calibration view (T-01…T-05)<a class="headerlink" href="#calibration-view-t-01t-05" title="Permanent link">&para;</a></h2>
+<h2 id="calibration-view-t-01t-05-t-09">Calibration view (T-01…T-05, T-09)<a class="headerlink" href="#calibration-view-t-01t-05-t-09" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
@@ -2888,6 +2888,12 @@ while the owner is present), Cancel and the per-tab identity are the ones alread
 <td>Row expanded in place: three blocks of at most 360 px (values in use, last measurement and method, profile and who else follows it), in columns while they fit; notes in one shared style (<code>.cal-note</code>), including where the times of a never measured cover come from (defaults or YAML); each block ends with its own action, left-aligned 20 px under its content: values → Fine-tune (only with measured rolls), last measurement → Remeasure or Measure, profile → Assign profile</td>
 <td>overview <code>effective</code> values, origin and provenance</td>
 <td><code>calTabValues</code>, <code>calTabSlats*</code>, <code>calTabMethod_*</code>, <code>calTabFollowers*</code>, <code>wiz_T093</code>, <code>wiz_T094</code>, <code>wiz_T041</code>, <code>wiz_T105</code>, <code>wiz_T106</code>, T377, T378</td>
+</tr>
+<tr>
+<td>T-09 disabled</td>
+<td>Covers disabled in Home Assistant that still follow a profile, in their own section always at the bottom of the list (every gateway, by name, 2 before 10; filters, sort, search and counts ignore them; hidden when empty): greyed name, Disabled status, the profile chip and one action, Unlink, which asks in line under the row (Cancel / Unlink profile) and then shows the usual unlinked notice; also on the profile's source cover; off while a calibration holds the gateway, or while the gateway is disabled or not loaded</td>
+<td>overview <code>disabled_by</code>, <code>profile_id</code>; write <code>assign</code> with <code>profile_id: null</code></td>
+<td><code>calTabDisabled*</code>, <code>calTabUnlink*</code>, <code>wiz_T406</code>, <code>wiz_T407</code></td>
 </tr>
 </tbody>
 </table>
