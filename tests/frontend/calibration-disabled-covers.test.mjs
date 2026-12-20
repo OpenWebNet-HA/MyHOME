@@ -179,6 +179,26 @@ describe("the section of disabled covers", () => {
     assert.equal(section(), null);
   });
 
+  test("Escape with a ⋮ menu open over the question closes the menu first, then the question", async () => {
+    const { root, tab, unlink, confirm } = await open();
+    const menu = () => tab().querySelector(".cal-menu:not([hidden])");
+    const escape = async () => {
+      root.activeElement.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, composed: true })); await tick();
+    };
+    unlink("cover.study_four").click(); await tick();
+    const more = tab().querySelector('[data-action="cal-tab-menu"]'), id = more.dataset.id;
+    more.click(); await tick();
+    assert.ok(menu(), "the menu is open");
+    assert.ok(confirm(), "opening it leaves the question");
+    await escape();
+    assert.equal(menu(), null, "the menu closes first");
+    assert.ok(confirm(), "the question is still there");
+    assert.deepEqual([root.activeElement.dataset.action, root.activeElement.dataset.id], ["cal-tab-menu", id], "the focus back on its ⋮");
+    await escape();
+    assert.equal(confirm(), null, "a second Escape closes the question");
+    assert.equal(root.activeElement, unlink("cover.study_four"));
+  });
+
   test("a refusal under the row: another change saved meanwhile reads the data again, «Scollega» on again; the gateway reserved", async () => {
     const { backend, row, unlink, confirm } = await open();
     const callWS = backend.hass.callWS;

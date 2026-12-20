@@ -2290,8 +2290,9 @@ export class CalibrationTab {
       this._pageTabTo(event.key === "Home" ? "overview" : event.key === "End" ? "details" : this._view().tab === "details" ? "overview" : "details");
       return;
     }
-    // Escape closes the question of «Scollega» (never while it writes), the focus back on its «Scollega».
-    if (this._unlink?.asking && !this._page && !this._assign && this._mode.kind === "list" && event.key === "Escape") {
+    // Escape closes the question of «Scollega» (never while it writes), the focus back on its «Scollega»; a ⋮ menu open
+    // meanwhile closes first (below).
+    if (this._unlink?.asking && this._menu === null && !this._page && !this._assign && this._mode.kind === "list" && event.key === "Escape") {
       event.preventDefault();
       this._unlinkAction("cal-tab-disabled-cancel", this._unlink.key);
       return;
