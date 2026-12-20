@@ -119,7 +119,10 @@ from .gateway import MyHOMEGatewayHandler
 from .gateway_sessions import RECENT_ACKED_DIMENSION_WINDOW_S
 from .ignored import IgnoredAddresses
 from .migrate import _carry_entity_customisations
-from .motion_sensor import has_motion_sensor_subentry, load_motion_sensor_subentries
+from .motion_sensor import (
+    load_motion_sensor_subentries,
+    prune_stale_configured_motion_sensors,
+)
 from .myhome_device import (
     MyHOMEEntity,
     bind_entity_lifecycle,
@@ -376,6 +379,7 @@ async def async_setup_entry(
         return True
     load_thermo_switch_subentries(config_entry, runtime.platforms)
     load_motion_sensor_subentries(config_entry, runtime.platforms)
+    prune_stale_configured_motion_sensors(hass, config_entry, runtime.platforms)
     gateway = runtime.gateway
     entry_mac = str(config_entry.data[CONF_MAC])
     _migrate_temperature_unique_ids(
@@ -1812,16 +1816,6 @@ async def async_setup_entry(
         classified = classify_binary_sensor_registry_entry(ent, gateway.mac, entry_mac)
         if classified is None or classified[0] != "1":
             continue
-        ent_sub_id = getattr(ent, "config_subentry_id", None)
-        if isinstance(ent_sub_id, str) and ent_sub_id:
-            ent_addr = Address.from_device_id(classified[1])
-            if not has_motion_sensor_subentry(
-                config_entry,
-                ent_addr.clean_where,
-                ent_addr.interface,
-                subentry_id=ent_sub_id,
-            ):
-                continue
         _maybe_probe_motion_illuminance(classified[1])
 
     configured_binary_sensors = runtime.platforms.get("binary_sensor", {})
@@ -2870,6 +2864,27 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
             self._where,
         )
 
+    def _schedule_deferred_refusal_check(
+        self,
+        written: asyncio.Future[Any],
+        readings_before: int,
+        served_by: Any,
+        asked_on: Any,
+    ) -> None:
+        """Defer latching refusal until the post-ACK / fast-NACK anonymous reply window expires."""
+        handle: asyncio.TimerHandle
+
+        def _on_timeout() -> None:
+            if handle in self._empty_ack_refusal_handles:
+                self._empty_ack_refusal_handles.remove(handle)
+            self._latch_refusal_if_silent(written, readings_before, served_by, asked_on)
+
+        handle = asyncio.get_running_loop().call_later(
+            RECENT_ACKED_DIMENSION_WINDOW_S + 0.05,
+            _on_timeout,
+        )
+        self._empty_ack_refusal_handles.append(handle)
+
     def _poll_read_done(
         self,
         written: asyncio.Future[Any],
@@ -2880,33 +2895,39 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
         """Latch refusal when a poll NACKed/timed out (or empty-ACKed) with no reading received.
 
         Stand-alone detectors answer on the event session with ``WHERE=0 / 00 / 00#4#IF`` ~165 ms
-        after TX — either before a ~2 s command-session NACK or shortly after an immediate empty
-        ACK (``_empty_reply=True`` on MH202, MH201, L4686SDK). Responsive standalone sensors
-        increment ``_readings`` within the window and continue polling on schedule, whereas
-        unanswered/offline addresses pause polling until reconnect, failover, or a passive report.
+        after TX — either before a ~2 s command-session NACK, shortly after an immediate empty
+        ACK (``_empty_reply=True`` on MH202, MH201, L4686SDK), or shortly after a fast NACK
+        (< ``RECENT_ACKED_DIMENSION_WINDOW_S``). Responsive standalone sensors increment
+        ``_readings`` within the window and continue polling on schedule, whereas unanswered/offline
+        addresses pause polling until reconnect, failover, or a passive report.
         """
         if self._has_been_removed:
             return
         if not written.cancelled():
             if getattr(written, "_empty_reply", False) is True and self._readings == readings_before:
-                handle: asyncio.TimerHandle
-
-                def _on_timeout() -> None:
-                    if handle in self._empty_ack_refusal_handles:
-                        self._empty_ack_refusal_handles.remove(handle)
-                    self._latch_refusal_if_silent(written, readings_before, served_by, asked_on)
-
-                handle = asyncio.get_running_loop().call_later(
-                    RECENT_ACKED_DIMENSION_WINDOW_S + 0.05,
-                    _on_timeout,
+                self._schedule_deferred_refusal_check(
+                    written, readings_before, served_by, asked_on
                 )
-                self._empty_ack_refusal_handles.append(handle)
             return
         if not (
             getattr(written, "_gateway_nack", False) is True
             or getattr(written, "_command_timeout", False) is True
         ):
             return
+        if getattr(written, "_gateway_nack", False) is True and self._readings == readings_before:
+            gateway = served_by if served_by is not None else self._gateway_handler
+            recent_reqs = getattr(
+                getattr(gateway, "_command_pool", None),
+                "_recent_acked_dimension_requests",
+                None,
+            )
+            if isinstance(recent_reqs, collections.deque):
+                expected_frame = f"*#1*{self._where}*6##"
+                if any(str(msg) == expected_frame for _ts, msg in list(recent_reqs)):
+                    self._schedule_deferred_refusal_check(
+                        written, readings_before, served_by, asked_on
+                    )
+                    return
         self._latch_refusal_if_silent(written, readings_before, served_by, asked_on)
 
     @callback

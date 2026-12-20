@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import re
 import types
 import typing
@@ -32,6 +33,7 @@ from homeassistant.helpers.dispatcher import (
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoredExtraData
 from homeassistant.util import dt as dt_util
 from OWNd.message import (
     MESSAGE_TYPE_MOTION,
@@ -87,9 +89,9 @@ from .load_control import (
     wire_load_control_where,
 )
 from .motion_sensor import (
-    has_motion_sensor_subentry,
     load_motion_sensor_subentries,
     parse_motion_sensor_timeout,
+    prune_stale_configured_motion_sensors,
 )
 from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
@@ -194,6 +196,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     runtime = config_entry.runtime_data
     load_thermo_switch_subentries(config_entry, runtime.platforms)
     load_motion_sensor_subentries(config_entry, runtime.platforms)
+    prune_stale_configured_motion_sensors(hass, config_entry, runtime.platforms)
     gateway = runtime.gateway
     mac = config_entry.data[CONF_MAC]
     configured = runtime.platforms.get(PLATFORM, {})
@@ -312,23 +315,6 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             if binary_sensor_canonical_where("1", cand_addr.key) == norm_raw:
                 return str(cfg_key), dict(cand)
         return None, {}
-
-    def reject_motion_registry_entry(entry: Any, ctx: DeviceContext) -> bool:
-        """Drop duplicate spellings and stale rows of moved/removed ``motion_sensor`` subentries."""
-        if duplicate(entry, ctx):
-            return True
-        entry_sub_id = getattr(entry, "config_subentry_id", None)
-        if isinstance(entry_sub_id, str) and entry_sub_id:
-            _, matched_cfg = _motion_config_for(ctx.address.key)
-            if matched_cfg and not matched_cfg.get("subentry_id"):
-                return False
-            return not has_motion_sensor_subentry(
-                config_entry,
-                ctx.address.clean_where,
-                ctx.address.interface,
-                subentry_id=entry_sub_id,
-            )
-        return False
 
     def build_motion(ctx: DeviceContext) -> MyHOMEMotionSensor:
         if ctx.source == "yaml":
@@ -716,7 +702,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     )
     ctx_discovery["1"] = PlatformDiscovery(
         who="1", event_type=OWNLightingEvent, build=build_motion,
-        registry_address=registry_address("1"), reject_registry_entry=reject_motion_registry_entry,
+        registry_address=registry_address("1"), reject_registry_entry=duplicate,
         accept=yaml_who(1, BinarySensorDeviceClass.MOTION),
         known_keys=known_keys, subscribe_keys=motion_subscribe_keys,
         route_keys=motion_route_keys, address=motion_bus_address,
@@ -1493,14 +1479,12 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         self._attr_unique_id = f"{gateway.mac}-{self._device_id}-{self._attr_device_class}"
         self._attr_should_poll = False
         self._attr_is_on = self._inverted
-        if self._is_zigbee:
-            addr_attrs = extra_where_attributes(self._where, None, gateway)
-        else:
-            where_str = str(self._where).partition(BUS_ROUTING)[0]
-            half = len(where_str) // 2
-            a_val = where_str[:half] if half > 0 else "0"
-            pl_val = where_str[half:] if half > 0 else where_str
-            addr_attrs = {"A": a_val, "PL": pl_val}
+        where_base, has_iface, iface_str = str(self._where).partition(BUS_ROUTING)
+        addr_attrs = extra_where_attributes(
+            where_base,
+            iface_str if has_iface and iface_str else None,
+            gateway,
+        )
         self._attr_extra_state_attributes = {
             **addr_attrs,
             "Timeout": (
@@ -1597,15 +1581,49 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         self._cleared_by_timeout_at = now
         self._write_motion_state()
 
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData:
+        """Persist configured polarity and learned Dim 7 timeout across reloads and restarts."""
+        return RestoredExtraData(
+            {
+                "inverted": self._inverted,
+                "timeout": self._timeout.total_seconds(),
+            }
+        )
+
     async def async_restore_last_state(self, last_state: typing.Any) -> None:
-        """Restore motion sensor state and immediately arm or expire its hold timer."""
+        """Restore motion sensor state, polarity, learned timeout, and remaining hold timer."""
         if last_state is not None and last_state.state not in ("unknown", "unavailable"):
-            self._attr_is_on = last_state.state == STATE_ON
             self._last_updated = last_state.last_updated
+            extra_dict: Mapping[str, Any] = {}
+            if self.hass is not None and self.entity_id:
+                extra_data = await self.async_get_last_extra_data()
+                if extra_data is not None:
+                    extra_dict = extra_data.as_dict()
+            extra_inverted = extra_dict.get("inverted")
+            prev_inverted = (
+                extra_inverted if isinstance(extra_inverted, bool) else self._inverted
+            )
             attrs = getattr(last_state, "attributes", None)
             if isinstance(attrs, Mapping) and attrs.get("Supports motion end") is True:
                 self._supports_motion_end = True
                 self._attr_extra_state_attributes["Supports motion end"] = True
+            if self._timeout_override is None:
+                raw_timeout = extra_dict.get("timeout")
+                if raw_timeout is None and isinstance(attrs, Mapping):
+                    raw_timeout = attrs.get("Timeout")
+                if (
+                    isinstance(raw_timeout, (int, float))
+                    and not isinstance(raw_timeout, bool)
+                    and math.isfinite(raw_timeout)
+                    and float(raw_timeout) > 0
+                ):
+                    self._timeout = timedelta(seconds=float(raw_timeout))
+                    self._attr_extra_state_attributes["Timeout"] = (
+                        self._timeout.total_seconds()
+                    )
+            raw_active = (last_state.state == STATE_ON) != prev_inverted
+            self._attr_is_on = raw_active != self._inverted
             self._sync_active_timeout(dt_util.utcnow(), schedule_on_expire=True)
 
     async def async_added_to_hass(self) -> None:

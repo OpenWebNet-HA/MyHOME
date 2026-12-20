@@ -171,13 +171,16 @@ from .cover_motion import (
     validate_slat_pulse_budget,
 )
 from .load_control import normalize_load_control_where
+from .motion_sensor import _normalize_bus_interface, parse_motion_sensor_where
 from .where_grammar import (
     ZIGBEE_BROADCAST_WHERE_RE,
     canonical_central_zone,
     canonical_point_spelling,
     canonical_thermo_zone,
+    diagnose_apl_where,
     is_four_zone_central_where,
     is_zigbee_where,
+    normalize_expose_where,
     parse_thermo_actuator_where,
     parse_who22_zone_where,
     parse_zigbee_group_where,
@@ -1027,6 +1030,93 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
         device[CONF_WHERE] = norm_lc_where
         return device
 
+    if who == "1":
+        raw_cls = device.get(CONF_DEVICE_CLASS)
+        alt_cls = device.get("device_class")
+        for candidate_cls in (raw_cls, alt_cls):
+            if (
+                candidate_cls is not None
+                and candidate_cls != SwitchDeviceClass.SWITCH
+                and candidate_cls != BinarySensorDeviceClass.MOTION
+            ):
+                raise Invalid(
+                    f"WHO=1 binary sensors only support class '{BinarySensorDeviceClass.MOTION}' (got '{candidate_cls}')."
+                )
+        if raw_cls is None or raw_cls == SwitchDeviceClass.SWITCH:
+            device[CONF_DEVICE_CLASS] = BinarySensorDeviceClass.MOTION
+
+        raw_where_str = str(device[CONF_WHERE]).strip()
+        inline_iface_raw: str | None = None
+        if BUS_ROUTING in raw_where_str:
+            base_part, _, tail_part = raw_where_str.partition(BUS_ROUTING)
+            if not base_part or "#" in base_part or "#" in tail_part:
+                raise Invalid(
+                    f"Invalid WHERE {device[CONF_WHERE]}, it must be '<digits>' or '<digits>#4#<interface>'."
+                )
+            inline_iface_raw = tail_part
+        else:
+            base_part = raw_where_str
+
+        if not base_part:
+            raise Invalid("WHO=1 motion sensor WHERE address is required.")
+        if set(base_part) == {"0"}:
+            raise Invalid(
+                f"Invalid WHO=1 motion sensor WHERE {base_part}: broadcast addresses 0 and 00 are not allowed."
+            )
+
+        explicit_iface = device.get(CONF_BUS_INTERFACE)
+        try:
+            norm_inline = (
+                _normalize_bus_interface(inline_iface_raw)
+                if inline_iface_raw is not None
+                else None
+            )
+            norm_explicit = (
+                _normalize_bus_interface(explicit_iface)
+                if explicit_iface is not None
+                else None
+            )
+        except ValueError as err:
+            raise Invalid(str(err)) from err
+
+        if (
+            norm_inline is not None
+            and norm_explicit is not None
+            and norm_inline != norm_explicit
+        ):
+            raise Invalid(
+                f"Conflicting bus interface between where '{device[CONF_WHERE]}' and interface '{explicit_iface}'."
+            )
+        eff_iface = norm_inline if norm_inline is not None else norm_explicit
+
+        canon_base = canonical_point_where(base_part)
+        if canon_base == "102":
+            device[CONF_WHERE] = canon_base
+            if eff_iface is not None:
+                device[CONF_BUS_INTERFACE] = eff_iface
+            return device
+
+        diag = diagnose_apl_where(canon_base)
+        if diag is not None:
+            err_key, placeholders = diag
+            hint = ""
+            if err_key in ("invalid_where_use_2_digits", "invalid_where_use_4_digits"):
+                hint = (
+                    f"; for A={placeholders['area']}, PL={placeholders['point']} "
+                    f"use '{placeholders['suggested']}'"
+                )
+            elif err_key == "invalid_where_pl_zero":
+                hint = "; PL=0 is invalid, PL must be 1..15"
+            raise Invalid(
+                f"Invalid WHO=1 motion sensor WHERE {base_part!r}{hint}."
+            )
+
+        norm_where, norm_if = parse_motion_sensor_where(canon_base, eff_iface)
+        device[CONF_WHERE] = norm_where
+        if norm_if is not None:
+            device[CONF_BUS_INTERFACE] = norm_if
+        return device
+
     raw_where = str(device[CONF_WHERE])
     inline_iface: str | None = None
     if BUS_ROUTING in raw_where:
@@ -1051,27 +1141,8 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
     if who == "9" and device.get(CONF_BUS_INTERFACE) is not None:
         raise Invalid("WHO=9 auxiliary channels do not support bus interface routing.")
 
-    if who == "1":
-        if set(raw_where) == {"0"}:
-            raise Invalid(
-                f"Invalid WHO=1 motion sensor WHERE {raw_where}: broadcast addresses 0 and 00 are not allowed."
-            )
-        raw_cls = device.get(CONF_DEVICE_CLASS)
-        alt_cls = device.get("device_class")
-        for candidate_cls in (raw_cls, alt_cls):
-            if (
-                candidate_cls is not None
-                and candidate_cls != SwitchDeviceClass.SWITCH
-                and candidate_cls != BinarySensorDeviceClass.MOTION
-            ):
-                raise Invalid(
-                    f"WHO=1 binary sensors only support class '{BinarySensorDeviceClass.MOTION}' (got '{candidate_cls}')."
-                )
-        if raw_cls is None or raw_cls == SwitchDeviceClass.SWITCH:
-            device[CONF_DEVICE_CLASS] = BinarySensorDeviceClass.MOTION
-
     device[CONF_WHERE] = raw_where
-    return _canonical_who1_point(device)
+    return device
 
 
 binary_sensor_schema = MyHomeDeviceSchema(
@@ -1413,8 +1484,6 @@ _WHO18_EXPOSE_WHERE_RE = re.compile(
 
 def _validate_expose_entry(item: dict[str, typing.Any]) -> dict[str, typing.Any]:
     """Validate cross-field constraints on a single expose entry."""
-    from .where_grammar import diagnose_apl_where, normalize_expose_where
-
     who = int(item[CONF_WHO])
     raw_where_val = item.get(CONF_WHERE)
     raw_where = str(raw_where_val if raw_where_val is not None else "").strip()

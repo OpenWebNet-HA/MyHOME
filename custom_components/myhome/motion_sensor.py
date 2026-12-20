@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 from homeassistant.components.binary_sensor import (  # type: ignore[attr-defined, unused-ignore]
     BinarySensorDeviceClass,
 )
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_MAC, CONF_NAME
 from homeassistant.helpers import entity_registry as er
 
@@ -28,9 +30,10 @@ from .const import (
     SUBENTRY_TYPE_MOTION_SENSOR,
 )
 from .data import get_runtime_data
-from .discovery import prune_entity
+from .discovery import Address, prune_entity
 from .where_grammar import encode_apl_where, parse_apl_where
 
+CONF_MOTION_SUBENTRY_ADDRESSES = "motion_subentry_addresses"
 _VALID_BUS_INTERFACE_INTS: frozenset[int] = frozenset((*range(1, 10), *range(11, 16)))
 
 
@@ -278,72 +281,230 @@ def motion_sensor_subentry_addresses(
     return result
 
 
-def prune_motion_sensor_subentry_entity(
-    hass: Any,
-    config_entry: Any,
-    where: Any,
-    interface: Any = None,
-    *,
-    subentry_id: str | None = None,
-) -> bool:
-    """Prune a subentry-created WHO=1 motion sensor row when its subentry moves or is deleted.
-
-    Preserves bus-discovered sensors (``{mac}-{where}-motion``), explicit YAML WHO=1
-    declarations, and sibling ``motion_sensor`` subentries targeting the same address.
-    Also removes any stale in-memory runtime entry owned by ``subentry_id``.
-    """
-    try:
-        norm_where, norm_if = parse_motion_sensor_where(where, interface)
-    except ValueError:
-        return False
-
-    target_pair = (norm_where, norm_if)
-    full_key = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
+def clear_motion_sensor_subentry_runtime(
+    config_entry: Any, subentry_id: str
+) -> None:
+    """Remove any in-memory ``binary_sensor`` runtime entry owned by ``subentry_id``."""
     runtime = get_runtime_data(config_entry)
-    if runtime is not None:
-        bs_cfgs = runtime.platforms.get("binary_sensor", {})
-        for cfg_key, cfg in list(bs_cfgs.items()):
-            if not isinstance(cfg, dict) or str(cfg.get(CONF_WHO, "25")) != "1":
-                continue
-            if subentry_id is not None and cfg.get("subentry_id") == subentry_id:
-                bs_cfgs.pop(cfg_key, None)
-                continue
-            try:
-                c_pair = parse_motion_sensor_where(
-                    cfg.get(CONF_WHERE), cfg.get(CONF_BUS_INTERFACE)
-                )
-            except ValueError:
-                continue
-            if c_pair == target_pair:
-                return False
+    if runtime is None:
+        return
+    bs_cfgs = runtime.platforms.get("binary_sensor", {})
+    for cfg_key, cfg in list(bs_cfgs.items()):
+        if isinstance(cfg, Mapping) and cfg.get("subentry_id") == subentry_id:
+            bs_cfgs.pop(cfg_key, None)
 
-    for other_id, other_pair in motion_sensor_subentry_addresses(config_entry).items():
-        if other_id != subentry_id and other_pair == target_pair:
-            return False
 
-    macs: set[str] = set()
+def _extract_entry_mac_prefixes(config_entry: Any, runtime: Any) -> tuple[str, ...]:
+    """Return lowercase colon/compact MAC prefixes belonging to ``config_entry``."""
+    entry_data = getattr(config_entry, "data", None)
+    data_mac = entry_data.get(CONF_MAC) if isinstance(entry_data, Mapping) else None
+    prefixes: list[str] = []
     for raw_mac in (
-        getattr(config_entry, "data", {}).get(CONF_MAC),
+        data_mac,
+        getattr(config_entry, "unique_id", None),
         getattr(runtime, "mac", None) if runtime is not None else None,
         getattr(getattr(runtime, "gateway", None), "mac", None)
         if runtime is not None
         else None,
     ):
-        if isinstance(raw_mac, str) and raw_mac:
-            macs.add(raw_mac.lower())
-    target_uids = {f"{m}-1-{full_key}-motion".lower() for m in macs}
+        if not isinstance(raw_mac, str) or not raw_mac:
+            continue
+        low = raw_mac.lower()
+        prefixes.append(low)
+        compact = low.replace(":", "").replace("-", "")
+        if compact and compact != low:
+            prefixes.append(compact)
+    return tuple(dict.fromkeys(prefixes))
+
+
+def _strip_entry_mac(unique_id: str, mac_prefixes: tuple[str, ...]) -> str | None:
+    """Strip a matching ``{mac}-`` prefix case-insensitively, or return ``None``."""
+    uid_lower = unique_id.lower()
+    for mac_cand in mac_prefixes:
+        prefix = f"{mac_cand}-"
+        if uid_lower.startswith(prefix):
+            return unique_id[len(prefix) :]
+    return None
+
+
+def _sync_tracked_subentry_addresses(
+    hass: Any,
+    config_entry: Any,
+    active_pairs: set[tuple[str, str | None]],
+) -> None:
+    """Persist active ``motion_sensor`` subentry addresses in ``config_entry.options``."""
+    entry_id = getattr(config_entry, "entry_id", None)
+    cfg_entries = getattr(hass, "config_entries", None)
+    if (
+        not isinstance(entry_id, str)
+        or cfg_entries is None
+        or getattr(config_entry, "state", None) is ConfigEntryState.LOADED
+        or cfg_entries.async_get_entry(entry_id) is None
+    ):
+        return
+    options = dict(getattr(config_entry, "options", None) or {})
+    active_keys = sorted(
+        f"{w}{BUS_ROUTING}{iff}" if iff else w for w, iff in active_pairs
+    )
+    if active_keys:
+        if options.get(CONF_MOTION_SUBENTRY_ADDRESSES) != active_keys:
+            cfg_entries.async_update_entry(
+                config_entry,
+                options={**options, CONF_MOTION_SUBENTRY_ADDRESSES: active_keys},
+            )
+    elif CONF_MOTION_SUBENTRY_ADDRESSES in options:
+        options.pop(CONF_MOTION_SUBENTRY_ADDRESSES, None)
+        cfg_entries.async_update_entry(config_entry, options=options)
+
+
+def prune_stale_configured_motion_sensors(
+    hass: Any,
+    config_entry: Any,
+    configured_platforms: Mapping[str, Any] | None = None,
+) -> bool:
+    """Reconcile configured WHO=1 motion sensors and companion illuminance rows at startup.
+
+    Runs after both ``myhome.yaml`` and ``config_entry.subentries`` have been loaded into
+    ``configured_platforms``. Prunes stale subentry-created ``{mac}-1-{where}-motion`` rows
+    (and any auto-probed ``{mac}-{where}-illuminance`` companion + empty device when no
+    bus-discovered motion sensor, active configured motion sensor, or configured YAML WHO=1
+    illuminance sensor remains at ``(where, interface)``) while preserving bus-discovered
+    ``{mac}-{where}-motion`` entities and YAML-backed ``{mac}-1-{where}-motion`` entities.
+    """
+    runtime = get_runtime_data(config_entry)
+    platforms: Mapping[str, Any] = (
+        configured_platforms
+        if isinstance(configured_platforms, Mapping)
+        else (runtime.platforms if runtime is not None else {})
+    )
+    active_subentry_pairs = set(motion_sensor_subentry_addresses(config_entry).values())
+
+    raw_options = getattr(config_entry, "options", None)
+    stored_raw = (
+        raw_options.get(CONF_MOTION_SUBENTRY_ADDRESSES)
+        if isinstance(raw_options, Mapping)
+        else None
+    )
+    stored_subentry_pairs: set[tuple[str, str | None]] = set()
+    if isinstance(stored_raw, (list, tuple, set, frozenset)):
+        for item in stored_raw:
+            try:
+                stored_subentry_pairs.add(parse_motion_sensor_where(item))
+            except ValueError:
+                continue
+
+    active_motion_pairs: set[tuple[str, str | None]] = set(active_subentry_pairs)
+    bs_cfgs = platforms.get("binary_sensor", {})
+    if isinstance(bs_cfgs, Mapping):
+        for cfg in bs_cfgs.values():
+            if not isinstance(cfg, Mapping) or str(cfg.get(CONF_WHO, "25")) != "1":
+                continue
+            raw_cls = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class")
+            if raw_cls not in (None, BinarySensorDeviceClass.MOTION, "motion"):
+                continue
+            try:
+                active_motion_pairs.add(
+                    parse_motion_sensor_where(
+                        cfg.get(CONF_WHERE), cfg.get(CONF_BUS_INTERFACE)
+                    )
+                )
+            except ValueError:
+                continue
+
+    entry_id = getattr(config_entry, "entry_id", None)
+    mac_prefixes = _extract_entry_mac_prefixes(config_entry, runtime)
+    if not isinstance(entry_id, str) or not mac_prefixes:
+        return False
+
+    if (
+        not isinstance(config_entry, ConfigEntry)
+        and not active_subentry_pairs
+        and not stored_subentry_pairs
+    ):
+        return False
 
     ent_reg = er.async_get(hass)
-    pruned = False
-    for reg_entry in list(
-        er.async_entries_for_config_entry(ent_reg, config_entry.entry_id)
-    ):
-        if reg_entry.domain != "binary_sensor":
+    reg_entries = list(er.async_entries_for_config_entry(ent_reg, entry_id))
+
+    stale_bs_by_pair: dict[tuple[str, str | None], list[er.RegistryEntry]] = {}
+    surviving_motion_pairs: set[tuple[str, str | None]] = set()
+    auto_lux_by_pair: dict[tuple[str, str | None], list[er.RegistryEntry]] = {}
+
+    for reg_entry in reg_entries:
+        uid = str(getattr(reg_entry, "unique_id", None) or "")
+        after_mac = _strip_entry_mac(uid, mac_prefixes)
+        if after_mac is None:
             continue
-        uid_lower = (reg_entry.unique_id or "").lower()
-        if uid_lower in target_uids or (
-            subentry_id is not None and reg_entry.config_subentry_id == subentry_id
-        ):
-            prune_entity(hass, ent_reg, reg_entry, config_entry.entry_id)
-            pruned = True
+        if reg_entry.domain == "binary_sensor" and after_mac.lower().endswith("-motion"):
+            stem = after_mac[: -len("-motion")]
+            if stem.startswith(("4-", "9-", "18-", "25-")):
+                continue
+            is_configured_uid = stem.startswith("1-")
+            raw_addr = stem[2:] if is_configured_uid else stem
+            addr = Address.from_device_id(raw_addr)
+            try:
+                pair = parse_motion_sensor_where(addr.clean_where, addr.interface)
+            except ValueError:
+                continue
+            if not is_configured_uid or pair in active_motion_pairs:
+                surviving_motion_pairs.add(pair)
+                continue
+            entry_sub_id = getattr(reg_entry, "config_subentry_id", None)
+            has_sub_link = isinstance(entry_sub_id, str) and bool(entry_sub_id)
+            if has_sub_link and has_motion_sensor_subentry(
+                config_entry, pair[0], pair[1], subentry_id=entry_sub_id
+            ):
+                surviving_motion_pairs.add(pair)
+                continue
+            if (
+                pair in stored_subentry_pairs
+                or has_sub_link
+                or bool(active_subentry_pairs)
+            ):
+                stale_bs_by_pair.setdefault(pair, []).append(reg_entry)
+            else:
+                surviving_motion_pairs.add(pair)
+        elif reg_entry.domain == "sensor" and after_mac.lower().endswith("-illuminance"):
+            stem = after_mac[: -len("-illuminance")]
+            if stem.startswith(("1-", "4-", "18-")):
+                continue
+            addr = Address.from_device_id(stem)
+            try:
+                pair = parse_motion_sensor_where(addr.clean_where, addr.interface)
+            except ValueError:
+                continue
+            auto_lux_by_pair.setdefault(pair, []).append(reg_entry)
+
+    pruned = False
+    stale_pairs = set(stale_bs_by_pair) | (
+        (stored_subentry_pairs - active_motion_pairs) & set(auto_lux_by_pair)
+    )
+    if stale_pairs:
+        configured_lux_pairs: set[tuple[str, str | None]] = set()
+        sensor_cfgs = platforms.get("sensor", {})
+        if isinstance(sensor_cfgs, Mapping):
+            for s_key, s_cfg in sensor_cfgs.items():
+                if not isinstance(s_cfg, Mapping):
+                    continue
+                s_cls = s_cfg.get(CONF_DEVICE_CLASS) or s_cfg.get("device_class")
+                if str(s_cfg.get(CONF_WHO, "1" if s_cls == "illuminance" else "")) != "1":
+                    continue
+                s_addr = Address.from_config(str(s_key), dict(s_cfg))
+                try:
+                    configured_lux_pairs.add(
+                        parse_motion_sensor_where(s_addr.clean_where, s_addr.interface)
+                    )
+                except ValueError:
+                    continue
+
+        for pair in stale_pairs:
+            if pair not in surviving_motion_pairs and pair not in configured_lux_pairs:
+                for lux_entry in auto_lux_by_pair.get(pair, ()):
+                    prune_entity(hass, ent_reg, lux_entry, entry_id)
+                    pruned = True
+            for bs_entry in stale_bs_by_pair.get(pair, ()):
+                prune_entity(hass, ent_reg, bs_entry, entry_id)
+                pruned = True
+
+    _sync_tracked_subentry_addresses(hass, config_entry, active_subentry_pairs)
     return pruned
