@@ -57,6 +57,7 @@ from .const import (
     CONF_INVERTED,
     CONF_INVERTED_BINARY_SENSORS,
     CONF_MANUFACTURER,
+    CONF_TIMEOUT,
     CONF_WHERE,
     CONF_WHO,
     DOMAIN,
@@ -84,6 +85,11 @@ from .load_control import (
     parse_actuator_status,
     resolve_load_control_device_name,
     wire_load_control_where,
+)
+from .motion_sensor import (
+    has_motion_sensor_subentry,
+    load_motion_sensor_subentries,
+    parse_motion_sensor_timeout,
 )
 from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
@@ -187,6 +193,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     """
     runtime = config_entry.runtime_data
     load_thermo_switch_subentries(config_entry, runtime.platforms)
+    load_motion_sensor_subentries(config_entry, runtime.platforms)
     gateway = runtime.gateway
     mac = config_entry.data[CONF_MAC]
     configured = runtime.platforms.get(PLATFORM, {})
@@ -291,16 +298,48 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         return auxiliary
 
     # ── WHO 1: motion sensors ───────────────────────────────────────────
+    def _motion_config_for(raw: str) -> tuple[str | None, dict[str, Any]]:
+        """Find a configured WHO=1 motion sensor entry (YAML or subentry) matching ``raw``."""
+        norm_raw = binary_sensor_canonical_where("1", raw)
+        for key in _motion_config_keys(raw):
+            cand = configured.get(key)
+            if isinstance(cand, Mapping) and str(cand.get(CONF_WHO, "25")) == "1":
+                return key, dict(cand)
+        for cfg_key, cand in configured.items():
+            if not isinstance(cand, Mapping) or str(cand.get(CONF_WHO, "25")) != "1":
+                continue
+            cand_addr = Address.from_config(str(cfg_key), dict(cand))
+            if binary_sensor_canonical_where("1", cand_addr.key) == norm_raw:
+                return str(cfg_key), dict(cand)
+        return None, {}
+
+    def reject_motion_registry_entry(entry: Any, ctx: DeviceContext) -> bool:
+        """Drop duplicate spellings and stale rows of moved/removed ``motion_sensor`` subentries."""
+        if duplicate(entry, ctx):
+            return True
+        entry_sub_id = getattr(entry, "config_subentry_id", None)
+        if isinstance(entry_sub_id, str) and entry_sub_id:
+            _, matched_cfg = _motion_config_for(ctx.address.key)
+            if matched_cfg and not matched_cfg.get("subentry_id"):
+                return False
+            return not has_motion_sensor_subentry(
+                config_entry,
+                ctx.address.clean_where,
+                ctx.address.interface,
+                subentry_id=entry_sub_id,
+            )
+        return False
+
     def build_motion(ctx: DeviceContext) -> MyHOMEMotionSensor:
         if ctx.source == "yaml":
             cfg, where, device_id = ctx.cfg, ctx.address.key, ctx.config_id or ctx.key
-            name = cfg[CONF_NAME]
+            name = str(cfg.get(CONF_NAME) or f"Motion Sensor {ctx.address.suffix}")
         elif ctx.source == "registry":
             raw = ctx.address.key
             norm_raw = binary_sensor_canonical_where("1", raw)
-            cfg = _matching_who_cfg(ctx.cfg, "1") or _first_config(
-                configured, *_motion_config_keys(raw)
-            )
+            cfg = _matching_who_cfg(ctx.cfg, "1")
+            if not cfg:
+                _, cfg = _motion_config_for(raw)
             where = Address.from_config(raw, cfg).key if cfg else (norm_raw or raw)
             device_id = raw if raw in configured else (norm_raw or raw)
             reg_dev_id = getattr(ctx.registry_entry, "device_id", None)
@@ -312,7 +351,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
                             device_id = ident.split("-1-", 1)[1]
                             break
             default_label = Address.from_device_id(norm_raw or raw).suffix
-            name = cfg.get(CONF_NAME, f"Motion Sensor {default_label}")
+            name = str(cfg.get(CONF_NAME) or f"Motion Sensor {default_label}")
         else:
             cfg, where, device_id = {}, ctx.address.key, ctx.address.key
             name = f"Motion Sensor {ctx.address.suffix}"
@@ -321,6 +360,24 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             if gateway_address_family(gateway) == "zigbee"
             else "BTicino"
         )
+        timeout_override: int | None = None
+        if CONF_TIMEOUT in cfg and cfg.get(CONF_TIMEOUT) is not None:
+            try:
+                timeout_override = parse_motion_sensor_timeout(cfg.get(CONF_TIMEOUT))
+            except ValueError as err:
+                LOGGER.warning(
+                    "Ignoring invalid motion sensor timeout for %s: %s",
+                    where,
+                    err,
+                )
+        raw_sub_id = cfg.get("subentry_id")
+        subentries = getattr(config_entry, "subentries", None)
+        subentry_id = (
+            str(raw_sub_id)
+            if raw_sub_id
+            and (not isinstance(subentries, Mapping) or str(raw_sub_id) in subentries)
+            else None
+        )
         motion = MyHOMEMotionSensor(
             hass=hass,
             device_id=device_id,
@@ -328,11 +385,13 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             where=binary_sensor_canonical_where("1", where) or where,
             name=name,
             entity_name=cfg.get(CONF_ENTITY_NAME),
-            inverted=cfg.get(CONF_INVERTED, False),
+            inverted=bool(cfg.get(CONF_INVERTED, False)),
             device_class=BinarySensorDeviceClass.MOTION,
             manufacturer=cfg.get(CONF_MANUFACTURER) or default_mfg,
             model=cfg.get(CONF_DEVICE_MODEL) or "Motion Sensor",
             gateway=gateway,
+            timeout=timeout_override,
+            subentry_id=subentry_id,
         )
         if ctx.registry_entry is not None:
             motion._attr_unique_id = ctx.registry_entry.unique_id
@@ -342,8 +401,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         def accept(ctx: DeviceContext) -> bool:
             if ctx.source == "yaml":
                 cfg = ctx.cfg
+                raw_cls = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class")
                 return int(cfg[CONF_WHO]) == who and (
-                    device_class is None or (cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class")) == device_class
+                    device_class is None
+                    or raw_cls == device_class
+                    or (who == 1 and raw_cls is None)
                 )
             return ctx.source == "registry" or who != 9  # aux channels are never discovered
 
@@ -359,9 +421,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
                     configured, *dry_contact_config_keys(ctx.address.key)
                 )
             elif ctx.source == "registry" and ctx.who == "1":
-                cfg = _matching_who_cfg(ctx.cfg, "1") or _first_config(
-                    configured, *_motion_config_keys(ctx.address.key)
-                )
+                cfg = _matching_who_cfg(ctx.cfg, "1")
+                if not cfg:
+                    matched_key, cfg = _motion_config_for(ctx.address.key)
+                    if matched_key:
+                        keys.append(matched_key)
             else:
                 cfg = ctx.cfg
             if cfg.get(CONF_WHERE):
@@ -383,7 +447,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
     @callback
     def anonymous_sensor_reply(message: typing.Any) -> None:
-        """Route a WHERE=0 / 00#4#IF PIR dimension reply to the sensor whose request is in flight (#777, #1096)."""
+        """Route a WHERE=0 / 00#4#IF PIR dimension reply to the sensor whose request is in flight (#777, #1096, #1158)."""
         dimension = getattr(message, "dimension", None)
         if dimension not in (5, 7):
             return
@@ -393,10 +457,17 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         claim = getattr(gateway, "claim_in_flight_dimension_where", None)
         if not callable(claim):
             return
+        raw_req_frame = getattr(message, "_status_request_frame", None)
+        request_frame = (
+            raw_req_frame if isinstance(raw_req_frame, str) and raw_req_frame else None
+        )
         try:
-            where = claim(1, dimension, interface=reply_iface)
+            where = claim(1, dimension, interface=reply_iface, request_frame=request_frame)
         except TypeError:
-            where = claim(1, dimension)
+            try:
+                where = claim(1, dimension, interface=reply_iface)
+            except TypeError:
+                where = claim(1, dimension)
         if not isinstance(where, str) or not where:
             return
         target = Address.from_device_id(where)
@@ -651,7 +722,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     )
     ctx_discovery["1"] = PlatformDiscovery(
         who="1", event_type=OWNLightingEvent, build=build_motion,
-        registry_address=registry_address("1"), reject_registry_entry=duplicate,
+        registry_address=registry_address("1"), reject_registry_entry=reject_motion_registry_entry,
         accept=yaml_who(1, BinarySensorDeviceClass.MOTION),
         known_keys=known_keys, subscribe_keys=motion_subscribe_keys,
         route_keys=motion_route_keys, address=motion_bus_address,
@@ -1388,6 +1459,8 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         manufacturer: str,
         model: str,
         gateway: MyHOMEGatewayHandler,
+        timeout: int | None = None,
+        subentry_id: str | None = None,
     ):
         norm_where = binary_sensor_canonical_where("1", where) or where
         super().__init__(
@@ -1404,6 +1477,10 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         )
 
         self._inverted = inverted
+        self._subentry_id: str | None = subentry_id
+        self._timeout_override: timedelta | None = (
+            timedelta(seconds=timeout) if timeout is not None else None
+        )
         self._attr_force_update = False
         self._last_updated: datetime | None = None
         self._last_motion_at: datetime | None = None
@@ -1417,7 +1494,7 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
 
         self._attr_unique_id = f"{gateway.mac}-{self._device_id}-{self._attr_device_class}"
         self._attr_should_poll = False
-        self._attr_is_on = False
+        self._attr_is_on = self._inverted
         if self._is_zigbee:
             addr_attrs = extra_where_attributes(self._where, None, gateway)
         else:
@@ -1428,14 +1505,20 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
             addr_attrs = {"A": a_val, "PL": pl_val}
         self._attr_extra_state_attributes = {
             **addr_attrs,
-            "Timeout": self._timeout.total_seconds(),
+            "Timeout": (
+                self._timeout_override.total_seconds()
+                if self._timeout_override is not None
+                else self._timeout.total_seconds()
+            ),
         }
         if not self._is_zigbee:
             self._attr_extra_state_attributes["Sensitivity"] = PIR_SENSITIVITY[1]
 
     @property
     def _effective_timeout(self) -> timedelta:
-        """Hold duration before fallback clear (extended once WHAT 39 is known)."""
+        """Hold duration before fallback clear (explicit override wins over Dim 7 and safety hold)."""
+        if self._timeout_override is not None:
+            return self._timeout_override
         if self._supports_motion_end:
             return max(self._timeout, MOTION_END_SAFETY_TIMEOUT)
         return self._timeout
@@ -1564,7 +1647,8 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
     def _maybe_adapt_stale_timeout(self, now: datetime) -> None:
         """Adapt _timeout and re-query DIMENSION 7 if a WHAT 34 repeat arrives right after a timer clear."""
         if (
-            self._supports_motion_end
+            self._timeout_override is not None
+            or self._supports_motion_end
             or self._cleared_by_timeout_at is None
             or self._last_motion_at is None
         ):
@@ -1645,8 +1729,15 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         elif message.message_type == MESSAGE_TYPE_MOTION_TIMEOUT:
             if message.motion_timeout is not None:
                 self._timeout = message.motion_timeout + MOTION_TIMEOUT_GRACE
-                self._attr_extra_state_attributes["Timeout"] = self._timeout.total_seconds()
-                self._sync_active_timeout(now)
+                if self._timeout_override is not None:
+                    self._attr_extra_state_attributes["Device timeout"] = (
+                        message.motion_timeout.total_seconds()
+                    )
+                else:
+                    self._attr_extra_state_attributes["Timeout"] = (
+                        self._timeout.total_seconds()
+                    )
+                    self._sync_active_timeout(now)
         elif message.message_type == MESSAGE_TYPE_PIR_SENSITIVITY:
             if message.pir_sensitivity is not None and 0 <= message.pir_sensitivity < len(PIR_SENSITIVITY):
                 self._attr_extra_state_attributes["Sensitivity"] = PIR_SENSITIVITY[message.pir_sensitivity]

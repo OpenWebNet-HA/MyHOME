@@ -93,6 +93,7 @@ from .gateway_confirm import ECHO_CONFIRM_DELAY_S
 from .light_dali import DaliFeatureLock
 from .light_fade import DEFAULT_FIRST_ECHO_TIMEOUT, SoftwareFadeEngine
 from .light_group import MyHOMELightGroup, _color_modes_from_flags
+from .motion_sensor import load_motion_sensor_subentries
 from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .services import async_register_turn_on_timed_service
 from .typing_compat import (
@@ -235,6 +236,7 @@ async def async_setup_entry(
     a light for them.
     """
     runtime = config_entry.runtime_data
+    load_motion_sensor_subentries(config_entry, runtime.platforms)
     mac = config_entry.data[CONF_MAC]
     gateway = runtime.gateway
 
@@ -519,9 +521,9 @@ class _ForeignAddresses:
                 self._add_cover(str(dev_id), address)
         for platform, default_who in (("binary_sensor", "25"), ("sensor", "1")):
             for dev_id, cfg in runtime.platforms.get(platform, {}).items():
-                if str(cfg.get(CONF_WHO, default_who)) != "1":
+                if not isinstance(cfg, Mapping) or str(cfg.get(CONF_WHO, default_who)) != "1":
                     continue
-                address = Address.from_config(dev_id, cfg)
+                address = Address.from_config(dev_id, dict(cfg))
                 self._add_sensor(address, str(dev_id))
 
         try:
