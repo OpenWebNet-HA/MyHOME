@@ -3051,7 +3051,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <!-- ROADMAP_COVERAGE_MERMAID_START -->
 <pre class="mermaid"><code>graph TD
     subgraph Gateways["🏛️ Gateways &amp; Transports"]
-        GW_MHS1["🟢 MyHomeServer1&lt;br/&gt;(57 captures · 8,615 rx)"]
+        GW_MHS1["🟢 MyHomeServer1&lt;br/&gt;(58 captures · 8,642 rx)"]
         GW_F454["🟢 F454&lt;br/&gt;(28 captures · 4,882 rx)"]
         GW_F455["🟢 F455&lt;br/&gt;(17 captures · 823 rx)"]
         GW_F459["🟢 F459&lt;br/&gt;(2 captures · 2,052 rx)"]
@@ -3069,7 +3069,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
     end
 
     subgraph Subsystems["⚙️ Protocol Subsystems &amp; Edge Scenarios"]
-        SUB_LIGHT["🟢 Lighting &amp; Dimmers (WHO 1)&lt;br/&gt;(6,601 rx · 95 captures)"]
+        SUB_LIGHT["🟢 Lighting &amp; Dimmers (WHO 1)&lt;br/&gt;(6,611 rx · 96 captures)"]
         SUB_DALI["🟢 DALI DT8 &amp; HSV (WHO 1)&lt;br/&gt;(18 rx · 2 captures)"]
         SUB_TIMER["🟢 DIN Bus Timers (WHO 1)&lt;br/&gt;(8 rx · 5 captures)"]
         SUB_GRP["🟢 Lighting Groups (WHO 1)&lt;br/&gt;(39 rx · 11 captures)"]
@@ -3088,7 +3088,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
         SUB_LOCK14["🟢 Actuator Locks (WHO 14)&lt;br/&gt;(27 rx · 7 captures)"]
         SUB_WHO16["🟢 Audio Matrix (WHO 16)&lt;br/&gt;(439 rx · 23 captures)"]
         SUB_WHO22["🟢 Sound Diffusion &amp; RDS (WHO 22)&lt;br/&gt;(412 rx · 19 captures)"]
-        SUB_ENERGY["🟢 Energy Metering (WHO 18)&lt;br/&gt;(1,429 rx · 28 captures)"]
+        SUB_ENERGY["🟢 Energy Metering (WHO 18)&lt;br/&gt;(1,446 rx · 29 captures)"]
         SUB_DIAG["🟢 Gateway Identity (WHO 13/1013)&lt;br/&gt;(1,272 rx · 88 captures)"]
         SUB_ROUTER["🟢 F422 Cross-Bus (#4#bus)&lt;br/&gt;(749 rx · 17 captures)"]
     end
@@ -3155,7 +3155,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>MyHomeServer1 (MHS1)</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">57 physical captures (8,615 <code>rx</code> frames; <code>WHO = 1, 2, 4, 7, 8, 9, 13, 14, 15, 18, 22, 25, 1000, 1001, 1013</code>) — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/who4_four_gateways_2026_11_18/</code></td>
+<td style="text-align: left;">58 physical captures (8,642 <code>rx</code> frames; <code>WHO = 1, 2, 4, 7, 8, 9, 13, 14, 15, 18, 22, 25, 1000, 1001, 1013</code>) — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/who4_four_gateways_2026_11_18/</code></td>
 <td style="text-align: left;"><em>None needed — cloud/local hybrid gateway plant active in CI.</em></td>
 </tr>
 <tr>
@@ -3263,7 +3263,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>Lighting (WHO = 1) — Relays &amp; Dimmers</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">6,601 physical <code>rx</code> frames across 95 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/f459_full_debug_log_2026-11-26/</code></td>
+<td style="text-align: left;">6,611 physical <code>rx</code> frames across 96 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/f459_full_debug_log_2026-11-26/</code></td>
 <td style="text-align: left;"><em>Baseline covered across standard, 4-digit, and F418/F418U2 dimmers.</em></td>
 </tr>
 <tr>
@@ -3377,8 +3377,8 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>Energy Management &amp; Metering (WHO = 18)</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">1,429 physical <code>rx</code> frames across 28 captures on 6 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/issue_907/</code></td>
-<td style="text-align: left;"><em>Baseline covered (<code>F520</code> / <code>F521</code> / <code>3522</code> active power <code>W</code> and total/daily/monthly <code>Wh</code> energy counters).</em></td>
+<td style="text-align: left;">1,446 physical <code>rx</code> frames across 29 captures on 6 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/issue_907/</code></td>
+<td style="text-align: left;"><em>Baseline covered (<code>F520</code> / <code>F521</code> / <code>3522</code> active power <code>W</code> &amp; <code>Wh</code> energy counters, plus <code>F523</code> <code>Dimension 71</code> load-control state).</em></td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>Gateway Clock, Identity &amp; Diagnostics (WHO = 13 / 1001–1022)</strong></td>
