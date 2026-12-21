@@ -1578,6 +1578,13 @@
         "53": "53 - Gedeeltelijke energie huidige maand (Wh)",
         "54": "54 - Gedeeltelijke energie huidige dag (Wh)"
       }
+    },
+    "light_hold_direction": {
+      "options": {
+        "any": "Elke richting",
+        "up": "Helderder / omhoog (#30)",
+        "down": "Dimmen / omlaag (#31)"
+      }
     }
   },
   "device_automation": {
@@ -1593,7 +1600,14 @@
       "rotary_ccw_fast": "\"{subtype}\" snel tegen de klok in gedraaid",
       "centralized_shutter_open": "Centraal OPEN-commando voor raambedekking ontvangen",
       "centralized_shutter_close": "Centraal SLUIT-commando voor raambedekking ontvangen",
-      "centralized_shutter_stop": "Centraal STOP-commando voor raambedekking ontvangen"
+      "centralized_shutter_stop": "Centraal STOP-commando voor raambedekking ontvangen",
+      "light_hold": "Wandbediening ingedrukt gehouden",
+      "light_hold_repeat": "Wandbediening ingedrukt gehouden (herhalend)",
+      "light_hold_release": "Wandbediening losgelaten na ingedrukt houden"
+    },
+    "extra_fields": {
+      "direction": "Richting",
+      "min_duration": "Minimale indruktijd"
     },
     "trigger_subtype": {
       "button_0": "Knop 0",

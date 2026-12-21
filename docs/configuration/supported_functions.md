@@ -9,7 +9,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | WHO | Subsystem | Platform(s) | Status | Notes |
 | :---: | :--- | :--- | :---: | :--- |
 | 0 | Scenarios (scenario modules) | — | ⚙️ | Send `*0*<what>*<where>##` with `myhome.send_message`; no entity is created. |
-| 1 | Lighting | `light`, `switch`, `cover`, `binary_sensor`, `sensor` | ✅ | Lighting actuators, declared relay switches & impulse covers, motion/lux sensors; see the platform tables below. |
+| 1 | Lighting | `light`, `switch`, `cover`, `binary_sensor`, `sensor`, device triggers | ✅ | Lighting actuators, declared relay switches & impulse covers, motion/lux sensors, and wall-control hold device triggers (`light_hold`, `light_hold_repeat`, `light_hold_release` / `myhome_light_hold_event`); see the platform tables below. |
 | 2 | Automation (shutters, blinds) | `cover`, `number`, device triggers | ✅ | Timed, position-reporting (with `minimum_position_step` config `number`), and Venetian slat-tilt actuators, plus gateway-level centralized shutter device triggers. |
 | 3 | Load control (legacy) | — | ❌ | F421 load disconnection; not implemented. |
 | 4 | Thermoregulation | `climate`, `switch`, `binary_sensor`, `sensor` | ✅ | Zone thermostats, central units 3550 (`#0`) and 4695 (`#0#1`), probe-less thermo actuator switches, zone-0 circulation pump binary sensors (`0#1`..`0#9`), probes. |
@@ -42,6 +42,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | HS / RGB colour | ✅ | Learned from the first colour frame; modes accumulate, they never replace each other. |
 | Hardware timer | ✅ | `myhome.turn_on_timed`: the actuator switches off by itself. |
 | Group / area / general commands from wall switches | ✅ | `LightingResyncManager` runs a `500 ms` debounced status sweep (`broadcast_resync`, enabled by default), updates declared `light:` group entities (`where: '#1'`..`'#255'` with optional `members:`), and fires `myhome_group_light_event` / `myhome_area_light_event` / `myhome_general_light_event`. On OpenZigBee USB gateways, wireless `WHAT 32` toggle senders fire `myhome_zigbee_light_event` (`message`, `where`, `event: "toggle"`, `gateway_mac`, and `entry_id`). |
+| Wall-control hold device triggers & bus event | ✅ | Wired SCS point-to-point `WHO = 1` lights (and switches) expose `light_hold`, `light_hold_repeat`, and `light_hold_release` device triggers (with optional `direction` and `min_duration`) driven by `myhome_light_hold_event` — see [Wall-Control Hold Device Triggers](lights.md#wall-control-hold-triggers). |
 
 ### `switch` (WHO 1 / 4 / 9 / 25)
 
@@ -51,6 +52,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | Thermoregulation zone / actuator / pump power switch (WHO 4) | ✅ | Probe-less thermo actuator / towel-warmer relays (`Z` or `Z#N`) and zone-0 circulation pumps (`0#1`..`0#9`, paired custom trigger commands required), configured via subentry flow or `myhome.yaml`. |
 | Auxiliary / CEN+ contact invert switch (WHO 9 / 25) | ✅ | Per-device **Invert state** configuration switch (`EntityCategory.CONFIG`) paired with WHO 9 and WHO 25 binary sensors. |
 | Hardware timer (WHO 1) | ✅ | `myhome.turn_on_timed` (`duration` or `hours` / `minutes` / `seconds`, individual `WHO 1` point addresses only). |
+| Wall-control hold device triggers (WHO 1) | ✅ | Wired SCS point-to-point `WHO = 1` switches expose `light_hold`, `light_hold_repeat`, and `light_hold_release` device triggers (excluding `WHO = 4`, `WHO = 9 / 25`, `#9` OpenZigBee, and `expose` virtual addresses). |
 
 ### `cover` (WHO 1 / WHO 2)
 
@@ -143,7 +145,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | Speaker groups | ✅ | Home Assistant `join` / `unjoin`, optional `auto_join_streaming`, and Music Assistant sync groups: rooms of a group share one decoder and one source (Environment `0` zones `01`–`09` omit `GROUPING` unless an explicit `WHO 22` `output_area` `1`–`9` is known/configured). See [Multi-Room Audio Grouping](media_player.md#multi-room-audio-grouping-music-assistant-home-assistant). |
 | Audio announcements (`MEDIA_ANNOUNCE` & `myhome.announce`) | ✅ | Available on both `WHO 16` and `WHO 22`-only room zones once at least one streaming decoder is mapped in Options: supports standard `play_media(..., announce=True)` (with 50 ms `tts.speak` multi-zone coalescing and active group-leader expansion) and `myhome.announce` (optional `ffmpeg` single-stream chime + `lead_in_ms` merge, Music Assistant `sync_group` zero-dissolution pause/resume, and atomic hardware/volume/group restore). See [Native Announcements & Intercom](media_player.md#native-announcements-intercom). |
 
-### Device triggers (WHO 2 / 15 / 25)
+### Device triggers (WHO 1 / 2 / 15 / 25)
 
 | Trigger | CEN (`WHO = 15`) | CEN+ (`WHO = 25`) |
 | :--- | :---: | :---: |
@@ -163,6 +165,30 @@ In addition to the 9 CEN / CEN+ pushbutton and rotary trigger types above (which
 | Centralized shutter open (`centralized_shutter_open`) | `*2*1*0##` | Scoped to the parent gateway MAC. |
 | Centralized shutter close (`centralized_shutter_close`) | `*2*2*0##` | Scoped to the parent gateway MAC. |
 | Centralized shutter stop (`centralized_shutter_stop`) | `*2*0*0##` | Scoped to the parent gateway MAC. |
+
+Every wired SCS point-to-point `WHO = 1` `light` and `switch` device (excluding collective scopes, `#9` OpenZigBee, and `expose` virtual addresses) also exposes **3 wall-control hold (`WHO = 1`) device triggers** driven by `myhome_light_hold_event`, each with optional **`direction`** (`any` / `up` / `down`) and **`min_duration`** (`0.0–60.0 s`, step `0.5 s`) UI filters — see [Wall-Control Hold Device Triggers](lights.md#wall-control-hold-triggers):
+
+| Light / Switch Trigger (`WHO = 1`) | Bus Event (`myhome_light_hold_event`) | Options & Notes |
+| :--- | :--- | :--- |
+| Wall control held (`light_hold`) | `hold_start` / `hold_repeat` | Fires **once per hold session** once `hold_duration >= min_duration` (`direction`: `any` / `up` / `down`, `min_duration`: `0.0–60.0 s`). |
+| Wall control held (repeating) (`light_hold_repeat`) | `hold_repeat` | Fires on every subsequent ~0.5 s step while `hold_duration >= min_duration` (`direction` & `min_duration`). |
+| Wall control released after hold (`light_hold_release`) | `hold_release` | Fires once when released (`1.2 s` silence or `#30` ↔ `#31` reversal) if `hold_duration >= min_duration` (`direction` & `min_duration`). |
+
+## Bus Events
+
+| Event | WHO | Source & Notes |
+| :--- | :---: | :--- |
+| `myhome_light_hold_event` | 1 | Wired SCS point-to-point dimmer-mode wall-control holds (`hold_start`, `hold_repeat`, `hold_release`, with `direction`, `repeat_count`, `hold_duration`, `step_elapsed`, `where`, `what`, `gateway_mac`, `entry_id`, `message`). |
+| `myhome_group_light_event` / `myhome_area_light_event` / `myhome_general_light_event` | 1 | Collective `on` / `off` lighting commands from wall controls (`#G`, area, or general `0`). |
+| `myhome_zigbee_light_event` | 1 | Wireless OpenZigBee `WHAT = 32` toggle senders (`*1*32*<ADDR><UNIT>#9##`) on `3578` / `088328` USB gateways. |
+| `myhome_group_automation_event` / `myhome_area_automation_event` / `myhome_general_automation_event` | 2 | Collective `open` / `close` / `stop` shutter commands (`#G`, area, or general `0`, backing gateway centralized shutter triggers). |
+| `myhome_alarm_event` | 5 | Burglar alarm central unit and zone status updates (`where`, `state`, `state_code`, `is_alarm`, `message`). |
+| `myhome_doorbell_event` | 6 / 8 | Entrance-panel doorbell calls (`WHO = 6` call and `WHO = 8` call kinds `1..4`). |
+| `myhome_cen_event` | 15 | CEN pushbutton press / release events (`object`, `pushbutton`, `event`, `where`, `gateway_mac`, `entry_id`). |
+| `myhome_scene_event` | 17 | Scenario programmer lifecycle notifications (start, stop, enable, disable). |
+| `myhome_cenplus_event` / `myhome_scenario_plus_event` | 25 | CEN+ pushbutton / rotary dial events and Scenario Plus (`WHAT = 11..15`) actions. |
+| `myhome_access_prewarning` / `myhome_cover_calibration` | 1 / 2 | Impulse gate access pre-warning notifications and `WHO = 2` cover calibration progress events. |
+| `myhome_message_event` | All | Raw OpenWebNet frame stream (opt-in via **Generate Events** in gateway options). |
 
 ## Services
 

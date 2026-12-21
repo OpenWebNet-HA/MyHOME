@@ -131,6 +131,18 @@ def _is_zigbee_toggle(message: Any) -> bool:
     )
 
 
+def _is_dim_step(message: Any) -> bool:
+    """Return True when ``message`` is a WHO=1 dimming step (WHAT 30/31)."""
+    eff_what = getattr(message, "effective_what", None)
+    step_what = eff_what if eff_what is not None else getattr(message, "what", None)
+    return getattr(message, "dimension", None) is None and step_what in (
+        30,
+        31,
+        "30",
+        "31",
+    )
+
+
 def _zigbee_unit_record(gateway: Any, where: str) -> Mapping[str, Any] | None:
     """Return the cached ZigBee inventory unit record for ``where``, or ``None``."""
     zb_parts = parse_zigbee_where(
@@ -392,6 +404,11 @@ async def async_setup_entry(
         sensor platforms themselves; switches do not listen to the bus, so
         their frames are published from here.
         """
+        if _is_dim_step(message):
+            # Dimming step impulses (WHAT 30/31) set is_on=True in OWNd but report
+            # a wall-control step, never actuator state; never phantom-discover a light
+            # or emit sensor-conflict hints from them.
+            return True
         if _is_zigbee_toggle(message):
             # Wireless ZigBee toggle senders (WHAT 32, ownkb:chunk:r000288) are
             # event-only for lights/switches: never auto-discover or poll them, and

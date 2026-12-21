@@ -1578,6 +1578,13 @@
         "53": "53 - Current-month partial energy (Wh)",
         "54": "54 - Current-day partial energy (Wh)"
       }
+    },
+    "light_hold_direction": {
+      "options": {
+        "any": "Any direction",
+        "up": "Brighten / up (#30)",
+        "down": "Dim / down (#31)"
+      }
     }
   },
   "device_automation": {
@@ -1593,7 +1600,14 @@
       "rotary_ccw_fast": "\"{subtype}\" turned counter-clockwise quickly",
       "centralized_shutter_open": "Centralized cover OPEN command received",
       "centralized_shutter_close": "Centralized cover CLOSE command received",
-      "centralized_shutter_stop": "Centralized cover STOP command received"
+      "centralized_shutter_stop": "Centralized cover STOP command received",
+      "light_hold": "Wall control held",
+      "light_hold_repeat": "Wall control held (repeating)",
+      "light_hold_release": "Wall control released after hold"
+    },
+    "extra_fields": {
+      "direction": "Direction",
+      "min_duration": "Minimum hold duration"
     },
     "trigger_subtype": {
       "button_0": "Button 0",

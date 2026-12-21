@@ -1578,6 +1578,13 @@
         "53": "53 - Énergie partielle du mois en cours (Wh)",
         "54": "54 - Énergie partielle du jour en cours (Wh)"
       }
+    },
+    "light_hold_direction": {
+      "options": {
+        "any": "Toutes les directions",
+        "up": "Augmenter / haut (#30)",
+        "down": "Diminuer / bas (#31)"
+      }
     }
   },
   "device_automation": {
@@ -1593,7 +1600,14 @@
       "rotary_ccw_fast": "« {subtype} » tourné rapidement dans le sens antihoraire",
       "centralized_shutter_open": "Commande centralisée d'OUVERTURE des ouvrants reçue",
       "centralized_shutter_close": "Commande centralisée de FERMETURE des ouvrants reçue",
-      "centralized_shutter_stop": "Commande centralisée d'ARRÊT des ouvrants reçue"
+      "centralized_shutter_stop": "Commande centralisée d'ARRÊT des ouvrants reçue",
+      "light_hold": "Commande murale maintenue",
+      "light_hold_repeat": "Commande murale maintenue (répétition)",
+      "light_hold_release": "Commande murale relâchée après un appui prolongé"
+    },
+    "extra_fields": {
+      "direction": "Direction",
+      "min_duration": "Durée minimale de maintien"
     },
     "trigger_subtype": {
       "button_0": "Bouton 0",
