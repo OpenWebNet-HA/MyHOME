@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import gzip
 import json
 import re
 import sys
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -502,7 +504,10 @@ SUBSYSTEM_ROADMAP_ROWS: tuple[SubsystemRoadmapRowSpec, ...] = (
         mermaid_id="SUB_ENERGY",
         mermaid_title="Energy Metering (WHO 18)",
         frame_regex=r"^\*#?18\*",
-        covered_note="*Baseline covered (`F520` / `F521` / `3522` active power `W` and total/daily/monthly `Wh` energy counters).*",
+        covered_note=(
+            "*Baseline covered (`F520` / `F521` / `3522` active power `W` & `Wh` energy counters, "
+            "plus `F523` `Dimension 71` load-control state).*"
+        ),
         missing_target="**Energy meter trace**: `WHO = 18` power and cumulative energy frames.",
     ),
     SubsystemRoadmapRowSpec(
@@ -676,9 +681,14 @@ def _extract_model_from_free_text(text: str) -> str:
     return best[2] if best is not None else ""
 
 
+def _is_jsonl_gz(file_path: Path) -> bool:
+    """Return True when file_path is a gzip-compressed JSONL trace (.jsonl.gz)."""
+    return file_path.name.lower().endswith(".jsonl.gz")
+
+
 def _infer_model_from_filename_or_readme(file_path: Path) -> str:
     """Infer gateway model from filename tokens or sibling README.md when log headers omit it."""
-    stem = file_path.stem
+    stem = file_path.name[:-9] if _is_jsonl_gz(file_path) else file_path.stem
     m_trace = re.search(r"_(?:trace|sweep)_(?:oracle_)?([A-Za-z0-9]+)(?:_|$)", stem)
     if m_trace:
         cand = normalize_gateway_model(m_trace.group(1))
@@ -925,7 +935,17 @@ def _parse_jsonl_fixture(
     summary: FixtureCorpusSummary,
 ) -> None:
     gw_raw = _infer_model_from_filename_or_readme(file_path)
-    for line in file_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    effective_is_oracle = is_oracle
+    try:
+        if _is_jsonl_gz(file_path):
+            with gzip.open(file_path, "rt", encoding="utf-8", errors="replace") as gz_fh:
+                lines = gz_fh.read().splitlines()
+        else:
+            lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, EOFError, zlib.error):
+        return
+
+    for line in lines:
         line_s = line.strip()
         if not line_s:
             continue
@@ -935,7 +955,39 @@ def _parse_jsonl_fixture(
             continue
         if not isinstance(rec, dict):
             continue
-        kind = str(rec.get("kind", "")).lower()
+
+        rec_type = str(rec.get("type", "")).strip().lower()
+        if rec_type == "header":
+            if rec.get("synthetic") is True:
+                effective_is_oracle = True
+            hdr_gw = rec.get("gateway_model")
+            if not hdr_gw and isinstance(rec.get("gateway"), dict):
+                hdr_gw = rec["gateway"].get("model") or rec["gateway"].get("model_name")
+            if isinstance(hdr_gw, str) and hdr_gw.strip():
+                cand = normalize_gateway_model(hdr_gw)
+                if _is_known_gateway(cand):
+                    gw_raw = cand
+            continue
+
+        if rec_type == "frame":
+            direction = str(rec.get("direction") or rec.get("dir") or "").strip().lower()
+            if direction == "rx" and isinstance(rec.get("raw"), str):
+                _record_rx_frame(
+                    summary,
+                    raw=rec["raw"],
+                    gateway=gw_raw,
+                    file_rel=file_rel,
+                    artifact_label=artifact_label,
+                    is_oracle=effective_is_oracle,
+                )
+            continue
+
+        # Session records (e.g. myhome_bus_trace_v1 cmd_done) duplicate frames already
+        # logged as type="frame" records and carry no additional RX frames.
+        if rec_type == "session":
+            continue
+
+        kind = str(rec.get("kind", "")).strip().lower()
         if kind == "event" and isinstance(rec.get("raw"), str):
             _record_rx_frame(
                 summary,
@@ -943,7 +995,7 @@ def _parse_jsonl_fixture(
                 gateway=gw_raw,
                 file_rel=file_rel,
                 artifact_label=artifact_label,
-                is_oracle=is_oracle,
+                is_oracle=effective_is_oracle,
             )
         elif kind == "sent" and isinstance(rec.get("replies"), list):
             for reply in rec["replies"]:
@@ -954,7 +1006,7 @@ def _parse_jsonl_fixture(
                         gateway=gw_raw,
                         file_rel=file_rel,
                         artifact_label=artifact_label,
-                        is_oracle=is_oracle,
+                        is_oracle=effective_is_oracle,
                     )
 
 
@@ -1028,10 +1080,10 @@ def _parse_text_or_log_fixture(
 
 
 def _fixture_scan_sort_key(file_path: Path, fixtures_dir: Path) -> tuple[int, int, str]:
-    """Order traces/ ahead of plants/ and .json/.jsonl ahead of .log/.txt for canonical citations."""
+    """Order traces/ ahead of plants/ and .json/.jsonl/.jsonl.gz ahead of .log/.txt for canonical citations."""
     rel = file_path.relative_to(fixtures_dir).as_posix()
     in_plants = 1 if rel.startswith("plants/") else 0
-    ext_rank = 0 if file_path.suffix.lower() in {".json", ".jsonl"} else 1
+    ext_rank = 0 if (file_path.suffix.lower() in {".json", ".jsonl"} or _is_jsonl_gz(file_path)) else 1
     return (in_plants, ext_rank, rel)
 
 
@@ -1050,7 +1102,8 @@ def scan_fixture_corpus(
         seen_sequences: set[tuple[str, bool, tuple[str, ...]]] = set()
         for file_path in all_files:
             suffix = file_path.suffix.lower()
-            if suffix not in {".json", ".jsonl", ".txt", ".log"}:
+            is_jsonl_gz = _is_jsonl_gz(file_path)
+            if not is_jsonl_gz and suffix not in {".json", ".jsonl", ".txt", ".log"}:
                 continue
             file_rel = file_path.relative_to(fixtures_dir).as_posix()
             is_path_oracle = "oracle" in file_rel.lower()
@@ -1061,7 +1114,7 @@ def scan_fixture_corpus(
                 _parse_json_fixture(
                     file_path, file_rel, artifact_label, is_path_oracle, file_summary
                 )
-            elif suffix == ".jsonl":
+            elif suffix == ".jsonl" or is_jsonl_gz:
                 _parse_jsonl_fixture(
                     file_path, file_rel, artifact_label, is_path_oracle, file_summary
                 )

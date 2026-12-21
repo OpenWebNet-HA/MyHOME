@@ -299,11 +299,12 @@ def test_pypi_standards_workflow_installs_pinned_ownd_unless_paired_or_unrelease
     script = install_step["run"]
     assert "git ls-remote --heads" in script
     assert "grep -Fx" in script
-    phcc_pos = script.find("pip install pytest-homeassistant-custom-component")
+    installer_pos = script.find("python scripts/install_ha_test_deps.py --channel stable")
     constraints_pos = script.find('export PIP_CONSTRAINT="$HA_CONSTRAINTS"')
-    assert phcc_pos != -1
+    assert installer_pos != -1
     assert constraints_pos != -1
-    assert phcc_pos < constraints_pos
+    assert installer_pos < constraints_pos
+    assert "pip install pytest-homeassistant-custom-component" not in script
     assert "pip install homeassistant\n" not in script
     assert (
         'pip install ".[test]" homeassistant python-dateutil pytz pytest-socket\n'

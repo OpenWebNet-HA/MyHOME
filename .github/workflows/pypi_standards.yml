@@ -106,10 +106,10 @@ jobs:
             printf '%s\n' "$out" | cut -f2 | grep -Fx -- "refs/heads/${OWND_REF}" >/dev/null
           }
           python -m pip install --upgrade pip
-          # Install pytest-homeassistant-custom-component first so Home Assistant and
-          # HA_CONSTRAINTS match its pinned core release rather than a newer HA core
-          # whose package_constraints.txt conflicts with PHCC's exact pins.
-          pip install pytest-homeassistant-custom-component
+          # Install pytest-homeassistant-custom-component and its pinned Home Assistant
+          # core under HA's package_constraints.txt in a single pass before `.[test]`
+          # so transitive Bluetooth deps never drift to incompatible major releases.
+          python scripts/install_ha_test_deps.py --channel stable
           HA_CONSTRAINTS=$(python -c "import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), 'package_constraints.txt'))")
           if [ -f "$HA_CONSTRAINTS" ]; then export PIP_CONSTRAINT="$HA_CONSTRAINTS"; echo "PIP_CONSTRAINT=$HA_CONSTRAINTS" >> "$GITHUB_ENV"; fi
           if ! pip install ".[test]" python-dateutil pytz pytest-socket pytest-freezer; then
@@ -124,7 +124,8 @@ jobs:
           elif has_paired_ownd_branch; then
             pip install --upgrade --force-reinstall "git+https://github.com/OpenWebNet-HA/OWNd.git@${OWND_REF}"
           fi
-          python -c "import OWNd, importlib.metadata as m; print('OWNd', m.version('OWNd'), 'from', OWNd.__file__)"
+          python scripts/seed_core_translations.py
+          python -c "import OWNd, homeassistant.const as c, importlib.metadata as m; print('Home Assistant', c.__version__, '| OWNd', m.version('OWNd'), 'from', OWNd.__file__, '| habluetooth', m.version('habluetooth'))"
 
       - name: Run test suite with coverage tracking
         run: |
