@@ -4563,3 +4563,96 @@ def test_resolve_who1_device_meta_edge_cases_and_100pct_coverage(
         include_motion=False,
         require_registry_co_resident=True,
     ) == ("Hall Light", "BTicino", "Lighting Device")
+
+
+@pytest.mark.asyncio
+async def test_live_mhs1_hs4659_jsonl_bus_monitor_trace_replay(
+    hass: HomeAssistant,
+) -> None:
+    """Replay the address-filtered v2.1.1 MyHomeServer1 (3.87.13) + HS4659 Bus Monitor JSONL trace (#1158)."""
+    jsonl_path = (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "traces"
+        / "issue_1158"
+        / "myhome_trace_MyHomeServer1_HS4659_where1015_2026-12-21.jsonl"
+    )
+    records = [
+        json.loads(line)
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    header = records[0]
+    assert header["schema"] == "myhome_bus_trace_v1"
+    assert header["gateway_model"] == "MyHomeServer1"
+    assert header["firmware_version"] == "3.87.13"
+    assert header["redacted"] is True
+    assert header["abbreviated"] is True
+
+    # Privacy invariant: fixture contains strictly WHO=1 WHERE=1015 and anonymous WHERE=0 DIM 5/7 frames
+    frames = [r for r in records if r.get("type") == "frame"]
+    assert len(frames) == 16
+    for rec in frames:
+        assert rec["who"] == "1"
+        assert rec["where"] in ("1015", "0")
+        if rec["where"] == "0":
+            assert rec["dimension"] in ("5", "7")
+
+    # Replay Reload 1 (timeout=45, WHAT 34 -> WHAT 39 early clear) & Reload 2 (timeout=10, override-only)
+    mac = "00:03:50:11:58:40"
+    gw, pool = _make_pool_gateway(hass, mac)
+    entry = _mock_entry(
+        hass,
+        gw,
+        platforms={
+            "binary_sensor": {
+                "1015": {
+                    CONF_WHO: "1",
+                    CONF_WHERE: "1015",
+                    CONF_NAME: "Presenza Corridoio Notte",
+                    CONF_DEVICE_CLASS: BinarySensorDeviceClass.MOTION,
+                    CONF_TIMEOUT: 45,
+                }
+            }
+        },
+    )
+    added: list[MyHOMEMotionSensor] = []
+    await binary_sensor_setup_entry(hass, entry, lambda ents: added.extend(ents))  # type: ignore[arg-type]
+    assert len(added) == 1
+    sensor = added[0]
+    sensor.hass = hass
+    sensor.entity_id = "binary_sensor.presenza_corridoio_notte_motion"
+    sensor.async_write_ha_state = MagicMock()
+    sensor.async_schedule_update_ha_state = MagicMock()
+
+    # Reload 1 startup exchanges (seq 8..16) + WHAT 39 (seq 274)
+    reload1_frames = [r for r in frames if r["seq"] <= 274]
+    for rec in reload1_frames:
+        if rec["direction"] == "tx":
+            pool._in_flight_messages.append(OWNMessage.parse(rec["raw"]))
+        elif rec["channel"] == "event":
+            async_dispatcher_send(hass, f"myhome_message_{mac}", OWNEvent.parse(rec["raw"]))
+            await hass.async_block_till_done()
+    assert sensor.extra_state_attributes["Sensitivity"] == "very high"
+    assert sensor.extra_state_attributes["Device timeout"] == 30.0
+    assert sensor.extra_state_attributes["Timeout"] == 45.0
+    assert sensor.extra_state_attributes["Supports motion end"] is True
+    assert sensor.is_on is False
+    assert sensor._timeout_unsub is None
+
+    # Reload 2 override-only cycle (timeout=10 s, seq 1021 WHAT 34 without WHAT 39)
+    sensor._timeout_override = timedelta(seconds=10)
+    sensor._attr_extra_state_attributes["Timeout"] = 10.0
+    seq_1021 = next(r for r in frames if r["seq"] == 1021)
+    t0 = dt_util.utcnow()
+    with patch("custom_components.myhome.binary_sensor.dt_util.utcnow", return_value=t0):
+        async_dispatcher_send(hass, f"myhome_message_{mac}", OWNEvent.parse(seq_1021["raw"]))
+        await hass.async_block_till_done()
+    assert sensor.is_on is True
+    assert sensor._timeout_unsub is not None
+    async_fire_time_changed_exact(hass, t0 + timedelta(seconds=9.5))
+    await hass.async_block_till_done()
+    assert sensor.is_on is True
+    async_fire_time_changed_exact(hass, t0 + timedelta(seconds=10.1))
+    await hass.async_block_till_done()
+    assert sensor.is_on is False
