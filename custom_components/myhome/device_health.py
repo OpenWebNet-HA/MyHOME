@@ -412,6 +412,10 @@ class DeviceHealth:
             or getattr(self._handler, "is_zigbee_address_family", False) is True
         ) and ZIGBEE_BROADCAST_WHERE_RE.fullmatch(where) is not None:
             return
+        eff_what = getattr(message, "effective_what", None)
+        step_what = eff_what if eff_what is not None else getattr(message, "what", None)
+        if getattr(message, "dimension", None) is None and step_what in (30, 31, "30", "31"):
+            return
         unknown = getattr(message, "unknown_state", None)
         if isinstance(unknown, int) and not isinstance(unknown, bool):
             if unknown in DOCUMENTED_EVENTS:

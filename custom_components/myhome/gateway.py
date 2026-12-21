@@ -82,6 +82,7 @@ from .identity import (
     read_who1013,
     resolve_gateway_identity,
 )
+from .light_hold import LightHoldTracker, light_hold_tracker_of
 from .lighting_discovery import async_sweep_who1_areas, observe_who1_scopes, who1_area_target
 from .repairs import (
     async_create_identity_corrected_issue,
@@ -643,6 +644,7 @@ _MODEL_SPELLINGS = {
     "SMARTDES": "3488",
     "LGRF452": "F452",
     "LGRMH200": "MH200",
+    "LGRMH200N": "MH200N",
     "H4684IP": "H4684",
     "003597": "F450",
     "03597": "F450",
@@ -1254,6 +1256,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._resync_manager = LightingResyncManager(self)
         self._echo_watchdog = LightEchoWatchdog(self)
         self._actuator_locks = ActuatorLockManager(self)
+        self._light_hold_tracker = LightHoldTracker(self)
         self._who14_buttons_enabled: bool | None = None
         self._event_runner = EventSessionRunner(self)
         self._command_pool = CommandWorkerPool(
@@ -3948,6 +3951,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._clear_cancel_listener_handle()
         self._resync_manager.cancel_all()
         self._echo_watchdog.cancel_all()
+        if (tracker := light_hold_tracker_of(self)) is not None:
+            tracker.cancel_all()
         if isinstance(self._actuator_locks, ActuatorLockManager):
             self._actuator_locks.evacuate_secondary_entities()
             self._actuator_locks.clear()
@@ -4064,9 +4069,21 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if is_cancel:
                 return await standby.send(message, is_cancel=True)
             return await standby.send(message)
-        if is_cancel:
-            return await self._command_pool.send(message, is_cancel=True)
-        return await self._command_pool.send(message)
+        tracker = light_hold_tracker_of(self)
+        tx_guard = tracker.arm_outbound_command(message) if tracker is not None else []
+        queued = False
+        try:
+            if is_cancel:
+                written = await self._command_pool.send(message, is_cancel=True)
+            else:
+                written = await self._command_pool.send(message)
+            queued = True
+        finally:
+            if not queued and tracker is not None and tx_guard:
+                tracker.disarm_outbound_guard(tx_guard)
+        if tracker is not None and tx_guard:
+            tracker.attach_outbound_future(tx_guard, written)
+        return written
 
     async def send_fade_step(self, message: OWNCommand) -> asyncio.Future[float]:
         """Queue an intermediate software fade step; superseded by newer steps or commands."""

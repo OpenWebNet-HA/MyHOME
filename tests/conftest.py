@@ -718,6 +718,30 @@ def _cancel_open_central_cycles(monkeypatch: pytest.MonkeyPatch):
         health._central_cycles.clear()
 
 
+@pytest.fixture(autouse=True)
+def _cancel_open_light_holds(monkeypatch: pytest.MonkeyPatch):
+    """Cancel any open WHO=1 hold release timers at the end of a test.
+
+    ``LightHoldTracker.observe`` arms a release timer after each wall-control
+    dimming step; unloading the entry cancels it (``close_listener`` -> ``cancel_all``).
+    A test that feeds step frames through a real handler without unloading would
+    otherwise leave the timer behind.
+    """
+    from custom_components.myhome.light_hold import LightHoldTracker
+
+    created: list[LightHoldTracker] = []
+    original = LightHoldTracker.__init__
+
+    def _init(self: LightHoldTracker, *args: object, **kwargs: object) -> None:
+        original(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(LightHoldTracker, "__init__", _init)
+    yield
+    for tracker in created:
+        tracker.cancel_all()
+
+
 if importlib.util.find_spec("pytest_freezer") is None:
     import freezegun
 
