@@ -54,14 +54,15 @@ jobs:
           }
           RUFF_PIN="$(python -c 'import pathlib, tomllib; deps = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]["test"]; print(next(d for d in deps if d.startswith("ruff==")))')"
           python -m pip install --upgrade pip
-          pip install pytest-homeassistant-custom-component
+          python scripts/install_ha_test_deps.py --channel stable \
+            pytest-cov pytest-socket pytest-freezer time-machine python-dateutil pytz freezegun requests-mock respx paho-mqtt tqdm jsonschema pyyaml "${RUFF_PIN}"
           HA_CONSTRAINTS=$(python -c 'import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), "package_constraints.txt"))')
           CONSTRAINT_ARGS=()
           if [ -f "$HA_CONSTRAINTS" ]; then
             echo "PIP_CONSTRAINT=$HA_CONSTRAINTS" >> "$GITHUB_ENV"
             CONSTRAINT_ARGS=(-c "$HA_CONSTRAINTS")
           fi
-          pip install "${CONSTRAINT_ARGS[@]}" pytest-cov pytest-socket pytest-freezer time-machine python-dateutil pytz freezegun requests-mock respx paho-mqtt tqdm jsonschema pyyaml "${RUFF_PIN}"
+          python scripts/seed_core_translations.py
           OWND_PIN=$(python -c "import json; print(next(r for r in json.load(open('custom_components/myhome/manifest.json'))['requirements'] if r.startswith('OWNd==')))")
           OWND_VER="${OWND_PIN#OWNd==}"
           if ! pip install "${CONSTRAINT_ARGS[@]}" "$OWND_PIN"; then
@@ -78,7 +79,7 @@ jobs:
               pip install "${CONSTRAINT_ARGS[@]}" "git+https://github.com/OpenWebNet-HA/OWNd.git@master"
             fi
           fi
-          python -c "import homeassistant.const as c, OWNd; print('Home Assistant', c.__version__, '| OWNd', OWNd.__version__)"
+          python -c "import homeassistant.const as c, OWNd, importlib.metadata as m; print('Home Assistant', c.__version__, '| OWNd', OWNd.__version__, '| habluetooth', m.version('habluetooth'))"
 
       - name: Verify Home Assistant Architectural Standards
         run: |
