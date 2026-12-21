@@ -1291,6 +1291,112 @@ def test_a_client_log_counts_the_frames_it_received_and_not_the_ones_it_sent(tmp
     assert [(frame.gateway, frame.raw) for frame in summary.rx_frames] == [("F455", "*#4*303*0*0233##")]
 
 
+def test_roadmap_scanner_parses_bus_trace_v1_jsonl_and_jsonl_gz(tmp_path: Path) -> None:
+    """Lossless bus-recorder JSONL / JSONL.GZ traces count RX frames, honor headers, and skip TX/session duplicates."""
+    import gzip
+    import json
+    import shutil
+
+    urt = _load_update_roadmap_tables()
+    fix_dir = tmp_path / "fixtures"
+    trace_dir = fix_dir / "traces" / "recorder_v1"
+    trace_dir.mkdir(parents=True)
+
+    # 1. Plain .jsonl with header gateway_model (no model in filename), RX event + cmd frames, TX, and cmd_done session
+    (trace_dir / "capture_01.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "schema": "myhome_bus_trace_v1",
+                        "type": "header",
+                        "gateway_model": "F450",
+                    }
+                ),
+                json.dumps({"type": "frame", "channel": "event", "direction": "rx", "raw": "*#4*1*0*0215##"}),
+                json.dumps({"type": "frame", "channel": "cmd", "direction": "tx", "raw": "*#4*1*14##"}),
+                json.dumps({"type": "frame", "channel": "cmd", "direction": "rx", "raw": "*#4*1*14*0200*3##"}),
+                # Session cmd_done repeats rx_frames already recorded as type="frame"; must not double-count
+                json.dumps(
+                    {
+                        "type": "session",
+                        "channel": "cmd",
+                        "event": "cmd_done",
+                        "tx_raw": "*#4*1*14##",
+                        "outcome": "ack",
+                        "rx_frames": ["*#4*1*14*0200*3##"],
+                    }
+                ),
+                # Non-frame HA state snapshot line (like issue_932) must be ignored
+                json.dumps({"t": "2026-12-11T00:00:00Z", "entity": "climate.zone_1", "state": "heat"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 2. Gzip-compressed .jsonl.gz where filename names the gateway and header says "Generic" (pre-ID)
+    gz_payload = (
+        "\n".join(
+            [
+                json.dumps({"schema": "myhome_bus_trace_v1", "type": "header", "gateway_model": "Generic"}),
+                json.dumps({"type": "frame", "channel": "event", "direction": "rx", "raw": "*#18*71#0*71*1*0*0*0*0*0##"}),
+                json.dumps({"type": "frame", "channel": "cmd", "direction": "tx", "raw": "*18*71*71#0##"}),
+            ]
+        )
+        + "\n"
+    )
+    with gzip.open(trace_dir / "myhome_trace_F461.jsonl.gz", "wt", encoding="utf-8") as fh:
+        fh.write(gz_payload)
+
+    # 3. Synthetic header in .jsonl marks frames as oracle/synthetic rather than physical
+    (trace_dir / "synth_trace.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "schema": "myhome_bus_trace_v1",
+                        "type": "header",
+                        "gateway_model": "F459",
+                        "synthetic": True,
+                    }
+                ),
+                json.dumps({"type": "frame", "channel": "event", "direction": "rx", "raw": "*22*1#4#1*3#7#5##"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 4. Corrupt .jsonl.gz is skipped gracefully instead of crashing the scanner
+    (trace_dir / "corrupt_F454.jsonl.gz").write_bytes(b"not-a-valid-gzip-stream")
+
+    summary = urt.scan_fixture_corpus(fixtures_dir=fix_dir)
+
+    assert summary.by_model["F450"].phys_rx_frames == 2
+    assert summary.by_model["F450"].phys_whos == {4}
+    assert summary.by_model["F461"].phys_rx_frames == 1
+    assert summary.by_model["F461"].phys_whos == {18}
+    assert summary.by_model["F459"].phys_rx_frames == 0
+    assert summary.by_model["F459"].oracle_rx_frames == 1
+    assert summary.by_model["F459"].oracle_whos == {22}
+    assert "F454" not in summary.by_model
+
+    # 5. Real committed F523 load-control JSONL fixture yields 27 RX frames (10 WHO 1 + 17 WHO 18), 0 TX
+    real_dir = tmp_path / "real_f523" / "traces" / "issue_466"
+    real_dir.mkdir(parents=True)
+    f523_name = "myhome_trace_MyHomeServer1_WHO18_F523_load_control_2026-12-11.jsonl"
+    shutil.copy(
+        REPO_ROOT / "tests" / "fixtures" / "traces" / "issue_466" / f523_name,
+        real_dir / f523_name,
+    )
+    real_summary = urt.scan_fixture_corpus(fixtures_dir=tmp_path / "real_f523")
+    mhs1 = real_summary.by_model["MyHomeServer1"]
+    assert mhs1.phys_rx_frames == 27
+    assert mhs1.phys_whos == {1, 18}
+    assert all("*18*71*" not in rec.raw for rec in real_summary.rx_frames)
+
+
 def test_check_markdown_link_health_rejects_docs_escape_and_github_only_double_hyphen_anchors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
