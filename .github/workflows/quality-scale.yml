@@ -69,6 +69,13 @@ jobs:
         run: |
           set -euo pipefail
           EXTRA_ARGS=(--tree --require-ruff --step-summary)
+          DEFAULT_SHA=""
+          for default_ref in refs/remotes/origin/master refs/remotes/origin/main; do
+            if DEFAULT_SHA="$(git rev-parse --verify --quiet "${default_ref}^{commit}" 2>/dev/null)" && [ -n "${DEFAULT_SHA}" ]; then
+              break
+            fi
+            DEFAULT_SHA=""
+          done
           if [ "${EVENT_NAME:-}" = "pull_request" ]; then
             DIFF_RANGE=""
             if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
@@ -93,17 +100,20 @@ jobs:
                     ;;
                 esac
               fi
-              EXTRA_ARGS+=(--commits "${BASE}..${HEAD_COMMIT}" --diff "${DIFF_RANGE}")
+              COMMIT_RANGE="${BASE}..${HEAD_COMMIT}"
+              if [ -n "${DEFAULT_SHA}" ] \
+                 && ! git merge-base --is-ancestor "${HEAD_COMMIT}" "${DEFAULT_SHA}" 2>/dev/null; then
+                SYNC_MB="$(git merge-base "${DEFAULT_SHA}" "${HEAD_COMMIT}" 2>/dev/null || true)"
+                if [ -n "${SYNC_MB}" ] \
+                   && ! git merge-base --is-ancestor "${SYNC_MB}" "${BASE}" 2>/dev/null; then
+                  # Default-branch commits were synced into a non-default PR branch (e.g. master -> chore/release-*).
+                  COMMIT_RANGE="${BASE}..${HEAD_COMMIT} ^${DEFAULT_SHA}"
+                fi
+              fi
+              EXTRA_ARGS+=(--commits "${COMMIT_RANGE}" --diff "${DIFF_RANGE}")
             fi
           elif [ "${EVENT_NAME:-}" = "push" ]; then
             HEAD_COMMIT="${PUSH_AFTER_SHA:-HEAD}"
-            DEFAULT_SHA=""
-            for default_ref in refs/remotes/origin/master refs/remotes/origin/main; do
-              if DEFAULT_SHA="$(git rev-parse --verify --quiet "${default_ref}^{commit}" 2>/dev/null)" && [ -n "${DEFAULT_SHA}" ]; then
-                break
-              fi
-              DEFAULT_SHA=""
-            done
 
             COMMIT_RANGE=""
             DIFF_RANGE=""
