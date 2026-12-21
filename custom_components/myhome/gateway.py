@@ -571,11 +571,15 @@ COVER_PRE_MOVE_STOP_EMITTED = frozenset(
     {"3488", "F453", "F453AV", "F454", "F455", "F459", "F461", "H4684", "MH200", "MH200N", "MYHOMESERVER1"}
 )
 COVER_PRE_MOVE_STOP_OMITTED = frozenset({"L4686SDK", "MH201", "MH202"})
-# Gateways verified via 15-gateway firmware oracle to forward all 256 WHO 2
-# Dimension 10 levels (including 101..254 on moving states 11..14 as well as
-# stopped 10 and SHUTTER_INFO 12..15). F459, MyHomeServer1, F461, and 3488 drop
-# 101..254 on moving/stopped/INFO frames, so an advanced cover starting from
-# 102/252 emits only plain *2*1*W## / *2*2*W## on OpenWebNet.
+# Gateways verified across two firmware oracle sweeps (an 8-gateway 256-level
+# stopped sweep 0..255, plus a 15-gateway live sweep testing 13 stopped levels
+# 0/50/100/101/102/125/126/150/230/231/252/254/255, moving states 11..14 at
+# 102/150/252/255, and SHUTTER_INFO 12..15 at 102/252): F454, MH201 (D2),
+# MH202, and L4686SDK forwarded all tested outlier levels, whereas F459,
+# MyHomeServer1, F461, and 3488 (channel 1) dropped 101..254 on stopped,
+# moving, and SHUTTER_INFO frames (remaining 7 gateways were silent on 409),
+# so an advanced cover starting from 102/252 emits only plain *2*1*W## /
+# *2*2*W## on OpenWebNet.
 COVER_DIM10_ALL_LEVELS_FORWARDED = frozenset({"F454", "L4686SDK", "MH201", "MH202"})
 # Gateways confirmed to reject outbound WHO=14 actuator lock/unlock commands (*14*0/1*W##)
 # before the bus:
