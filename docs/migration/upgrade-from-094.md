@@ -36,7 +36,7 @@ This guide provides a step-by-step roadmap for migrating an existing **MyHOME v0
 
 ### Option A: Home Assistant Marketplace (`2026.11+`) / HACS (`2026.8 – 2026.10`)
 
-- **Home Assistant 2026.11+ (Marketplace)**: Open **Settings → Marketplace**, open **MyHOME** *(or add `https://github.com/OpenWebNet-HA/MyHOME` via **Add from link** → **Integration**)*, install or update to **v2.1+**, and restart Home Assistant.
+- **Home Assistant 2026.11+ (Marketplace)**: Open **Settings → Marketplace**, search for and open **MyHOME**, install or update to **v2.1+**, and restart Home Assistant.
 - **Home Assistant 2026.8 – 2026.10 (HACS)**: Open **HACS → Integrations → MyHOME**, update/download **v2.1+**, and restart Home Assistant.
 
 ### Option B: Terminal & SSH or Manual ZIP Archive

@@ -19,16 +19,16 @@ This guide covers installing and updating the **MyHOME** integration in Home Ass
 
 [![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=OpenWebNet-HA&repository=MyHOME&category=integration)
 
-From **Home Assistant 2026.11** on, HACS is integrated directly into Home Assistant Core as the **Home Assistant Marketplace** (**Settings → Marketplace**); existing HACS installations and custom repositories migrate automatically on upgrade. On earlier versions (**Home Assistant 2026.8 – 2026.10**), the same steps apply in **[HACS](https://hacs.xyz)** — and the one-click badge above also works with HACS via My Home Assistant's `hacs_repository` legacy redirect fallback.
+From **Home Assistant 2026.11** on, HACS is integrated directly into Home Assistant Core as the **Home Assistant Marketplace** (**Settings → Marketplace**); existing HACS installations and custom repositories migrate automatically on upgrade. On earlier versions (**Home Assistant 2026.8 – 2026.10**), the same steps apply in **[HACS](https://hacs.xyz)** — and the one-click badge above also works with HACS via My Home Assistant's `hacs_repository` legacy redirect fallback. **MyHOME** is listed in the official default catalog (`hacs/default`, accepted in [`hacs/default#15020`](https://github.com/hacs/default/pull/15020)), so no custom repository URL is required.
 
 - **Home Assistant 2026.11+ (Marketplace):**
-    1. Click the **Open Marketplace repository on My Home Assistant** badge above to jump directly to the **MyHOME** repository page in your instance *(accept the community content warning if opening Marketplace for the first time, and confirm adding the custom repository if prompted)*, **or** open **Settings → Marketplace** manually.
-    2. *(Manual path only)* Search for **MyHOME** in the catalog and select it to open its page — or, if adding before catalog publication, select **Add from link** in the upper-right corner, enter `https://github.com/OpenWebNet-HA/MyHOME`, select **Add** *(if prompted for **Type**, select **Integration** and select **Add** again)*, and open **MyHOME**.
+    1. Click the **Open Marketplace repository on My Home Assistant** badge above to jump directly to the **MyHOME** repository page in your instance *(accept the community content warning if opening Marketplace for the first time)*, **or** open **Settings → Marketplace** manually.
+    2. *(Manual path only)* Search for **MyHOME** in the catalog and select it to open its page.
     3. On the **MyHOME** repository page, select **Install** *(to pick a specific release, open `⋮` → **Install another version**)*.
     4. Restart Home Assistant when prompted.
 - **Home Assistant 2026.8 – 2026.10 (HACS):**
     1. Click the **Open Marketplace repository on My Home Assistant** badge above to jump directly to `OpenWebNet-HA/MyHOME` in HACS *(via My Home Assistant's `hacs_repository` legacy redirect fallback)*, **or** open **HACS** manually.
-    2. *(Manual path only)* Search for **MyHOME** and open it, or click the three dots (`⋮`) in the top right → **Custom repositories**, add `https://github.com/OpenWebNet-HA/MyHOME` with category **Integration**, and open **MyHOME**.
+    2. *(Manual path only)* Search for **MyHOME** and open it.
     3. On the **MyHOME** repository page, select the desired release version and click **Download**.
     4. Restart Home Assistant when prompted.
 
