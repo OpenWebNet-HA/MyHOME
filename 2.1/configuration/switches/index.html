@@ -1040,6 +1040,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#wall-control-hold-device-triggers-who-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        🎛️ Wall-Control Hold Device Triggers (WHO = 1)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#master-slave-msla-actuators-vs-decoupled-independent-control" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2534,6 +2545,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#wall-control-hold-device-triggers-who-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        🎛️ Wall-Control Hold Device Triggers (WHO = 1)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#master-slave-msla-actuators-vs-decoupled-independent-control" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2650,6 +2672,10 @@ Flat top-level <code>switch:</code> blocks apply to single-gateway installations
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="nt">data</span><span class="p">:</span>
 </span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">  </span><span class="nt">duration</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1800</span><span class="w">   </span><span class="c1"># Turn on and automatically turn off after 30 minutes (1800 s)</span>
 </span></code></pre></div>
+<hr />
+<h2 id="wall-control-hold-device-triggers-who-1">🎛️ Wall-Control Hold Device Triggers (<code>WHO = 1</code>)<a class="headerlink" href="#wall-control-hold-device-triggers-who-1" title="Permanent link">&para;</a></h2>
+<p>Declared wired SCS point-to-point <code>WHO = 1</code> switch relays driven by a dimmer-mode wall control (such as <code>K4652M2</code> or <code>H4652/2</code>) also expose the three native wall-control hold device triggers — <code>light_hold</code>, <code>light_hold_repeat</code>, and <code>light_hold_release</code> (with optional <code>direction</code> and <code>min_duration</code> filters) — on the switch's device page and in the Home Assistant automation editor.</p>
+<p>These triggers apply strictly to wired SCS point-to-point <code>WHO = 1</code> switches; <code>WHO = 4</code> thermo switches, <code>WHO = 9 / 25</code> contact-invert switches, <code>#9</code> OpenZigBee switches, and <code>expose</code> virtual addresses are excluded. See <a href="../lights/#wall-control-hold-triggers">Wall-Control Hold Device Triggers</a> for timing details, <code>myhome_light_hold_event</code> fields, YAML examples, and gateway compatibility.</p>
 <hr />
 <h2 id="master-slave-msla-actuators-vs-decoupled-independent-control">🔀 Master / Slave (<code>M=SLA</code>) Actuators vs Decoupled Independent Control<a class="headerlink" href="#master-slave-msla-actuators-vs-decoupled-independent-control" title="Permanent link">&para;</a></h2>
 <p>In traditional physical SCS configuration, auxiliary loads like bathroom extractor fans or secondary contactors are often configured as slaves by inserting <code>M=SLA</code> (or delayed-off configurators <code>M=1..4</code>) and duplicating the master actuator's <code>A</code> and <code>PL</code> address.</p>
