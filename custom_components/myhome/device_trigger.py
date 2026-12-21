@@ -1,29 +1,37 @@
-"""Provides device triggers for MyHOME CEN / CEN+ buttons."""
+"""Provides device triggers for MyHOME CEN / CEN+, gateway, and WHO=1 hold events."""
 from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from typing import Any, Final
 
+import homeassistant.helpers.selector as selector
 import voluptuous as vol
 from homeassistant.components.device_automation import DEVICE_TRIGGER_BASE_SCHEMA
 from homeassistant.const import (
     CONF_DEVICE_ID,
     CONF_DOMAIN,
+    CONF_NAME,
     CONF_PLATFORM,
     CONF_TYPE,
 )
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, Event, HassJob, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     CONF_CENTRALIZED_SHUTTER_CLOSE,
     CONF_CENTRALIZED_SHUTTER_OPEN,
     CONF_CENTRALIZED_SHUTTER_STOP,
+    CONF_DIRECTION,
+    CONF_LIGHT_HOLD,
+    CONF_LIGHT_HOLD_RELEASE,
+    CONF_LIGHT_HOLD_REPEAT,
     CONF_LONG_PRESS,
     CONF_LONG_PRESS_REPEAT,
     CONF_LONG_RELEASE,
+    CONF_MIN_DURATION,
     CONF_ROTARY_CCW_FAST,
     CONF_ROTARY_CCW_SLOW,
     CONF_ROTARY_CW_FAST,
@@ -32,8 +40,17 @@ from .const import (
     CONF_SHORT_PRESS,
     CONF_SHORT_RELEASE,
     DOMAIN,
+    EVENT_LIGHT_HOLD,
+    LIGHT_HOLD_DIRECTION_ANY,
+    LIGHT_HOLD_DIRECTION_DOWN,
+    LIGHT_HOLD_DIRECTION_UP,
+    LIGHT_HOLD_EVENT_RELEASE,
+    LIGHT_HOLD_EVENT_REPEAT,
+    LIGHT_HOLD_EVENT_START,
     normalize_gateway_mac,
 )
+from .gateway import _resolve_model_key
+from .where_grammar import canonicalize_who1_point_where
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +80,26 @@ GATEWAY_TRIGGER_TYPES = {
     CONF_CENTRALIZED_SHUTTER_STOP,
 }
 
+LIGHT_HOLD_TRIGGER_TYPES: Final = frozenset(
+    {
+        CONF_LIGHT_HOLD,
+        CONF_LIGHT_HOLD_REPEAT,
+        CONF_LIGHT_HOLD_RELEASE,
+    }
+)
+_LIGHT_HOLD_TRIGGER_ORDER: Final = (
+    CONF_LIGHT_HOLD,
+    CONF_LIGHT_HOLD_REPEAT,
+    CONF_LIGHT_HOLD_RELEASE,
+)
+_LIGHT_HOLD_DIRECTIONS: Final = (
+    LIGHT_HOLD_DIRECTION_ANY,
+    LIGHT_HOLD_DIRECTION_UP,
+    LIGHT_HOLD_DIRECTION_DOWN,
+)
+_LIGHT_HOLD_MIN_DURATION: Final = 0.0
+_LIGHT_HOLD_MAX_DURATION: Final = 60.0
+
 TRIGGER_SUBTYPES = [f"button_{i}" for i in range(0, 32)]
 
 # Triggers a family can never fire, so they are not offered for its devices.
@@ -79,6 +116,14 @@ _UNSUPPORTED_TRIGGER_TYPES = {
     "25": {CONF_SHORT_RELEASE},
 }
 
+
+def _reject_bool_value(value: Any) -> Any:
+    """Reject boolean values before numeric Voluptuous coercion."""
+    if isinstance(value, bool):
+        raise vol.Invalid("boolean value is not allowed for numeric field")
+    return value
+
+
 TRIGGER_SCHEMA = vol.Any(
     DEVICE_TRIGGER_BASE_SCHEMA.extend(
         {
@@ -92,6 +137,24 @@ TRIGGER_SCHEMA = vol.Any(
         {
             vol.Required(CONF_TYPE): vol.In(GATEWAY_TRIGGER_TYPES),
             vol.Optional(CONF_SUBTYPE): str,
+        }
+    ),
+    DEVICE_TRIGGER_BASE_SCHEMA.extend(
+        {
+            vol.Required(CONF_TYPE): vol.In(LIGHT_HOLD_TRIGGER_TYPES),
+            vol.Optional(
+                CONF_DIRECTION, default=LIGHT_HOLD_DIRECTION_ANY
+            ): vol.In(_LIGHT_HOLD_DIRECTIONS),
+            vol.Optional(
+                CONF_MIN_DURATION, default=_LIGHT_HOLD_MIN_DURATION
+            ): vol.All(
+                _reject_bool_value,
+                vol.Coerce(float),
+                vol.Range(
+                    min=_LIGHT_HOLD_MIN_DURATION,
+                    max=_LIGHT_HOLD_MAX_DURATION,
+                ),
+            ),
         }
     ),
 )
@@ -294,44 +357,134 @@ def _get_cen_family_from_device(device: dr.BaseDeviceEntry) -> str | None:
     return None
 
 
+def _device_config_entry_ids(device: dr.AnyDeviceEntry) -> list[str]:
+    """Return unique config entry IDs attached to ``device`` without deprecated lookups."""
+    entry_ids: list[str] = []
+    entry_id = getattr(device, "config_entry_id", None)
+    if isinstance(entry_id, str) and entry_id:
+        entry_ids.append(entry_id)
+    if not isinstance(device, dr.BaseDeviceEntry) or device.is_composite_device:
+        raw_entries = getattr(device, "config_entries", ())
+        if isinstance(raw_entries, (set, frozenset, list, tuple)):
+            for candidate in raw_entries:
+                if (
+                    isinstance(candidate, str)
+                    and candidate
+                    and candidate not in entry_ids
+                ):
+                    entry_ids.append(candidate)
+    return entry_ids
+
+
 def _is_zigbee_gateway_device(
     hass: HomeAssistant, device: dr.AnyDeviceEntry
 ) -> bool:
     """Return True when ``device`` represents a USB/serial OpenZigBee gateway."""
-    entry_id = getattr(device, "config_entry_id", None)
-    if isinstance(entry_id, str) and entry_id:
+    saw_explicit_non_zigbee = False
+    for entry_id in _device_config_entry_ids(device):
         entry = hass.config_entries.async_get_entry(entry_id)
-        if entry is not None:
-            runtime = getattr(entry, "runtime_data", None)
-            gateway = getattr(runtime, "gateway", None)
-            if gateway is not None:
-                is_zb = getattr(gateway, "is_zigbee_address_family", None)
-                if isinstance(is_zb, bool):
-                    return is_zb
-            if CONF_SERIAL_PORT in entry.data:
-                return True
+        if entry is None or entry.domain != DOMAIN:
+            continue
+        runtime = getattr(entry, "runtime_data", None)
+        gateway = getattr(runtime, "gateway", None)
+        if gateway is not None:
+            is_zb = getattr(gateway, "is_zigbee_address_family", None)
+            if isinstance(is_zb, bool):
+                if is_zb:
+                    return True
+                saw_explicit_non_zigbee = True
+                continue
+        if CONF_SERIAL_PORT in entry.data:
+            raw_name = entry.data.get(CONF_NAME)
+            if (
+                isinstance(raw_name, str)
+                and _resolve_model_key(raw_name) == "L4686SDK"
+            ):
+                saw_explicit_non_zigbee = True
+                continue
+            return True
+    if saw_explicit_non_zigbee:
+        return False
     gw_mac = _get_gateway_mac_from_device(device)
     return isinstance(gw_mac, str) and gw_mac.count(":") == 7
+
+
+def _get_who1_hold_target_from_device(
+    hass: HomeAssistant, device: dr.AnyDeviceEntry | None
+) -> tuple[str, str] | None:
+    """Return ``(gateway_mac, canonical_where)`` for a WHO=1 point light/switch device."""
+    if device is None:
+        return None
+    device_id = getattr(device, "id", None)
+    if not isinstance(device_id, str) or not device_id:
+        return None
+    if _is_zigbee_gateway_device(hass, device):
+        return None
+
+    is_child = _is_child_device(device)
+    targets: set[tuple[str, str]] = set()
+    for identifier in device.identifiers:
+        if identifier[0] != DOMAIN:
+            continue
+        parsed = _parse_child_identifier(str(identifier[1]), is_child=is_child)
+        if parsed is None:
+            continue
+        raw_mac, seg, rest = parsed
+        if seg != "1":
+            continue
+        gw_mac = normalize_gateway_mac(raw_mac) or raw_mac
+        if gw_mac.count(":") == 7:
+            return None
+        canon_where = canonicalize_who1_point_where(rest.removeprefix("1-"))
+        if canon_where is None:
+            return None
+        targets.add((gw_mac.lower(), canon_where))
+
+    if len(targets) != 1:
+        return None
+
+    ent_reg = er.async_get(hass)
+    has_light_or_switch = any(
+        entry.platform == DOMAIN and entry.domain in ("light", "switch")
+        for entry in er.async_entries_for_device(
+            ent_reg, device_id, include_disabled_entities=True
+        )
+    )
+    if not has_light_or_switch:
+        return None
+
+    return next(iter(targets))
 
 
 async def async_get_triggers(
     hass: HomeAssistant, device_id: str
 ) -> list[dict[str, Any]]:
-    """List device triggers for MyHOME CEN/CEN+ devices."""
+    """List device triggers for MyHOME CEN/CEN+, gateway, and WHO=1 hold devices."""
     device_registry = dr.async_get(hass)
     device = device_registry.async_get(device_id)
 
     if device is None:
         return []
 
+    triggers: list[dict[str, Any]] = []
+    if _get_who1_hold_target_from_device(hass, device) is not None:
+        triggers.extend(
+            {
+                CONF_PLATFORM: "device",
+                CONF_DEVICE_ID: device_id,
+                CONF_DOMAIN: DOMAIN,
+                CONF_TYPE: trigger_type,
+            }
+            for trigger_type in _LIGHT_HOLD_TRIGGER_ORDER
+        )
+
     is_valid, address = _get_cen_info_from_device(device)
     if not is_valid:
-        return []
+        return triggers
 
     unsupported = _UNSUPPORTED_TRIGGER_TYPES.get(
         _get_cen_family_from_device(device) or "", set()
     )
-    triggers = []
     if not (address is None and _is_zigbee_gateway_device(hass, device)):
         for trigger_type in TRIGGER_TYPES - unsupported:
             for subtype in TRIGGER_SUBTYPES:
@@ -360,6 +513,41 @@ async def async_get_triggers(
     return triggers
 
 
+async def async_get_trigger_capabilities(
+    hass: HomeAssistant, config: ConfigType
+) -> dict[str, Any]:
+    """Return extra capability fields for WHO=1 wall-control hold triggers."""
+    if config.get(CONF_TYPE) not in LIGHT_HOLD_TRIGGER_TYPES:
+        return {}
+
+    return {
+        "extra_fields": vol.Schema(
+            {
+                vol.Optional(
+                    CONF_DIRECTION, default=LIGHT_HOLD_DIRECTION_ANY
+                ): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=list(_LIGHT_HOLD_DIRECTIONS),
+                        mode=selector.SelectSelectorMode.DROPDOWN,
+                        translation_key="light_hold_direction",
+                    )
+                ),
+                vol.Optional(
+                    CONF_MIN_DURATION, default=_LIGHT_HOLD_MIN_DURATION
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=_LIGHT_HOLD_MIN_DURATION,
+                        max=_LIGHT_HOLD_MAX_DURATION,
+                        step=0.5,
+                        unit_of_measurement="s",
+                        mode=selector.NumberSelectorMode.BOX,
+                    )
+                ),
+            }
+        )
+    }
+
+
 async def async_attach_trigger(
     hass: HomeAssistant,
     config: ConfigType,
@@ -371,6 +559,95 @@ async def async_attach_trigger(
     if trigger_data is None:
         trigger_data = trigger_info
     trigger_type = config[CONF_TYPE]
+
+    if trigger_type in LIGHT_HOLD_TRIGGER_TYPES:
+        device_id = config.get(CONF_DEVICE_ID)
+        device = (
+            dr.async_get(hass).async_get(device_id)
+            if isinstance(device_id, str) and device_id
+            else None
+        )
+        target = _get_who1_hold_target_from_device(hass, device)
+        if target is None:
+            _LOGGER.warning(
+                "Device trigger %s: device %s is missing or not a WHO=1 light/switch point; trigger is inactive",
+                trigger_data.get("id", trigger_type),
+                device_id,
+            )
+            return _noop_unsubscribe
+
+        target_mac, target_where = target
+        expected_direction = str(
+            config.get(CONF_DIRECTION, LIGHT_HOLD_DIRECTION_ANY)
+        )
+        min_duration = float(
+            config.get(CONF_MIN_DURATION, _LIGHT_HOLD_MIN_DURATION)
+        )
+        job = HassJob(action)
+        fired = False
+
+        @callback
+        def _handle_light_hold_event(event: Event[Any]) -> None:
+            nonlocal fired
+            event_data = event.data
+            raw_event_mac = event_data.get("gateway_mac")
+            if not isinstance(raw_event_mac, str):
+                return
+            norm_event_mac = (
+                normalize_gateway_mac(raw_event_mac) or raw_event_mac
+            ).lower()
+            if norm_event_mac != target_mac:
+                return
+            if canonicalize_who1_point_where(event_data.get("where")) != target_where:
+                return
+
+            ev_name = event_data.get("event")
+            if trigger_type == CONF_LIGHT_HOLD:
+                if ev_name in (LIGHT_HOLD_EVENT_START, LIGHT_HOLD_EVENT_RELEASE):
+                    fired = False
+                if ev_name not in (
+                    LIGHT_HOLD_EVENT_START,
+                    LIGHT_HOLD_EVENT_REPEAT,
+                ):
+                    return
+            elif trigger_type == CONF_LIGHT_HOLD_REPEAT:
+                if ev_name != LIGHT_HOLD_EVENT_REPEAT:
+                    return
+            elif ev_name != LIGHT_HOLD_EVENT_RELEASE:
+                return
+
+            if (
+                expected_direction != LIGHT_HOLD_DIRECTION_ANY
+                and event_data.get("direction") != expected_direction
+            ):
+                return
+
+            raw_duration = event_data.get("hold_duration")
+            if isinstance(raw_duration, bool) or not isinstance(
+                raw_duration, (int, float)
+            ):
+                return
+            if not (float(raw_duration) >= min_duration):
+                return
+
+            if trigger_type == CONF_LIGHT_HOLD:
+                if fired:
+                    return
+                fired = True
+
+            hass.async_run_hass_job(
+                job,
+                {
+                    "trigger": {
+                        **trigger_data,
+                        "platform": "device",
+                        "event": event_data,
+                    }
+                },
+                event.context,
+            )
+
+        return hass.bus.async_listen(EVENT_LIGHT_HOLD, _handle_light_hold_event)
 
     if trigger_type in GATEWAY_TRIGGER_TYPES:
         target_gateway_mac = None

@@ -1,6 +1,8 @@
 """Tests for MyHOME device triggers."""
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import probatio
 import pytest
 from homeassistant.components.device_automation import (
     DeviceAutomationType,
@@ -11,38 +13,60 @@ from homeassistant.const import (
     CONF_DOMAIN,
     CONF_HOST,
     CONF_MAC,
+    CONF_NAME,
     CONF_PASSWORD,
     CONF_PLATFORM,
     CONF_PORT,
     CONF_TYPE,
 )
-from homeassistant.core import Context, HomeAssistant
+from homeassistant.core import Context, HomeAssistant, callback
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from OWNd.message import OWNMessage
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from voluptuous import Invalid
 
 from custom_components.myhome.const import (
     CONF_CENTRALIZED_SHUTTER_CLOSE,
     CONF_CENTRALIZED_SHUTTER_OPEN,
     CONF_CENTRALIZED_SHUTTER_STOP,
+    CONF_DIRECTION,
+    CONF_LIGHT_HOLD,
+    CONF_LIGHT_HOLD_RELEASE,
+    CONF_LIGHT_HOLD_REPEAT,
     CONF_LONG_PRESS,
     CONF_LONG_PRESS_REPEAT,
+    CONF_MIN_DURATION,
     CONF_ROTARY_CCW_FAST,
     CONF_ROTARY_CCW_SLOW,
     CONF_ROTARY_CW_FAST,
     CONF_ROTARY_CW_SLOW,
+    CONF_SERIAL_PORT,
     CONF_SHORT_PRESS,
     CONF_SHORT_RELEASE,
     DOMAIN,
+    EVENT_LIGHT_HOLD,
+    LIGHT_HOLD_DIRECTION_ANY,
+    LIGHT_HOLD_DIRECTION_DOWN,
+    LIGHT_HOLD_DIRECTION_UP,
+    LIGHT_HOLD_EVENT_RELEASE,
+    LIGHT_HOLD_EVENT_REPEAT,
+    LIGHT_HOLD_EVENT_START,
 )
 from custom_components.myhome.device_trigger import (
     CONF_ADDRESS,
     CONF_SUBTYPE,
     GATEWAY_TRIGGER_TYPES,
+    LIGHT_HOLD_TRIGGER_TYPES,
+    TRIGGER_SCHEMA,
     TRIGGER_SUBTYPES,
     TRIGGER_TYPES,
+    _get_who1_hold_target_from_device,
+    _is_zigbee_gateway_device,
     async_attach_trigger,
+    async_get_trigger_capabilities,
     async_get_triggers,
 )
 
@@ -1671,5 +1695,943 @@ def test_repeated_who_yaml_device_identifiers_and_legacy_3part_prefix() -> None:
         assert _get_cen_info_from_device(dev) == (True, expected_addr)
         assert _get_cen_address_from_device(dev) == str(expected_addr)
         assert _get_cen_family_from_device(dev) == expected_family
+
+
+# ---------------------------------------------------------------------------
+# WHO=1 Wall-Control Hold Device Triggers (Issue #1103)
+# ---------------------------------------------------------------------------
+
+_SCS_MAC_A = "00:03:50:aa:bb:cc"
+_SCS_MAC_B = "00:03:50:11:22:33"
+_EUI64_MAC = "00:12:4b:00:01:02:03:04"
+
+
+def _create_registered_device_with_entities(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    *,
+    identifiers: set[tuple[str, str]],
+    entities: tuple[tuple[str, str, str, er.RegistryEntryDisabler | None], ...],
+    via_device_id: str | None = None,
+    name: str = "Test Device",
+) -> dr.DeviceEntry:
+    """Register a device and attached entity-registry entries for WHO=1 trigger tests."""
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    device = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers=identifiers,
+        via_device_id=via_device_id,
+        name=name,
+    )
+    for ent_domain, ent_platform, unique_id, disabled_by in entities:
+        ent_reg.async_get_or_create(
+            ent_domain,
+            ent_platform,
+            unique_id,
+            config_entry=entry,
+            device_id=device.id,
+            disabled_by=disabled_by,
+        )
+    return device
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("identifier", "entities", "expected_target"),
+    [
+        (
+            f"{_SCS_MAC_A}-1-12",
+            (("light", DOMAIN, "light-12", None),),
+            (_SCS_MAC_A, "12"),
+        ),
+        (
+            f"{_SCS_MAC_A}-1-25",
+            (("switch", DOMAIN, "switch-25", None),),
+            (_SCS_MAC_A, "25"),
+        ),
+        (
+            f"{_SCS_MAC_A}-1-13",
+            (
+                ("light", DOMAIN, "light-13", None),
+                ("binary_sensor", DOMAIN, "pir-13", None),
+            ),
+            (_SCS_MAC_A, "13"),
+        ),
+        (
+            f"{_SCS_MAC_A}-1-14",
+            (("light", DOMAIN, "light-14-disabled", er.RegistryEntryDisabler.USER),),
+            (_SCS_MAC_A, "14"),
+        ),
+        (
+            f"{_SCS_MAC_A}-1-15",
+            (("switch", DOMAIN, "switch-15-disabled", er.RegistryEntryDisabler.INTEGRATION),),
+            (_SCS_MAC_A, "15"),
+        ),
+        (
+            f"{_SCS_MAC_A}-1-1-0015",
+            (("light", DOMAIN, "light-legacy-0015", None),),
+            (_SCS_MAC_A, "0015"),
+        ),
+        (
+            f"{_SCS_MAC_A}-1-0004",
+            (("light", DOMAIN, "light-0004", None),),
+            (_SCS_MAC_A, "04"),
+        ),
+        (
+            f"{_SCS_MAC_A}-1-12#4#01",
+            (("light", DOMAIN, "light-f422-01", None),),
+            (_SCS_MAC_A, "12#4#01"),
+        ),
+        (
+            f"{_SCS_MAC_A}-1-12#4#1",
+            (("light", DOMAIN, "light-f422-1", None),),
+            (_SCS_MAC_A, "12#4#01"),
+        ),
+        (
+            "00-03-50-44-55-66-1-12",
+            (("light", DOMAIN, "light-hyphen-12", None),),
+            ("00:03:50:44:55:66", "12"),
+        ),
+    ],
+)
+async def test_who1_light_and_switch_devices_expose_hold_triggers(
+    hass: HomeAssistant,
+    identifier: str,
+    entities: tuple[tuple[str, str, str, er.RegistryEntryDisabler | None], ...],
+    expected_target: tuple[str, str],
+) -> None:
+    """WHO=1 point light/switch devices (including co-hosted PIR, disabled, legacy, F422) advertise 3 hold triggers."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: _SCS_MAC_A})
+    entry.add_to_hass(hass)
+    gw_dev = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, _SCS_MAC_A)},
+        name="Gateway",
+    )
+    device = _create_registered_device_with_entities(
+        hass,
+        entry,
+        identifiers={("other_domain", "foreign-id"), (DOMAIN, identifier)},
+        entities=entities,
+        via_device_id=gw_dev.id,
+    )
+
+    assert _get_who1_hold_target_from_device(hass, device) == expected_target
+
+    triggers = await async_get_triggers(hass, device.id)
+    assert [t[CONF_TYPE] for t in triggers] == [
+        CONF_LIGHT_HOLD,
+        CONF_LIGHT_HOLD_REPEAT,
+        CONF_LIGHT_HOLD_RELEASE,
+    ]
+    for trig in triggers:
+        assert trig[CONF_PLATFORM] == "device"
+        assert trig[CONF_DOMAIN] == DOMAIN
+        assert trig[CONF_DEVICE_ID] == device.id
+
+    ha_triggers = await async_get_device_automations(
+        hass, DeviceAutomationType.TRIGGER, [device.id]
+    )
+    myhome_ha_types = {
+        t[CONF_TYPE] for t in ha_triggers[device.id] if t[CONF_DOMAIN] == DOMAIN
+    }
+    assert myhome_ha_types == LIGHT_HOLD_TRIGGER_TYPES
+
+
+@pytest.mark.asyncio
+async def test_who1_equivalent_duplicate_identifiers_converge_to_single_target(
+    hass: HomeAssistant,
+) -> None:
+    """Two WHO=1 identifiers that canonicalize to the same target remain valid."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: _SCS_MAC_A})
+    entry.add_to_hass(hass)
+    device = _create_registered_device_with_entities(
+        hass,
+        entry,
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-04"), (DOMAIN, f"{_SCS_MAC_A}-1-0004")},
+        entities=(("light", DOMAIN, "light-04-dup", None),),
+    )
+
+    assert _get_who1_hold_target_from_device(hass, device) == (_SCS_MAC_A, "04")
+    triggers = await async_get_triggers(hass, device.id)
+    assert {t[CONF_TYPE] for t in triggers} == LIGHT_HOLD_TRIGGER_TYPES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("identifiers", "entities"),
+    [
+        # Lighting group (#1)
+        ({(DOMAIN, f"{_SCS_MAC_A}-1-#1")}, (("light", DOMAIN, "grp-1", None),)),
+        # Broadcast / area / invalid APL
+        ({(DOMAIN, f"{_SCS_MAC_A}-1-0")}, (("light", DOMAIN, "gen-0", None),)),
+        ({(DOMAIN, f"{_SCS_MAC_A}-1-4")}, (("light", DOMAIN, "area-4", None),)),
+        ({(DOMAIN, f"{_SCS_MAC_A}-1-0016")}, (("light", DOMAIN, "bad-0016", None),)),
+        # Double-prefixed corrupted legacy identifier
+        ({(DOMAIN, f"{_SCS_MAC_A}-1-1-1-0015")}, (("light", DOMAIN, "bad-double-1", None),)),
+        # ZigBee #9 WHERE on SCS or EUI-64 MAC
+        ({(DOMAIN, f"{_SCS_MAC_A}-1-32818401#9")}, (("light", DOMAIN, "zb-scs-9", None),)),
+        ({(DOMAIN, f"{_EUI64_MAC}-1-32818401#9")}, (("light", DOMAIN, "zb-eui-9", None),)),
+        # Unloaded EUI-64 identifier with plain point WHERE
+        ({(DOMAIN, f"{_EUI64_MAC}-1-12")}, (("light", DOMAIN, "eui-12", None),)),
+        # Standalone PIR binary_sensor
+        ({(DOMAIN, f"{_SCS_MAC_A}-1-21")}, (("binary_sensor", DOMAIN, "pir-only", None),)),
+        # Lux sensor only
+        ({(DOMAIN, f"{_SCS_MAC_A}-1-22")}, (("sensor", DOMAIN, "lux-only", None),)),
+        # Impulse cover on WHO=1 relay
+        ({(DOMAIN, f"{_SCS_MAC_A}-1-23")}, (("cover", DOMAIN, "impulse-cover", None),)),
+        # Foreign-platform light on the device
+        ({(DOMAIN, f"{_SCS_MAC_A}-1-24")}, (("light", "other_domain", "foreign-light", None),)),
+        # WHO=4 thermo switch and WHO=9 aux switch
+        ({(DOMAIN, f"{_SCS_MAC_A}-4-7#1")}, (("switch", DOMAIN, "thermo-sw", None),)),
+        ({(DOMAIN, f"{_SCS_MAC_A}-9-1")}, (("switch", DOMAIN, "aux-sw", None),)),
+        # Ambiguous multi-point WHO=1 device
+        (
+            {(DOMAIN, f"{_SCS_MAC_A}-1-12"), (DOMAIN, f"{_SCS_MAC_A}-1-13")},
+            (("light", DOMAIN, "multi-point", None),),
+        ),
+        # Mixed valid point + invalid group identifier
+        (
+            {(DOMAIN, f"{_SCS_MAC_A}-1-12"), (DOMAIN, f"{_SCS_MAC_A}-1-#1")},
+            (("light", DOMAIN, "mixed-group", None),),
+        ),
+    ],
+)
+async def test_who1_hold_trigger_exclusions(
+    hass: HomeAssistant,
+    identifiers: set[tuple[str, str]],
+    entities: tuple[tuple[str, str, str, er.RegistryEntryDisabler | None], ...],
+) -> None:
+    """Non-point, ZigBee, PIR/lux/impulse-cover, WHO=4/9, and ambiguous devices offer no hold triggers."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: _SCS_MAC_A})
+    entry.add_to_hass(hass)
+    device = _create_registered_device_with_entities(
+        hass,
+        entry,
+        identifiers=identifiers,
+        entities=entities,
+    )
+
+    assert _get_who1_hold_target_from_device(hass, device) is None
+    assert await async_get_triggers(hass, device.id) == []
+
+
+@pytest.mark.asyncio
+async def test_who1_hold_target_rejects_gateway_root_none_and_empty_id(
+    hass: HomeAssistant,
+) -> None:
+    """Gateway roots, None devices, and missing/empty device IDs never expose hold triggers."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: _SCS_MAC_A})
+    entry.add_to_hass(hass)
+    gw_dev = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, _SCS_MAC_A)},
+        name="F454",
+    )
+    gw_triggers = await async_get_triggers(hass, gw_dev.id)
+    assert LIGHT_HOLD_TRIGGER_TYPES.isdisjoint({t[CONF_TYPE] for t in gw_triggers})
+    assert _get_who1_hold_target_from_device(hass, gw_dev) is None
+    assert _get_who1_hold_target_from_device(hass, None) is None
+
+    empty_id_dev = SimpleNamespace(
+        id="",
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-12")},
+        connections=set(),
+    )
+    assert _get_who1_hold_target_from_device(hass, empty_id_dev) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_unloaded_l4686sdk_retains_hold_triggers_while_zigbee_composite_excludes(
+    hass: HomeAssistant,
+) -> None:
+    """Unloaded serial L4686SDK keeps hold/CEN triggers; unloaded ZigBee serial & composite entries are excluded."""
+    # 1. Unloaded serial L4686SDK gateway (no runtime_data): keeps hold triggers and CEN triggers
+    l4686_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_MAC: _SCS_MAC_A,
+            CONF_SERIAL_PORT: "/dev/ttyUSB0",
+            CONF_NAME: "BTicino L4686SDK",
+        },
+    )
+    l4686_entry.add_to_hass(hass)
+    l4686_gw = dr.async_get(hass).async_get_or_create(
+        config_entry_id=l4686_entry.entry_id,
+        identifiers={(DOMAIN, _SCS_MAC_A)},
+        name="L4686SDK",
+    )
+    assert _is_zigbee_gateway_device(hass, l4686_gw) is False
+    l4686_gw_triggers = await async_get_triggers(hass, l4686_gw.id)
+    assert TRIGGER_TYPES <= {t[CONF_TYPE] for t in l4686_gw_triggers}
+
+    l4686_light = _create_registered_device_with_entities(
+        hass,
+        l4686_entry,
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-12")},
+        entities=(("light", DOMAIN, "l4686-light-12", None),),
+        via_device_id=l4686_gw.id,
+    )
+    assert _get_who1_hold_target_from_device(hass, l4686_light) == (_SCS_MAC_A, "12")
+    assert {
+        t[CONF_TYPE] for t in await async_get_triggers(hass, l4686_light.id)
+    } == LIGHT_HOLD_TRIGGER_TYPES
+
+    # 2. Unloaded serial 3578 ZigBee gateway (no runtime_data): excludes hold triggers
+    zb_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_MAC: _EUI64_MAC,
+            CONF_SERIAL_PORT: "/dev/ttyUSB1",
+            CONF_NAME: "BTicino 3578",
+        },
+    )
+    zb_entry.add_to_hass(hass)
+    zb_light = _create_registered_device_with_entities(
+        hass,
+        zb_entry,
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-12")},
+        entities=(("light", DOMAIN, "zb-serial-light-12", None),),
+    )
+    assert _is_zigbee_gateway_device(hass, zb_light) is True
+    assert await async_get_triggers(hass, zb_light.id) == []
+
+    # 3. Composite device (other_domain primary + unloaded ZigBee myhome entry in config_entries)
+    other_entry = MockConfigEntry(domain="other_domain", data={})
+    other_entry.add_to_hass(hass)
+    composite_dev = dr.DeviceEntry(
+        id="composite-zb-dev",
+        config_entry_id=other_entry.entry_id,
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-12")},
+        composite_subentries={
+            other_entry.entry_id: {None},
+            zb_entry.entry_id: {None},
+        },
+    )
+    assert composite_dev.is_composite_device is True
+    assert _is_zigbee_gateway_device(hass, composite_dev) is True
+    assert _get_who1_hold_target_from_device(hass, composite_dev) is None
+
+    # 4. Synthetic stub composite device with config_entries tuple
+    stub_composite = SimpleNamespace(
+        id="stub-composite-zb",
+        config_entry_id=None,
+        config_entries=(other_entry.entry_id, zb_entry.entry_id),
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-12")},
+        connections=set(),
+    )
+    assert _is_zigbee_gateway_device(hass, stub_composite) is True  # type: ignore[arg-type]
+
+    # 5. Gateway runtime object without boolean is_zigbee_address_family falls back to serial_port / model check
+    unknown_rt_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: _EUI64_MAC, CONF_SERIAL_PORT: "/dev/ttyUSB2", CONF_NAME: "Legrand 088328"},
+    )
+    unknown_rt_entry.add_to_hass(hass)
+    unknown_rt_entry.runtime_data = SimpleNamespace(
+        gateway=SimpleNamespace(is_zigbee_address_family=None)
+    )
+    unknown_rt_dev = _create_registered_device_with_entities(
+        hass,
+        unknown_rt_entry,
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-16")},
+        entities=(("light", DOMAIN, "unknown-rt-zb-light", None),),
+    )
+    assert _is_zigbee_gateway_device(hass, unknown_rt_dev) is True
+    assert await async_get_triggers(hass, unknown_rt_dev.id) == []
+
+
+@pytest.mark.asyncio
+async def test_async_get_trigger_capabilities_and_probatio_serialization(
+    hass: HomeAssistant,
+) -> None:
+    """Hold trigger capabilities serialize cleanly via probatio.to_field_list; CEN/gateway return {}."""
+    assert await async_get_trigger_capabilities(hass, {CONF_TYPE: CONF_SHORT_PRESS}) == {}
+    assert (
+        await async_get_trigger_capabilities(
+            hass, {CONF_TYPE: CONF_CENTRALIZED_SHUTTER_OPEN}
+        )
+        == {}
+    )
+    assert await async_get_trigger_capabilities(hass, {}) == {}
+
+    for trig_type in sorted(LIGHT_HOLD_TRIGGER_TYPES):
+        caps = await async_get_trigger_capabilities(hass, {CONF_TYPE: trig_type})
+        assert "extra_fields" in caps
+        fields = probatio.to_field_list(
+            caps["extra_fields"], custom_serializer=cv.custom_serializer
+        )
+        by_name = {f["name"]: f for f in fields}
+        assert set(by_name) == {CONF_DIRECTION, CONF_MIN_DURATION}
+
+        dir_field = by_name[CONF_DIRECTION]
+        assert dir_field["optional"] is True
+        assert dir_field["default"] == LIGHT_HOLD_DIRECTION_ANY
+        assert dir_field["selector"]["select"]["options"] == [
+            LIGHT_HOLD_DIRECTION_ANY,
+            LIGHT_HOLD_DIRECTION_UP,
+            LIGHT_HOLD_DIRECTION_DOWN,
+        ]
+        assert dir_field["selector"]["select"]["mode"] == "dropdown"
+        assert dir_field["selector"]["select"]["translation_key"] == "light_hold_direction"
+
+        dur_field = by_name[CONF_MIN_DURATION]
+        assert dur_field["optional"] is True
+        assert dur_field["default"] == 0.0
+        assert dur_field["selector"]["number"] == {
+            "min": 0.0,
+            "max": 60.0,
+            "step": 0.5,
+            "unit_of_measurement": "s",
+            "mode": "box",
+        }
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_dir", "expected_dur"),
+    [
+        ({}, LIGHT_HOLD_DIRECTION_ANY, 0.0),
+        ({CONF_DIRECTION: LIGHT_HOLD_DIRECTION_UP, CONF_MIN_DURATION: 2.5}, LIGHT_HOLD_DIRECTION_UP, 2.5),
+        ({CONF_DIRECTION: LIGHT_HOLD_DIRECTION_DOWN, CONF_MIN_DURATION: "5"}, LIGHT_HOLD_DIRECTION_DOWN, 5.0),
+        ({CONF_MIN_DURATION: 0}, LIGHT_HOLD_DIRECTION_ANY, 0.0),
+        ({CONF_MIN_DURATION: 60.0}, LIGHT_HOLD_DIRECTION_ANY, 60.0),
+    ],
+)
+def test_light_hold_trigger_schema_valid(
+    extra: dict[str, object], expected_dir: str, expected_dur: float
+) -> None:
+    """TRIGGER_SCHEMA validates light_hold configs and fills defaults."""
+    base = {
+        CONF_PLATFORM: "device",
+        CONF_DOMAIN: DOMAIN,
+        CONF_DEVICE_ID: "dev-12",
+        CONF_TYPE: CONF_LIGHT_HOLD,
+        **extra,
+    }
+    validated = TRIGGER_SCHEMA(base)
+    assert validated[CONF_DIRECTION] == expected_dir
+    assert validated[CONF_MIN_DURATION] == expected_dur
+
+
+@pytest.mark.parametrize(
+    ("extra",),
+    [
+        ({CONF_MIN_DURATION: True},),
+        ({CONF_MIN_DURATION: False},),
+        ({CONF_MIN_DURATION: -0.5},),
+        ({CONF_MIN_DURATION: 60.5},),
+        ({CONF_MIN_DURATION: "not-a-number"},),
+        ({CONF_DIRECTION: "sideways"},),
+    ],
+)
+def test_light_hold_trigger_schema_rejects_invalid_values(
+    extra: dict[str, object],
+) -> None:
+    """TRIGGER_SCHEMA rejects bool min_duration, out-of-range durations, and invalid directions."""
+    base = {
+        CONF_PLATFORM: "device",
+        CONF_DOMAIN: DOMAIN,
+        CONF_DEVICE_ID: "dev-12",
+        CONF_TYPE: CONF_LIGHT_HOLD,
+        **extra,
+    }
+    with pytest.raises(Invalid):
+        TRIGGER_SCHEMA(base)
+
+
+@pytest.mark.asyncio
+async def test_who1_simultaneous_multi_threshold_automation_and_early_release(
+    hass: HomeAssistant,
+) -> None:
+    """Simultaneous 2.5 s + 5.0 s light_hold triggers fire once each at threshold, inspect trigger.event.hold_duration, and ignore early release."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: _SCS_MAC_A})
+    entry.add_to_hass(hass)
+    device = _create_registered_device_with_entities(
+        hass,
+        entry,
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-12")},
+        entities=(("light", DOMAIN, "living-light-12", None),),
+        name="Living Light 12",
+    )
+
+    recorded: list[dict[str, object]] = []
+
+    async def record_service(call) -> None:
+        recorded.append(dict(call.data))
+
+    hass.services.async_register("test", "record_hold", record_service)
+
+    config = {
+        "automation": [
+            {
+                "alias": "Multi-threshold wall hold",
+                "mode": "queued",
+                "triggers": [
+                    {
+                        "trigger": "device",
+                        "domain": DOMAIN,
+                        "device_id": device.id,
+                        "type": CONF_LIGHT_HOLD,
+                        "direction": LIGHT_HOLD_DIRECTION_ANY,
+                        "min_duration": 2.5,
+                        "id": "room_off",
+                    },
+                    {
+                        "trigger": "device",
+                        "domain": DOMAIN,
+                        "device_id": device.id,
+                        "type": CONF_LIGHT_HOLD,
+                        "direction": LIGHT_HOLD_DIRECTION_ANY,
+                        "min_duration": 5.0,
+                        "id": "all_off",
+                    },
+                ],
+                "actions": [
+                    {
+                        "action": "test.record_hold",
+                        "data": {
+                            "trigger_id": "{{ trigger.id }}",
+                            "hold_duration": "{{ trigger.event.hold_duration }}",
+                            "direction": "{{ trigger.event.direction }}",
+                            "where": "{{ trigger.event.where }}",
+                            "repeat_count": "{{ trigger.event.repeat_count }}",
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+
+    assert await async_setup_component(hass, "automation", config)
+    await hass.async_block_till_done()
+
+    def _fire(ev_name: str, duration: float, repeat_count: int) -> None:
+        hass.bus.async_fire(
+            EVENT_LIGHT_HOLD,
+            {
+                "event": ev_name,
+                "direction": LIGHT_HOLD_DIRECTION_UP,
+                "hold_duration": duration,
+                "step_elapsed": round(duration - 0.5, 3),
+                "repeat_count": repeat_count,
+                "where": "12",
+                "gateway_mac": _SCS_MAC_A,
+                "entry_id": entry.entry_id,
+            },
+        )
+
+    # 1. Early release (1.54 s) -> neither threshold fires
+    _fire(LIGHT_HOLD_EVENT_START, 0.5, 1)
+    _fire(LIGHT_HOLD_EVENT_REPEAT, 1.02, 2)
+    _fire(LIGHT_HOLD_EVENT_REPEAT, 1.54, 3)
+    _fire(LIGHT_HOLD_EVENT_RELEASE, 1.54, 3)
+    await hass.async_block_till_done()
+    assert recorded == []
+
+    # 2. Full Trace-2 cadence (6.23 s) -> room_off fires ONCE at 2.59 s, all_off fires ONCE at 5.21 s
+    _fire(LIGHT_HOLD_EVENT_START, 0.5, 1)
+    for idx, dur in enumerate(
+        (1.02, 1.54, 2.07, 2.59, 3.11, 3.63, 4.16, 4.68, 5.21, 5.72, 6.23),
+        start=2,
+    ):
+        _fire(LIGHT_HOLD_EVENT_REPEAT, dur, idx)
+    _fire(LIGHT_HOLD_EVENT_RELEASE, 6.23, 12)
+    await hass.async_block_till_done()
+
+    assert recorded == [
+        {
+            "trigger_id": "room_off",
+            "hold_duration": 2.59,
+            "direction": LIGHT_HOLD_DIRECTION_UP,
+            "where": 12,
+            "repeat_count": 5,
+        },
+        {
+            "trigger_id": "all_off",
+            "hold_duration": 5.21,
+            "direction": LIGHT_HOLD_DIRECTION_UP,
+            "where": 12,
+            "repeat_count": 10,
+        },
+    ]
+
+    # 3. Second session starts cleanly after hold_release reset
+    recorded.clear()
+    _fire(LIGHT_HOLD_EVENT_START, 0.5, 1)
+    _fire(LIGHT_HOLD_EVENT_REPEAT, 2.60, 5)
+    _fire(LIGHT_HOLD_EVENT_RELEASE, 2.60, 5)
+    await hass.async_block_till_done()
+    assert [r["trigger_id"] for r in recorded] == ["room_off"]
+    assert recorded[0]["hold_duration"] == 2.6
+
+
+@pytest.mark.asyncio
+async def test_who1_light_hold_direction_reversal_latch_reset_and_reentrancy(
+    hass: HomeAssistant,
+) -> None:
+    """Latch resets on hold_start/hold_release BEFORE direction check and sets fired before dispatching."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: _SCS_MAC_A})
+    entry.add_to_hass(hass)
+    device = _create_registered_device_with_entities(
+        hass,
+        entry,
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-04")},
+        entities=(("light", DOMAIN, "dimmer-04", None),),
+    )
+
+    received: list[dict[str, object]] = []
+    reentered = False
+
+    @callback
+    def reentrant_action(variables: dict[str, object], _context: Context) -> None:
+        nonlocal reentered
+        received.append(dict(variables["trigger"]["event"]))  # type: ignore[index]
+        if not reentered:
+            reentered = True
+            # Synchronously fire a nested hold_repeat in the same session: must NOT double-fire
+            hass.bus.async_fire(
+                EVENT_LIGHT_HOLD,
+                {
+                    "event": LIGHT_HOLD_EVENT_REPEAT,
+                    "direction": LIGHT_HOLD_DIRECTION_UP,
+                    "hold_duration": 1.0,
+                    "where": "0004",
+                    "gateway_mac": _SCS_MAC_A.upper(),
+                },
+            )
+
+    unsub = await async_attach_trigger(
+        hass,
+        {
+            CONF_DEVICE_ID: device.id,
+            CONF_TYPE: CONF_LIGHT_HOLD,
+            CONF_DIRECTION: LIGHT_HOLD_DIRECTION_UP,
+            CONF_MIN_DURATION: 0.0,
+        },
+        reentrant_action,
+        {"id": "up_hold"},
+    )
+
+    # 1. Start UP -> fires once (and nested synchronous hold_repeat does NOT double-fire)
+    hass.bus.async_fire(
+        EVENT_LIGHT_HOLD,
+        {
+            "event": LIGHT_HOLD_EVENT_START,
+            "direction": LIGHT_HOLD_DIRECTION_UP,
+            "hold_duration": 0.5,
+            "where": "0004",
+            "gateway_mac": "00-03-50-AA-BB-CC",
+        },
+    )
+    await hass.async_block_till_done()
+    assert len(received) == 1
+    assert received[0]["hold_duration"] == 0.5
+
+    # 2. Additional UP repeat stays latched
+    hass.bus.async_fire(
+        EVENT_LIGHT_HOLD,
+        {
+            "event": LIGHT_HOLD_EVENT_REPEAT,
+            "direction": LIGHT_HOLD_DIRECTION_UP,
+            "hold_duration": 1.5,
+            "where": "04",
+            "gateway_mac": _SCS_MAC_A,
+        },
+    )
+    await hass.async_block_till_done()
+    assert len(received) == 1
+
+    # 3. Direction reversal: hold_start(DOWN) arrives WITHOUT prior hold_release ->
+    #    resets latch BEFORE direction filtering, does not fire on DOWN, allows next UP to fire
+    hass.bus.async_fire(
+        EVENT_LIGHT_HOLD,
+        {
+            "event": LIGHT_HOLD_EVENT_START,
+            "direction": LIGHT_HOLD_DIRECTION_DOWN,
+            "hold_duration": 0.5,
+            "where": "04",
+            "gateway_mac": _SCS_MAC_A,
+        },
+    )
+    await hass.async_block_till_done()
+    assert len(received) == 1
+
+    # Next UP event now fires because hold_start(DOWN) cleared the latch
+    hass.bus.async_fire(
+        EVENT_LIGHT_HOLD,
+        {
+            "event": LIGHT_HOLD_EVENT_REPEAT,
+            "direction": LIGHT_HOLD_DIRECTION_UP,
+            "hold_duration": 1.0,
+            "where": "04",
+            "gateway_mac": _SCS_MAC_A,
+        },
+    )
+    await hass.async_block_till_done()
+    assert len(received) == 2
+
+    # 4. hold_release(DOWN) also clears latch BEFORE direction check, then hold_start(UP) fires
+    hass.bus.async_fire(
+        EVENT_LIGHT_HOLD,
+        {
+            "event": LIGHT_HOLD_EVENT_RELEASE,
+            "direction": LIGHT_HOLD_DIRECTION_DOWN,
+            "hold_duration": 1.5,
+            "where": "04",
+            "gateway_mac": _SCS_MAC_A,
+        },
+    )
+    hass.bus.async_fire(
+        EVENT_LIGHT_HOLD,
+        {
+            "event": LIGHT_HOLD_EVENT_START,
+            "direction": LIGHT_HOLD_DIRECTION_UP,
+            "hold_duration": 0.5,
+            "where": "04",
+            "gateway_mac": _SCS_MAC_A,
+        },
+    )
+    await hass.async_block_till_done()
+    assert len(received) == 3
+
+    # 5. Unknown event name & malformed/NaN/bool durations & missing MAC are ignored cleanly
+    for bad_payload in (
+        {"event": "unknown_evt", "direction": "up", "hold_duration": 1.0, "where": "04", "gateway_mac": _SCS_MAC_A},
+        {"event": LIGHT_HOLD_EVENT_START, "direction": "up", "hold_duration": True, "where": "04", "gateway_mac": _SCS_MAC_A},
+        {"event": LIGHT_HOLD_EVENT_START, "direction": "up", "hold_duration": "1.0", "where": "04", "gateway_mac": _SCS_MAC_A},
+        {"event": LIGHT_HOLD_EVENT_START, "direction": "up", "hold_duration": float("nan"), "where": "04", "gateway_mac": _SCS_MAC_A},
+        {"event": LIGHT_HOLD_EVENT_START, "direction": "up", "hold_duration": 1.0, "where": "04"},
+        {"event": LIGHT_HOLD_EVENT_START, "direction": "up", "hold_duration": 1.0, "where": "12", "gateway_mac": _SCS_MAC_A},
+    ):
+        hass.bus.async_fire(EVENT_LIGHT_HOLD, bad_payload)
+    await hass.async_block_till_done()
+    assert len(received) == 3
+
+    unsub()
+    hass.bus.async_fire(
+        EVENT_LIGHT_HOLD,
+        {
+            "event": LIGHT_HOLD_EVENT_START,
+            "direction": LIGHT_HOLD_DIRECTION_UP,
+            "hold_duration": 0.5,
+            "where": "04",
+            "gateway_mac": _SCS_MAC_A,
+        },
+    )
+    await hass.async_block_till_done()
+    assert len(received) == 3
+
+
+@pytest.mark.asyncio
+async def test_who1_light_hold_repeat_and_release_filtering(
+    hass: HomeAssistant,
+) -> None:
+    """light_hold_repeat and light_hold_release filter strictly by event type, direction, and min_duration."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: _SCS_MAC_A})
+    entry.add_to_hass(hass)
+    device = _create_registered_device_with_entities(
+        hass,
+        entry,
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-12#4#01")},
+        entities=(("switch", DOMAIN, "f422-switch-12", None),),
+    )
+
+    repeat_action = AsyncMock()
+    release_action = AsyncMock()
+    unsub_repeat = await async_attach_trigger(
+        hass,
+        {
+            CONF_DEVICE_ID: device.id,
+            CONF_TYPE: CONF_LIGHT_HOLD_REPEAT,
+            CONF_DIRECTION: LIGHT_HOLD_DIRECTION_DOWN,
+            CONF_MIN_DURATION: 1.5,
+        },
+        repeat_action,
+        {"trigger_data": {"id": "rep"}},
+    )
+    unsub_release = await async_attach_trigger(
+        hass,
+        {
+            CONF_DEVICE_ID: device.id,
+            CONF_TYPE: CONF_LIGHT_HOLD_RELEASE,
+            CONF_DIRECTION: LIGHT_HOLD_DIRECTION_UP,
+            CONF_MIN_DURATION: 2.0,
+        },
+        release_action,
+        {"trigger_data": {"id": "rel"}},
+    )
+
+    ctx_rep = Context()
+    ctx_rel = Context()
+    events = (
+        (LIGHT_HOLD_EVENT_START, LIGHT_HOLD_DIRECTION_DOWN, 0.5, "12#4#1", None),
+        (LIGHT_HOLD_EVENT_REPEAT, LIGHT_HOLD_DIRECTION_DOWN, 1.0, "12#4#1", None),
+        (LIGHT_HOLD_EVENT_REPEAT, LIGHT_HOLD_DIRECTION_UP, 2.0, "12#4#1", None),
+        (LIGHT_HOLD_EVENT_REPEAT, LIGHT_HOLD_DIRECTION_DOWN, 1.5, "12#4#1", ctx_rep),
+        (LIGHT_HOLD_EVENT_REPEAT, LIGHT_HOLD_DIRECTION_DOWN, 2.0, "12#4#01", ctx_rep),
+        (LIGHT_HOLD_EVENT_RELEASE, LIGHT_HOLD_DIRECTION_DOWN, 2.5, "12#4#01", None),
+        (LIGHT_HOLD_EVENT_RELEASE, LIGHT_HOLD_DIRECTION_UP, 1.9, "12#4#01", None),
+        (LIGHT_HOLD_EVENT_RELEASE, LIGHT_HOLD_DIRECTION_UP, 2.0, "12#4#01", ctx_rel),
+    )
+    for ev_name, direction, duration, where, ctx in events:
+        hass.bus.async_fire(
+            EVENT_LIGHT_HOLD,
+            {
+                "event": ev_name,
+                "direction": direction,
+                "hold_duration": duration,
+                "where": where,
+                "gateway_mac": _SCS_MAC_A,
+            },
+            context=ctx,
+        )
+    await hass.async_block_till_done()
+
+    assert repeat_action.await_count == 2
+    assert [
+        c.args[0]["trigger"]["event"]["hold_duration"]
+        for c in repeat_action.await_args_list
+    ] == [1.5, 2.0]
+    assert repeat_action.await_args_list[0].args[1] == ctx_rep
+
+    assert release_action.await_count == 1
+    assert release_action.await_args_list[0].args[0]["trigger"]["id"] == "rel"
+    assert release_action.await_args_list[0].args[0]["trigger"]["event"]["hold_duration"] == 2.0
+    assert release_action.await_args_list[0].args[1] == ctx_rel
+
+    unsub_repeat()
+    unsub_release()
+
+
+@pytest.mark.asyncio
+async def test_who1_light_hold_multi_gateway_and_warm_standby_isolation(
+    hass: HomeAssistant,
+) -> None:
+    """Multi-gateway plants isolate identical WHERE points by gateway_mac, and standby failover routes to primary's MAC."""
+    entry_primary = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: _SCS_MAC_A})
+    entry_other = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: _SCS_MAC_B})
+    entry_primary.add_to_hass(hass)
+    entry_other.add_to_hass(hass)
+
+    dev_primary = _create_registered_device_with_entities(
+        hass,
+        entry_primary,
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-12")},
+        entities=(("light", DOMAIN, "primary-light-12", None),),
+    )
+    dev_other = _create_registered_device_with_entities(
+        hass,
+        entry_other,
+        identifiers={(DOMAIN, f"{_SCS_MAC_B}-1-12")},
+        entities=(("light", DOMAIN, "other-light-12", None),),
+    )
+
+    action_primary = AsyncMock()
+    action_other = AsyncMock()
+    unsub_primary = await async_attach_trigger(
+        hass,
+        {CONF_DEVICE_ID: dev_primary.id, CONF_TYPE: CONF_LIGHT_HOLD},
+        action_primary,
+        {"id": "primary"},
+    )
+    unsub_other = await async_attach_trigger(
+        hass,
+        {CONF_DEVICE_ID: dev_other.id, CONF_TYPE: CONF_LIGHT_HOLD},
+        action_other,
+        {"id": "other"},
+    )
+
+    # Event attributed to primary (e.g. direct or via warm-standby failover) -> only primary fires
+    hass.bus.async_fire(
+        EVENT_LIGHT_HOLD,
+        {
+            "event": LIGHT_HOLD_EVENT_START,
+            "direction": LIGHT_HOLD_DIRECTION_UP,
+            "hold_duration": 0.5,
+            "where": "12",
+            "gateway_mac": _SCS_MAC_A,
+            "entry_id": entry_primary.entry_id,
+        },
+    )
+    await hass.async_block_till_done()
+    action_primary.assert_called_once()
+    action_other.assert_not_called()
+
+    # Event from standby / second gateway MAC -> only other fires, primary unaffected
+    action_primary.reset_mock()
+    hass.bus.async_fire(
+        EVENT_LIGHT_HOLD,
+        {
+            "event": LIGHT_HOLD_EVENT_START,
+            "direction": LIGHT_HOLD_DIRECTION_UP,
+            "hold_duration": 0.5,
+            "where": "12",
+            "gateway_mac": _SCS_MAC_B,
+            "entry_id": entry_other.entry_id,
+        },
+    )
+    await hass.async_block_till_done()
+    action_primary.assert_not_called()
+    action_other.assert_called_once()
+
+    unsub_primary()
+    unsub_other()
+
+
+@pytest.mark.asyncio
+async def test_who1_light_hold_deleted_or_invalid_device_fails_closed(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Missing, deleted, or non-WHO=1 devices fail closed with a warning and noop unsubscribe."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: _SCS_MAC_A})
+    entry.add_to_hass(hass)
+    pir_dev = _create_registered_device_with_entities(
+        hass,
+        entry,
+        identifiers={(DOMAIN, f"{_SCS_MAC_A}-1-12")},
+        entities=(("binary_sensor", DOMAIN, "pir-fail-closed", None),),
+    )
+
+    action = AsyncMock()
+    unsubs = [
+        await async_attach_trigger(
+            hass,
+            {CONF_DEVICE_ID: "deleted-device-id", CONF_TYPE: CONF_LIGHT_HOLD},
+            action,
+            {"id": "deleted_hold"},
+        ),
+        await async_attach_trigger(
+            hass,
+            {CONF_DEVICE_ID: pir_dev.id, CONF_TYPE: CONF_LIGHT_HOLD_REPEAT},
+            action,
+            {"id": "pir_hold"},
+        ),
+        await async_attach_trigger(
+            hass,
+            {CONF_TYPE: CONF_LIGHT_HOLD_RELEASE},
+            action,
+            {"id": "no_dev_hold"},
+        ),
+    ]
+
+    hass.bus.async_fire(
+        EVENT_LIGHT_HOLD,
+        {
+            "event": LIGHT_HOLD_EVENT_START,
+            "direction": LIGHT_HOLD_DIRECTION_UP,
+            "hold_duration": 3.0,
+            "where": "12",
+            "gateway_mac": _SCS_MAC_A,
+        },
+    )
+    await hass.async_block_till_done()
+    action.assert_not_called()
+    assert "deleted-device-id" in caplog.text
+    assert pir_dev.id in caplog.text
+
+    for unsub in unsubs:
+        unsub()
+
 
 
