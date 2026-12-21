@@ -3492,3 +3492,243 @@ def test_pulse_clock_aligns_cover_scope_and_gateway_sessions(pulse_clock):
     assert pulse_clock.monotonic() == 1000.0
     assert pulse_clock.monotonic_ns() == 1_000_000_000_000
     assert pulse_clock.time() == 1000.0
+
+
+@pytest.mark.parametrize("advanced", [True, False])
+@pytest.mark.parametrize("multi_member", [False, True])
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("with_dim10", [False, True])
+async def test_revoked_scope_reversal_external_keypad_cancels_fallback_stop(
+    hass, pulse_clock, advanced, multi_member, mirror, with_dim10
+):
+    """H2-ext (1): Revoked unsent U5/D5 must not confirm external keypad on 52."""
+    if with_dim10 and not advanced:
+        return
+    primary = _handler(hass, "F454")
+    standby = _FakeGateway("F461")
+    m52 = _build_timed_cover(
+        hass, primary, where="52", advanced=advanced, position=50, slat_tilt=True, slat_time=1.2
+    )
+    m52._attr_current_cover_tilt_position = 50
+    members = [m52]
+    if multi_member:
+        m53 = _build_timed_cover(
+            hass, primary, where="53", advanced=advanced, position=50, slat_tilt=True, slat_time=1.2
+        )
+        m53._attr_current_cover_tilt_position = 50
+        members.append(m53)
+    scope = _make_scope_cover(hass, primary, "5", members, slat_tilt=True, slat_time=1.2)
+    initial_what = 1 if mirror else 2
+    ext_what = 2 if mirror else 1
+    q_entered = asyncio.Event()
+    q_release = asyncio.Event()
+    sent_points: set[str] = set()
+    all_points_sent = asyncio.Event()
+
+    async def transmit(message, **kwargs):
+        frame = str(message)
+        if frame.startswith(f"*2*{initial_what}*5"):
+            where = frame.split("*")[3].rstrip("#")
+            sent_points.add(where)
+            for m in members:
+                if m._full_where == where:
+                    _receive(m, frame)
+            if len(sent_points) == len(members):
+                all_points_sent.set()
+        elif frame == "*#2*54*10##":
+            q_entered.set()
+            await q_release.wait()
+        return []
+
+    loop_task: asyncio.Task[None] | None = None
+    try:
+        with patch("custom_components.myhome.gateway.OWNCommandSession") as factory:
+            session = factory.return_value
+            session.connect = AsyncMock(return_value={"Success": True})
+            session.close = AsyncMock()
+            session.send = AsyncMock(side_effect=transmit)
+            loop_task = asyncio.create_task(primary.sending_loop(0))
+            for member in members:
+                if mirror:
+                    await member.async_open_cover_tilt()
+                else:
+                    await member.async_close_cover_tilt()
+            await asyncio.wait_for(all_points_sent.wait(), 1)
+            await primary.send_status_request(OWNAutomationCommand.get_shutter_status("54"))
+            await asyncio.wait_for(q_entered.wait(), 1)
+
+            # Queue uncommitted area reversal, then explicitly stop area 5 before it commits.
+            if mirror:
+                await scope.async_close_cover_tilt()
+            else:
+                await scope.async_open_cover_tilt()
+            rev_pulse = scope._tilt_pulse
+            assert rev_pulse is not None and not rev_pulse.is_sent
+            await scope.async_stop_cover()
+            assert not rev_pulse() and not rev_pulse.is_sent
+
+            # External keypad in the revoked reversal direction arrives on 52 at +0.24 s.
+            pulse_clock.now += 0.24
+            if with_dim10:
+                _receive(m52, _dim("52", 50, 10 + ext_what))
+            _receive(m52, f"*2*{ext_what}*52##")
+            assert not m52._is_tilting
+            assert (m52.is_closing if mirror else m52.is_opening) is True
+
+            # Fail over to standby F461 and refuse pending S5 on primary F454.
+            scope._gateway_handler = standby
+            for member in members:
+                member._gateway_handler = standby
+            primary._command_pool.stop_after_auth_refusal()
+            q_release.set()
+            await asyncio.wait_for(loop_task, 2)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        standby_frames = [frame for frame, _ in standby.deliveries]
+        if multi_member:
+            assert standby_frames == ["*2*0*53##"]
+        else:
+            assert standby_frames == []
+    finally:
+        q_release.set()
+        if loop_task is not None and not loop_task.done():
+            loop_task.cancel()
+            await asyncio.gather(loop_task, return_exceptions=True)
+        for member in members:
+            _cleanup_cover(member)
+        _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["enqueue_error", "already_cancelled", "after_failure_before_tx", "after_armed_before_tx"],
+)
+@pytest.mark.parametrize("multi_member", [False, True])
+async def test_revoked_scope_reversal_external_keypad_without_failover(
+    hass, pulse_clock, failure_mode, multi_member
+):
+    """H2-ext (2): Without failover, external keypad on 52 cancels 52 fallback STOP only."""
+    gateway = _FakeGateway("F454")
+    m52 = _build_timed_cover(
+        hass, gateway, where="52", advanced=True, position=50, slat_tilt=True, slat_time=1.2
+    )
+    m52._attr_current_cover_tilt_position = 50
+    members = [m52]
+    if multi_member:
+        m53 = _build_timed_cover(
+            hass, gateway, where="53", advanced=True, position=50, slat_tilt=True, slat_time=1.2
+        )
+        m53._attr_current_cover_tilt_position = 50
+        members.append(m53)
+    scope = _make_scope_cover(hass, gateway, "5", members, slat_tilt=True, slat_time=1.2)
+    real_send = gateway.send
+
+    guards = {}
+
+    async def scripted_send(command, *, guard=None, **kwargs):
+        frame = str(command)
+        guards.setdefault(frame, []).append(guard)
+        if frame == "*2*0*5##":
+            if failure_mode == "enqueue_error":
+                _receive(m52, UP)
+                raise HomeAssistantError("S5 enqueue failed")
+            if failure_mode == "already_cancelled":
+                _receive(m52, UP)
+                fut = asyncio.get_running_loop().create_future()
+                fut.cancel()
+                gateway.deliveries.append((frame, fut))
+                return fut
+        return await real_send(command, **kwargs)
+
+    gateway.send = scripted_send  # type: ignore[method-assign]
+    try:
+        for member in members:
+            await member.async_close_cover_tilt()
+            assert member._tilt_pulse is not None and member._tilt_pulse()
+            gateway.deliveries[-1][1].set_result(pulse_clock.now)
+            _receive(member, f"*2*2*{member._full_where}##")
+
+        await scope.async_open_cover_tilt()
+        assert scope._tilt_pulse is not None and not scope._tilt_pulse.is_sent
+        if failure_mode == "enqueue_error":
+            with pytest.raises(HomeAssistantError):
+                await scope.async_stop_cover()
+        elif failure_mode == "already_cancelled":
+            await scope.async_stop_cover()
+        elif failure_mode == "after_armed_before_tx":
+            await scope.async_stop_cover()
+            gateway.deliveries[-1][1].cancel()
+            # Let S5's done callback arm _protective_tilt and queue guarded protective STOP.
+            await asyncio.sleep(0)
+            _receive(m52, UP)
+        else:
+            await scope.async_stop_cover()
+            gateway.deliveries[-1][1].cancel()
+            # External UP arrives right after S5 cancellation, before callbacks run.
+            _receive(m52, UP)
+
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        sent_frames = [frame for frame, _ in gateway.deliveries]
+        if failure_mode == "after_armed_before_tx":
+            # Guarded fallback STOP for 52 must be revoked by its guard before TX.
+            assert guards.get("*2*0*52##")
+            assert guards["*2*0*52##"][-1] is not None
+            assert guards["*2*0*52##"][-1]() is False
+        else:
+            assert "*2*0*52##" not in sent_frames
+        if multi_member:
+            assert "*2*0*53##" in sent_frames
+            assert guards["*2*0*53##"][-1] is not None
+            assert guards["*2*0*53##"][-1]() is True
+        assert m52.is_opening is True
+    finally:
+        for member in members:
+            _cleanup_cover(member)
+        _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize("scenario", ["no_takeover", "dim11_takeover", "prior_echo"])
+async def test_revoked_scope_reversal_controls_keep_protection_and_handover(
+    hass, pulse_clock, scenario
+):
+    """H2-ext (3): Controls for no takeover, DIM 11 takeover, and predecessor echo handover."""
+    gateway = _FakeGateway("F454")
+    m52 = _build_timed_cover(
+        hass, gateway, where="52", advanced=True, position=50, slat_tilt=True, slat_time=1.2
+    )
+    m53 = _build_timed_cover(
+        hass, gateway, where="53", advanced=True, position=50, slat_tilt=True, slat_time=1.2
+    )
+    m52._attr_current_cover_tilt_position = m53._attr_current_cover_tilt_position = 50
+    scope = _make_scope_cover(hass, gateway, "5", [m52, m53], slat_tilt=True, slat_time=1.2)
+    try:
+        for member in (m52, m53):
+            await member.async_close_cover_tilt()
+            assert member._tilt_pulse is not None and member._tilt_pulse()
+            gateway.deliveries[-1][1].set_result(pulse_clock.now)
+            _receive(member, f"*2*2*{member._full_where}##")
+
+        await scope.async_open_cover_tilt()
+        await scope.async_stop_cover()
+        s5_fut = gateway.deliveries[-1][1]
+        if scenario == "dim11_takeover":
+            _receive(m52, "*#2*52*11*40*001##")
+        elif scenario == "prior_echo":
+            # Single delayed moving DIM 10 + plain from committed prior DOWN is absorbed.
+            _receive(m52, _dim("52", 50, 12), DOWN)
+        s5_fut.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        sent_frames = [frame for frame, _ in gateway.deliveries]
+        if scenario == "dim11_takeover":
+            assert "*2*0*52##" not in sent_frames
+            assert "*2*0*53##" in sent_frames
+        else:
+            assert "*2*0*52##" in sent_frames
+            assert "*2*0*53##" in sent_frames
+    finally:
+        _cleanup_cover(m52)
+        _cleanup_cover(m53)
+        _cleanup_cover(scope)

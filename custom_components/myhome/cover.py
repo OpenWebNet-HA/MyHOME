@@ -1220,6 +1220,11 @@ class _TiltPulse:
         """Whether the owning direction command has committed or left without a guard."""
         return self.is_committed or (self.is_dispatched and not self.is_guarded)
 
+    @property
+    def is_armed(self) -> bool:
+        """Whether the owning direction command is still armed to transmit."""
+        return self.owner.armed if self.owner is not None else self.armed
+
     def __call__(self) -> bool:
         """Commit only at the worker's final check, after reconnect and lock waits."""
         if not self.pre_check():
@@ -6869,6 +6874,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return True
         return False
 
+    def _is_revoked_unsent_pulse(self) -> bool:
+        """Return True when the active tilt pulse was disarmed before ever reaching the bus."""
+        pulse = self._tilt_pulse
+        return pulse is not None and not pulse.is_sent and not pulse.is_armed
+
     def _handle_echo(self, message: OWNMessage, now: float) -> bool:
         """Consume frames the gateway relays for our own in-flight command.
 
@@ -6895,6 +6905,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         is_closing = bool(getattr(message, "is_closing", False))
         is_stop = not is_opening and not is_closing
         if self._pending_cmd in ("open", "close"):
+            if self._is_revoked_unsent_pulse():
+                return False
             if (
                 self.scope is None
                 and not self._following_scope
@@ -7446,6 +7458,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 return
             if (
                 self._is_tilting
+                and not self._is_revoked_unsent_pulse()
                 and self._advanced
                 and position is not None
                 and self._attr_current_cover_position is not None
@@ -7743,7 +7756,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         elif is_opening:
             if not own_point and self._opposite_relay_energized_for_scope(now, incoming_opening=True):
                 self._apply_scope_interlock_stop(now)
-            elif self._is_tilting and self._tilt_direction == "open":
+            elif (
+                self._is_tilting
+                and self._tilt_direction == "open"
+                and not self._is_revoked_unsent_pulse()
+            ):
                 # Movement frame caused by our tilt pulse: preserve tilt state, do not anchor linear travel
                 self._confirm_tilt_start(now)
             else:
@@ -7817,7 +7834,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         elif is_closing:
             if not own_point and self._opposite_relay_energized_for_scope(now, incoming_opening=False):
                 self._apply_scope_interlock_stop(now)
-            elif self._is_tilting and self._tilt_direction == "close":
+            elif (
+                self._is_tilting
+                and self._tilt_direction == "close"
+                and not self._is_revoked_unsent_pulse()
+            ):
                 # Movement frame caused by our tilt pulse: preserve tilt state, do not anchor linear travel
                 self._confirm_tilt_start(now)
             else:
