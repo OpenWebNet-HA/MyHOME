@@ -3633,6 +3633,182 @@ def test_reg_r2_quality_scale_workflow_push_sync_and_master_fallback(tmp_path: P
     assert "--allow-merge-commits" in same_repo_pr
 
 
+def test_quality_scale_pr_release_sync_excludes_origin_master_merges(tmp_path: Path) -> None:
+    """PR syncing origin/master into a release branch excludes already-merged master commits."""
+    if shutil.which("bash") is None:
+        pytest.skip("bash is required to execute workflow step logic")
+
+    wf_path = DEFAULT_REPO_ROOT / ".github" / "workflows" / "quality-scale.yml"
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    steps = wf["jobs"]["quality-scale"]["steps"]
+    audit_step = next(s for s in steps if "@frenck Standards" in s.get("name", ""))
+    run_script: str = audit_step["run"]
+    target_invoke = 'python scripts/verify_frenck_standards.py "${EXTRA_ARGS[@]}"'
+    assert target_invoke in run_script
+
+    chk = subprocess.run(["bash", "-n"], input=run_script, text=True, capture_output=True, check=False)
+    assert chk.returncode == 0, f"bash -n failed: {chk.stderr}"
+
+    stub_script = run_script.replace(
+        target_invoke,
+        f'"{sys.executable}" -c \'import json, sys; print(json.dumps(sys.argv[1:]))\' "${{EXTRA_ARGS[@]}}"',
+    )
+
+    def _run_step(repo_dir: Path, env_overrides: dict[str, str]) -> list[str]:
+        env = {**os.environ, **env_overrides}
+        for key in (
+            "EVENT_NAME",
+            "REPO_FULL_NAME",
+            "PR_BASE_SHA",
+            "PR_HEAD_SHA",
+            "PR_HEAD_REF",
+            "PR_HEAD_REPO",
+            "PUSH_BEFORE_SHA",
+            "PUSH_AFTER_SHA",
+            "PUSH_REF_NAME",
+        ):
+            if key not in env_overrides:
+                env.pop(key, None)
+        proc = subprocess.run(
+            ["bash", "-c", stub_script],
+            cwd=str(repo_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Workflow step failed: {proc.stderr}\n{proc.stdout}"
+        return json.loads(proc.stdout.strip())
+
+    origin = tmp_path / "origin_pr_sync.git"
+    repo = tmp_path / "repo_pr_sync"
+    subprocess.run(["git", "init", "--bare", "-b", "master", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(origin), str(repo)], check=True, capture_output=True)
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+
+    _write(repo, "base.txt", "m0\n")
+    m0 = _commit_all(repo, "Initial master commit")
+    _git(repo, "push", "-u", "origin", "master")
+
+    # Release branch with its own work
+    _git(repo, "checkout", "-b", "chore/release-2.1.1", m0)
+    _write(repo, "rel.txt", "r1\n")
+    r1 = _commit_all(repo, "Prepare v2.1.1 release")
+    _git(repo, "push", "-u", "origin", "chore/release-2.1.1")
+
+    # Advance master via a 2-parent GitHub PR merge commit (must not trigger FRENCK-CMT-02 when synced)
+    _git(repo, "checkout", "-b", "fix/master-pr", m0)
+    _write(repo, "master_pr.txt", "fix\n")
+    _commit_all(repo, "Fix CI on master")
+    _git(repo, "checkout", "master")
+    _git(repo, "merge", "--no-ff", "fix/master-pr", "-m", "Merge pull request #1169 from OpenWebNet-HA/fix/master-pr")
+    m_merge = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "push", "origin", "master")
+
+    # Sync PR branch merging origin/master into chore/release-2.1.1
+    _git(repo, "checkout", "-b", "chore/sync-master-into-2.1.1", r1)
+    _git(repo, "merge", "--no-ff", "origin/master", "-m", "merge: sync master into chore/release-2.1.1")
+    r_sync = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # Non-sync feature PR targeting chore/release-2.1.1
+    _git(repo, "checkout", "-b", "feat/rel-patch", r1)
+    _write(repo, "patch.txt", "patch\n")
+    r_feat = _commit_all(repo, "Add patch on release branch")
+
+    # Normal PR targeting master
+    _git(repo, "checkout", "-b", "feat/master-patch", m_merge)
+    _write(repo, "mpatch.txt", "mpatch\n")
+    m_pr = _commit_all(repo, "Add feature on master")
+
+    tree_only = ["--tree", "--require-ruff", "--step-summary"]
+
+    # 1. Fallback PR_BASE_SHA/PR_HEAD_SHA path (checked out on single-parent commit)
+    _git(repo, "checkout", r_feat)
+    sync_fallback_args = _run_step(
+        repo,
+        {
+            "EVENT_NAME": "pull_request",
+            "REPO_FULL_NAME": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REPO": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REF": "chore/sync-master-into-2.1.1",
+            "PR_BASE_SHA": r1,
+            "PR_HEAD_SHA": r_sync,
+        },
+    )
+    assert sync_fallback_args == [
+        *tree_only,
+        "--commits",
+        f"{r1}..{r_sync} ^{m_merge}",
+        "--diff",
+        f"{r1}...{r_sync}",
+    ]
+    # End-to-end audit_commits passes cleanly on the sync range (no false FRENCK-CMT-02 on m_merge)
+    assert audit_commits(repo, f"{r1}..{r_sync} ^{m_merge}") == []
+
+    # 2. Synthetic GitHub PR merge commit path (HEAD^1 = base r1, HEAD^2 = head r_sync)
+    _git(repo, "checkout", "--detach", r1)
+    _git(repo, "merge", "--no-ff", r_sync, "-m", "Simulated GitHub PR merge commit")
+    sync_merge_args = _run_step(
+        repo,
+        {
+            "EVENT_NAME": "pull_request",
+            "REPO_FULL_NAME": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REPO": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REF": "chore/sync-master-into-2.1.1",
+            "PR_BASE_SHA": r1,
+            "PR_HEAD_SHA": r_sync,
+        },
+    )
+    assert sync_merge_args == [
+        *tree_only,
+        "--commits",
+        f"{r1}..{r_sync} ^{m_merge}",
+        "--diff",
+        f"{r1}..HEAD",
+    ]
+
+    # 3. Stray side-branch merge on top of the sync branch is STILL caught by FRENCK-CMT-02
+    _git(repo, "checkout", "-b", "stray-side", r1)
+    _write(repo, "stray.txt", "stray\n")
+    _commit_all(repo, "Add stray side commit")
+    _git(repo, "checkout", "chore/sync-master-into-2.1.1")
+    _git(repo, "merge", "--no-ff", "stray-side", "-m", "Merge stray side branch")
+    r_stray = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    stray_findings = _rules_for(audit_commits(repo, f"{r1}..{r_stray} ^{m_merge}"), "FRENCK-CMT-02")
+    assert len(stray_findings) == 1
+    assert stray_findings[0].commit == r_stray
+
+    # 4. Non-sync PR targeting release branch and normal PR targeting master do NOT append ^origin/master
+    _git(repo, "checkout", r_feat)
+    non_sync_rel_args = _run_step(
+        repo,
+        {
+            "EVENT_NAME": "pull_request",
+            "REPO_FULL_NAME": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REPO": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REF": "feat/rel-patch",
+            "PR_BASE_SHA": r1,
+            "PR_HEAD_SHA": r_feat,
+        },
+    )
+    assert non_sync_rel_args == [*tree_only, "--commits", f"{r1}..{r_feat}", "--diff", f"{r1}...{r_feat}"]
+
+    _git(repo, "checkout", m_pr)
+    master_pr_args = _run_step(
+        repo,
+        {
+            "EVENT_NAME": "pull_request",
+            "REPO_FULL_NAME": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REPO": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REF": "feat/master-patch",
+            "PR_BASE_SHA": m_merge,
+            "PR_HEAD_SHA": m_pr,
+        },
+    )
+    assert master_pr_args == [*tree_only, "--commits", f"{m_merge}..{m_pr}", "--diff", f"{m_merge}...{m_pr}"]
+
+
 def test_reg_r2_auto_refs_fast_forward_and_force_reset_to_origin_master(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

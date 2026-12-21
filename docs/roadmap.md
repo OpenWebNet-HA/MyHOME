@@ -198,7 +198,7 @@ Below is the live, automatically synchronized status of real-world captures in C
 ```mermaid
 graph TD
     subgraph Gateways["🏛️ Gateways & Transports"]
-        GW_MHS1["🟢 MyHomeServer1<br/>(58 captures · 8,620 rx)"]
+        GW_MHS1["🟢 MyHomeServer1<br/>(59 captures · 8,647 rx)"]
         GW_F454["🟢 F454<br/>(28 captures · 4,882 rx)"]
         GW_F455["🟢 F455<br/>(17 captures · 823 rx)"]
         GW_F459["🟢 F459<br/>(2 captures · 2,052 rx)"]
@@ -216,7 +216,7 @@ graph TD
     end
 
     subgraph Subsystems["⚙️ Protocol Subsystems & Edge Scenarios"]
-        SUB_LIGHT["🟢 Lighting & Dimmers (WHO 1)<br/>(6,603 rx · 96 captures)"]
+        SUB_LIGHT["🟢 Lighting & Dimmers (WHO 1)<br/>(6,613 rx · 97 captures)"]
         SUB_DALI["🟢 DALI DT8 & HSV (WHO 1)<br/>(18 rx · 2 captures)"]
         SUB_TIMER["🟢 DIN Bus Timers (WHO 1)<br/>(8 rx · 5 captures)"]
         SUB_GRP["🟢 Lighting Groups (WHO 1)<br/>(39 rx · 11 captures)"]
@@ -235,7 +235,7 @@ graph TD
         SUB_LOCK14["🟢 Actuator Locks (WHO 14)<br/>(27 rx · 7 captures)"]
         SUB_WHO16["🟢 Audio Matrix (WHO 16)<br/>(439 rx · 23 captures)"]
         SUB_WHO22["🟢 Sound Diffusion & RDS (WHO 22)<br/>(412 rx · 19 captures)"]
-        SUB_ENERGY["🟢 Energy Metering (WHO 18)<br/>(1,429 rx · 28 captures)"]
+        SUB_ENERGY["🟢 Energy Metering (WHO 18)<br/>(1,446 rx · 29 captures)"]
         SUB_DIAG["🟢 Gateway Identity (WHO 13/1013)<br/>(1,272 rx · 88 captures)"]
         SUB_ROUTER["🟢 F422 Cross-Bus (#4#bus)<br/>(749 rx · 17 captures)"]
     end
@@ -294,7 +294,7 @@ graph TD
 <!-- ROADMAP_GATEWAY_TABLE_START -->
 | Gateway Model | Status | Current Evidence / Fixture | Community Trace Needed / Target Scenario |
 | :--- | :--- | :--- | :--- |
-| **MyHomeServer1 (MHS1)** | 🟢 **Covered** | 58 physical captures (8,620 `rx` frames; `WHO = 1, 2, 4, 7, 8, 9, 13, 14, 15, 18, 22, 25, 1000, 1001, 1013`) — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/who4_four_gateways_2026_11_18/` | *None needed — cloud/local hybrid gateway plant active in CI.* |
+| **MyHomeServer1 (MHS1)** | 🟢 **Covered** | 59 physical captures (8,647 `rx` frames; `WHO = 1, 2, 4, 7, 8, 9, 13, 14, 15, 18, 22, 25, 1000, 1001, 1013`) — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/who4_four_gateways_2026_11_18/` | *None needed — cloud/local hybrid gateway plant active in CI.* |
 | **F454** | 🟢 **Covered** | 28 physical captures (4,882 `rx` frames; `WHO = 0, 1, 2, 4, 5, 9, 13, 14, 18, 25, 1013`) — e.g. `tests/fixtures/traces/issue_429/`, `tests/fixtures/traces/issue_466/` | *None needed — high-speed multi-session IP webserver active in CI.* |
 | **F455** | 🟢 **Covered** | 17 physical captures (823 `rx` frames; `WHO = 1, 2, 4, 13, 25, 1001, 1013`) — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/central_restore_3100_live_2026-11-12/` | *None needed — single-bus DIN IP gateway active in CI.* |
 | **F459** | 🟢 **Covered** | 2 physical captures (2,052 `rx` frames; `WHO = 1, 2, 4, 13, 25, 1001, 1013`) — e.g. `tests/fixtures/traces/f459_full_debug_log_2026-11-26/`, `tests/fixtures/traces/issue_466/` | *None needed — WHO 1013 code 65 & WHO 4 capture active in CI.* |
@@ -320,7 +320,7 @@ graph TD
 <!-- ROADMAP_SUBSYSTEM_TABLE_START -->
 | Subsystem & Domain | Status | Current Evidence / Fixture | Community Trace Needed / Target Scenario |
 | :--- | :--- | :--- | :--- |
-| **Lighting (WHO = 1) — Relays & Dimmers** | 🟢 **Covered** | 6,603 physical `rx` frames across 96 captures on 13 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/f459_full_debug_log_2026-11-26/` | *Baseline covered across standard, 4-digit, and F418/F418U2 dimmers.* |
+| **Lighting (WHO = 1) — Relays & Dimmers** | 🟢 **Covered** | 6,613 physical `rx` frames across 97 captures on 13 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/f459_full_debug_log_2026-11-26/` | *Baseline covered across standard, 4-digit, and F418/F418U2 dimmers.* |
 | **Lighting (WHO = 1) — DALI Tunable White & HSV Color** | 🟢 **Covered** | 18 physical `rx` frames across 2 captures on 1 gateway model — e.g. `tests/fixtures/plants/issue_288_f461_dali_dt8/`, `tests/fixtures/traces/issue_466/` | *Baseline covered (`Dimension 12` HSV & `Dimension 14` Kelvin/mireds).* |
 | **Lighting (WHO = 1) — Native DIN Timers** | 🟢 **Covered** | 8 physical `rx` frames across 5 captures on 3 gateway models — e.g. `tests/fixtures/plants/issue_311_f454/`, `tests/fixtures/traces/f461_live_2026-10-15/` | *Preset temporization & `Dimension 2` replies covered; optional mid-countdown `*#1*WHERE*2*H*M*S##` (`H/M/S > 0`) trace welcomed.* |
 | **Lighting (WHO = 1) — Groups & General Broadcasts (P7)** | 🟢 **Covered** | 39 physical `rx` frames across 11 captures on 6 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/f459_full_debug_log_2026-11-26/` | *None needed — group (`#G`) and general (`WHERE=0`) resync engine active in CI.* |
@@ -339,7 +339,7 @@ graph TD
 | **Actuator Maintenance Locks (WHO = 14)** | 🟢 **Covered** | 27 physical `rx` frames across 7 captures on 5 gateway models — e.g. `tests/fixtures/plants/issue_247_myhomeserver1/`, `tests/fixtures/traces/f461_who14_live_2026-10-18/` | *Baseline covered (hardware pushbutton lock/unlock status frames active in CI).* |
 | **Sound System (WHO = 16) — Matrix & Streaming Proxy** | 🟢 **Covered** | 439 physical `rx` frames across 23 captures on 5 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/mh200_sound_f441m/` | *Baseline covered (`F441` / `F441M` matrix routing, group takeover & ducking).* |
 | **Sound Diffusion (WHO = 22) — FM RDS Tuners & Active-Source Sync** | 🟢 **Covered** | 412 physical `rx` frames across 19 captures on 5 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/f500_tuner/` | *Baseline covered (`F500` / `F500N` FM RDS tuners on `WHO = 22`-only & dual-stack gateways, `4#<area>` active-source tracking, and `H4562` `WHO = 22` zone captures).* |
-| **Energy Management & Metering (WHO = 18)** | 🟢 **Covered** | 1,429 physical `rx` frames across 28 captures on 6 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/issue_907/` | *Baseline covered (`F520` / `F521` / `3522` active power `W` and total/daily/monthly `Wh` energy counters).* |
+| **Energy Management & Metering (WHO = 18)** | 🟢 **Covered** | 1,446 physical `rx` frames across 29 captures on 6 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/issue_907/` | *Baseline covered (`F520` / `F521` / `3522` active power `W` & `Wh` energy counters, plus `F523` `Dimension 71` load-control state).* |
 | **Gateway Clock, Identity & Diagnostics (WHO = 13 / 1001–1022)** | 🟢 **Covered** | 1,272 physical `rx` frames across 88 captures on 13 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/mh200_sound_f441m/` | *Baseline covered (`WHO = 13` device type/firmware/clock & `WHO = 1013` `OBJECT_MODEL`).* |
 | **F422 Cross-Bus Router (`#4#<bus>`)** | 🟢 **Covered** | 749 physical `rx` frames across 17 captures on 4 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/f459_full_debug_log_2026-11-26/` | *None needed — physical F422 local-bus routing (`#4#01`, `#4#02`, ...) active in CI.* |
 

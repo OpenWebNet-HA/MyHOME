@@ -27,13 +27,10 @@ jobs:
         include:
           # stable: the core pinned by the latest pytest-homeassistant-custom-component
           - ha-channel: stable
-            pip-install: "pytest-homeassistant-custom-component"
             allow-failure: false
           - ha-channel: beta
-            pip-install: "--pre homeassistant"
             allow-failure: false
           - ha-channel: dev
-            pip-install: "git+https://github.com/home-assistant/core.git@dev"
             allow-failure: false
 
     steps:
@@ -52,30 +49,22 @@ jobs:
         shell: bash
         env:
           HA_CHANNEL: ${{ matrix.ha-channel }}
-          PIP_INSTALL: ${{ matrix.pip-install }}
         run: |
           set -euo pipefail
           RUFF_PIN="$(python -c 'import pathlib, tomllib; deps = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]["test"]; print(next(d for d in deps if d.startswith("ruff==")))')"
           python -m pip install --upgrade pip
-          # PIP_INSTALL may hold several words ("--pre homeassistant").
-          read -ra ha_pkg <<< "$PIP_INSTALL"
-          pip install "${ha_pkg[@]}"
+          python scripts/install_ha_test_deps.py --channel "$HA_CHANNEL" \
+            pytest pytest-asyncio pytest-cov pytest-socket pytest-freezer execnet syrupy time-machine python-dateutil pytz freezegun requests-mock respx paho-mqtt tqdm jsonschema pyyaml
           HA_CONSTRAINTS=$(python -c 'import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), "package_constraints.txt"))')
-          CONSTRAINT_ARGS=()
           if [ -f "$HA_CONSTRAINTS" ]; then
             echo "PIP_CONSTRAINT=$HA_CONSTRAINTS" >> "$GITHUB_ENV"
-            CONSTRAINT_ARGS=(-c "$HA_CONSTRAINTS")
           fi
-          pip install "${CONSTRAINT_ARGS[@]}" pytest pytest-asyncio pytest-cov pytest-socket pytest-freezer execnet syrupy time-machine python-dateutil pytz freezegun requests-mock respx paho-mqtt tqdm jsonschema pyyaml
           pip install "${RUFF_PIN}"
-          if [ "$HA_CHANNEL" != "stable" ]; then
-            pip install pytest-homeassistant-custom-component --no-deps
-            # Seed translations/en.json for git installs (no-op for wheels) and
-            # bridge symbol moves between HA beta/dev and the latest PyPI
-            # pytest-homeassistant-custom-component wheel.
-            python scripts/seed_core_translations.py
-          fi
-          python -c "import homeassistant.const as c; print('Home Assistant', c.__version__)"
+          # Seed translations/en.json for git installs (no-op for wheels) and
+          # bridge symbol moves between HA stable/beta/dev and the latest PyPI
+          # pytest-homeassistant-custom-component wheel.
+          python scripts/seed_core_translations.py
+          python -c "import homeassistant.const as c, importlib.metadata as m; print('Home Assistant', c.__version__, '| habluetooth', m.version('habluetooth'))"
 
       - name: Fast Platform Import Smoke Test
         run: |
