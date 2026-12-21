@@ -99,6 +99,7 @@ _LIGHT_HOLD_DIRECTIONS: Final = (
 )
 _LIGHT_HOLD_MIN_DURATION: Final = 0.0
 _LIGHT_HOLD_MAX_DURATION: Final = 60.0
+_SELECTOR_LIGHT_HOLD_DIRECTION: Final = "light_hold_direction"
 
 TRIGGER_SUBTYPES = [f"button_{i}" for i in range(0, 32)]
 
@@ -529,7 +530,7 @@ async def async_get_trigger_capabilities(
                     selector.SelectSelectorConfig(
                         options=list(_LIGHT_HOLD_DIRECTIONS),
                         mode=selector.SelectSelectorMode.DROPDOWN,
-                        translation_key="light_hold_direction",
+                        translation_key=_SELECTOR_LIGHT_HOLD_DIRECTION,
                     )
                 ),
                 vol.Optional(
