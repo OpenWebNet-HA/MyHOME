@@ -188,7 +188,7 @@ actions:
 | **`MH202`** | ✅ Supported | Accepts standard `1000#30` / `1000#31` translations **and** extended `20D` plain `*1*30/31#<LVL>#<SPD>*W##` frames (`≥ 2` parameters); rejects bare `*1*30/31*W##` `B8` quirk frames and absorbs `MH202`'s `1000#` outbound self-echoes via the TX echo guard. |
 | **`MH200`, `H4684` (FW `< 5.0`), `L4686SDK`** | ✅ Supported *(profile-gated)* | Firmware never emits `1000#` and decodes inbound SCS `12 03/04` directly as plain `*1*30*W##` / `*1*31*W##`. The `H4684` fallback fails closed unless confirmed firmware `< 5.0.0` is reported; `LGRMH200N` is resolved to `MH200N` and stays strict `1000#`. |
 | **`F452`, `F452V`** | ⚠️ Strict `1000#` *(unmeasured)* | Uses the default strict `1000#30` / `1000#31` translation gate; not yet firmware-dumped or live-measured. |
-| **`F460` (LAN), `F450`, OpenZigBee `3578` / `088328` (`#9`)** | ❌ Unsupported | Stock `F460` blocks `WHO = 1` over LAN (`BlockWho`); `F450` is a `WHO = 4`-only BACnet/thermo gateway; OpenZigBee `#9` uses wireless `WHAT = 32` toggle events (`myhome_zigbee_light_event`) rather than wired SCS `#30`/`#31` stepping. |
+| **`F450`, OpenZigBee `3578` / `088328` (`#9`)** | ❌ Unsupported | `F450` is a `WHO = 4`-only BACnet/thermo gateway; OpenZigBee `#9` uses wireless `WHAT = 32` toggle events (`myhome_zigbee_light_event`) rather than wired SCS `#30`/`#31` stepping. |
 
 ---
 
