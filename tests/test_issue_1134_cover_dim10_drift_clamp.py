@@ -2648,3 +2648,505 @@ async def test_scope_reversal_cancelled_before_commit_protects_via_scope_stop(ha
     finally:
         _cleanup_cover(member)
         _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize(
+    ("first_dir", "raw"),
+    [("close", 102), ("close", 100), ("open", 252), ("open", 0)],
+)
+async def test_pre_commit_changed_snapshot_arms_protective_stop(
+    hass, pulse_clock, first_dir, raw
+):
+    """R3-1: Changed predecessor DIM 10 before reversal commit must arm protective STOP."""
+    handler = _handler(hass, "F454")
+    cover = _build_timed_cover(
+        hass, handler, where="52", advanced=True, position=50, slat_tilt=True, slat_time=1.2
+    )
+    cover._attr_current_cover_tilt_position = 50
+    first_frame = DOWN if first_dir == "close" else UP
+    first_what = 2 if first_dir == "close" else 1
+    frames: list[str] = []
+
+    async def transmit(message, **kwargs):
+        frame = str(message)
+        frames.append(frame)
+        if frame == "*#2*54*10##":
+            if first_dir == "close":
+                await cover.async_open_cover_tilt()
+            else:
+                await cover.async_close_cover_tilt()
+            assert cover._tilt_pulse is not None and not cover._tilt_pulse.committed
+            # Old P + changed stationary level + direction translation + STOP + moving arrive
+            # while the reversal is still uncommitted in the queue.
+            _receive(
+                cover,
+                PREAMBLE,
+                _dim("52", raw),
+                f"*2*1000#{first_what}*52##",
+                STOP,
+                _dim("52", raw, 10 + first_what),
+                first_frame,
+            )
+            await asyncio.sleep(0)
+            assert cover._active_protection() is not None
+            handler.send_buffer.put_nowait(None)
+        return []
+
+    try:
+        with patch("custom_components.myhome.gateway.OWNCommandSession") as factory:
+            session = factory.return_value
+            session.connect = AsyncMock(return_value={"Success": True})
+            session.close = AsyncMock()
+            session.send = AsyncMock(side_effect=transmit)
+            if first_dir == "close":
+                await cover.async_close_cover_tilt()
+            else:
+                await cover.async_open_cover_tilt()
+            await handler.send_status_request(OWNAutomationCommand.get_shutter_status("54"))
+            await asyncio.wait_for(handler.sending_loop(0), 2)
+            await asyncio.sleep(0)
+        assert frames == [first_frame, "*#2*54*10##", STOP]
+        assert not cover._is_tilting
+    finally:
+        _cleanup_cover(cover)
+
+
+@pytest.mark.parametrize("advanced", [True, False])
+async def test_scope_double_retap_before_commit_keeps_member_protective_stop(
+    hass, pulse_clock, advanced
+):
+    """R3-2 (1): Committed point D -> uncommitted U5 -> retap D5 cancelled must still send S."""
+    handler = _handler(hass, "F454")
+    member = _build_timed_cover(
+        hass, handler, where="52", advanced=advanced, position=50, slat_tilt=True, slat_time=1.2
+    )
+    member._attr_current_cover_tilt_position = 50
+    scope = _make_scope_cover(hass, handler, "5", [member], slat_tilt=True, slat_time=1.2)
+    frames: list[str] = []
+
+    async def transmit(message, **kwargs):
+        frame = str(message)
+        frames.append(frame)
+        if frame == DOWN:
+            _receive(member, DOWN)
+        elif frame == "*#2*54*10##":
+            await scope.async_open_cover_tilt()
+            await scope.async_close_cover_tilt()
+            assert scope._pulse_written is not None
+            scope._pulse_written.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            handler.send_buffer.put_nowait(None)
+        return []
+
+    try:
+        with patch("custom_components.myhome.gateway.OWNCommandSession") as factory:
+            session = factory.return_value
+            session.connect = AsyncMock(return_value={"Success": True})
+            session.close = AsyncMock()
+            session.send = AsyncMock(side_effect=transmit)
+            await member.async_close_cover_tilt()
+            await handler.send_status_request(OWNAutomationCommand.get_shutter_status("54"))
+            await asyncio.wait_for(handler.sending_loop(0), 2)
+            await asyncio.sleep(0)
+        assert frames == [DOWN, "*#2*54*10##", STOP]
+    finally:
+        _cleanup_cover(member)
+        _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize("advanced", [True, False])
+async def test_scope_uncommitted_then_point_replacement_both_cancelled_keeps_protective_stop(
+    hass, pulse_clock, advanced
+):
+    """R3-2 (2): Committed D -> uncommitted U5 -> uncommitted point D (both cancelled) must send S."""
+    handler = _handler(hass, "F454")
+    member = _build_timed_cover(
+        hass, handler, where="52", advanced=advanced, position=50, slat_tilt=True, slat_time=1.2
+    )
+    member._attr_current_cover_tilt_position = 50
+    scope = _make_scope_cover(hass, handler, "5", [member], slat_tilt=True, slat_time=1.2)
+    frames: list[str] = []
+
+    async def transmit(message, **kwargs):
+        frame = str(message)
+        frames.append(frame)
+        if frame == DOWN:
+            _receive(member, DOWN)
+        elif frame == "*#2*54*10##":
+            await scope.async_open_cover_tilt()
+            u5_fut = scope._pulse_written
+            await member.async_close_cover_tilt()
+            d_fut = member._pulse_written
+            assert u5_fut is not None and d_fut is not None
+            u5_fut.cancel()
+            d_fut.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            handler.send_buffer.put_nowait(None)
+        return []
+
+    try:
+        with patch("custom_components.myhome.gateway.OWNCommandSession") as factory:
+            session = factory.return_value
+            session.connect = AsyncMock(return_value={"Success": True})
+            session.close = AsyncMock()
+            session.send = AsyncMock(side_effect=transmit)
+            await member.async_close_cover_tilt()
+            await handler.send_status_request(OWNAutomationCommand.get_shutter_status("54"))
+            await asyncio.wait_for(handler.sending_loop(0), 2)
+            await asyncio.sleep(0)
+        assert frames == [DOWN, "*#2*54*10##", STOP]
+    finally:
+        _cleanup_cover(member)
+        _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize("advanced", [True, False])
+@pytest.mark.parametrize("failure", ["raises", "failed", "cancelled"])
+async def test_scope_stop_failure_during_active_point_tilt_protects_member(
+    hass, pulse_clock, advanced, failure
+):
+    """R3-3: Failed/cancelled/raising area S5 during active point D must queue fallback point S."""
+    gateway = _FakeGateway("F454")
+    member = _build_timed_cover(
+        hass, gateway, where="52", advanced=advanced, position=50, slat_tilt=True, slat_time=1.2
+    )
+    member._attr_current_cover_tilt_position = 50
+    scope = _make_scope_cover(hass, gateway, "5", [member], slat_tilt=True, slat_time=1.2)
+    try:
+        await member.async_close_cover_tilt()
+        assert member._tilt_pulse is not None and member._tilt_pulse()
+        gateway.deliveries[0][1].set_result(pulse_clock.now)
+        _receive(member, DOWN)
+        assert member._move_confirmed and member._is_tilting
+
+        if failure == "raises":
+            orig_send = gateway.send
+
+            async def fail_scope_stop(command, **kwargs):
+                if str(command) == "*2*0*5##":
+                    raise HomeAssistantError("scope stop enqueue failed")
+                return await orig_send(command, **kwargs)
+
+            gateway.send = fail_scope_stop  # type: ignore[method-assign]
+            with pytest.raises(HomeAssistantError, match="scope stop enqueue failed"):
+                await scope.async_stop_cover()
+            await asyncio.sleep(0)
+            assert not member._is_tilting
+            assert [frame for frame, _ in gateway.deliveries] == [DOWN, STOP]
+            return
+
+        await scope.async_stop_cover()
+        s5_fut = gateway.deliveries[-1][1]
+        if failure == "failed":
+            s5_fut.set_exception(OSError("scope stop lost"))
+        else:
+            s5_fut.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not member._is_tilting
+        assert [frame for frame, _ in gateway.deliveries] == [DOWN, "*2*0*5##", STOP]
+    finally:
+        _cleanup_cover(member)
+        _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize("target", ["point", "scope"])
+@pytest.mark.parametrize("raw", [102, 252])
+@pytest.mark.parametrize("failure", ["cancelled", "error"])
+async def test_two_step_180_already_done_failed_stop_cancels_followup(
+    hass, pulse_clock, monkeypatch, target, raw, failure
+):
+    """R3-4: Already-cancelled/failed STOP future (e.g. _auth_refused) must not fire Step 2."""
+    member, gateway = await _restored_blind(hass, 2.0)
+    geom = resolve_tilt_geometry(tilt_start_angle=-90, tilt_end_angle=90)
+    member._tilt_geometry = geom
+    member._attr_current_cover_tilt_position = None
+    scope = _make_scope_cover(hass, gateway, "5", [member], slat_tilt=True, slat_time=2.0)
+    scope._tilt_geometry = geom
+    actor = member if target == "point" else scope
+    monkeypatch.setattr("custom_components.myhome.cover.PRE_MOVE_STOP_SETTLE_DELAY", 0)
+    orig_send = gateway.send
+
+    async def send_with_done_stop_failure(command, **kwargs):
+        if str(command) in (STOP, "*2*0*5##"):
+            fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+            if failure == "cancelled":
+                setattr(fut, "_not_written", True)
+                fut.cancel()
+            else:
+                fut.set_exception(OSError("auth refused"))
+            gateway.deliveries.append((str(command), fut))
+            return fut
+        return await orig_send(command, **kwargs)
+
+    gateway.send = send_with_done_stop_failure  # type: ignore[method-assign]
+    try:
+        await actor.async_open_cover_tilt()
+        timer = actor._stop_task
+        assert timer is not None
+        gateway.deliveries[0][1].set_result(pulse_clock.now)
+        await _wait_for_fallback(actor, pulse_clock.now)
+        if target == "point":
+            _receive(member, PREAMBLE, _dim("52", raw), DOWN)
+        else:
+            _receive(member, "*2*1000#0*5##", _dim("52", raw), DOWN)
+            _receive(scope, "*2*2*5##")
+        pulse_clock.now += 2.0
+        await asyncio.wait_for(timer, 1)
+        await asyncio.sleep(0)
+        if actor._tilt_followup_task is not None:
+            await asyncio.wait_for(asyncio.gather(actor._tilt_followup_task, return_exceptions=True), 1)
+        expected = [DOWN, STOP] if target == "point" else ["*2*2*5##", "*2*0*5##"]
+        assert [frame for frame, _ in gateway.deliveries] == expected
+    finally:
+        _cleanup_cover(member)
+        _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize("takeover", ["dim11", "jump30"])
+async def test_two_step_180_two_member_scope_running_phase_takeover_cancels_followup(
+    hass, pulse_clock, monkeypatch, takeover
+):
+    """R3-5 (1): Member takeover during Step 1 (while scope is still tilting) must cancel U5."""
+    gateway = _FakeGateway("F454")
+    geom = resolve_tilt_geometry(tilt_start_angle=-90, tilt_end_angle=90)
+    m52 = _build_timed_cover(
+        hass, gateway, where="52", advanced=True, position=50, slat_tilt=True, slat_time=2.0
+    )
+    m53 = _build_timed_cover(
+        hass, gateway, where="53", advanced=True, position=50, slat_tilt=True, slat_time=2.0
+    )
+    m52._tilt_geometry = m53._tilt_geometry = geom
+    m52._attr_current_cover_tilt_position = m53._attr_current_cover_tilt_position = None
+    scope = _make_scope_cover(hass, gateway, "5", [m52, m53], slat_tilt=True, slat_time=2.0)
+    scope._tilt_geometry = geom
+    monkeypatch.setattr("custom_components.myhome.cover.PRE_MOVE_STOP_SETTLE_DELAY", 0)
+    try:
+        await scope.async_open_cover_tilt()
+        timer = scope._stop_task
+        assert timer is not None and scope._tilt_pulse is not None and scope._tilt_pulse()
+        gateway.deliveries[0][1].set_result(pulse_clock.now)
+        _receive(m52, "*2*1000#0*5##", _dim("52", 50), DOWN)
+        _receive(m53, "*2*1000#0*5##", _dim("53", 50))
+        # Takeover on m53 happens DURING Step 1 while scope is still running!
+        if takeover == "dim11":
+            _receive(m53, "*#2*53*#11#001*40##")
+        else:
+            _receive(m53, _dim("53", 30))
+        pulse_clock.now += MOTOR_START_DELAY + 2.0
+        await asyncio.wait_for(timer, 1)
+        gateway.deliveries[-1][1].set_result(pulse_clock.now)
+        await asyncio.sleep(0)
+        if scope._tilt_followup_task is not None:
+            await asyncio.wait_for(asyncio.gather(scope._tilt_followup_task, return_exceptions=True), 1)
+        assert [frame for frame, _ in gateway.deliveries] == ["*2*2*5##", "*2*0*5##"]
+    finally:
+        _cleanup_cover(m52)
+        _cleanup_cover(m53)
+        _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize("timing", ["early", "late"])
+@pytest.mark.parametrize("level", [50, 255, 49])
+async def test_two_step_180_two_member_scope_unconfirmed_member_symmetry(
+    hass, pulse_clock, monkeypatch, timing, level
+):
+    """R3-5 (2): Two-member scope (0, None) must treat early and late 50/255/49 symmetrically."""
+    gateway = _FakeGateway("F454")
+    geom = resolve_tilt_geometry(tilt_start_angle=-90, tilt_end_angle=90)
+    m52 = _build_timed_cover(
+        hass, gateway, where="52", advanced=True, position=50, slat_tilt=True, slat_time=2.0
+    )
+    m53 = _build_timed_cover(
+        hass, gateway, where="53", advanced=True, position=50, slat_tilt=True, slat_time=2.0
+    )
+    m52._tilt_geometry = m53._tilt_geometry = geom
+    m52._attr_current_cover_tilt_position = m53._attr_current_cover_tilt_position = None
+    scope = _make_scope_cover(hass, gateway, "5", [m52, m53], slat_tilt=True, slat_time=2.0)
+    scope._tilt_geometry = geom
+    settle_gate = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def hold_settle(delay, *args, **kwargs):
+        if timing == "late" and delay == pytest.approx(0.6):
+            await settle_gate.wait()
+            return None
+        return await real_sleep(0)
+
+    monkeypatch.setattr("custom_components.myhome.cover.PRE_MOVE_STOP_SETTLE_DELAY", 0.6 if timing == "late" else 0.0)
+    if timing == "late":
+        monkeypatch.setattr("custom_components.myhome.cover.asyncio.sleep", hold_settle)
+    try:
+        await scope.async_open_cover_tilt()
+        timer = scope._stop_task
+        assert timer is not None and scope._tilt_pulse is not None and scope._tilt_pulse()
+        gateway.deliveries[0][1].set_result(pulse_clock.now)
+        _receive(m52, "*2*1000#0*5##", _dim("52", 50), DOWN)
+        _receive(m53, "*2*1000#0*5##", _dim("53", 50))
+        pulse_clock.now += MOTOR_START_DELAY + 2.0
+        await asyncio.wait_for(timer, 1)
+        followup = scope._tilt_followup_task
+        if timing == "early":
+            _receive(m53, _dim("53", level))
+        gateway.deliveries[-1][1].set_result(pulse_clock.now)
+        await real_sleep(0)
+        if timing == "late":
+            await real_sleep(0)
+            _receive(m53, _dim("53", level))
+            settle_gate.set()
+        if followup is not None:
+            await asyncio.wait_for(asyncio.gather(followup, return_exceptions=True), 1)
+        if level == 49:
+            assert [frame for frame, _ in gateway.deliveries] == ["*2*2*5##", "*2*0*5##", "*2*1*5##"]
+            assert m52.current_cover_tilt_position == 0 and m53.current_cover_tilt_position == 0
+        else:
+            assert [frame for frame, _ in gateway.deliveries] == ["*2*2*5##", "*2*0*5##"]
+            assert m53.current_cover_tilt_position is None
+    finally:
+        settle_gate.set()
+        _cleanup_cover(m52)
+        _cleanup_cover(m53)
+        _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize("when", ["before_commit", "after_commit"])
+@pytest.mark.parametrize("advanced", [True, False])
+async def test_scope_reversal_delayed_plain_area_moving_keeps_stop(
+    hass, pulse_clock, when, advanced
+):
+    """R3-6: Delayed plain *2*2*5## during area reversal U5 must not cancel S5."""
+    handler = _handler(hass, "F454")
+    member = _build_timed_cover(
+        hass, handler, where="52", advanced=advanced, position=50, slat_tilt=True, slat_time=1.2
+    )
+    member._attr_current_cover_tilt_position = 50
+    scope = _make_scope_cover(hass, handler, "5", [member], slat_tilt=True, slat_time=1.2)
+    frames: list[str] = []
+
+    async def transmit(message, **kwargs):
+        frame = str(message)
+        frames.append(frame)
+        if frame == "*#2*54*10##":
+            await scope.async_open_cover_tilt()
+            if when == "before_commit":
+                for entity in (scope, member):
+                    _receive(entity, "*2*2*5##")
+                assert scope._is_tilting and scope._stop_task is not None
+                assert member._is_tilting and member._tilt_follows is scope
+        elif frame == "*2*1*5##":
+            if when == "after_commit":
+                for entity in (scope, member):
+                    _receive(entity, "*2*2*5##")
+                assert scope._is_tilting and scope._stop_task is not None
+                assert member._is_tilting and member._tilt_follows is scope
+            for entity in (scope, member):
+                _receive(entity, "*2*1*5##")
+            pulse_clock.now += scope._tilt_duration
+        elif frame == "*2*0*5##":
+            handler.send_buffer.put_nowait(None)
+        return []
+
+    try:
+        with patch("custom_components.myhome.gateway.OWNCommandSession") as factory:
+            session = factory.return_value
+            session.connect = AsyncMock(return_value={"Success": True})
+            session.close = AsyncMock()
+            session.send = AsyncMock(side_effect=transmit)
+            await scope.async_close_cover_tilt()
+            await handler.send_status_request(OWNAutomationCommand.get_shutter_status("54"))
+            await asyncio.wait_for(handler.sending_loop(0), 2)
+            await asyncio.sleep(0)
+        assert frames == ["*2*2*5##", "*#2*54*10##", "*2*1*5##", "*2*0*5##"]
+        assert not scope._is_tilting and not member._is_tilting
+    finally:
+        _cleanup_cover(member)
+        _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize("external_frame", ["*2*2*5##", "*2*2*0##"])
+async def test_scope_reversal_second_or_mismatched_scope_plain_is_takeover(
+    hass, pulse_clock, external_frame
+):
+    """R3-6 control: A second *2*2*5## or mismatched scope *2*2*0## still triggers takeover."""
+    gateway = _FakeGateway("F454")
+    member = _build_timed_cover(
+        hass, gateway, where="52", advanced=True, position=50, slat_tilt=True, slat_time=1.2
+    )
+    member._attr_current_cover_tilt_position = 50
+    scope = _make_scope_cover(hass, gateway, "5", [member], slat_tilt=True, slat_time=1.2)
+    try:
+        await scope.async_close_cover_tilt()
+        assert scope._tilt_pulse is not None and scope._tilt_pulse()
+        gateway.deliveries[0][1].set_result(pulse_clock.now)
+        await scope.async_open_cover_tilt()
+        timer = scope._stop_task
+        assert timer is not None
+        if external_frame == "*2*2*5##":
+            _receive(scope, "*2*2*5##")
+            assert scope._is_tilting and scope._stop_task is timer
+        _receive(scope, external_frame)
+        assert not scope._is_tilting and scope._stop_task is None
+        await asyncio.gather(timer, return_exceptions=True)
+    finally:
+        _cleanup_cover(member)
+        _cleanup_cover(scope)
+
+
+async def test_failed_scope_stop_ignores_stale_member_generation(hass, pulse_clock):
+    """R3-3 guard: Late S5 failure must not queue fallback STOP if member moved on."""
+    gateway = _FakeGateway("F454")
+    member = _build_timed_cover(
+        hass, gateway, where="52", advanced=True, position=50, slat_tilt=True, slat_time=1.2
+    )
+    member._attr_current_cover_tilt_position = 50
+    scope = _make_scope_cover(hass, gateway, "5", [member], slat_tilt=True, slat_time=1.2)
+    try:
+        await member.async_close_cover_tilt()
+        assert member._tilt_pulse is not None and member._tilt_pulse()
+        gateway.deliveries[0][1].set_result(pulse_clock.now)
+        _receive(member, DOWN)
+
+        await scope.async_stop_cover()
+        s5_future = gateway.deliveries[-1][1]
+        # Member advances to a newer generation before S5 delivery resolves.
+        await member.async_open_cover_tilt()
+        s5_future.set_exception(OSError("S5 failed late"))
+        await asyncio.sleep(0)
+        assert [frame for frame, _ in gateway.deliveries] == [
+            "*2*2*52##",
+            "*2*0*5##",
+            "*2*1*52##",
+        ]
+    finally:
+        _cleanup_cover(member)
+        _cleanup_cover(scope)
+
+
+async def test_two_step_180_memberless_scope_followup_uses_own_state(hass, pulse_clock):
+    """R3-5 guard: Memberless 180° scope cover evaluates follow-up via its own state."""
+    gateway = _FakeGateway("F454")
+    geom = resolve_tilt_geometry(tilt_start_angle=-90, tilt_end_angle=90)
+    scope = _make_scope_cover(hass, gateway, "5", [], slat_tilt=True, slat_time=2.0)
+    scope._tilt_geometry = geom
+    scope._has_explicit_tilt_geometry = True
+    scope._attr_current_cover_tilt_position = None
+    try:
+        await scope.async_open_cover_tilt()
+        timer = scope._stop_task
+        assert timer is not None and scope._tilt_pulse is not None and scope._tilt_pulse()
+        gateway.deliveries[0][1].set_result(pulse_clock.now)
+        pulse_clock.now += MOTOR_START_DELAY + 2.0
+        await asyncio.wait_for(timer, 1)
+        followup = scope._tilt_followup_task
+        gateway.deliveries[-1][1].set_result(pulse_clock.now)
+        if followup is not None:
+            await asyncio.wait_for(asyncio.gather(followup, return_exceptions=True), 1)
+        assert [frame for frame, _ in gateway.deliveries] == [
+            "*2*2*5##",
+            "*2*0*5##",
+            "*2*1*5##",
+        ]
+    finally:
+        _cleanup_cover(scope)

@@ -1174,6 +1174,7 @@ class _TiltPulse:
     pre_check: Callable[[], bool]
     emits_pre_move_stop: bool
     prior_direction: str | None = None
+    committed_prior_direction: str | None = None
     handover_until: float = 0.0
     prior_dim10_seen: bool = False
     prior_plain_seen: bool = False
@@ -1190,6 +1191,14 @@ class _TiltPulse:
     dispatched: bool = False
     forwards_all_dim10: bool = False
     prior_forwards_all_dim10: bool = False
+
+    def protective_direction(self) -> str | None:
+        """Return the committed motor direction still owed a STOP if this pulse never commits."""
+        if self.prior_direction is not None and (
+            self.prior_owner is None or self.prior_owner.committed
+        ):
+            return self.prior_direction
+        return self.committed_prior_direction
 
     @property
     def is_committed(self) -> bool:
@@ -1334,11 +1343,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # Delivery futures of the running pulse's direction frame and of its
         # stop while that still waits in the send queue.
         self._tilt_pulse: _TiltPulse | None = None
+        self._carried_prior_pulse: _TiltPulse | None = None
         self._protective_tilt: _TiltPulse | None = None
         self._protective_stop_tasks: set[asyncio.Task[None]] = set()
         self._pulse_written: Any = None
         self._pulse_stop_written: asyncio.Future[Any] | None = None
         self._pulse_stop_inflight_gen: int | None = None
+        self._last_pulse_stop_failed: bool = False
         self._move_written: asyncio.Future[Any] | None = None
         self._pre_move_stop_gen: int | None = None
         # The scope cover whose pulse moves this blind's slats (see _follow_pulse).
@@ -2563,6 +2574,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         prot = self._active_protection() if not clear_protective else None
         if clear_protective:
             self._protective_tilt = None
+        self._carried_prior_pulse = None
+        self._last_pulse_stop_failed = False
         self._run_generation += 1
         if prot is not None:
             prot.protection_generation = self._run_generation
@@ -3330,7 +3343,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 and cover.scope is not None
                 and cover.scope.contains(self)
                 and (
-                    cover._tilt_followup_task is not None
+                    cover._is_tilting
+                    or cover._tilt_followup_task is not None
                     or cover._pulse_stop_written is not None
                     or cover._pulse_stop_inflight_gen is not None
                 )
@@ -5415,6 +5429,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Cancel any settle/auto-stop task and open the echo window for an outgoing stop."""
         if clear_protective:
             self._protective_tilt = None
+        self._carried_prior_pulse = None
+        self._last_pulse_stop_failed = False
         is_auto_stop, self._in_tilt_auto_stop = self._in_tilt_auto_stop, False
         if not is_auto_stop:
             self._cancel_tilt_followup(invalidate=True, propagate_scope=scope_where is None)
@@ -5489,6 +5505,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._settle_pulse_on_write(written, generation, max(at, queued_at) if at is not None else queued_at)
         except (Exception, asyncio.CancelledError):
             if was_tilting and generation == self._run_generation and self._is_tilting:
+                self._last_pulse_stop_failed = True
                 self._apply_tilt_stop(record_end=False)
                 self._publish_state()
             raise
@@ -5534,6 +5551,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             # The stop cannot leave before it was queued (nor the auto-stop before it was due).
             stopped_at = max(stopped_at if stopped_at is not None else time.monotonic(), not_before)
             delivered = fut is None or (not fut.cancelled() and fut.exception() is None)
+            if not delivered:
+                self._last_pulse_stop_failed = True
             self._apply_tilt_stop(stopped_at, record_end=delivered, stop_delivered=delivered)
             self._publish_state()
 
@@ -5621,15 +5640,50 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         pulse = self._tilt_pulse
         self._abort_tilt(cancel_followup=cancel_followup)
         if (
-            not self._unloading and self.hass is not None
+            not self._unloading
+            and self.hass is not None
             and pulse is not None
             and not pulse.is_committed
-            and pulse.prior_direction is not None
-            and (pulse.prior_owner is None or pulse.prior_owner.committed)
+            and (fallback_dir := pulse.protective_direction()) is not None
         ):
+            pulse.prior_direction = fallback_dir
+            pulse.prior_owner = None
             task = self.hass.async_create_task(self._protect_tilt_stop(pulse))
             self._protective_stop_tasks.add(task)
             task.add_done_callback(self._protective_stop_tasks.discard)
+
+    def _arm_fallback_protective_stop(
+        self,
+        generation: int,
+        direction: str | None,
+        pulse: _TiltPulse | None,
+    ) -> None:
+        """Queue a fallback point STOP when a scope STOP fails to halt this cover."""
+        if self._run_generation != generation:
+            return
+        if self._is_tilting:
+            self._apply_tilt_stop(record_end=False)
+            self._publish_state()
+        fallback_dir = (
+            direction
+            if (pulse is None or pulse.is_committed)
+            else pulse.protective_direction()
+        )
+        if fallback_dir is None or self._unloading or self.hass is None:
+            return
+        forwards_all_dim10 = self._gateway_forwards_all_dim10()
+        prot_pulse = _TiltPulse(
+            pre_check=lambda: False,
+            emits_pre_move_stop=self._gateway_emits_pre_move_stop() is True,
+            prior_direction=fallback_dir,
+            committed_prior_direction=fallback_dir,
+            handover_until=time.monotonic() + self._echo_window,
+            forwards_all_dim10=forwards_all_dim10,
+            prior_forwards_all_dim10=forwards_all_dim10,
+        )
+        task = self.hass.async_create_task(self._protect_tilt_stop(prot_pulse))
+        self._protective_stop_tasks.add(task)
+        task.add_done_callback(self._protective_stop_tasks.discard)
 
     def _active_protection(self) -> _TiltPulse | None:
         """Only the generation that armed a protective STOP can claim motor frames."""
@@ -5688,6 +5742,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if self._tilt_pulse is not None:
             self._tilt_pulse.armed = False
         self._tilt_pulse = None
+        self._carried_prior_pulse = None
         self._attr_is_opening = False
         self._attr_is_closing = False
         if self._pulse_ended_unstopped:
@@ -5808,6 +5863,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._pulse_written = None
         if self._tilt_pulse is not None:
             self._tilt_pulse.armed = False
+            if (
+                unstopped
+                and not self._tilt_pulse.is_committed
+                and self._tilt_pulse.committed_prior_direction is not None
+            ):
+                self._carried_prior_pulse = self._tilt_pulse
+            elif not unstopped:
+                self._carried_prior_pulse = None
+        elif not unstopped:
+            self._carried_prior_pulse = None
         self._tilt_pulse = None
         self._attr_is_opening = False
         self._attr_is_closing = False
@@ -5893,14 +5958,24 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._cancel_tilt_followup(invalidate=True, propagate_scope=False)
         # Preserve any committed/protected motor direction before tearing down the
         # member's own pulse so an uncommitted scope failure still sends protective STOP.
+        carried = self._carried_prior_pulse
+        self._carried_prior_pulse = None
         protection = self._active_protection()
         prior_direction = protection.prior_direction if protection is not None else None
+        committed_prior_direction = (
+            protection.prior_direction if protection is not None else None
+        )
         forwards_all_dim10 = self._gateway_forwards_all_dim10()
         prior_forwards_all_dim10 = (
             protection.prior_forwards_all_dim10
             if protection is not None
             else forwards_all_dim10
         )
+        if carried is not None and committed_prior_direction is None:
+            committed_prior_direction = carried.committed_prior_direction
+            if prior_direction is None:
+                prior_direction = carried.committed_prior_direction
+                prior_forwards_all_dim10 = carried.prior_forwards_all_dim10
         # A pulse that follows a completed pulse keeps that pulse's claim on its stopped
         # level, as the blind's own next pulse does (_begin_run): the level may still come.
         # A running pulse ends here and keeps its claim too, as a reversed pulse does
@@ -5913,12 +5988,15 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             if previous is not None:
                 if previous.is_committed:
                     prior_direction = self._tilt_direction
+                    committed_prior_direction = self._tilt_direction
                     prior_forwards_all_dim10 = previous.forwards_all_dim10
                 else:
                     prior_direction = previous.prior_direction
+                    committed_prior_direction = previous.committed_prior_direction
                     prior_forwards_all_dim10 = previous.prior_forwards_all_dim10
             self._run_generation += 1  # the pulse's queued stop must not settle anything now
             self._apply_tilt_stop(time.monotonic(), unstopped=True)
+            self._carried_prior_pulse = None
         # None: this blind's angle is unknown; the leader's pulse anchors it only at a slat stop.
         self._tilt_initial_position = self.current_cover_tilt_position
         resolved_target = (
@@ -5945,6 +6023,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._tilt_pulse = dataclasses.replace(
                 source,
                 prior_direction=prior_direction,
+                committed_prior_direction=committed_prior_direction,
                 handover_until=time.monotonic() + self._echo_window,
                 prior_dim10_seen=False,
                 prior_plain_seen=False,
@@ -5994,6 +6073,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     def _end_pulse_for_takeover(self) -> None:
         """A curtain or level command takes the motor over from a running slat pulse."""
         self._protective_tilt = None
+        self._carried_prior_pulse = None
         self._cancel_tilt_followup(invalidate=True)
         if self._is_tilting:
             self._run_generation += 1  # the pulse's queued stop must not settle anything now
@@ -6180,6 +6260,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # in case this next direction also fails before reaching the bus.
         protection = self._active_protection()
         prior_direction = protection.prior_direction if protection is not None else None
+        committed_prior_direction = (
+            protection.prior_direction if protection is not None else None
+        )
         forwards_all_dim10 = self._gateway_forwards_all_dim10()
         prior_forwards_all_dim10 = (
             protection.prior_forwards_all_dim10
@@ -6196,15 +6279,19 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             if previous is not None:
                 if previous.is_committed:
                     prior_direction = self._tilt_direction
+                    committed_prior_direction = self._tilt_direction
                     prior_forwards_all_dim10 = previous.forwards_all_dim10
                 elif self._tilt_follows is not None and previous.owner is not None:
                     # A point command does not withdraw a queued scope command ahead of it
-                    # in the FIFO; absorb that scope command's moving echo once it commits.
+                    # in the FIFO; absorb that scope command's moving echo once it commits,
+                    # while preserving any unconditional committed point direction owed.
                     prior_direction = self._tilt_direction
+                    committed_prior_direction = previous.committed_prior_direction
                     prior_forwards_all_dim10 = previous.forwards_all_dim10
                     prior_owner = previous.owner
                 else:
                     prior_direction = previous.prior_direction
+                    committed_prior_direction = previous.committed_prior_direction
                     prior_forwards_all_dim10 = previous.prior_forwards_all_dim10
                     prior_owner = previous.prior_owner
             # A new pulse while one runs (reversed, or this blind's own under a scope's):
@@ -6212,6 +6299,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             # when the gateway stops the actuator ahead of the new direction frame, while
             # the new pulse is open: it stays that pulse's own and must not end this one.
             self._apply_tilt_stop(time.monotonic(), unstopped=True)
+            self._carried_prior_pulse = None
         self._tilt_initial_position = start_tilt  # None: known again at the slat stop
         self._tilt_target_position = target_tilt
         self._tilt_duration = run_duration
@@ -6232,6 +6320,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             ),
             emits_pre_move_stop=self._gateway_emits_pre_move_stop() is True,
             prior_direction=prior_direction,
+            committed_prior_direction=committed_prior_direction,
             handover_until=time.monotonic() + self._echo_window,
             prior_owner=prior_owner,
             forwards_all_dim10=forwards_all_dim10,
@@ -6262,9 +6351,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if self.hass is not None:
             self.async_write_ha_state()
 
-    def _has_unconfirmed_tilt_end(self) -> bool:
-        """Return True when this cover (or a scope member) awaits 1-point STOP confirmation."""
-        return self._unconfirmed_tilt_end is not None
+    def _followup_ready(self, expected_tilt: int, *, allow_unconfirmed: bool = False) -> bool:
+        """Return True when tilt reached ``expected_tilt`` (or still awaits 1-point STOP)."""
+        return self.current_cover_tilt_position == expected_tilt or (
+            allow_unconfirmed and self._unconfirmed_tilt_end is not None
+        )
 
     def _schedule_tilt_followup(
         self,
@@ -6282,15 +6373,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 and not self.is_calibrating
                 and not self._is_curtain_moving()
                 and not self._is_scope_excluded()
-                and (
-                    self.current_cover_tilt_position == expected_tilt
-                    or (allow_unconfirmed and self._has_unconfirmed_tilt_end())
-                )
+                and self._followup_ready(expected_tilt, allow_unconfirmed=allow_unconfirmed)
             )
 
         async def _run_followup() -> None:
             try:
-                if not await self._async_wait_pulse_stop_written():
+                if not await self._async_wait_pulse_stop_written() or self._last_pulse_stop_failed:
                     return
                 if not _can_continue(allow_unconfirmed=True):
                     return
@@ -6351,9 +6439,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                             self._abort_tilt()
                             if (
                                 pulse is not None
-                                and pulse.prior_direction is not None
-                                and (pulse.prior_owner is None or pulse.prior_owner.committed)
+                                and (fallback_dir := pulse.protective_direction()) is not None
                             ):
+                                pulse.prior_direction = fallback_dir
+                                pulse.prior_owner = None
                                 await self._protect_tilt_stop(pulse)
                             elif pulse is not None and pulse.is_committed and not done:
                                 # The transport may still complete after the timeout.
@@ -6420,6 +6509,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     followup_target is not None
                     and followup_request is not None
                     and followup_request == self._tilt_request_seq
+                    and not self._last_pulse_stop_failed
                     and not self._unloading
                     and home_end is not None
                 ):
@@ -6491,6 +6581,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             or ZIGBEE_BROADCAST_WHERE_RE.fullmatch(str(raw_where)) is not None
         )
         return msg_where, is_general
+
+    def _is_matching_scope_message(self, message: OWNMessage, target: MyHOMECover) -> bool:
+        """Return True when ``message`` addresses ``target``'s exact scope WHERE."""
+        msg_where, _ = self._format_where_and_scope(
+            effective_message_where(
+                message, address_family="zigbee" if self._is_zigbee else None
+            ),
+            message,
+        )
+        return bool(msg_where) and msg_where == target._full_where
 
     def _is_own_point_message(self, message: OWNMessage) -> bool:
         """Return True when ``message`` addresses this cover's own point-to-point WHERE."""
@@ -7367,6 +7467,32 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     )
                     if was_locked:
                         self._clear_actuator_lock()
+        elif not is_translation and moving:
+            pulse = self._tilt_pulse or self._active_protection()
+            scope_target = (
+                self
+                if self.scope is not None
+                else self._tilt_follows
+                if self._tilt_follows is not None and self._tilt_follows.scope is not None
+                else None
+            )
+            if (
+                scope_target is not None
+                and pulse is not None
+                and not self._move_confirmed
+                and dimension is None
+                and getattr(message, "what", None) in (1, 2)
+                and not pulse.prior_plain_seen
+                and pulse.prior_direction == ("open" if is_opening else "close")
+                and pulse.prior_direction != self._tilt_direction
+                and (pulse.prior_owner is None or pulse.prior_owner.committed)
+                and now < pulse.handover_until
+                and self._is_matching_scope_message(message, scope_target)
+            ):
+                pulse.prior_plain_seen = True
+                if pulse.prior_dim10_seen or not self._advanced:
+                    pulse.handover_until = 0.0
+                return
         if moving:
             self._protective_tilt = None
         if moving and position is not None:
@@ -7454,7 +7580,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     and not self._level_change_is_own_pulse(now, previous_position, position)
                 ):
                     # External movement took over the motor during a slat pulse (#868).
-                    self._end_pulse_for_takeover()
+                    # If the queued reversal has not committed yet, withdraw it while
+                    # preserving protective STOP for any committed prior motor direction.
+                    if self._tilt_pulse is not None and not self._tilt_pulse.is_sent:
+                        self._cancel_stop_task()
+                        self._run_generation += 1
+                        self._withdraw_tilt()
+                        self._clear_pulse_end()
+                        self._clear_stop_pair()
+                    else:
+                        self._end_pulse_for_takeover()
                 else:
                     # An unchanged level, or the previous pulse's own stopped level, late.
                     # Routine status/poll reply during a slat pulse: update position
@@ -7820,13 +7955,23 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 or raw_stop_where,
                 message,
             )
+            prot = self._active_protection()
             own_pre_move_stop = (
                 not is_translation
                 and not was_tilting
                 and not was_opening
                 and not was_closing
                 and (own_point if self.scope is None else stop_where == self._full_where)
-                and self._pre_move_stop_gen == self._run_generation
+                and (
+                    self._pre_move_stop_gen == self._run_generation
+                    or (
+                        prot is not None
+                        and prot.emits_pre_move_stop
+                        and not prot.prior_dim10_seen
+                        and not prot.prior_plain_seen
+                        and now < prot.handover_until
+                    )
+                )
             )
             if not own_pre_move_stop:
                 self._run_generation += 1

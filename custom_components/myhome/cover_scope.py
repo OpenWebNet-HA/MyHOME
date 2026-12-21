@@ -205,6 +205,7 @@ class MyHOMEScopeCover(MyHOMECover):
         self._attr_extra_state_attributes["scope"] = scope.kind
         self._unsub_members: CALLBACK_TYPE | None = None
         self._pulse_followers: list[MyHOMECover] = []
+        self._followup_members: list[MyHOMECover] = []
         self._fan_out_generation: int = 0
         self._fan_out_active_member: MyHOMECover | None = None
         self._fan_out_abort_event: asyncio.Event | None = None
@@ -445,7 +446,7 @@ class MyHOMEScopeCover(MyHOMECover):
         at = kwargs.get("at")
         queued_at = time.monotonic()
         follower_gens: list[tuple[MyHOMECover, int]] = []
-        tilting_leaders: list[tuple[MyHOMECover, int]] = []
+        tilting_leaders: list[tuple[MyHOMECover, int, str | None, Any]] = []
         protected_members = [
             (m, prot) for m in self._members() if (prot := m._active_protection()) is not None
         ]
@@ -456,11 +457,15 @@ class MyHOMEScopeCover(MyHOMECover):
                     leader = member._tilt_follows if member._tilt_follows is not None else member
                     if id(leader) not in seen_leaders:
                         seen_leaders.add(id(leader))
-                        if leader._tilt_pulse is not None:
-                            leader._tilt_pulse.armed = False
+                        leader_dir = leader._tilt_direction
+                        leader_pulse = leader._tilt_pulse
+                        if leader_pulse is not None:
+                            leader_pulse.armed = False
                         leader._cancel_stop_task()
                         leader._cancel_tilt_followup(invalidate=True, propagate_scope=False)
-                        tilting_leaders.append((leader, leader._run_generation))
+                        tilting_leaders.append(
+                            (leader, leader._run_generation, leader_dir, leader_pulse)
+                        )
             elif not member._advanced and not member._calibrating:
                 if member._is_scope_excluded() and not (
                     member._attr_is_opening or member._attr_is_closing
@@ -480,7 +485,7 @@ class MyHOMEScopeCover(MyHOMECover):
                 member._clear_scope_run_window()
                 member._cancel_stop_task()
                 member._cancel_tilt_followup(invalidate=True, propagate_scope=False)
-        for leader, leader_gen in tilting_leaders:
+        for leader, leader_gen, _, _ in tilting_leaders:
             leader._pulse_stop_inflight_gen = leader_gen
         try:
             try:
@@ -489,6 +494,8 @@ class MyHOMEScopeCover(MyHOMECover):
                 for member, m_gen in follower_gens:
                     if member._run_generation == m_gen:
                         member._end_echo_window()
+                for leader, leader_gen, leader_dir, leader_pulse in tilting_leaders:
+                    leader._arm_fallback_protective_stop(leader_gen, leader_dir, leader_pulse)
                 raise
             if protected_members:
                 def _clear_protected(fut: asyncio.Future[Any] | None = None) -> None:
@@ -507,14 +514,30 @@ class MyHOMEScopeCover(MyHOMECover):
                 if member._run_generation == m_gen and not member._advanced:
                     member._follow_scope_stop(written)
             not_before = max(at, queued_at) if at is not None else queued_at
-            for leader, leader_gen in tilting_leaders:
+            for leader, leader_gen, leader_dir, leader_pulse in tilting_leaders:
                 if leader_gen == leader._run_generation:
                     if isinstance(written, asyncio.Future) and not written.done():
                         leader._pulse_stop_written = written
                     leader._settle_pulse_on_write(written, leader_gen, not_before)
+                    if isinstance(written, asyncio.Future):
+                        def _fallback_on_failure(
+                            fut: asyncio.Future[Any],
+                            *,
+                            _leader: MyHOMECover = leader,
+                            _gen: int = leader_gen,
+                            _dir: str | None = leader_dir,
+                            _pulse: Any = leader_pulse,
+                        ) -> None:
+                            if fut.cancelled() or fut.exception() is not None:
+                                _leader._arm_fallback_protective_stop(_gen, _dir, _pulse)
+
+                        if written.done():
+                            _fallback_on_failure(written)
+                        else:
+                            written.add_done_callback(_fallback_on_failure)
             return written, stop_gen
         finally:
-            for leader, leader_gen in tilting_leaders:
+            for leader, leader_gen, _, _ in tilting_leaders:
                 if leader._pulse_stop_inflight_gen == leader_gen:
                     leader._pulse_stop_inflight_gen = None
 
@@ -1005,6 +1028,7 @@ class MyHOMEScopeCover(MyHOMECover):
             at, record_end=record_end, unstopped=unstopped, direction_failed=failed, stop_delivered=stop_delivered
         )
         followers, self._pulse_followers = self._pulse_followers, []
+        self._followup_members = list(followers) if (record_end and not unstopped) else []
         for member in followers:
             if member._tilt_follows is self and member._is_tilting:
                 if member._tilt_start_time is None:
@@ -1014,9 +1038,13 @@ class MyHOMEScopeCover(MyHOMECover):
                 )
                 member._publish_state()
 
-    def _has_unconfirmed_tilt_end(self) -> bool:
-        return self._unconfirmed_tilt_end is not None or any(
-            m._unconfirmed_tilt_end is not None for m in self._members()
+    def _followup_ready(self, expected_tilt: int, *, allow_unconfirmed: bool = False) -> bool:
+        members = self._followup_members
+        if not members:
+            return super()._followup_ready(expected_tilt, allow_unconfirmed=allow_unconfirmed)
+        return all(
+            m._followup_ready(expected_tilt, allow_unconfirmed=allow_unconfirmed)
+            for m in members
         )
 
     def _abort_tilt(self, *, cancel_followup: bool = True) -> None:
@@ -1026,6 +1054,8 @@ class MyHOMEScopeCover(MyHOMECover):
             and not leader_pulse.is_committed
             and leader_pulse.prior_direction is not None
         )
+        if cancel_followup:
+            self._followup_members = []
         super()._abort_tilt(cancel_followup=cancel_followup)
         followers, self._pulse_followers = self._pulse_followers, []
         for member in followers:
