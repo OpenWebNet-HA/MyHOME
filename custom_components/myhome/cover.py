@@ -1348,6 +1348,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._protective_stop_tasks: set[asyncio.Task[None]] = set()
         self._pulse_written: Any = None
         self._pulse_stop_written: asyncio.Future[Any] | None = None
+        self._last_stop_written: Any = None
         self._pulse_stop_inflight_gen: int | None = None
         self._last_pulse_stop_failed: bool = False
         self._move_written: asyncio.Future[Any] | None = None
@@ -2575,6 +2576,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if clear_protective:
             self._protective_tilt = None
         self._carried_prior_pulse = None
+        self._last_stop_written = None
         self._last_pulse_stop_failed = False
         self._run_generation += 1
         if prot is not None:
@@ -5430,6 +5432,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if clear_protective:
             self._protective_tilt = None
         self._carried_prior_pulse = None
+        self._last_stop_written = None
         self._last_pulse_stop_failed = False
         is_auto_stop, self._in_tilt_auto_stop = self._in_tilt_auto_stop, False
         if not is_auto_stop:
@@ -5494,20 +5497,23 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._pulse_stop_inflight_gen = generation
         try:
             written = await self._gateway_handler.send(cmd)
+            self._last_stop_written = written
             if self._calibrating or self.calibration_hub.is_calibrating:
                 _record_calibration_frame(self._gateway_handler, "tx", str(cmd), action="stop", entity_id=self.entity_id)
             if not self._advanced and not was_tilting and generation == self._run_generation:
                 self._track_stop_write(written)
-            elif was_tilting and generation == self._run_generation:
-                # A pulse started while this stop was being queued is not ours to settle.
-                if isinstance(written, asyncio.Future) and not written.done():
+            elif was_tilting:
+                # A pulse started while this stop was being queued is not ours to settle,
+                # though _settle_pulse_on_write still retrieves any late Future exception.
+                if generation == self._run_generation and isinstance(written, asyncio.Future) and not written.done():
                     self._pulse_stop_written = written
                 self._settle_pulse_on_write(written, generation, max(at, queued_at) if at is not None else queued_at)
         except (Exception, asyncio.CancelledError):
-            if was_tilting and generation == self._run_generation and self._is_tilting:
+            if was_tilting:
                 self._last_pulse_stop_failed = True
-                self._apply_tilt_stop(record_end=False)
-                self._publish_state()
+                if generation == self._run_generation and self._is_tilting:
+                    self._apply_tilt_stop(record_end=False)
+                    self._publish_state()
             raise
         finally:
             if was_tilting and self._pulse_stop_inflight_gen == generation:
@@ -6039,7 +6045,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._apply_tilt_moving_state()
         self._publish_state()
 
-    async def _async_wait_pulse_stop_written(self) -> bool:
+    async def _async_wait_pulse_stop_written(self, stop_written: Any = None) -> bool:
         """Let a slat pulse's queued stop reach the bus first.
 
         The queue is FIFO, so a new direction frame could not leave before that
@@ -6047,7 +6053,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         next pulse starts from there instead of from an estimate. Returns False
         when the queued stop timed out, was cancelled, or failed delivery.
         """
-        pending = self._pulse_stop_written
+        pending = (
+            stop_written
+            if isinstance(stop_written, asyncio.Future)
+            else self._pulse_stop_written
+        )
         if pending is None or pending.done():
             return pending is None or (not pending.cancelled() and pending.exception() is None)
         done, _ = await asyncio.wait({pending}, timeout=WRITE_TIMEOUT)
@@ -6362,6 +6372,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         target_tilt: int,
         expected_tilt: int,
         request: int,
+        *,
+        stop_written: Any = None,
     ) -> None:
         """Schedule Step 2 of two-step unknown-tilt homing after Step 1's stop settles."""
         self._cancel_tilt_followup()
@@ -6378,7 +6390,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
         async def _run_followup() -> None:
             try:
-                if not await self._async_wait_pulse_stop_written() or self._last_pulse_stop_failed:
+                if (
+                    not await self._async_wait_pulse_stop_written(stop_written)
+                    or self._last_pulse_stop_failed
+                ):
                     return
                 if not _can_continue(allow_unconfirmed=True):
                     return
@@ -6505,6 +6520,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     await self.async_stop_cover(at=at)
                 finally:
                     self._in_tilt_auto_stop = False
+                stop_written = self._last_stop_written
                 if (
                     followup_target is not None
                     and followup_request is not None
@@ -6513,7 +6529,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     and not self._unloading
                     and home_end is not None
                 ):
-                    self._schedule_tilt_followup(followup_target, home_end, followup_request)
+                    self._schedule_tilt_followup(
+                        followup_target,
+                        home_end,
+                        followup_request,
+                        stop_written=stop_written,
+                    )
                 if self.hass is not None:
                     self.async_write_ha_state()
             except HomeAssistantError as err:

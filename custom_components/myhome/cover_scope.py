@@ -447,6 +447,7 @@ class MyHOMEScopeCover(MyHOMECover):
         queued_at = time.monotonic()
         follower_gens: list[tuple[MyHOMECover, int]] = []
         tilting_leaders: list[tuple[MyHOMECover, int, str | None, Any]] = []
+        fallback_targets: list[tuple[MyHOMECover, int, str | None, Any]] = []
         protected_members = [
             (m, prot) for m in self._members() if (prot := m._active_protection()) is not None
         ]
@@ -463,9 +464,16 @@ class MyHOMEScopeCover(MyHOMECover):
                             leader_pulse.armed = False
                         leader._cancel_stop_task()
                         leader._cancel_tilt_followup(invalidate=True, propagate_scope=False)
-                        tilting_leaders.append(
-                            (leader, leader._run_generation, leader_dir, leader_pulse)
-                        )
+                        entry = (leader, leader._run_generation, leader_dir, leader_pulse)
+                        tilting_leaders.append(entry)
+                        fallback_targets.append(entry)
+                if (
+                    member._tilt_follows is not None
+                    and (m_pulse := member._tilt_pulse) is not None
+                    and not m_pulse.is_committed
+                    and (m_dir := m_pulse.protective_direction()) is not None
+                ):
+                    fallback_targets.append((member, member._run_generation, m_dir, None))
             elif not member._advanced and not member._calibrating:
                 if member._is_scope_excluded() and not (
                     member._attr_is_opening or member._attr_is_closing
@@ -490,12 +498,12 @@ class MyHOMEScopeCover(MyHOMECover):
         try:
             try:
                 written = await self._async_stop(**kwargs)
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 for member, m_gen in follower_gens:
                     if member._run_generation == m_gen:
                         member._end_echo_window()
-                for leader, leader_gen, leader_dir, leader_pulse in tilting_leaders:
-                    leader._arm_fallback_protective_stop(leader_gen, leader_dir, leader_pulse)
+                for target, t_gen, t_dir, t_pulse in fallback_targets:
+                    target._arm_fallback_protective_stop(t_gen, t_dir, t_pulse)
                 raise
             if protected_members:
                 def _clear_protected(fut: asyncio.Future[Any] | None = None) -> None:
@@ -514,27 +522,21 @@ class MyHOMEScopeCover(MyHOMECover):
                 if member._run_generation == m_gen and not member._advanced:
                     member._follow_scope_stop(written)
             not_before = max(at, queued_at) if at is not None else queued_at
-            for leader, leader_gen, leader_dir, leader_pulse in tilting_leaders:
+            for leader, leader_gen, _, _ in tilting_leaders:
                 if leader_gen == leader._run_generation:
                     if isinstance(written, asyncio.Future) and not written.done():
                         leader._pulse_stop_written = written
                     leader._settle_pulse_on_write(written, leader_gen, not_before)
-                    if isinstance(written, asyncio.Future):
-                        def _fallback_on_failure(
-                            fut: asyncio.Future[Any],
-                            *,
-                            _leader: MyHOMECover = leader,
-                            _gen: int = leader_gen,
-                            _dir: str | None = leader_dir,
-                            _pulse: Any = leader_pulse,
-                        ) -> None:
-                            if fut.cancelled() or fut.exception() is not None:
-                                _leader._arm_fallback_protective_stop(_gen, _dir, _pulse)
+            if fallback_targets and isinstance(written, asyncio.Future):
+                def _fallback_on_failure(fut: asyncio.Future[Any]) -> None:
+                    if fut.cancelled() or fut.exception() is not None:
+                        for target, t_gen, t_dir, t_pulse in fallback_targets:
+                            target._arm_fallback_protective_stop(t_gen, t_dir, t_pulse)
 
-                        if written.done():
-                            _fallback_on_failure(written)
-                        else:
-                            written.add_done_callback(_fallback_on_failure)
+                if written.done():
+                    _fallback_on_failure(written)
+                else:
+                    written.add_done_callback(_fallback_on_failure)
             return written, stop_gen
         finally:
             for leader, leader_gen, _, _ in tilting_leaders:
