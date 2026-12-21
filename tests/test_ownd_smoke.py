@@ -36,6 +36,50 @@ def test_verify_firmware_oracle_forwards_smoke_target(
     assert captured["check"] is False
     assert captured["extra_env"] == {"OWND_SMOKE_TARGET": target}
     assert "tests/test_firmware_oracle_conformance.py" in captured["cmd"]
+    assert ["-p", "no:homeassistant"] == captured["cmd"][
+        captured["cmd"].index("-p") : captured["cmd"].index("-p") + 2
+    ]
+    assert "no:homeassistant_custom_component" not in captured["cmd"]
+    assert "no:pytest_homeassistant_custom_component" not in captured["cmd"]
+
+
+def test_verify_golden_corpus_disables_real_homeassistant_pytest_plugin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 2 passes -p no:homeassistant (the real pytest11 entry point) so HA fixtures never load."""
+    import importlib.metadata
+
+    ha_entry_points = [
+        ep.name
+        for ep in importlib.metadata.entry_points(group="pytest11")
+        if ep.value.startswith(
+            ("pytest_homeassistant_custom_component", "pytest_homeassistant")
+        )
+    ]
+    assert ha_entry_points == ["homeassistant"]
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run_cmd(
+        cmd: list[str],
+        check: bool = True,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(run_ownd_smoke, "run_cmd", _fake_run_cmd)
+
+    passed, _msg = run_ownd_smoke.verify_golden_corpus()
+    assert passed is True
+
+    pytest_cmd = next(cmd for cmd in seen_cmds if "pytest" in cmd)
+    p_idx = pytest_cmd.index("-p")
+    assert pytest_cmd[p_idx : p_idx + 2] == ["-p", "no:homeassistant"]
+    assert "no:homeassistant_custom_component" not in pytest_cmd
+    assert "no:pytest_homeassistant_custom_component" not in pytest_cmd
+    assert "tests/test_golden_conformance.py" in pytest_cmd
+    assert "tests/test_golden_privacy.py" in pytest_cmd
 
 
 def test_unpinned_smoke_skip_reason_scopes_only_to_unpinned_smoke_targets(

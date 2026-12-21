@@ -69,6 +69,27 @@ _NEW_RESTORE_BLOCK = (
     "    _mock_restore_cache(hass, states)"
 )
 
+_HABLUETOOTH_RECOVER_HELPER = (
+    "def _patch_habluetooth_recover_adapter():\n"
+    '    """Bridge habluetooth <10 (recover_adapter) and >=10 (recover_adapter_with_result)."""\n'
+    "    from contextlib import nullcontext\n"
+    "    from unittest.mock import patch as _mock_patch\n"
+    "    import habluetooth.util as _habluetooth_util\n"
+    "\n"
+    '    if hasattr(_habluetooth_util, "recover_adapter"):\n'
+    '        return _mock_patch("habluetooth.util.recover_adapter")\n'
+    '    if hasattr(_habluetooth_util, "recover_adapter_with_result"):\n'
+    "        try:\n"
+    "            from bluetooth_auto_recovery import AdapterRecoveryResult\n"
+    "        except ImportError:\n"
+    '            return _mock_patch("habluetooth.util.recover_adapter_with_result")\n'
+    "        return _mock_patch(\n"
+    '            "habluetooth.util.recover_adapter_with_result",\n'
+    "            return_value=AdapterRecoveryResult(False, None),\n"
+    "        )\n"
+    "    return nullcontext()"
+)
+
 
 def _flatten(prefix: str, node: Any, out: dict[str, str]) -> None:
     if isinstance(node, dict):
@@ -178,6 +199,102 @@ def _replace_legacy_restore_cache(content: str) -> str | None:
     return "".join(lines)
 
 
+def _utf8_byte_col_to_char_offset(line: str, byte_col: int) -> int:
+    """Convert an AST UTF-8 byte column offset on ``line`` into a Python str index."""
+    return len(line.encode("utf-8")[:byte_col].decode("utf-8"))
+
+
+def _is_legacy_habluetooth_recover_patch_call(node: ast.AST) -> bool:
+    """Return True if ``node`` is a bare ``patch("habluetooth.util.recover_adapter")`` call."""
+    if not isinstance(node, ast.Call):
+        return False
+    is_patch_func = (isinstance(node.func, ast.Name) and node.func.id == "patch") or (
+        isinstance(node.func, ast.Attribute) and node.func.attr == "patch"
+    )
+    if not is_patch_func or node.keywords or len(node.args) != 1:
+        return False
+    arg = node.args[0]
+    return isinstance(arg, ast.Constant) and arg.value == "habluetooth.util.recover_adapter"
+
+
+def _replace_legacy_habluetooth_recover_patch(content: str) -> str | None:
+    """Rewrite legacy ``patch("habluetooth.util.recover_adapter")`` in phcc plugins.py.
+
+    ``habluetooth >= 10`` (HA core#199287) replaced ``habluetooth.util.recover_adapter``
+    with ``habluetooth.util.recover_adapter_with_result``, while older
+    ``pytest-homeassistant-custom-component`` wheels still unconditionally patch
+    ``habluetooth.util.recover_adapter`` in ``mock_bluetooth_adapters``.
+    """
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return None
+
+    top_funcs = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    if "_patch_habluetooth_recover_adapter" in top_funcs:
+        return None
+
+    fixture_node = top_funcs.get("mock_bluetooth_adapters")
+    if fixture_node is None or fixture_node.end_lineno is None:
+        return None
+
+    target_call: ast.Call | None = None
+    for sub in ast.walk(fixture_node):
+        if _is_legacy_habluetooth_recover_patch_call(sub):
+            assert isinstance(sub, ast.Call)
+            target_call = sub
+            break
+
+    if (
+        target_call is None
+        or target_call.end_lineno is None
+        or target_call.end_col_offset is None
+    ):
+        return None
+
+    lines = content.splitlines(keepends=True)
+    line_starts: list[int] = []
+    pos = 0
+    for line in lines:
+        line_starts.append(pos)
+        pos += len(line)
+
+    call_start = line_starts[target_call.lineno - 1] + _utf8_byte_col_to_char_offset(
+        lines[target_call.lineno - 1], target_call.col_offset
+    )
+    call_end = line_starts[target_call.end_lineno - 1] + _utf8_byte_col_to_char_offset(
+        lines[target_call.end_lineno - 1], target_call.end_col_offset
+    )
+
+    insert_lineno = min(
+        [fixture_node.lineno, *(dec.lineno for dec in fixture_node.decorator_list)]
+    )
+    insert_offset = line_starts[insert_lineno - 1]
+
+    # Replace the later span first so insert_offset remains exact.
+    updated = (
+        content[:call_start]
+        + "_patch_habluetooth_recover_adapter()"
+        + content[call_end:]
+    )
+    updated = (
+        updated[:insert_offset]
+        + _HABLUETOOTH_RECOVER_HELPER
+        + "\n\n\n"
+        + updated[insert_offset:]
+    )
+
+    try:
+        ast.parse(updated)
+    except SyntaxError:
+        return None
+    return updated
+
+
 def _patch_pytest_ha_custom_component() -> None:
     """Bridge symbol/storage moves between HA beta/dev and pytest-homeassistant-custom-component.
 
@@ -192,69 +309,101 @@ def _patch_pytest_ha_custom_component() -> None:
        ``last_states_by_entity_id`` populated via ``_async_load_stored_states``.
        Unpatched ``mock_restore_cache`` writes the dead ``data.last_states``
        attribute so ``RestoreEntity.async_get_last_state()`` returns ``None``.
+    3. HA 2027.1+/dev (core#199287, ``habluetooth>=10``): ``habluetooth.util``
+       replaced ``recover_adapter`` with ``recover_adapter_with_result``.
+       Unpatched ``plugins.py`` ``mock_bluetooth_adapters`` fails every test at
+       session setup with ``AttributeError``.
 
-    Until a 2026.11-compatible ``pytest-homeassistant-custom-component`` release
-    is published, rewrite its ``common.py`` so beta/dev runs match upstream core.
+    Until compatible ``pytest-homeassistant-custom-component`` wheels are
+    published, rewrite its ``common.py`` and ``plugins.py`` idempotently so
+    runs match upstream core on both older and newer versions.
     """
     try:
         import pytest_homeassistant_custom_component as phcc
     except ImportError:
         return
 
-    common_py = Path(phcc.__file__).parent / "common.py"
-    if not common_py.exists():
-        return
+    pkg_dir = Path(phcc.__file__).parent
+    common_py = pkg_dir / "common.py"
+    if common_py.exists():
+        has_registry_indexed_restore = False
+        try:
+            from homeassistant.helpers import restore_state as rs
 
-    has_registry_indexed_restore = False
-    try:
-        from homeassistant.helpers import restore_state as rs
+            has_registry_indexed_restore = hasattr(
+                rs.RestoreStateData, "_async_load_stored_states"
+            )
+        except ImportError:
+            pass
 
-        has_registry_indexed_restore = hasattr(
-            rs.RestoreStateData, "_async_load_stored_states"
-        )
-    except ImportError:
-        pass
-
-    content = common_py.read_text(encoding="utf-8")
-    modified = False
-    patched_logger = _replace_legacy_logger_import(content)
-    if patched_logger is not None:
-        content = patched_logger
-        modified = True
-        print("patched pytest_homeassistant_custom_component/common.py for HA 2026.11+ logger export")
-    if has_registry_indexed_restore:
-        patched_restore = _replace_legacy_restore_cache(content)
-        if patched_restore is not None:
-            content = patched_restore
+        content = common_py.read_text(encoding="utf-8")
+        modified = False
+        patched_logger = _replace_legacy_logger_import(content)
+        if patched_logger is not None:
+            content = patched_logger
             modified = True
             print(
-                "patched pytest_homeassistant_custom_component/common.py for HA 2026.11+ restore_state indexing"
+                "patched pytest_homeassistant_custom_component/common.py "
+                "for HA 2026.11+ logger export"
             )
-    if modified:
-        common_py.write_text(content, encoding="utf-8")
+        if has_registry_indexed_restore:
+            patched_restore = _replace_legacy_restore_cache(content)
+            if patched_restore is not None:
+                content = patched_restore
+                modified = True
+                print(
+                    "patched pytest_homeassistant_custom_component/common.py "
+                    "for HA 2026.11+ restore_state indexing"
+                )
+        if modified:
+            common_py.write_text(content, encoding="utf-8")
+
+    plugins_py = pkg_dir / "plugins.py"
+    if plugins_py.exists():
+        plugins_content = plugins_py.read_text(encoding="utf-8")
+        patched_plugins = _replace_legacy_habluetooth_recover_patch(plugins_content)
+        if patched_plugins is not None:
+            plugins_py.write_text(patched_plugins, encoding="utf-8")
+            print(
+                "patched pytest_homeassistant_custom_component/plugins.py "
+                "for habluetooth >= 10 recover_adapter bridge"
+            )
 
 
 def main() -> int:
     import homeassistant
 
     components = Path(homeassistant.__file__).parent / "components"
-    strings: dict[str, Any] = {}
-    for path in sorted(components.glob("*/strings.json")):
-        strings[path.parent.name] = json.loads(path.read_text(encoding="utf-8"))
-
-    flat: dict[str, str] = {}
-    for domain, tree in strings.items():
-        _flatten(domain, tree, flat)
+    string_paths = sorted(components.glob("*/strings.json"))
+    missing_paths = [
+        path
+        for path in string_paths
+        if not (path.parent / "translations" / "en.json").exists()
+    ]
 
     written = 0
-    for domain, tree in strings.items():
-        target = components / domain / "translations" / "en.json"
-        if target.exists():
-            continue
-        target.parent.mkdir(exist_ok=True)
-        target.write_text(json.dumps(_resolved_tree(tree, flat), indent=2) + "\n", encoding="utf-8")
-        written += 1
-    print(f"seeded translations/en.json for {written} core component(s) (of {len(strings)} with strings.json)")
+    if missing_paths:
+        strings: dict[str, Any] = {}
+        for path in string_paths:
+            strings[path.parent.name] = json.loads(path.read_text(encoding="utf-8"))
+
+        flat: dict[str, str] = {}
+        for domain, tree in strings.items():
+            _flatten(domain, tree, flat)
+
+        for path in missing_paths:
+            domain = path.parent.name
+            target = path.parent / "translations" / "en.json"
+            target.parent.mkdir(exist_ok=True)
+            target.write_text(
+                json.dumps(_resolved_tree(strings[domain], flat), indent=2) + "\n",
+                encoding="utf-8",
+            )
+            written += 1
+    print(
+        f"seeded translations/en.json for {written} core component(s) "
+        f"(of {len(string_paths)} with strings.json)"
+    )
     _patch_pytest_ha_custom_component()
     return 0
 

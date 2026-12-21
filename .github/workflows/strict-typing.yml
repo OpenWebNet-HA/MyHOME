@@ -52,13 +52,13 @@ jobs:
           python -m pip install --upgrade pip
           OWND_PIN=$(python -c "import json; print(next(r for r in json.load(open('custom_components/myhome/manifest.json'))['requirements'] if r.startswith('OWNd==')))")
           OWND_VER="${OWND_PIN#OWNd==}"
-          pip install pytest-homeassistant-custom-component
+          python scripts/install_ha_test_deps.py --channel stable mypy
           HA_CONSTRAINTS=$(python -c 'import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), "package_constraints.txt"))')
           CONSTRAINT_ARGS=()
           if [ -f "$HA_CONSTRAINTS" ]; then
+            echo "PIP_CONSTRAINT=$HA_CONSTRAINTS" >> "$GITHUB_ENV"
             CONSTRAINT_ARGS=(-c "$HA_CONSTRAINTS")
           fi
-          pip install "${CONSTRAINT_ARGS[@]}" mypy
           if ! pip install "${CONSTRAINT_ARGS[@]}" "$OWND_PIN"; then
             IS_RELEASED=$(OWND_VER="$OWND_VER" python -c "import json, os, urllib.request; ver = os.environ['OWND_VER']; req = urllib.request.Request('https://pypi.org/pypi/OWNd/json', headers={'User-Agent': 'MyHOME-Typing-CI'}); data = json.loads(urllib.request.urlopen(req, timeout=10).read().decode('utf-8')); print('1' if ver in data.get('releases', {}) else '0')" 2>/dev/null || echo "0")
             if [ "$IS_RELEASED" = "1" ]; then
@@ -73,7 +73,7 @@ jobs:
               pip install "${CONSTRAINT_ARGS[@]}" "git+https://github.com/OpenWebNet-HA/OWNd.git@master"
             fi
           fi
-          python -c "import homeassistant.const as c, OWNd; print('Home Assistant', c.__version__, '| OWNd', OWNd.__version__)"
+          python -c "import homeassistant.const as c, OWNd, importlib.metadata as m; print('Home Assistant', c.__version__, '| OWNd', OWNd.__version__, '| habluetooth', m.version('habluetooth'))"
 
       - name: mypy --strict ratchet
         # `shell: bash` (not the default) so the step runs with `pipefail`: without it
