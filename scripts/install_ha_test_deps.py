@@ -17,7 +17,8 @@ This script resolves that chicken-and-egg bootstrap in a single constrained ``pi
   ``homeassistant`` requirement from ``.dist-info/METADATA``, downloads that ``homeassistant``
   wheel (``--no-deps``), extracts ``homeassistant/package_constraints.txt``, and installs the
   harness wheel + ``homeassistant`` wheel + extra dependencies in a single
-  ``pip install -c package_constraints.txt`` call.
+  ``pip install -c package_constraints.txt`` call (skipping the harness download when both
+  ``--no-harness`` and ``--ha-spec`` are given).
 - ``beta``: downloads the latest prerelease ``homeassistant`` wheel (``--no-deps --pre``),
   extracts ``homeassistant/package_constraints.txt``, installs ``homeassistant`` + extra
   dependencies under ``-c package_constraints.txt``, and installs the harness with ``--no-deps``.
@@ -326,13 +327,25 @@ def install_dependencies(
             f"Unsupported channel {channel!r}; expected one of {', '.join(VALID_CHANNELS)}"
         )
 
-    resolved_pyproject = DEFAULT_PYPROJECT if pyproject_path is None else pyproject_path
-    resolved_harness_req = (
-        harness_req.strip()
-        if harness_req and harness_req.strip()
-        else select_harness_requirement(resolved_pyproject)
+    explicit_ha_spec = ha_spec.strip() if ha_spec and ha_spec.strip() else None
+    needs_harness_req = (not no_harness) or (
+        channel == "stable" and explicit_ha_spec is None
     )
-    resolved_harness_pkg = requirement_name(resolved_harness_req) or DEFAULT_HARNESS_REQ
+
+    resolved_harness_req = ""
+    resolved_harness_pkg = DEFAULT_HARNESS_REQ
+    if needs_harness_req:
+        resolved_pyproject = (
+            DEFAULT_PYPROJECT if pyproject_path is None else pyproject_path
+        )
+        resolved_harness_req = (
+            harness_req.strip()
+            if harness_req and harness_req.strip()
+            else select_harness_requirement(resolved_pyproject)
+        )
+        resolved_harness_pkg = (
+            requirement_name(resolved_harness_req) or DEFAULT_HARNESS_REQ
+        )
 
     with tempfile.TemporaryDirectory(prefix="myhome-ha-deps-", dir=work_dir) as tmp:
         wheel_dir = Path(tmp)
@@ -343,30 +356,36 @@ def install_dependencies(
         )
 
         if channel == "stable":
-            rc = run(
-                [
-                    python,
-                    "-m",
-                    "pip",
-                    "download",
-                    "--no-deps",
-                    "--only-binary=:all:",
-                    "--dest",
-                    str(wheel_dir),
-                    resolved_harness_req,
-                ]
-            )
-            if rc != 0:
-                raise InstallError(
-                    f"Failed to download harness wheel for {resolved_harness_req!r} (exit {rc})"
+            install_wheels: list[str] = []
+            if no_harness and explicit_ha_spec is not None:
+                target_ha_req = explicit_ha_spec
+            else:
+                rc = run(
+                    [
+                        python,
+                        "-m",
+                        "pip",
+                        "download",
+                        "--no-deps",
+                        "--only-binary=:all:",
+                        "--dest",
+                        str(wheel_dir),
+                        resolved_harness_req,
+                    ]
                 )
+                if rc != 0:
+                    raise InstallError(
+                        f"Failed to download harness wheel for {resolved_harness_req!r} (exit {rc})"
+                    )
 
-            harness_wheel = find_wheel(wheel_dir, resolved_harness_pkg)
-            target_ha_req = (
-                ha_spec.strip()
-                if ha_spec and ha_spec.strip()
-                else read_homeassistant_requirement(harness_wheel)
-            )
+                harness_wheel = find_wheel(wheel_dir, resolved_harness_pkg)
+                target_ha_req = (
+                    explicit_ha_spec
+                    if explicit_ha_spec is not None
+                    else read_homeassistant_requirement(harness_wheel)
+                )
+                if not no_harness:
+                    install_wheels.append(str(harness_wheel))
 
             rc = run(
                 [
@@ -388,12 +407,8 @@ def install_dependencies(
 
             ha_wheel = find_wheel(wheel_dir, "homeassistant")
             constraints_file = extract_package_constraints(ha_wheel, constraints_dest)
+            install_wheels.append(str(ha_wheel))
 
-            install_targets = (
-                [str(ha_wheel), *extra_deps]
-                if no_harness
-                else [str(harness_wheel), str(ha_wheel), *extra_deps]
-            )
             rc = run(
                 [
                     python,
@@ -402,7 +417,8 @@ def install_dependencies(
                     "install",
                     "-c",
                     str(constraints_file),
-                    *install_targets,
+                    *install_wheels,
+                    *extra_deps,
                 ]
             )
             if rc != 0:
@@ -412,7 +428,7 @@ def install_dependencies(
 
         elif channel == "beta":
             target_ha_req = (
-                ha_spec.strip() if ha_spec and ha_spec.strip() else "homeassistant"
+                explicit_ha_spec if explicit_ha_spec is not None else "homeassistant"
             )
             rc = run(
                 [
@@ -465,8 +481,8 @@ def install_dependencies(
         else:  # channel == "dev"
             safe_ref = sanitize_git_ref(dev_ref)
             target_ha_req = (
-                ha_spec.strip()
-                if ha_spec and ha_spec.strip()
+                explicit_ha_spec
+                if explicit_ha_spec is not None
                 else f"git+{DEV_REPO_URL}@{safe_ref}"
             )
             constraints_file = fetch_dev_constraints(safe_ref, constraints_dest)

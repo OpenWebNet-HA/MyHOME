@@ -465,6 +465,176 @@ def test_install_dependencies_stable_applies_ha_constraints_in_single_pass(
     assert observed_constraints == ["habluetooth==7.1.2\n"]
 
 
+def test_install_dependencies_stable_no_harness_with_ha_spec_skips_harness_download(
+    tmp_path: Path,
+) -> None:
+    """Stable + --no-harness + --ha-spec skips downloading the harness wheel and reading pyproject."""
+    malformed_pyproject = tmp_path / "broken_pyproject.toml"
+    malformed_pyproject.write_text("[project\nbroken", encoding="utf-8")
+    persisted_constraints = tmp_path / "out" / "ha_constraints.txt"
+
+    calls: list[list[str]] = []
+    observed_constraints: list[str] = []
+
+    def fake_runner(cmd: list[str]) -> int:
+        calls.append(cmd)
+        if cmd[1:4] == ["-m", "pip", "download"]:
+            dest = Path(cmd[cmd.index("--dest") + 1])
+            spec = cmd[-1]
+            assert spec == "homeassistant==2026.10.4"
+            _write_fake_wheel(
+                dest,
+                dist_name="homeassistant",
+                version="2026.10.4",
+                extra_files={CONSTRAINTS_MEMBER: b"habluetooth==7.1.2\n"},
+            )
+            return 0
+        if "-c" in cmd:
+            observed_constraints.append(
+                Path(cmd[cmd.index("-c") + 1]).read_text(encoding="utf-8")
+            )
+        return 0
+
+    out = install_dependencies(
+        channel="stable",
+        extra_deps=("mypy",),
+        pyproject_path=malformed_pyproject,
+        ha_spec="  homeassistant==2026.10.4  ",
+        no_harness=True,
+        constraints_out=persisted_constraints,
+        python="python3.14",
+        work_dir=tmp_path,
+        run=fake_runner,
+    )
+
+    assert out == persisted_constraints
+    assert len(calls) == 2
+    assert calls[0][:6] == [
+        "python3.14",
+        "-m",
+        "pip",
+        "download",
+        "--no-deps",
+        "--only-binary=:all:",
+    ]
+    assert calls[0][-1] == "homeassistant==2026.10.4"
+    assert calls[1][:6] == [
+        "python3.14",
+        "-m",
+        "pip",
+        "install",
+        "-c",
+        str(persisted_constraints),
+    ]
+    assert not any("pytest_homeassistant" in a for a in calls[1])
+    assert any("homeassistant-2026.10.4" in a for a in calls[1])
+    assert calls[1][-1] == "mypy"
+    assert observed_constraints == ["habluetooth==7.1.2\n"]
+
+    with pytest.raises(InstallError, match="Failed to download Home Assistant wheel"):
+        install_dependencies(
+            channel="stable",
+            ha_spec="homeassistant==2026.10.4",
+            no_harness=True,
+            work_dir=tmp_path,
+            run=lambda _cmd: 2,
+        )
+
+
+@pytest.mark.parametrize("ha_spec", [None, "", "   "])
+def test_install_dependencies_stable_no_harness_without_ha_spec_reads_harness_metadata(
+    tmp_path: Path, ha_spec: str | None
+) -> None:
+    """Stable + --no-harness without an explicit --ha-spec still downloads the harness for metadata only."""
+    calls: list[list[str]] = []
+
+    def fake_runner(cmd: list[str]) -> int:
+        calls.append(cmd)
+        if cmd[1:4] == ["-m", "pip", "download"]:
+            dest = Path(cmd[cmd.index("--dest") + 1])
+            spec = cmd[-1]
+            if spec.startswith("pytest-homeassistant-custom-component"):
+                _write_fake_wheel(
+                    dest,
+                    dist_name="pytest_homeassistant_custom_component",
+                    version="0.13.375",
+                    requires_dist=["homeassistant==2026.10.4"],
+                )
+            elif spec == "homeassistant==2026.10.4":
+                _write_fake_wheel(
+                    dest,
+                    dist_name="homeassistant",
+                    version="2026.10.4",
+                    extra_files={CONSTRAINTS_MEMBER: b"habluetooth==7.1.2\n"},
+                )
+        return 0
+
+    install_dependencies(
+        channel="stable",
+        extra_deps=("mypy",),
+        harness_req="pytest-homeassistant-custom-component>=0.13.100",
+        ha_spec=ha_spec,
+        no_harness=True,
+        python="python3.14",
+        work_dir=tmp_path,
+        run=fake_runner,
+    )
+
+    assert len(calls) == 3
+    assert calls[0][-1] == "pytest-homeassistant-custom-component>=0.13.100"
+    assert calls[1][-1] == "homeassistant==2026.10.4"
+    assert calls[2][:5] == ["python3.14", "-m", "pip", "install", "-c"]
+    assert not any("pytest_homeassistant_custom_component" in a for a in calls[2])
+    assert any("homeassistant-2026.10.4" in a for a in calls[2])
+    assert calls[2][-1] == "mypy"
+
+
+def test_install_dependencies_stable_with_harness_and_ha_spec_installs_both_wheels(
+    tmp_path: Path,
+) -> None:
+    """Stable + --ha-spec (without --no-harness) still downloads and installs the harness wheel."""
+    calls: list[list[str]] = []
+
+    def fake_runner(cmd: list[str]) -> int:
+        calls.append(cmd)
+        if cmd[1:4] == ["-m", "pip", "download"]:
+            dest = Path(cmd[cmd.index("--dest") + 1])
+            spec = cmd[-1]
+            if spec.startswith("pytest-homeassistant-custom-component"):
+                _write_fake_wheel(
+                    dest,
+                    dist_name="pytest_homeassistant_custom_component",
+                    version="0.13.375",
+                    requires_dist=["pytest==9.0.3"],
+                )
+            elif spec == "homeassistant==2026.10.4":
+                _write_fake_wheel(
+                    dest,
+                    dist_name="homeassistant",
+                    version="2026.10.4",
+                    extra_files={CONSTRAINTS_MEMBER: b"habluetooth==7.1.2\n"},
+                )
+        return 0
+
+    install_dependencies(
+        channel="stable",
+        extra_deps=("mypy",),
+        harness_req="pytest-homeassistant-custom-component>=0.13.100",
+        ha_spec="homeassistant==2026.10.4",
+        no_harness=False,
+        python="python3.14",
+        work_dir=tmp_path,
+        run=fake_runner,
+    )
+
+    assert len(calls) == 3
+    assert calls[0][-1] == "pytest-homeassistant-custom-component>=0.13.100"
+    assert calls[1][-1] == "homeassistant==2026.10.4"
+    assert any("pytest_homeassistant_custom_component-0.13.375" in a for a in calls[2])
+    assert any("homeassistant-2026.10.4" in a for a in calls[2])
+    assert calls[2][-1] == "mypy"
+
+
 def test_install_dependencies_beta_downloads_pre_wheel_and_installs_harness_no_deps(
     tmp_path: Path,
 ) -> None:
