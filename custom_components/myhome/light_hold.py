@@ -48,7 +48,7 @@ HOLD_RELEASE_TIMEOUT_S: Final = 1.2
 HOLD_TX_ECHO_GUARD_S: Final = 1.5
 
 _STEP_WHATS: Final = (30, 31)
-_PLAIN_STEP_MODELS: Final = frozenset({"MH200", "L4686SDK"})
+_PLAIN_STEP_MODELS: Final = frozenset({"MH200"})
 _FW_SIX_DIGIT_RE: Final = re.compile(r"[0-9]{6}", re.ASCII)
 _FW_THREE_PART_RE: Final = re.compile(
     r"([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})", re.ASCII
@@ -95,7 +95,13 @@ def _parse_gateway_firmware(handler: Any) -> tuple[int, int, int] | None:
 
 
 def _accepts_step_frame(receiving_handler: Any, message: Any) -> int | None:
-    """Return effective step WHAT (``30`` or ``31``) if ``receiving_handler`` accepts ``message``."""
+    """Return effective step WHAT (``30`` or ``31``) if ``receiving_handler`` accepts ``message``.
+
+    By default, gateways (including ``L4686SDK``) use the strict ``1000#`` command
+    translation gate. Only ``MH200`` and ``H4684`` with confirmed firmware ``< 5.0.0``
+    use the plain non-translation ``WHAT 30/31`` fallback, and ``MH202`` additionally
+    accepts parameterized ``20D`` frames (``len(what_param) >= 2``).
+    """
     if gateway_address_family(receiving_handler) == "zigbee":
         return None
     if not isinstance(message, OWNLightingEvent):
