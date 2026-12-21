@@ -27,7 +27,7 @@ here too, so every module that stores or compares an address spells it alike.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Final
 
 import OWNd.message as _ownd_msg
 from OWNd.message import (
@@ -196,6 +196,7 @@ if not hasattr(OWNSoundEvent, "volume_step_delta"):  # pragma: no cover - PyPI O
     setattr(OWNSoundEvent, "volume_step_delta", property(_sound_step_delta))
 
 __all__ = [
+    "AREA_WHERES",
     "ZIGBEE_BROADCAST_WHERE_RE",
     "ZIGBEE_GROUP_WHERE_RE",
     "ZIGBEE_UNICAST_WHERE_RE",
@@ -206,6 +207,7 @@ __all__ = [
     "canonical_point_address",
     "canonical_point_spelling",
     "canonical_thermo_zone",
+    "canonicalize_who1_point_where",
     "central_report_zone",
     "central_unit_season",
     "central_unit_where",
@@ -257,12 +259,16 @@ __all__ = [
     "validate_standalone_zones",
     "validate_thermo_trigger_command",
     "where_param",
+    "who1_point_where",
     "who22_event_zone",
     "who22_speaker_address",
     "zone_number",
 ]
 
 
+AREA_WHERES: Final = frozenset(
+    {"00", "1", "2", "3", "4", "5", "6", "7", "8", "9", "100"}
+)
 ZIGBEE_UNICAST_WHERE_RE = re.compile(r"^(\d{1,10})(\d{2})#9$", re.ASCII)
 ZIGBEE_GROUP_WHERE_RE = re.compile(r"^#([1-9]\d*)#9$", re.ASCII)
 ZIGBEE_BROADCAST_WHERE_RE = re.compile(r"^0(?:#(\d{2}))?#9$", re.ASCII)
@@ -791,6 +797,92 @@ def canonical_point_address(address: str) -> str:
     return f"{canonical_point_spelling(base)}{sep}{rest}"
 
 
+def _parse_who1_f422_interface(raw: Any) -> str | None:
+    """Validate an F422 local-bus interface (``1``..``15`` / ``01``..``15``) as two ASCII digits."""
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        return None
+    text = str(raw).strip()
+    if not _is_ascii_uint(text) or not (1 <= len(text) <= 2):
+        return None
+    num = int(text)
+    if not (1 <= num <= 15):
+        return None
+    return f"{num:02d}"
+
+
+def canonicalize_who1_point_where(
+    where: Any,
+    interface: Any = None,
+) -> str | None:
+    """Return canonical WHO=1 point-to-point WHERE (with optional ``#4#II``), or ``None``.
+
+    Validates raw ASCII digits before applying :func:`canonical_point_spelling` so
+    invalid 4-digit addresses (e.g. ``0016``) are rejected rather than coerced to
+    ``16``, and single-digit area broadcasts (e.g. ``4``) are never coerced to
+    ``04``. Does not strip ``1-`` prefixes.
+    """
+    if where is None or isinstance(where, bool) or not isinstance(where, (str, int)):
+        return None
+    arg_iface: str | None = None
+    if interface is not None and not (
+        isinstance(interface, str) and interface.strip() == ""
+    ):
+        arg_iface = _parse_who1_f422_interface(interface)
+        if arg_iface is None:
+            return None
+
+    raw = str(where).strip()
+    if not raw or not raw.isascii() or raw.startswith("#"):
+        return None
+
+    base, routing, inline_raw = raw.partition("#4#")
+    if routing:
+        if inline_raw != inline_raw.strip():
+            return None
+        inline_iface = _parse_who1_f422_interface(inline_raw)
+        if inline_iface is None or (arg_iface is not None and arg_iface != inline_iface):
+            return None
+        iface: str | None = inline_iface
+    else:
+        iface = arg_iface
+
+    if not _is_ascii_uint(base) or base == "0" or base in AREA_WHERES:
+        return None
+    if len(base) == 4:
+        if base == "0000" or int(base[:2]) > 10 or int(base[2:]) > 15:
+            return None
+    elif len(base) != 2:
+        return None
+
+    canon = canonical_point_spelling(base)
+    return f"{canon}#4#{iface}" if iface is not None else canon
+
+
+def who1_point_where(message: Any) -> str | None:
+    """Return canonical WHO=1 point-to-point WHERE from ``message``, or ``None``.
+
+    Rejects non-WHO=1 frames, ZigBee frames, general/area/group scopes,
+    status/dimension requests, foreign ``where_param`` suffixes (including ``#9``),
+    and invalid APL or F422 interface values.
+    """
+    who = getattr(message, "who", None)
+    if isinstance(who, bool) or who != 1:
+        return None
+    if (
+        getattr(message, "is_zigbee", False) is True
+        or getattr(message, "is_general", False) is True
+        or getattr(message, "is_area", False) is True
+        or getattr(message, "is_group", False) is True
+        or getattr(message, "is_status_request", False) is True
+        or getattr(message, "is_dimension_request", False) is True
+    ):
+        return None
+    valid_bus, iface = bus_interface_from_message(message)
+    if not valid_bus:
+        return None
+    return canonicalize_who1_point_where(getattr(message, "where", None), iface)
+
+
 _LOCAL_BUS_SUFFIX_RE = re.compile(r"4#(0[1-9]|1[1-5])", re.ASCII)
 _GROUP_SCOPE_WHERE_RE = re.compile(
     r"#[1-9]\d*(?:#(?:3|4#(?:0[1-9]|1[1-5])))?", re.ASCII
@@ -1001,7 +1093,19 @@ def normalize_expose_where(
         # it `04` (#147). Silent: the yaml / UI value is validated elsewhere.
         if not raw.isascii():
             return raw
-        return canonical_point_address(normalize_where(raw) or raw)
+        canon = canonical_point_address(normalize_where(raw) or raw)
+        if who in (1, 2):
+            base, sep, iface = canon.rpartition("#4#")
+            if (
+                sep
+                and base
+                and "#4#" not in base
+                and _is_ascii_uint(iface)
+                and 1 <= len(iface) <= 2
+                and 1 <= int(iface) <= 15
+            ):
+                return f"{base}#4#{int(iface):02d}"
+        return canon
     return raw
 
 
