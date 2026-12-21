@@ -68,6 +68,130 @@ Each point-to-point `WHO = 1` light and switch on gateways that accept outbound 
 
 ---
 
+<a id="wall-control-hold-triggers"></a>
+## 🎛️ Wall-Control Hold Device Triggers (`WHO = 1`)
+
+On physical SCS plants where `WHO = 1` wall controls (such as Living Now `K4652M2` or `H4652/2`) are configured in **dimmer mode** while driving point-to-point **relay actuators** (such as `F411/4`) or dimmers:
+
+- A **short press** toggles the load (`*1*1000#1*<WHERE>##` / `*1*1000#0*<WHERE>##`) and emits zero hold events.
+- **Holding the key** causes the wall control to emit repeated ~0.5 s step frames (`*1*1000#30*<WHERE>##` brighten/up or `*1*1000#31*<WHERE>##` dim/down, or extended `20D` `*1*1000#30#<LVL>#<SPD>*<WHERE>##`). Because a physical actuator asserts the ~35 ms SCS link-layer ACK on the initial frame, the wall control transitions cleanly into `#30` / `#31` stepping. Unlike CEN+ (`WHO = 25`), there is no dedicated hold-start or release frame on the wire — stepping simply stops when the key is released.
+
+MyHOME's `LightHoldTracker` converts those step bursts into native Home Assistant device triggers and `myhome_light_hold_event` bus events:
+
+- **Retry deduplication (`0.28 s`)**: SCS link-layer retries arriving within `0.28 s` of the previous accepted step in the same direction are dropped without advancing `repeat_count`, mutating `last_step_at`, or resetting the release timer.
+- **Inferred release (`1.2 s`) & direction reversal**: `1.2 s` of silence after the last accepted step emits `hold_release`. Reversing direction mid-hold (`#30` ↔ `#31`) closes the active session with `hold_release` and immediately starts a fresh hold session in the new direction.
+- **Mid-hold status immunity**: Status frames (`*1*1*<WHERE>##` / `*1*0*<WHERE>##`) and `*1*1000#0/1*<WHERE>##` frames arriving during a hold do **not** terminate the session — so an automation firing at `2.5 s` (for example turning on all room lights) will not interrupt holding through to a `5.0 s` threshold.
+- **Bus-wide TX echo suppression (`1.5 s`)**: Outbound `*1*30*<WHERE>##` / `*1*31*<WHERE>##` commands sent by Home Assistant arm a `1.5 s` post-write echo guard across all gateways sharing the physical bus so gateway self-echoes never fire false holds.
+
+### Native Device Triggers & UI Options
+
+Every wired SCS point-to-point `WHO = 1` device with a `light` or `switch` entity (including `F422` `#4#II` local-bus targets and co-hosted light + PIR devices) exposes three native device triggers:
+
+| Trigger Type | UI Label | Fires When |
+| :--- | :--- | :--- |
+| `light_hold` | **Wall control held** | **Once per hold session**, as soon as the hold is step-confirmed and `hold_duration >= min_duration` (resets on release or `#30` ↔ `#31` reversal). |
+| `light_hold_repeat` | **Wall control held (repeating)** | On every subsequent accepted step (~0.5 s cadence) while `hold_duration >= min_duration`. |
+| `light_hold_release` | **Wall control released after hold** | Once when the key is released (after `1.2 s` silence, or before `#30` ↔ `#31` reversal) if `hold_duration >= min_duration`. |
+
+> [!NOTE]
+> **Home Assistant 2026.10+ Automation Editor**: Wall-control hold triggers appear under **Add Trigger → By type → Device** (select the light or switch device), as well as directly on the light or switch **Device Info page → Automations `+`**.
+
+Each trigger supports two optional capability fields directly in the UI:
+
+- **`direction`** (*Direction*, default `any`):
+  - `any` (*Any direction*): matches both `#30` and `#31` — recommended for single-key controls like `K4652M2`, which send `#30` when starting from OFF and `#31` when starting from ON.
+  - `up` (*Brighten / up (`#30`)*): matches `WHAT = 30` only.
+  - `down` (*Dim / down (`#31`)*): matches `WHAT = 31` only.
+- **`min_duration`** (*Minimum hold duration*, `0.0–60.0 s`, step `0.5 s`, default `0.0 s`):
+  - Minimum `hold_duration` (in seconds) required before the trigger fires.
+  - **`hold_duration` zero-point & `step_elapsed`**: Because a dimmer-mode wall control emits step 1 after ~0.5 s of holding the key, `hold_duration` begins at **`0.5 s`** on step 1, advances as **`0.5 + (step_at - first_step_at)`** on each accepted repeat step, and reports **`0.5 + (last_step_at - first_step_at)`** on release (rounded to 3 decimal places). The raw elapsed time since step 1 is also published separately as **`step_elapsed`** (`0.0 s` on step 1, `step_at - first_step_at` on repeats, and `last_step_at - first_step_at` on release).
+  - *Lower-bound jitter note*: `min_duration` uses `hold_duration >= min_duration`; if TCP buffering delays step 1 slightly so that step 5 reads `2.49 s < 2.5 s`, step 6 (~0.5 s later) satisfies the threshold and triggers cleanly.
+
+### Template Variables & `myhome_light_hold_event` Payload
+
+Pay attention to the template variable path difference between **device triggers** and direct **event bus** triggers:
+
+- Inside a **device trigger** automation (`trigger: device`), event fields live directly on **`trigger.event`**, for example `{{ trigger.event.hold_duration }}`, `{{ trigger.event.direction }}`, and `{{ trigger.event.repeat_count }}`.
+- Inside a direct **event bus** automation (`trigger: event` on `event_type: myhome_light_hold_event`), Home Assistant nests the payload under **`trigger.event.data`**, for example `{{ trigger.event.data.hold_duration }}`.
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `event` | `str` | `"hold_start"`, `"hold_repeat"`, or `"hold_release"` |
+| `where` | `str` | Canonical wired point-to-point `WHERE` (e.g. `"13"`, `"04"`, `"0812"`, `"12#4#01"`) |
+| `what` | `int` | Effective OpenWebNet step code: `30` (up) or `31` (down) |
+| `direction` | `str` | `"up"` (`WHAT = 30`) or `"down"` (`WHAT = 31`) |
+| `repeat_count` | `int` | `1` on `hold_start`, incrementing per accepted step (preserved on `hold_release`) |
+| `hold_duration` | `float` | Estimated total hold time in seconds (`0.5` on step 1, `0.5 + step_elapsed` thereafter) |
+| `step_elapsed` | `float` | Raw elapsed seconds since step 1 (`0.0` on step 1) |
+| `gateway_mac` | `str` | Normalized owning gateway MAC address (single-owner across warm-standby failover) |
+| `entry_id` | `str` | Owning config entry ID (present when attached to a config entry) |
+| `message` | `str` | Raw OpenWebNet frame string (e.g. `"*1*1000#30*13##"`) |
+
+### Multi-Threshold Room-Hold YAML Example
+
+Because `light_hold` latches once per session per trigger and mid-hold status echoes do not end the hold, two triggers on the same wall control can implement staged room-wide controls (hold `2.5 s` to turn on all room lights; keep holding to `5.0 s` to turn them all off):
+
+```yaml
+alias: "Living Room Wall-Hold Room Control"
+description: "Hold 2.5 s to turn on all living room lights; keep holding to 5.0 s to turn them all off"
+mode: parallel
+triggers:
+  - trigger: device
+    domain: myhome
+    device_id: 3c9b7410de884218a4521400e2345678
+    type: light_hold
+    direction: any
+    min_duration: 2.5
+    id: room_on
+  - trigger: device
+    domain: myhome
+    device_id: 3c9b7410de884218a4521400e2345678
+    type: light_hold
+    direction: any
+    min_duration: 5.0
+    id: room_off
+actions:
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: room_on
+        sequence:
+          - action: light.turn_on
+            target:
+              area_id: living_room
+            data:
+              brightness_pct: 100
+      - conditions:
+          - condition: trigger
+            id: room_off
+        sequence:
+          - action: light.turn_off
+            target:
+              area_id: living_room
+```
+
+### Exclusions & `WHO = 14` Actuator-Lock Pass-Through
+
+- **Excluded targets**:
+  - Collective / broadcast scopes: General (`0`), Area (`00`, `1`–`9`, `100`), and SCS Groups (`#1`–`#255`).
+  - OpenZigBee `#9` addresses and USB OpenZigBee (`3578` / `088328`) gateways.
+  - Virtual responder addresses configured via [Expose to Bus](expose.md) — handled by `ExposeManager` and automatically excluded from `LightHoldTracker`.
+  - Non-light / non-switch `WHO = 1` devices: standalone PIR `binary_sensor`, standalone lux `sensor`, and `WHO = 1` impulse `cover` devices do not expose hold triggers (co-hosted light + PIR devices and disabled `light` / `switch` devices retain them).
+- **`WHO = 14` actuator-lock pass-through**: Locking a physical relay actuator (`*14*0*<WHERE>##`, for example to keep a decoupled smart bulb continuously powered) blocks physical relay switching, while dimmer-mode wall controls still emit `*1*1000#30/31*<WHERE>##` frames onto the bus. `LightHoldTracker` intentionally passes holds through even when `actuator_locked: true`, so decoupled wall-control holds remain fully usable for automations.
+
+### Gateway Compatibility (`WHO = 1` Wall-Control Holds)
+
+| Gateway Family | Status | Frame Acceptance & Firmware Notes |
+| :--- | :---: | :--- |
+| **`MyHomeServer1`, `F461`, `3488`, `F454`, `F459`, `MH200N`, `F453`, `F453AV`** | ✅ Supported | Strict `1000#30` / `1000#31` command translation (and extended `1000#30/31#<LVL>#<SPD>` across point-to-point & `F422` `#4#II` local buses). Live-verified on `MyHomeServer1` (FW `2.87.13`, `F411/4` + `K4652M2`); NACK-but-OUT outbound `*1*30/31*W##` echoes on `MyHomeServer1` / `F461` / `3488` are absorbed by the TX echo guard. |
+| **`MH201`, `H4890`, `F455`, `H/L4684` (FW `≥ 5.0`)** | ✅ Supported | Strict `1000#30` / `1000#31` command translation. `F455` self-echoes outbound TCP `*1*30/31*W##` as plain `*1*30/31*W##`, which is ignored by both the strict translation gate and the TX echo guard. |
+| **`MH202`** | ✅ Supported | Accepts standard `1000#30` / `1000#31` translations **and** extended `20D` plain `*1*30/31#<LVL>#<SPD>*W##` frames (`≥ 2` parameters); rejects bare `*1*30/31*W##` `B8` quirk frames and absorbs `MH202`'s `1000#` outbound self-echoes via the TX echo guard. |
+| **`MH200`, `H4684` (FW `< 5.0`), `L4686SDK`** | ✅ Supported *(profile-gated)* | Firmware never emits `1000#` and decodes inbound SCS `12 03/04` directly as plain `*1*30*W##` / `*1*31*W##`. The `H4684` fallback fails closed unless confirmed firmware `< 5.0.0` is reported; `LGRMH200N` is resolved to `MH200N` and stays strict `1000#`. |
+| **`F452`, `F452V`** | ⚠️ Strict `1000#` *(unmeasured)* | Uses the default strict `1000#30` / `1000#31` translation gate; not yet firmware-dumped or live-measured. |
+| **`F460` (LAN), `F450`, OpenZigBee `3578` / `088328` (`#9`)** | ❌ Unsupported | Stock `F460` blocks `WHO = 1` over LAN (`BlockWho`); `F450` is a `WHO = 4`-only BACnet/thermo gateway; OpenZigBee `#9` uses wireless `WHAT = 32` toggle events (`myhome_zigbee_light_event`) rather than wired SCS `#30`/`#31` stepping. |
+
+---
+
 ## 💡 Lighting Groups (SCS & DALI Groups)
 
 In MyHOME systems, lighting actuators can be grouped physically via configurators or MyHOME Suite into **SCS Groups** (`WHERE = #1` through `#255`), which is also the standard mechanism used to group fixtures on DALI gateway interfaces such as the **F429G**.

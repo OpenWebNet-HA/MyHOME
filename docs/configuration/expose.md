@@ -172,6 +172,10 @@ On the OpenWebNet wire and in `myhome.yaml` (`where:`), leading zeros are **not*
 
 When using a physical 2-wire SCS wall control (such as BTicino `H4652/2`, `L4652/2`, `AM5832/2`, `K4652M2`, or Legrand `067552`) to dim a Home Assistant light on an **unpopulated** SCS address (an address with no physical BTicino actuator wired on the 2-wire bus):
 
+> [!NOTE]
+> **Physical Actuators vs. Virtual `expose` Responder Addresses**:
+> If the wall control drives a **physical** SCS `WHO = 1` relay or dimmer (for example a `K4652M2` wired to an `F411/4`), you do **not** need `expose`: the physical `light` or `switch` device already exposes native `light_hold`, `light_hold_repeat`, and `light_hold_release` device triggers directly — see [Wall-Control Hold Device Triggers](lights.md#wall-control-hold-triggers). Virtual addresses configured under `expose` are automatically excluded from `LightHoldTracker` so `ExposeManager` handles their wall-control steps cleanly without double-firing.
+
 ### 1. Recommended `MyHOME_Suite` Modes for `WHO = 1` Expose
 In **MyHOME_Suite**, configure the wall control channel as **Light control** (`Object 400`, *Beleuchtung/schalten*) with **Point-to-point** addressing (`A` / `PL`, e.g. `A = 8, PL = 3` → `WHERE = 83`) and either of the two standard two-button (`O/I`) dimmer modalities:
 

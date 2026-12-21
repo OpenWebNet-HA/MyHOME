@@ -58,6 +58,14 @@ data:
 
 ---
 
+## 🎛️ Wall-Control Hold Device Triggers (`WHO = 1`)
+
+Declared wired SCS point-to-point `WHO = 1` switch relays driven by a dimmer-mode wall control (such as `K4652M2` or `H4652/2`) also expose the three native wall-control hold device triggers — `light_hold`, `light_hold_repeat`, and `light_hold_release` (with optional `direction` and `min_duration` filters) — on the switch's device page and in the Home Assistant automation editor.
+
+These triggers apply strictly to wired SCS point-to-point `WHO = 1` switches; `WHO = 4` thermo switches, `WHO = 9 / 25` contact-invert switches, `#9` OpenZigBee switches, and `expose` virtual addresses are excluded. See [Wall-Control Hold Device Triggers](lights.md#wall-control-hold-triggers) for timing details, `myhome_light_hold_event` fields, YAML examples, and gateway compatibility.
+
+---
+
 ## 🔀 Master / Slave (`M=SLA`) Actuators vs Decoupled Independent Control
 
 In traditional physical SCS configuration, auxiliary loads like bathroom extractor fans or secondary contactors are often configured as slaves by inserting `M=SLA` (or delayed-off configurators `M=1..4`) and duplicating the master actuator's `A` and `PL` address.
