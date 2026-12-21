@@ -11,6 +11,7 @@ from homeassistant.components.binary_sensor import (  # type: ignore[attr-define
 )
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_MAC, CONF_NAME
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from .const import (
@@ -24,14 +25,22 @@ from .const import (
     CONF_TIMEOUT,
     CONF_WHERE,
     CONF_WHO,
+    DOMAIN,
     LOGGER,
     MAX_MOTION_TIMEOUT,
     MIN_MOTION_TIMEOUT,
     SUBENTRY_TYPE_MOTION_SENSOR,
+    normalize_where,
 )
 from .data import get_runtime_data
 from .discovery import Address, prune_entity
-from .where_grammar import encode_apl_where, parse_apl_where
+from .myhome_device import gateway_address_family
+from .where_grammar import (
+    canonical_point_spelling,
+    encode_apl_where,
+    parse_apl_where,
+    parse_zigbee_where,
+)
 
 CONF_MOTION_SUBENTRY_ADDRESSES = "motion_subentry_addresses"
 _VALID_BUS_INTERFACE_INTS: frozenset[int] = frozenset((*range(1, 10), *range(11, 16)))
@@ -507,3 +516,241 @@ def prune_stale_configured_motion_sensors(
 
     _sync_tracked_subentry_addresses(hass, config_entry, active_subentry_pairs)
     return pruned
+
+
+_WHO1_CO_RESIDENT_DEFAULTS: dict[str, tuple[str, str]] = {
+    "light": ("Light", "Lighting Device"),
+    "switch": ("Switch", "Switch / Relay"),
+    "binary_sensor": ("Motion Sensor", "Motion Sensor"),
+}
+
+
+def _canonical_who1_pair(raw_where: str, interface: str | None) -> tuple[str, str | None]:
+    """Return canonical ``(point_where, interface)`` for a WHO=1 address."""
+    addr = Address.from_device_id(raw_where.removeprefix("1-"))
+    eff_iface = interface if interface is not None else addr.interface
+    norm = normalize_where(addr.clean_where) or addr.clean_where
+    return canonical_point_spelling(norm), eff_iface
+
+
+def shares_who1_device(gateway: Any, device_id: str, norm_where: str) -> bool:
+    """Return True when ``device_id`` targets the shared canonical WHO=1 device for ``norm_where``."""
+    if (
+        parse_zigbee_where(norm_where, address_family=gateway_address_family(gateway))
+        is not None
+    ):
+        return True
+    return _canonical_who1_pair(device_id, None) == _canonical_who1_pair(
+        norm_where, None
+    )
+
+
+def _lookup_device_by_identifier(
+    dev_reg: Any,
+    ident: tuple[str, str],
+    config_entry_id: str,
+) -> dr.DeviceEntry | None:
+    """Return the entry's device matching ``ident`` across HA 2026.8+ and fallback registries."""
+    if hasattr(dev_reg, "async_get_device_by_identifier"):
+        dev = dev_reg.async_get_device_by_identifier(
+            ident, config_entry_id=config_entry_id
+        )
+        return dev if isinstance(dev, dr.DeviceEntry) else None
+    dev = dev_reg.async_get_device(identifiers={ident})
+    if (
+        isinstance(dev, dr.DeviceEntry)
+        and getattr(dev, "config_entry_id", None) == config_entry_id
+    ):
+        return dev
+    return None
+
+
+def _match_configured_who1_meta(
+    platforms: Mapping[str, Any] | None,
+    domains: tuple[str, ...],
+    target_pair: tuple[str, str | None],
+    suffix: str,
+    default_manufacturer: str,
+) -> tuple[str, str, str] | None:
+    """Return ``(name, manufacturer, model)`` for the first configured WHO=1 entry in ``domains``."""
+    if not isinstance(platforms, Mapping):
+        return None
+    for dom in domains:
+        dom_cfgs = platforms.get(dom)
+        if not isinstance(dom_cfgs, Mapping):
+            continue
+        default_who = "25" if dom == "binary_sensor" else "1"
+        prefix, fallback_model = _WHO1_CO_RESIDENT_DEFAULTS[dom]
+        for cfg_key, cfg in dom_cfgs.items():
+            if not isinstance(cfg, Mapping) or str(cfg.get(CONF_WHO) or default_who) != "1":
+                continue
+            if dom == "binary_sensor":
+                raw_cls = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class")
+                if raw_cls not in (None, BinarySensorDeviceClass.MOTION, "motion"):
+                    continue
+            cfg_addr = Address.from_config(str(cfg_key), dict(cfg))
+            if _canonical_who1_pair(cfg_addr.clean_where, cfg_addr.interface) != target_pair:
+                continue
+            raw_name = cfg.get(CONF_NAME)
+            name = (
+                str(raw_name).strip()
+                if isinstance(raw_name, str) and raw_name.strip()
+                else f"{prefix} {suffix}"
+            )
+            raw_mfg = cfg.get(CONF_MANUFACTURER)
+            mfg = (
+                str(raw_mfg).strip()
+                if isinstance(raw_mfg, str) and raw_mfg.strip()
+                else default_manufacturer
+            )
+            raw_model = cfg.get(CONF_DEVICE_MODEL)
+            model = (
+                str(raw_model).strip()
+                if isinstance(raw_model, str) and raw_model.strip()
+                else fallback_model
+            )
+            return name, mfg, model
+    return None
+
+
+def resolve_who1_device_meta(
+    hass: Any,
+    gateway: Any,
+    platforms: Mapping[str, Any] | None,
+    primary: str,
+    *,
+    config_entry_id: str | None = None,
+    default_name: str,
+    default_manufacturer: str,
+    default_model: str,
+    include_motion: bool = True,
+    require_registry_co_resident: bool = False,
+) -> tuple[str, str, str]:
+    """Resolve shared WHO=1 device ``(name, manufacturer, model)`` without clobbering co-residents (#1158).
+
+    Precedence:
+    1. Configured ``light`` / ``switch`` (WHO=1) matching ``primary``'s canonical
+       ``(where, interface)``.
+    2. An existing device in Home Assistant's ``DeviceRegistry`` that hosts a
+       bus-discovered or registry-restored ``light`` / ``switch`` entity in
+       ``EntityRegistry`` (preserving its non-generic metadata, or healing a
+       previously clobbered ``Light Sensor`` / ``Motion Sensor`` device back to
+       ``Light`` / ``Switch``).
+    3. When ``include_motion`` is True, a configured ``WHO=1`` ``binary_sensor``
+       motion entry (YAML or UI ``motion_sensor`` subentry).
+    4. When ``require_registry_co_resident`` is False, an existing non-generic
+       device in ``DeviceRegistry`` (never inheriting generic ``"Illuminance ..."``
+       / ``"Light Sensor"``, or generic ``"Motion Sensor ..."`` when
+       ``include_motion`` is False), or healing a previously clobbered device
+       hosting a co-resident entity in ``EntityRegistry``.
+    5. Caller defaults (``default_name``, ``default_manufacturer``, ``default_model``).
+    """
+    target_addr = Address.from_device_id(primary)
+    target_pair = _canonical_who1_pair(target_addr.clean_where, target_addr.interface)
+    suffix = target_addr.suffix
+    primary_domains: tuple[str, ...] = ("light", "switch")
+
+    configured_primary = _match_configured_who1_meta(
+        platforms, primary_domains, target_pair, suffix, default_manufacturer
+    )
+    if configured_primary is not None:
+        return configured_primary
+
+    existing_dev: dr.DeviceEntry | None = None
+    domains_on_device: set[str] = set()
+    mac = getattr(gateway, "mac", None)
+    if isinstance(mac, str) and mac and config_entry_id:
+        zb_parts = parse_zigbee_where(
+            primary, address_family=gateway_address_family(gateway)
+        )
+        if zb_parts is not None:
+            candidate_idents: tuple[tuple[str, str], ...] = (
+                (DOMAIN, f"{mac}-zigbee-{zb_parts[0]}"),
+            )
+        else:
+            raw_ident = (DOMAIN, f"{mac}-1-{primary.removeprefix('1-')}")
+            canon_key = (
+                f"{target_pair[0]}{BUS_ROUTING}{target_pair[1]}"
+                if target_pair[1]
+                else target_pair[0]
+            )
+            canon_ident = (DOMAIN, f"{mac}-1-{canon_key}")
+            candidate_idents = (
+                (raw_ident,) if canon_ident == raw_ident else (raw_ident, canon_ident)
+            )
+        try:
+            dev_reg = dr.async_get(hass)
+            for cand_ident in candidate_idents:
+                existing_dev = _lookup_device_by_identifier(
+                    dev_reg, cand_ident, config_entry_id
+                )
+                if existing_dev is not None:
+                    break
+        except (AttributeError, KeyError, RuntimeError):
+            existing_dev = None
+
+        if existing_dev is not None:
+            try:
+                ent_reg = er.async_get(hass)
+                device_entities = er.async_entries_for_device(
+                    ent_reg, existing_dev.id, include_disabled_entities=True
+                )
+            except (AttributeError, KeyError, RuntimeError):
+                device_entities = []
+            domains_on_device = {ent.domain for ent in device_entities}
+
+    dev_name: str | None = None
+    dev_mfg = default_manufacturer
+    dev_model: str | None = None
+    if existing_dev is not None:
+        dev_name = (
+            existing_dev.name
+            if isinstance(existing_dev.name, str) and existing_dev.name
+            else None
+        )
+        dev_mfg = (
+            existing_dev.manufacturer
+            if isinstance(existing_dev.manufacturer, str) and existing_dev.manufacturer
+            else default_manufacturer
+        )
+        dev_model = (
+            existing_dev.model
+            if isinstance(existing_dev.model, str) and existing_dev.model
+            else None
+        )
+        primary_reg_dom = next(
+            (dom for dom in primary_domains if dom in domains_on_device), None
+        )
+        if primary_reg_dom is not None:
+            if dev_model not in ("Light Sensor", "Motion Sensor") and (
+                dev_name is not None or dev_model is not None
+            ):
+                return dev_name or default_name, dev_mfg, dev_model or default_model
+            prefix, fallback_model = _WHO1_CO_RESIDENT_DEFAULTS[primary_reg_dom]
+            return f"{prefix} {suffix}", dev_mfg, fallback_model
+
+    if include_motion:
+        configured_motion = _match_configured_who1_meta(
+            platforms, ("binary_sensor",), target_pair, suffix, default_manufacturer
+        )
+        if configured_motion is not None:
+            return configured_motion
+
+    if existing_dev is not None and not require_registry_co_resident:
+        is_generic_illum = dev_model == "Light Sensor" and (
+            dev_name is None or dev_name == f"Illuminance {suffix}"
+        )
+        is_generic_motion = (
+            not include_motion
+            and dev_model == "Motion Sensor"
+            and (dev_name is None or dev_name == f"Motion Sensor {suffix}")
+        )
+        if not is_generic_illum and not is_generic_motion and (
+            dev_name is not None or dev_model is not None
+        ):
+            return dev_name or default_name, dev_mfg, dev_model or default_model
+        if include_motion and "binary_sensor" in domains_on_device:
+            prefix, fallback_model = _WHO1_CO_RESIDENT_DEFAULTS["binary_sensor"]
+            return f"{prefix} {suffix}", dev_mfg, fallback_model
+
+    return default_name, default_manufacturer, default_model

@@ -10,10 +10,11 @@ import asyncio
 import collections
 import contextlib
 import itertools
+import logging
 import re
 import time
 from collections.abc import Callable, Iterable, Iterator
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import OWNd.connection.command_session as _ownd_command_session
 from homeassistant.core import HomeAssistant
@@ -121,6 +122,50 @@ NEGOTIATION_ERROR_COOLDOWN: float = 60.0
 
 class _PoolTerminated(Exception):
     """Internal signal that ``CommandWorkerPool`` shut down while waiting to negotiate."""
+
+
+class _CommandSessionLogger:
+    """Proxy for ``LOGGER`` that clarifies expected NACKs after an anonymous event reply (#1158)."""
+
+    def __init__(self, logger: Any, pool: CommandWorkerPool) -> None:
+        self._logger = logger
+        self._pool = pool
+        self.active_message: Any = None
+
+    def debug(self, msg: object, *args: object, **kwargs: Any) -> None:
+        active = self.active_message
+        if (
+            active is not None
+            and isinstance(msg, str)
+            and "Gateway rejected status request" in msg
+            and len(args) >= 3
+        ):
+            attributed_where = self._pool._claimed_in_flight_wheres.get(id(active))
+            if attributed_where is not None:
+                if args[2] == 0:
+                    self._logger.debug(
+                        "%s Status request %s ended with expected command-session NACK after "
+                        "anonymous event-session reply was attributed to %s.",
+                        args[0],
+                        args[1],
+                        attributed_where,
+                        **kwargs,
+                    )
+                else:
+                    self._logger.debug(
+                        "%s Status request %s ended with expected command-session NACK "
+                        "(%s response(s)) after anonymous event-session reply was attributed to %s.",
+                        args[0],
+                        args[1],
+                        args[2],
+                        attributed_where,
+                        **kwargs,
+                    )
+                return
+        self._logger.debug(msg, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._logger, name)
 
 
 class _PooledCommandSession(OWNCommandSession):
@@ -1862,6 +1907,7 @@ class CommandWorkerPool:
         self.sending_workers: list[asyncio.Task[None]] = []
         self._active_worker_loops: int = 0
         self._in_flight_messages: list[Any] = []
+        self._claimed_in_flight_wheres: dict[int, str | None] = {}
         self._recent_acked_dimension_requests: collections.deque[tuple[float, Any]] = (
             collections.deque(maxlen=32)
         )
@@ -2040,9 +2086,12 @@ class CommandWorkerPool:
                 matched_recent.append(token)
         if len(wheres) != 1:
             return None
+        attributed = next(iter(wheres))
         for msg in matched_in_flight:
             with contextlib.suppress(ValueError):
                 self._in_flight_messages.remove(msg)
+            if id(msg) in self._claimed_in_flight_wheres:
+                self._claimed_in_flight_wheres[id(msg)] = attributed
         for entry in matched_recent:
             with contextlib.suppress(ValueError):
                 self._recent_acked_dimension_requests.remove(entry)
@@ -2054,7 +2103,7 @@ class CommandWorkerPool:
         ):
             self._anon_reply_pause_until = 0.0
             self.send_buffer.resume_status_now()
-        return next(iter(wheres))
+        return attributed
 
     @property
     def gateway(self) -> OWNGateway:
@@ -2286,6 +2335,7 @@ class CommandWorkerPool:
             worker_id,
         )
 
+        cmd_logger = _CommandSessionLogger(LOGGER, self)
         serial_runtime = getattr(self.handler, "serial_runtime", None)
         if (
             getattr(self.handler, "is_serial_transport", False) is True
@@ -2296,13 +2346,13 @@ class CommandWorkerPool:
             _command_session = _PooledCommandSession(
                 self,
                 gateway=self.gateway,
-                logger=LOGGER,
+                logger=cast(logging.Logger, cmd_logger),
                 on_auth_error=self._on_auth_error,
             )
         else:
             _command_session = command_session_cls(
                 gateway=self.gateway,
-                logger=LOGGER,
+                logger=cast(logging.Logger, cmd_logger),
                 on_auth_error=self._on_auth_error,
             )
         cmd_logged_open = False
@@ -2552,6 +2602,12 @@ class CommandWorkerPool:
                             elif tx_who == 2:
                                 self._recent_who2_polls.clear()
                         self._in_flight_messages.append(sent_msg)
+                        track_anon_nack = (
+                            task["is_status_request"] or is_exposed
+                        ) and is_who1_anon_dim_req
+                        if track_anon_nack:
+                            cmd_logger.active_message = sent_msg
+                            self._claimed_in_flight_wheres[id(sent_msg)] = None
                         collected: Any = None
                         try:
                             send_timeout = task.get("timeout")
@@ -2591,6 +2647,9 @@ class CommandWorkerPool:
                                 )
                             raise
                         finally:
+                            if track_anon_nack:
+                                cmd_logger.active_message = None
+                                self._claimed_in_flight_wheres.pop(id(sent_msg), None)
                             done_at = time.monotonic()
                             if isinstance(written, asyncio.Future) and not written.done():
                                 setattr(
@@ -3186,6 +3245,7 @@ class CommandWorkerPool:
             self.send_buffer._in_flight_status = 0
             self.send_buffer.clear_status_pause()
         self._in_flight_messages.clear()
+        self._claimed_in_flight_wheres.clear()
         self._recent_acked_dimension_requests.clear()
         self._anon_reply_pause_until = 0.0
         self._pending_command_echoes.clear()

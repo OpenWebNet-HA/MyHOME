@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +52,7 @@ from custom_components.myhome.gateway_sessions import (
     FrameScheduler,
     _all_sending_workers_done,
     _classify_tier,
+    _CommandSessionLogger,
     _extract_target_key,
     _has_matching_dimension_reply,
     _is_cancel_item,
@@ -2043,3 +2045,138 @@ async def test_multiple_distinct_anonymous_who1_replies_dispatch_only_first(
                 await asyncio.wait_for(worker, timeout=2.0)
     finally:
         unsub()
+
+
+@pytest.mark.asyncio
+async def test_attributed_anonymous_event_reply_rewords_command_session_nack_debug_log(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reword OWNd's generic status-NACK debug line when an anonymous event reply was attributed (#1158)."""
+    gw = _make_mock_handler("00:03:50:11:58:b2")
+    gw.hass = hass
+    gw.bus_monitor = BusMonitor()
+    ready = asyncio.Event()
+    ready.set()
+    pool = CommandWorkerPool(gw, event_session_ready=ready)
+    gw._command_pool = pool
+
+    # Direct unit test of _CommandSessionLogger delegation and non-matching passthrough
+    backing_logger = MagicMock()
+    proxy_logger = _CommandSessionLogger(backing_logger, pool)
+    proxy_logger.warning("forwarded %s", "warn")
+    backing_logger.warning.assert_called_once_with("forwarded %s", "warn")
+    proxy_logger.debug("unrelated debug %s", "x")
+    backing_logger.debug.assert_called_once_with("unrelated debug %s", "x")
+
+    # End-to-end test using a real OWNCommandSession (from OWNd) inside sending_loop
+    def _make_fake_writer() -> MagicMock:
+        writer = MagicMock()
+        writer.is_closing.return_value = False
+        writer.write = MagicMock()
+        writer.drain = AsyncMock()
+        writer.close = MagicMock()
+        writer.wait_closed = AsyncMock()
+        return writer
+
+    sent_frames: list[str] = []
+    stray_on_next_dim5 = [False]
+
+    async def _fake_read_command_response(self_sess: Any, *, timeout: float | None = None) -> tuple[Any, list[Any]]:
+        raw_written = self_sess._stream_writer.write.call_args[0][0].decode()
+        sent_frames.append(raw_written)
+        if raw_written == "*#1*1015*5##":
+            # HS4659 answers *#1*0*5*3## on the event session ~150 ms after TX,
+            # attributed to 1015 BEFORE MyHomeServer1 NACKs the command session at ~2 s.
+            claimed = pool.claim_in_flight_dimension_where(1, 5, interface=None)
+            assert claimed == "1015"
+            if stray_on_next_dim5[0]:
+                stray_on_next_dim5[0] = False
+                return OWNMessage.parse("*#*0##"), [OWNEvent.parse("*1*34*1015##")]
+        elif raw_written == "*#1*1015*7##":
+            claimed = pool.claim_in_flight_dimension_where(1, 7, interface=None)
+            assert claimed == "1015"
+        elif raw_written == "*#1*1015*6##":
+            claimed = pool.claim_in_flight_dimension_where(1, 6, interface=None)
+            assert claimed == "1015"
+        # All requests end with command-session NACK (0 collected responses)
+        return OWNMessage.parse("*#*0##"), []
+
+    async def _fake_connect(self_sess: Any, *, raise_on_error: bool = False) -> dict[str, Any]:
+        self_sess._stream_reader = MagicMock()
+        self_sess._stream_writer = _make_fake_writer()
+        self_sess._connected = True
+        return {"Success": True}
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="custom_components.myhome"),
+        patch.object(_PooledCommandSession, "connect", new=_fake_connect),
+        patch.object(
+            OWNCommandSession,
+            "_read_command_response",
+            new=_fake_read_command_response,
+        ),
+    ):
+        worker = asyncio.create_task(pool.sending_loop(0))
+        try:
+            # 1. Attributed HS4659 DIM 5, DIM 7, and DIM 6 queries -> clarified DEBUG message
+            for frame in ("*#1*1015*5##", "*#1*1015*7##", "*#1*1015*6##"):
+                caplog.clear()
+                fut = await pool.send_status_request(OWNCommand.parse(frame))  # type: ignore[arg-type]
+                await asyncio.wait_for(pool.send_buffer.join(), timeout=2.0)
+                assert fut.cancelled()
+                assert getattr(fut, "_gateway_nack", False) is True
+                assert (
+                    f"Status request {frame} ended with expected command-session NACK after "
+                    "anonymous event-session reply was attributed to 1015."
+                ) in caplog.text
+                assert f"Gateway rejected status request {frame}" not in caplog.text
+                assert "Subsystem or device may not be present" not in caplog.text
+                assert pool._claimed_in_flight_wheres == {}
+
+            # 1b. Attributed DIM 5 query where a stray bus frame leaked into collected before NACK
+            caplog.clear()
+            stray_on_next_dim5[0] = True
+            fut_stray = await pool.send_status_request(OWNCommand.parse("*#1*1015*5##"))  # type: ignore[arg-type]
+            await asyncio.wait_for(pool.send_buffer.join(), timeout=2.0)
+            assert fut_stray.cancelled()
+            assert (
+                "Status request *#1*1015*5## ended with expected command-session NACK "
+                "(1 response(s)) after anonymous event-session reply was attributed to 1015."
+            ) in caplog.text
+            assert "Subsystem or device may not be present" not in caplog.text
+            assert pool._claimed_in_flight_wheres == {}
+
+            # 2. Truly silent / absent WHO=1 address -> verbatim OWNd NACK debug line preserved
+            caplog.clear()
+            fut_absent = await pool.send_status_request(OWNCommand.parse("*#1*1016*5##"))  # type: ignore[arg-type]
+            await asyncio.wait_for(pool.send_buffer.join(), timeout=2.0)
+            assert fut_absent.cancelled()
+            assert (
+                "Gateway rejected status request *#1*1016*5## (NACK, 0 response(s)). "
+                "Subsystem or device may not be present."
+            ) in caplog.text
+            assert pool._claimed_in_flight_wheres == {}
+
+            # 3. Non-WHO=1 status request NACK -> verbatim OWNd NACK debug line preserved
+            caplog.clear()
+            fut_who4 = await pool.send_status_request(OWNCommand.parse("*#4*2*20##"))  # type: ignore[arg-type]
+            await asyncio.wait_for(pool.send_buffer.join(), timeout=2.0)
+            assert fut_who4.cancelled()
+            assert (
+                "Gateway rejected status request *#4*2*20## (NACK, 0 response(s)). "
+                "Subsystem or device may not be present."
+            ) in caplog.text
+            assert pool._claimed_in_flight_wheres == {}
+        finally:
+            pool.close()
+            await asyncio.wait_for(worker, timeout=2.0)
+
+    assert sent_frames == [
+        "*#1*1015*5##",
+        "*#1*1015*7##",
+        "*#1*1015*6##",
+        "*#1*1015*5##",
+        "*#1*1016*5##",
+        "*#4*2*20##",
+    ]
