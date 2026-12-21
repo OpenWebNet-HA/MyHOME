@@ -114,6 +114,7 @@ __all__ = [
     "AVAILABILITY_GRACE",
     "BusTraceRecorder",
     "COMMAND_SESSION_IDLE_TIMEOUT",
+    "COVER_DIM10_ALL_LEVELS_FORWARDED",
     "COVER_PRE_MOVE_STOP_EMITTED",
     "COVER_PRE_MOVE_STOP_OMITTED",
     "CommandPriorityQueue",
@@ -570,6 +571,12 @@ COVER_PRE_MOVE_STOP_EMITTED = frozenset(
     {"3488", "F453", "F453AV", "F454", "F455", "F459", "F461", "H4684", "MH200", "MH200N", "MYHOMESERVER1"}
 )
 COVER_PRE_MOVE_STOP_OMITTED = frozenset({"L4686SDK", "MH201", "MH202"})
+# Gateways verified via 15-gateway firmware oracle to forward all 256 WHO 2
+# Dimension 10 levels (including 101..254 on moving states 11..14 as well as
+# stopped 10 and SHUTTER_INFO 12..15). F459, MyHomeServer1, F461, and 3488 drop
+# 101..254 on moving/stopped/INFO frames, so an advanced cover starting from
+# 102/252 emits only plain *2*1*W## / *2*2*W## on OpenWebNet.
+COVER_DIM10_ALL_LEVELS_FORWARDED = frozenset({"F454", "L4686SDK", "MH201", "MH202"})
 # Gateways confirmed to reject outbound WHO=14 actuator lock/unlock commands (*14*0/1*W##)
 # before the bus:
 # - F450 (020010): nack silent on *14*0*32##, *14*1*32##, *14*0*31#4#01##, *14*0*31#4#02##
@@ -817,6 +824,11 @@ def gateway_emits_cover_pre_move_stop(model: str | None, *, profile: Any = None)
     if key in COVER_PRE_MOVE_STOP_OMITTED:
         return False
     return None
+
+
+def gateway_forwards_all_dim10_levels(model: str | None, *, profile: Any = None) -> bool:
+    """Return True when the gateway forwards WHO 2 Dimension 10 levels 0..255 on moving frames."""
+    return _resolve_model_key(model, profile=profile) in COVER_DIM10_ALL_LEVELS_FORWARDED
 
 
 # A WHO 4 zone address: ``Z`` (0..99), ``#Z``, ``Z#N`` (actuator 0..9), each optionally behind
@@ -1526,6 +1538,15 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Whether the gateway serving WHO 2 injects an SCS STOP (120A) before UP/DOWN (1208/1209)."""
         target = self._who2_target()
         return gateway_emits_cover_pre_move_stop(
+            target.model,
+            profile=getattr(target.gateway, "profile", None),
+        )
+
+    @property
+    def forwards_all_dim10_levels(self) -> bool:
+        """Whether the gateway serving WHO 2 forwards Dimension 10 levels 101..254 on moving frames."""
+        target = self._who2_target()
+        return gateway_forwards_all_dim10_levels(
             target.model,
             profile=getattr(target.gateway, "profile", None),
         )

@@ -453,6 +453,8 @@ class MyHOMEScopeCover(MyHOMECover):
                     leader = member._tilt_follows if member._tilt_follows is not None else member
                     if id(leader) not in seen_leaders:
                         seen_leaders.add(id(leader))
+                        if leader._tilt_pulse is not None:
+                            leader._tilt_pulse.armed = False
                         leader._cancel_stop_task()
                         leader._cancel_tilt_followup(invalidate=True)
                         tilting_leaders.append((leader, leader._run_generation))
@@ -468,6 +470,7 @@ class MyHOMEScopeCover(MyHOMECover):
                 member._begin_stop(scope_where=self._full_where)
                 follower_gens.append((member, member._run_generation))
             else:
+                member._protective_tilt = None
                 member._clear_scope_run_window()
                 member._cancel_stop_task()
                 member._cancel_tilt_followup(invalidate=True)
@@ -993,12 +996,12 @@ class MyHOMEScopeCover(MyHOMECover):
                 )
                 member._publish_state()
 
-    def _abort_tilt(self) -> None:
-        super()._abort_tilt()
+    def _abort_tilt(self, *, cancel_followup: bool = True) -> None:
+        super()._abort_tilt(cancel_followup=cancel_followup)
         followers, self._pulse_followers = self._pulse_followers, []
         for member in followers:
             if member._tilt_follows is self and member._is_tilting:
-                member._abort_tilt()
+                member._abort_tilt(cancel_followup=cancel_followup)
 
     async def async_stop_cover_tilt(self, **kwargs: Any) -> None:
         self._next_fan_out_generation()
