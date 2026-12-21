@@ -449,7 +449,7 @@ class MyHOMEScopeCover(MyHOMECover):
         tilting_leaders: list[tuple[MyHOMECover, int, str | None, Any]] = []
         fallback_targets: list[tuple[MyHOMECover, int, str | None, Any]] = []
         protected_members = [
-            (m, prot) for m in self._members() if (prot := m._active_protection()) is not None
+            (m, prot) for m in self._members() if (prot := m._owed_protection()) is not None
         ]
         seen_leaders: set[int] = set()
         for member in self._members():
@@ -473,7 +473,7 @@ class MyHOMEScopeCover(MyHOMECover):
                     and not m_pulse.is_committed
                     and (m_dir := m_pulse.protective_direction()) is not None
                 ):
-                    fallback_targets.append((member, member._run_generation, m_dir, None))
+                    fallback_targets.append((member, member._run_generation, m_dir, m_pulse))
             elif not member._advanced and not member._calibrating:
                 if member._is_scope_excluded() and not (
                     member._attr_is_opening or member._attr_is_closing
@@ -486,7 +486,7 @@ class MyHOMEScopeCover(MyHOMECover):
                 # protective point STOP until the broadcast STOP is actually delivered.
                 member._begin_stop(
                     scope_where=self._full_where,
-                    clear_protective=member._active_protection() is None,
+                    clear_protective=member._owed_protection() is None,
                 )
                 follower_gens.append((member, member._run_generation))
             else:
@@ -495,6 +495,13 @@ class MyHOMEScopeCover(MyHOMECover):
                 member._cancel_tilt_followup(invalidate=True, propagate_scope=False)
         for leader, leader_gen, _, _ in tilting_leaders:
             leader._pulse_stop_inflight_gen = leader_gen
+
+        def _stop_members_individually() -> None:
+            for target, t_gen, t_dir, t_pulse in fallback_targets:
+                target._arm_fallback_protective_stop(t_gen, t_dir, t_pulse)
+            for member in self._members():
+                member._rearm_undelivered_protection()
+
         try:
             try:
                 written = await self._async_stop(**kwargs)
@@ -502,16 +509,15 @@ class MyHOMEScopeCover(MyHOMECover):
                 for member, m_gen in follower_gens:
                     if member._run_generation == m_gen:
                         member._end_echo_window()
-                for target, t_gen, t_dir, t_pulse in fallback_targets:
-                    target._arm_fallback_protective_stop(t_gen, t_dir, t_pulse)
+                _stop_members_individually()
                 raise
             if protected_members:
                 def _clear_protected(fut: asyncio.Future[Any] | None = None) -> None:
                     if fut is not None and (fut.cancelled() or fut.exception() is not None):
                         return
                     for member, prot in protected_members:
-                        if member._protective_tilt is prot:
-                            member._protective_tilt = None
+                        if member._owed_protection() is prot:
+                            member._clear_protection()
 
                 if isinstance(written, asyncio.Future) and not written.done():
                     written.add_done_callback(_clear_protected)
@@ -527,11 +533,10 @@ class MyHOMEScopeCover(MyHOMECover):
                     if isinstance(written, asyncio.Future) and not written.done():
                         leader._pulse_stop_written = written
                     leader._settle_pulse_on_write(written, leader_gen, not_before)
-            if fallback_targets and isinstance(written, asyncio.Future):
+            if isinstance(written, asyncio.Future):
                 def _fallback_on_failure(fut: asyncio.Future[Any]) -> None:
                     if fut.cancelled() or fut.exception() is not None:
-                        for target, t_gen, t_dir, t_pulse in fallback_targets:
-                            target._arm_fallback_protective_stop(t_gen, t_dir, t_pulse)
+                        _stop_members_individually()
 
                 if written.done():
                     _fallback_on_failure(written)
@@ -975,6 +980,8 @@ class MyHOMEScopeCover(MyHOMECover):
 
     def _end_pulse_for_takeover(self) -> None:
         """A scope curtain or level frame takes over every member's running slat pulse and claim."""
+        # Ending our own pulse settles its followers, which then look idle below.
+        self._release_member_protection()
         super()._end_pulse_for_takeover()
         for member in self._members():
             was_tilting = member._is_tilting
@@ -982,13 +989,20 @@ class MyHOMEScopeCover(MyHOMECover):
                 member._cancel_stop_task()
             if (
                 was_tilting
-                or member._protective_tilt is not None
+                or member._owed_protection() is not None
                 or member._pulse_ended_at is not None
                 or member._tilt_followup_task is not None
             ):
                 member._end_pulse_for_takeover()
                 if was_tilting:
                     member._publish_state()
+
+    def _release_member_protection(self) -> None:
+        """No STOP owed to a member's earlier pulse may halt what the scope frame starts."""
+        for member in self._members():
+            if member._tilt_follows is self or member._owed_protection() is not None:
+                member._run_generation += 1
+                member._clear_protection()
 
     def _pulse_started(self) -> None:
         for member in self._pulse_followers:

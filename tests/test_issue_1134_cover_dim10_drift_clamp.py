@@ -8,7 +8,7 @@ import time
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
@@ -29,6 +29,7 @@ from custom_components.myhome.cover import (
 from custom_components.myhome.cover_motion import resolve_tilt_geometry
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.gateway_sessions import CommandWorkerPool, FrameScheduler
+from custom_components.myhome.router import FrameRouter
 from custom_components.myhome.where_grammar import automation_dim10_info
 from tests.mock_gateway_harness import MockGatewayHarness
 from tests.test_cover_auto_detect_dim10 import MAC, _get_cover_entity, _make_entry, _setup_entry
@@ -3494,16 +3495,13 @@ def test_pulse_clock_aligns_cover_scope_and_gateway_sessions(pulse_clock):
     assert pulse_clock.time() == 1000.0
 
 
-@pytest.mark.parametrize("advanced", [True, False])
+@pytest.mark.parametrize(("advanced", "with_dim10"), [(True, False), (True, True), (False, False)])
 @pytest.mark.parametrize("multi_member", [False, True])
 @pytest.mark.parametrize("mirror", [False, True])
-@pytest.mark.parametrize("with_dim10", [False, True])
 async def test_revoked_scope_reversal_external_keypad_cancels_fallback_stop(
     hass, pulse_clock, advanced, multi_member, mirror, with_dim10
 ):
     """H2-ext (1): Revoked unsent U5/D5 must not confirm external keypad on 52."""
-    if with_dim10 and not advanced:
-        return
     primary = _handler(hass, "F454")
     standby = _FakeGateway("F461")
     m52 = _build_timed_cover(
@@ -3732,3 +3730,511 @@ async def test_revoked_scope_reversal_controls_keep_protection_and_handover(
         _cleanup_cover(m52)
         _cleanup_cover(m53)
         _cleanup_cover(scope)
+
+
+Q54, Q55 = "*#2*54*10##", "*#2*55*10##"
+
+
+class _RevokedReversal:
+    """Point pulses in area 5, a blocked Q, and an area reversal revoked by an explicit S5.
+
+    ``tx`` is what reaches either gateway's wire. Frames come in through a FrameRouter with the
+    production subscription order: the area cover first, then its members.
+    """
+
+    def __init__(self, hass, clock, *, advanced=(True, True), mirror=False, echo=True) -> None:
+        self.clock, self.echo = clock, echo
+        self.prior, self.reverse = (1, 2) if mirror else (2, 1)
+        self.primary, self.standby = _handler(hass, "F454"), _handler(hass, "F461", 2)
+        self.members = [
+            _build_timed_cover(
+                hass, self.primary, where=where, advanced=native, position=50, slat_tilt=True, slat_time=1.2
+            )
+            for where, native in zip(("52", "53"), advanced, strict=False)
+        ]
+        for member in self.members:
+            member._attr_current_cover_tilt_position = 50
+        self.scope = _make_scope_cover(hass, self.primary, "5", self.members, slat_tilt=True, slat_time=1.2)
+        self.router = FrameRouter()
+        for cover in (self.scope, *self.members):
+            self.router.subscribe("2", [cover._full_where], cover.handle_event)
+        self.tx: list[str] = []
+        self.q_release = asyncio.Event()
+
+    @staticmethod
+    def frame(what: int, where: str) -> str:
+        return f"*2*{what}*{where}##"
+
+    def receive(self, *frames: str, step: float = 0.02) -> None:
+        """Publish bus frames ``step`` seconds apart; an area frame reaches its members too."""
+        for raw in frames:
+            self.clock.now += step
+            message = _parse_event(raw)
+            keys = [str(message.where)]
+            if keys == ["5"]:
+                keys += [member._full_where for member in self.members]
+            self.router.publish("2", keys, message)
+
+    async def _transmit(self, message, **_kwargs):
+        frame = str(message)
+        self.tx.append(frame)
+        if frame in (Q54, Q55):
+            await self.q_release.wait()
+        elif self.echo and frame in [self.frame(self.prior, m._full_where) for m in self.members]:
+            self.receive(frame, step=0.0)
+        return []
+
+    @staticmethod
+    async def tilt(cover, what: int) -> None:
+        await (cover.async_open_cover_tilt() if what == 1 else cover.async_close_cover_tilt())
+
+    async def block(self) -> None:
+        """Hold both workers on a status read of another point."""
+        self.q_release.clear()
+        self.sent_before = len(self.tx)
+        await self.primary.send_status_request(OWNAutomationCommand.get_shutter_status("54"))
+        await self.standby.send_status_request(OWNAutomationCommand.get_shutter_status("55"))
+        async with asyncio.timeout(1):
+            while not {Q54, Q55} <= set(self.tx[self.sent_before :]):
+                await asyncio.sleep(0)
+        self.tx = [frame for frame in self.tx if frame not in (Q54, Q55)]
+        self.sent_before = len(self.tx)
+
+    async def __aenter__(self):
+        self._patch = patch("custom_components.myhome.gateway.OWNCommandSession")
+        session = self._patch.start().return_value
+        session.connect = AsyncMock(return_value={"Success": True})
+        session.close = AsyncMock()
+        session.send = AsyncMock(side_effect=self._transmit)
+        self.loops = [asyncio.create_task(gw.sending_loop(0)) for gw in (self.primary, self.standby)]
+        for member in self.members:
+            await self.tilt(member, self.prior)
+        await self.block()
+        assert self.tx == [self.frame(self.prior, m._full_where) for m in self.members]
+        return self
+
+    async def revoke(self) -> None:
+        """Queue the area reversal behind Q, then stop the area before it is written."""
+        await self.tilt(self.scope, self.reverse)
+        pulse = self.scope._tilt_pulse
+        await self.scope.async_stop_cover()
+        assert not pulse() and not pulse.is_sent
+
+    def expose_standby(self) -> None:
+        self.primary._get_standby_gateway = lambda: self.standby
+        self.primary._evaluate_failover = MagicMock()
+        self.primary.is_connected = False
+
+    async def settle(self) -> None:
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    async def fail(self, mode: str) -> None:
+        """End the queued S5 without delivery; the callbacks run before returning."""
+        if mode == "standby":
+            self.expose_standby()
+            self.primary._command_pool.stop_after_auth_refusal()
+        else:
+            self.scope._last_stop_written.cancel()
+        await self.settle()
+
+    async def drain(self) -> list[str]:
+        """Release both workers; return what they wrote after the blocking reads."""
+        self.q_release.set()
+        await self.settle()
+        for gateway in (self.primary, self.standby):
+            if not gateway._command_pool._auth_refused:
+                gateway.send_buffer.put_nowait(None)
+        await asyncio.wait_for(asyncio.gather(*self.loops), 2)
+        return self.tx[self.sent_before :]
+
+    async def __aexit__(self, *_exc) -> None:
+        self.q_release.set()
+        for task in self.loops:
+            task.cancel()
+        await asyncio.gather(*self.loops, return_exceptions=True)
+        self._patch.stop()
+        for cover in (*self.members, self.scope):
+            _cleanup_cover(cover)
+
+
+def _pre_move(prior: int, raw: int | None, where: str = "52") -> list[str]:
+    """F454's sequence for a written direction; timed blinds relay no Dimension 10."""
+    return [
+        f"*2*1000#0*{where}##",
+        *([_dim(where, raw)] if raw is not None else []),
+        f"*2*1000#{prior}*{where}##",
+        f"*2*0*{where}##",
+        *([_dim(where, raw, 10 + prior)] if raw is not None else []),
+        f"*2*{prior}*{where}##",
+    ]
+
+
+@pytest.mark.parametrize("advanced", [(True, True), (False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(("mirror", "failure"), [(False, "standby"), (True, "cancel")])
+@pytest.mark.parametrize("order", ["takeover_first", "failure_first"])
+@pytest.mark.parametrize("burst", ["plain", "f454", "stop_then_move"])
+async def test_external_area_movement_revokes_every_member_fallback(
+    hass, pulse_clock, advanced, mirror, failure, order, burst
+):
+    """R5-1: The area cover sees *2*1*5## first; no member may STOP the external run afterwards."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=advanced, mirror=mirror) as rig:
+        await rig.revoke()
+        pulse_clock.now += 0.24
+        if order == "failure_first":
+            await rig.fail(failure)
+        move = rig.frame(rig.reverse, "5")
+        rig.receive(*{
+            "plain": [move],
+            "f454": ["*2*1000#0*5##", f"*2*1000#{rig.reverse}*5##", "*2*0*5##", move],
+            "stop_then_move": ["*2*0*5##", move],
+        }[burst])
+        if order == "takeover_first":
+            await rig.fail(failure)
+        assert await rig.drain() == []
+
+
+@pytest.mark.parametrize("failure", ["raises", "already_cancelled"])
+@pytest.mark.parametrize("advanced", [(True, True), (True, False), (False, True)])
+async def test_external_area_movement_during_failed_area_stop_enqueue(hass, pulse_clock, failure, advanced):
+    """R5-1: The takeover lands inside S5's send(), which then raises or returns a cancelled Future."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=advanced) as rig:
+        await rig.tilt(rig.scope, rig.reverse)
+        real_send = rig.primary.send
+
+        async def send(command, **kwargs):
+            if str(command) != "*2*0*5##":
+                return await real_send(command, **kwargs)
+            rig.receive("*2*1*5##")
+            if failure == "raises":
+                raise HomeAssistantError("S5 enqueue failed")
+            written = asyncio.get_running_loop().create_future()
+            written.cancel()
+            return written
+
+        rig.primary.send = send
+        if failure == "raises":
+            with pytest.raises(HomeAssistantError):
+                await rig.scope.async_stop_cover()
+        else:
+            await rig.scope.async_stop_cover()
+        assert await rig.drain() == []
+
+
+@pytest.mark.parametrize("advanced", [(True, True), (True, False)])
+async def test_own_area_run_revokes_every_member_fallback(hass, pulse_clock, advanced):
+    """R5-1: Our own area run queued behind the failed S5 must not be stopped member by member."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=advanced) as rig:
+        await rig.revoke()
+        area_stop = rig.scope._last_stop_written
+        run = asyncio.create_task(rig.scope.async_open_cover())
+        await rig.settle()
+        area_stop.cancel()
+        await rig.settle()
+        assert await rig.drain() == ["*2*1*5##"]
+        await asyncio.wait_for(run, 1)
+
+
+async def test_external_point_movement_keeps_sibling_fallback(hass, pulse_clock):
+    """R5-1 control: a keypad on 52 alone leaves 53's obligation to stop."""
+    async with _RevokedReversal(hass, pulse_clock) as rig:
+        await rig.revoke()
+        rig.receive(UP)
+        await rig.fail("standby")
+        assert await rig.drain() == ["*2*0*53##"]
+
+
+@pytest.mark.parametrize(
+    ("advanced", "raw", "queued", "split"),
+    [
+        (advanced, raw, queued, split)
+        for advanced, raw in ((True, 50), (True, 102), (True, 252), (False, None))
+        for queued in range(3)
+        for split in range(queued, len(_pre_move(2, raw)) + 1)
+    ],
+)
+@pytest.mark.parametrize(("mirror", "failure"), [(False, "standby"), (True, "cancel")])
+async def test_delayed_predecessor_pre_move_sequence_keeps_fallback(
+    hass, pulse_clock, advanced, raw, queued, split, mirror, failure
+):
+    """R5-2 / R5-3: S5 fails after ``split`` frames of the written pulse's own F454 sequence.
+
+    The first ``queued`` of them arrive before the area reversal is even requested.
+    """
+    async with _RevokedReversal(hass, pulse_clock, advanced=(advanced,), mirror=mirror, echo=False) as rig:
+        (member,) = rig.members
+        frames = _pre_move(rig.prior, raw)
+        rig.receive(*frames[:queued])
+        await rig.revoke()
+        rig.receive(*frames[queued:split])
+        assert member._is_tilting
+        await rig.fail(failure)
+        rig.receive(*frames[split:])
+        assert not member._is_tilting
+        assert await rig.drain() == [STOP]
+        if raw is not None:
+            assert member.current_cover_position == {50: 50, 102: 100, 252: 0}[raw]
+
+
+@pytest.mark.parametrize(
+    "retaps", [[], [("52", 1)], [("5", 1), ("52", 1)], [("5", 1), ("5", 2)], [("5", 2)]],
+    ids=["none", "U", "U5-U", "U5-D5", "D5"],
+)
+@pytest.mark.parametrize(
+    ("advanced", "raw", "split"),
+    [(advanced, raw, split) for advanced, raw in ((True, 102), (True, 252), (False, None))
+     for split in range(len(_pre_move(2, raw)) + 1)],
+)
+async def test_replacement_chain_keeps_the_written_predecessor_stop(hass, pulse_clock, retaps, advanced, raw, split):
+    """R5-2 / R5-3: DOWN is written; whatever was queued behind it, a failed S5 leaves 52 a STOP."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=(advanced,), echo=False) as rig:
+        for where, what in retaps:
+            await rig.tilt(rig.scope if where == "5" else rig.members[0], what)
+        await rig.scope.async_stop_cover()
+        frames = _pre_move(rig.prior, raw)
+        rig.receive(*frames[:split])
+        await rig.fail("cancel")
+        rig.receive(*frames[split:])
+        assert await rig.drain() == [STOP]
+
+
+@pytest.mark.parametrize("advanced", [True, False])
+@pytest.mark.parametrize("split", range(5))
+async def test_area_command_written_under_a_point_retap_is_the_predecessor(hass, pulse_clock, advanced, split):
+    """R5-2 / R5-3: D written, U5 queued, D queued; U5 is written, so its sequence is the late one."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=(advanced,)) as rig:
+        await rig.tilt(rig.scope, rig.reverse)
+        area = rig.scope._tilt_pulse
+        await rig.tilt(rig.members[0], rig.prior)
+        assert area()  # the worker's last check before it writes U5
+        await rig.scope.async_stop_cover()
+        frames = _pre_move(rig.reverse, None, "5")
+        rig.receive(*frames[:split])
+        await rig.fail("cancel")
+        rig.receive(*frames[split:])
+        assert await rig.drain() == [STOP]
+
+
+@pytest.mark.parametrize("advanced", [True, False])
+@pytest.mark.parametrize(("mirror", "failure"), [(False, "standby"), (True, "cancel")])
+@pytest.mark.parametrize("when", ["revoked", "protected"])
+@pytest.mark.parametrize(
+    "external",
+    ["lone_stop", "reverse_translation", "reverse_burst", "area_burst", "second_stop", "expired", "confirmed"],
+)
+async def test_external_frames_are_not_predecessor_pre_move(
+    hass, pulse_clock, advanced, mirror, failure, when, external
+):
+    """R5-2 / R5-3 control: anything but the predecessor's one paired STOP is a keypad."""
+    confirmed = external == "confirmed"
+    async with _RevokedReversal(hass, pulse_clock, advanced=(advanced,), mirror=mirror, echo=confirmed) as rig:
+        await rig.revoke()
+        if when == "protected":
+            await rig.fail(failure)
+        if external == "expired":
+            pulse_clock.now += rig.members[0]._echo_window
+        reverse = f"*2*1000#{rig.reverse}*52##"
+        rig.receive(*{
+            "lone_stop": [STOP],
+            "reverse_translation": [PREAMBLE, reverse],
+            "reverse_burst": [PREAMBLE, reverse, STOP, rig.frame(rig.reverse, "52")],
+            "area_burst": ["*2*1000#0*5##", "*2*0*5##", rig.frame(rig.reverse, "5")],
+            "second_stop": [PREAMBLE, STOP, STOP],
+            "expired": [PREAMBLE, STOP],
+            "confirmed": [PREAMBLE, STOP],
+        }[external])
+        if when == "revoked":
+            await rig.fail(failure)
+        assert await rig.drain() == []
+
+
+@pytest.mark.parametrize("failure", ["standby", "cancel"])
+@pytest.mark.parametrize("unclaimed", ["lone_level", "second_level", "poll"])
+async def test_other_stopped_levels_still_stop_the_predecessor_once(hass, pulse_clock, failure, unclaimed):
+    """R5-2 control: a poll, a lone level or a second one is no pre-move STOP; 52 is stopped once."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=(True,), echo=False) as rig:
+        (member,) = rig.members
+        await rig.revoke()
+        rig.receive(*{"lone_level": [], "second_level": [PREAMBLE, _dim("52", 102)], "poll": [PREAMBLE]}[unclaimed])
+        assert member._is_tilting
+        if unclaimed == "poll":
+            await rig.fail(failure)
+        level = _parse_event(_dim("52", 70))
+        level._from_status_request = unclaimed == "poll"
+        member.handle_event(level)
+        assert member.current_cover_position == 70
+        if unclaimed != "poll":
+            await rig.fail(failure)
+        assert await rig.drain() == [STOP]
+
+
+async def test_area_takeover_leaves_a_members_own_pulse_running(hass, pulse_clock):
+    """R5-1 control: the area cover gives way, but a member no longer following it keeps its STOP."""
+    gateway = _FakeGateway("F454")
+    member = _build_timed_cover(hass, gateway, where="52", advanced=True, position=50, slat_tilt=True, slat_time=1.2)
+    member._attr_current_cover_tilt_position = 50
+    scope = _make_scope_cover(hass, gateway, "5", [member], slat_tilt=True, slat_time=1.2)
+    try:
+        await scope.async_open_cover_tilt()
+        await member.async_close_cover_tilt()
+        assert scope._is_tilting and member._tilt_follows is None and member._tilt_pulse()
+        gateway.deliveries[-1][1].set_result(pulse_clock.now)
+        _receive(member, DOWN)
+        timer, generation = member._stop_task, member._run_generation
+        _receive(scope, "*2*2*5##")
+        assert not scope._is_tilting
+        assert member._is_tilting and member._run_generation == generation
+        pulse_clock.now += member._tilt_duration
+        await asyncio.wait_for(timer, 1)
+        assert gateway.deliveries[-1][0] == STOP
+    finally:
+        _cleanup_cover(member)
+        _cleanup_cover(scope)
+
+
+@pytest.mark.parametrize("advanced", [True, False])
+@pytest.mark.parametrize("failure", ["standby", "cancel"])
+@pytest.mark.parametrize("split", range(5))
+async def test_delayed_area_predecessor_pre_move_keeps_fallback(hass, pulse_clock, advanced, failure, split):
+    """R5-2 / R5-3: The written predecessor can be the area's own pulse, relayed on WHERE 5."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=(advanced,), echo=False) as rig:
+        # Replace the point pulse with a written area pulse in the same direction.
+        rig.q_release.set()
+        await rig.members[0].async_stop_cover()
+        await rig.tilt(rig.scope, rig.prior)
+        await rig.block()
+        assert rig.tx[-1] == "*2*2*5##"
+        await rig.revoke()
+        frames = _pre_move(rig.prior, None, "5")
+        rig.receive(*frames[:split])
+        await rig.fail(failure)
+        rig.receive(*frames[split:])
+        assert await rig.drain() == [STOP]
+
+
+@pytest.mark.parametrize("raw", [102, 252])
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("route", ["failover", "swapped"])
+async def test_queued_point_and_area_stops_move_to_the_standby(hass, pulse_clock, raw, mirror, route):
+    """R5-4 (1): The primary refuses [S52, S5]; the standby still stops 52, once."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=(True,), mirror=mirror, echo=False) as rig:
+        (member,) = rig.members
+        await rig.tilt(rig.scope, rig.reverse)
+        rig.receive(PREAMBLE, _dim("52", raw))
+        await rig.settle()
+        # A level against the written direction withdraws the queued reversal and arms S52 at once;
+        # one along it is that pulse's own, and S52 is owed only when S5 fails.
+        assert (member._active_protection() is not None) is ((raw == 102) is not mirror)
+        await rig.scope.async_stop_cover()
+        if route == "swapped":
+            rig.scope._gateway_handler = member._gateway_handler = rig.standby
+            rig.primary._command_pool.stop_after_auth_refusal()
+        else:
+            await rig.fail("standby")
+        assert await rig.drain() == [STOP]
+        assert member._protective_tilt is None
+
+
+async def _refuse_point_reversal(rig):
+    """The running pulse is confirmed; INFO 14 withdraws its queued reversal and arms S52."""
+    await rig.tilt(rig.members[0], rig.reverse)
+    rig.receive(_dim("52", 50, info=14))
+    await rig.settle()
+    assert rig.members[0]._active_protection() is not None
+
+
+@pytest.mark.parametrize("advanced", [True, False])
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("area_stop", [True, False])
+@pytest.mark.parametrize("takeover", [False, True])
+async def test_protective_stop_is_requeued_on_the_standby(hass, pulse_clock, advanced, mirror, area_stop, takeover):
+    """R5-4 (2): INFO 14 arms S52; the primary refuses it, alone or with S5 queued behind."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=(advanced,), mirror=mirror) as rig:
+        await _refuse_point_reversal(rig)
+        if area_stop:
+            await rig.scope.async_stop_cover()
+        rig.expose_standby()
+        rig.primary._command_pool.stop_after_auth_refusal()
+        if takeover:
+            rig.receive(rig.frame(rig.reverse, "52"))
+        assert await rig.drain() == ([] if takeover else [STOP])
+        assert rig.members[0]._protective_tilt is None
+
+
+@pytest.mark.parametrize("advanced", [True, False])
+@pytest.mark.parametrize("event", ["none", "movement", "stop", "asked_later", "delivered", "raises"])
+async def test_area_stop_failure_rearms_an_undelivered_protective_stop(hass, pulse_clock, advanced, event):
+    """R5-4 (3): S52 died before any route was usable; S5 then fails with the standby up."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=(advanced,)) as rig:
+        (member,) = rig.members
+        sent: dict[str, asyncio.Future[float]] = {}
+        real_send = rig.primary.send
+
+        async def hold(command, **_kwargs):
+            sent[str(command)] = asyncio.get_running_loop().create_future()
+            return sent[str(command)]
+
+        rig.primary.send = hold
+        await _refuse_point_reversal(rig)
+        if event not in ("asked_later", "raises"):
+            await rig.scope.async_stop_cover()
+        if event == "delivered":
+            sent[STOP].set_result(pulse_clock.now)
+        else:
+            sent[STOP].cancel()
+        await rig.settle()
+        assert member._protective_tilt is None
+        if event == "movement":
+            rig.receive(rig.frame(rig.reverse, "52"))
+        elif event == "stop":
+            rig.receive(STOP)
+        elif event == "asked_later":
+            await rig.scope.async_stop_cover()  # S5 is asked for only after S52 was lost
+        rig.primary.send = real_send
+        rig.expose_standby()
+        if event == "raises":
+            put = rig.standby.send_buffer.put
+            rig.standby.send_buffer.put = AsyncMock(side_effect=[OSError("S5 enqueue failed"), DEFAULT], wraps=put)
+            with pytest.raises(OSError, match="S5 enqueue failed"):
+                await rig.scope.async_stop_cover()
+        else:
+            sent["*2*0*5##"].cancel()
+        await rig.settle()
+        assert await rig.drain() == ([STOP] if event in ("none", "asked_later", "raises") else [])
+
+
+@pytest.mark.parametrize("end", ["fails_twice", "unload", "send_raises", "standby_refused"])
+async def test_protective_stop_retries_only_once(hass, pulse_clock, end):
+    """R5-4 (4): One retry on another healthy route; a second failure or an unload ends it."""
+    async with _RevokedReversal(hass, pulse_clock, advanced=(True,)) as rig:
+        (member,) = rig.members
+        attempts: list[tuple[str, asyncio.Future[float]]] = []
+
+        async def send(command, **_kwargs):
+            target = rig.primary._peek_failover_target(command) or rig.primary
+            attempts.append((target.name, asyncio.get_running_loop().create_future()))
+            if end == "send_raises" and target is rig.primary:
+                rig.expose_standby()
+                raise OSError("enqueue failed")
+            return attempts[-1][1]
+
+        await rig.tilt(member, rig.reverse)
+        rig.primary.send = send
+        rig.receive(_dim("52", 50, info=14))
+        await rig.settle()
+        if end != "send_raises":
+            rig.expose_standby()
+            member._unloading = end == "unload"
+            rig.standby._command_pool._auth_refused = end == "standby_refused"
+            attempts[0][1].cancel()
+            await rig.settle()
+        if end in ("unload", "standby_refused"):
+            assert [name for name, _ in attempts] == ["F454 Gateway"]
+        else:
+            assert [name for name, _ in attempts] == ["F454 Gateway", "F461 Gateway"]
+            assert member._active_protection() is not None
+            rig.primary.is_connected = True  # the first route is back when the retry fails
+            attempts[1][1].cancel()
+            await rig.settle()
+            assert len(attempts) == 2
+        assert member._protective_tilt is None
