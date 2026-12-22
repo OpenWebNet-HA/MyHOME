@@ -2744,7 +2744,7 @@
 </div>
 <hr />
 <h2 id="current-delivery-status-v210-stable-on-master">🗺️ Current Delivery Status (v2.1.0 Stable on <code>master</code>)<a class="headerlink" href="#current-delivery-status-v210-stable-on-master" title="Permanent link">&para;</a></h2>
-<p>The major architectural milestones originally planned across Phases 1 through 4 shipped across <strong><code>v2.0.0</code> – <code>v2.0.4</code></strong>, and <strong><code>v2.1.0</code></strong> on <code>master</code> (pinned to <code>OWNd==2.1.0</code>) delivers the dedicated <strong>MyHOME Administration Sidepanel</strong>, <strong>Native Intercom (<code>MEDIA_ANNOUNCE</code> / <code>myhome.announce</code>) &amp; <code>WHO = 22</code>-only Room Audio Zones</strong>, <strong>USB/Serial OpenZigBee Gateways (<code>BTicino 3578</code> / <code>Legrand 088328</code>)</strong>, <strong><code>WHO = 18</code> <code>F522</code>/<code>F523</code> Load Control</strong>, <strong><code>WHO = 4</code> Central-Unit &amp; Dial Hardening</strong>, <strong>Firmware-Aware <code>WHO = 1</code> Area Discovery</strong>, and <strong>Read-Only Gateway Capability Probing</strong> — all validated with <strong>100% statement test coverage</strong>.</p>
+<p>The major architectural milestones originally planned across Phases 1 through 4 shipped across <strong><code>v2.0.0</code> – <code>v2.0.4</code></strong>, and <strong><code>v2.1.0</code></strong> on <code>master</code> (shipped with <code>OWNd 2.1.0</code>) delivers the dedicated <strong>MyHOME Administration Sidepanel</strong>, <strong>Native Intercom (<code>MEDIA_ANNOUNCE</code> / <code>myhome.announce</code>) &amp; <code>WHO = 22</code>-only Room Audio Zones</strong>, <strong>USB/Serial OpenZigBee Gateways (<code>BTicino 3578</code> / <code>Legrand 088328</code>)</strong>, <strong><code>WHO = 18</code> <code>F522</code>/<code>F523</code> Load Control</strong>, <strong><code>WHO = 4</code> Central-Unit &amp; Dial Hardening</strong>, <strong>Firmware-Aware <code>WHO = 1</code> Area Discovery</strong>, and <strong>Read-Only Gateway Capability Probing</strong> — all validated with <strong>100% statement test coverage</strong>.</p>
 <pre class="mermaid"><code>gantt
     title MyHOME Integration Status &amp; Roadmap
     dateFormat  YYYY-MM-DD
@@ -2848,7 +2848,7 @@
 <tr>
 <td><strong>Standalone Protocol Engine (P1)</strong></td>
 <td>Core</td>
-<td>✅ <strong>Shipped</strong> (<code>OWNd==2.1.0</code>)</td>
+<td>✅ <strong>Shipped</strong> (<code>OWNd==2.1.1</code>)</td>
 <td>Fully decoupled, strongly typed async engine on PyPI; supports legacy clear-text, numeric, and modern HMAC-SHA1 / HMAC-SHA256 session handshakes plus firmware-aware gateway profiles (including <code>3488</code> and <code>3578</code>).</td>
 </tr>
 <tr>
@@ -3038,7 +3038,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <li>
 <p><strong>Platinum Tier</strong>:</p>
 <ul>
-<li><code>async-dependency</code>: Zero blocking network calls; standalone asynchronous client engine (<code>OWNd==2.1.0</code>) on PyPI.</li>
+<li><code>async-dependency</code>: Zero blocking network calls; standalone asynchronous client engine (<code>OWNd==2.1.1</code>) on PyPI.</li>
 <li><code>clean-separation</code>: OWNd engine imports zero Home Assistant symbols and runs independently on Linux/Windows/macOS.</li>
 </ul>
 </li>
@@ -3051,7 +3051,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <!-- ROADMAP_COVERAGE_MERMAID_START -->
 <pre class="mermaid"><code>graph TD
     subgraph Gateways["🏛️ Gateways &amp; Transports"]
-        GW_MHS1["🟢 MyHomeServer1&lt;br/&gt;(59 captures · 8,689 rx)"]
+        GW_MHS1["🟢 MyHomeServer1&lt;br/&gt;(61 captures · 8,706 rx)"]
         GW_F454["🟢 F454&lt;br/&gt;(28 captures · 4,882 rx)"]
         GW_F455["🟢 F455&lt;br/&gt;(17 captures · 823 rx)"]
         GW_F459["🟢 F459&lt;br/&gt;(2 captures · 2,052 rx)"]
@@ -3069,7 +3069,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
     end
 
     subgraph Subsystems["⚙️ Protocol Subsystems &amp; Edge Scenarios"]
-        SUB_LIGHT["🟢 Lighting &amp; Dimmers (WHO 1)&lt;br/&gt;(6,658 rx · 97 captures)"]
+        SUB_LIGHT["🟢 Lighting &amp; Dimmers (WHO 1)&lt;br/&gt;(6,668 rx · 99 captures)"]
         SUB_DALI["🟢 DALI DT8 &amp; HSV (WHO 1)&lt;br/&gt;(18 rx · 2 captures)"]
         SUB_TIMER["🟢 DIN Bus Timers (WHO 1)&lt;br/&gt;(8 rx · 5 captures)"]
         SUB_GRP["🟢 Lighting Groups (WHO 1)&lt;br/&gt;(39 rx · 11 captures)"]
@@ -3155,7 +3155,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>MyHomeServer1 (MHS1)</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">59 physical captures (8,689 <code>rx</code> frames; <code>WHO = 1, 2, 4, 7, 8, 9, 13, 14, 15, 18, 22, 25, 1000, 1001, 1013</code>) — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/who4_four_gateways_2026_11_18/</code></td>
+<td style="text-align: left;">61 physical captures (8,706 <code>rx</code> frames; <code>WHO = 1, 2, 4, 7, 8, 9, 13, 14, 15, 18, 22, 25, 1000, 1001, 1013</code>) — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/who4_four_gateways_2026_11_18/</code></td>
 <td style="text-align: left;"><em>None needed — cloud/local hybrid gateway plant active in CI.</em></td>
 </tr>
 <tr>
@@ -3263,7 +3263,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>Lighting (WHO = 1) — Relays &amp; Dimmers</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">6,658 physical <code>rx</code> frames across 97 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/f459_full_debug_log_2026-11-26/</code></td>
+<td style="text-align: left;">6,668 physical <code>rx</code> frames across 99 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/f459_full_debug_log_2026-11-26/</code></td>
 <td style="text-align: left;"><em>Baseline covered across standard, 4-digit, and F418/F418U2 dimmers.</em></td>
 </tr>
 <tr>
