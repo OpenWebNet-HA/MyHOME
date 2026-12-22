@@ -2,9 +2,7 @@
   {
     "version": "dev",
     "title": "dev (preview)",
-    "aliases": [
-      "beta"
-    ]
+    "aliases": []
   },
   {
     "version": "2.1",
