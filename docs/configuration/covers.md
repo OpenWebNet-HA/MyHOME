@@ -30,7 +30,7 @@ The integration distinguishes between two types of MyHOME covers:
 
 ### End-stop drift
 
-An Axolute `H4661M2` can report a level just beyond its learned travel. The [#1134 report](https://github.com/OpenWebNet-HA/MyHOME/issues/1134) included moving frames with starting levels of `102` and `252`. The latter is consistent with −4 wrapped into an unsigned byte. With an OWNd release containing the fix, the following table describes a **native cover when the report is applied**. OWNd 2.1.0 and earlier treat levels above 100 as unknown.
+An Axolute `H4661M2` can report a level just beyond its learned travel. The [#1134 report](https://github.com/OpenWebNet-HA/MyHOME/issues/1134) included moving frames with starting levels of `102` and `252`. The latter is consistent with −4 wrapped into an unsigned byte. With `OWNd 2.1.1+`, the following table describes a **native cover when the report is applied**. `OWNd 2.1.0` and earlier treat levels above 100 as unknown.
 
 | Raw level | Position when stopped |
 | :--- | :--- |
