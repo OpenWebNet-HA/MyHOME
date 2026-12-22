@@ -890,6 +890,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#end-stop-drift" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        End-stop drift
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#choosing-the-cover-model-strategy" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2936,6 +2947,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#end-stop-drift" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        End-stop drift
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#choosing-the-cover-model-strategy" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3455,7 +3477,7 @@
 <td style="text-align: left;"><strong>Advanced Covers</strong></td>
 <td style="text-align: left;">Legrand Céliane <code>67557</code>, Axolute <code>H4661M2</code>, Livinglight <code>LN4661M2</code>, BTicino <code>F401</code> (advanced mode)</td>
 <td style="text-align: center;">✅ Native</td>
-<td style="text-align: left;">Actuator hardware reports exact physical position back to the bus (<code>Dimension = 10</code>).</td>
+<td style="text-align: left;">The actuator reports its learned position on the bus (<code>Dimension = 10</code>).</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>Standard (Timed) Covers</strong></td>
@@ -3467,8 +3489,39 @@
 </table>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>Unconfigured point-to-point covers start as <strong>timed</strong> covers until the actuator reports a calibrated <code>Dimension = 10</code> position (<code>0..100</code>) on its own point-to-point <code>WHERE</code>, at which point they <strong>automatically promote</strong> to <code>native</code> (<code>advanced: true</code>) and remember that promotion across restarts. Uncalibrated actuators reporting <code>255</code>, scope <code>Dimension = 10</code> frames, and covers with explicit YAML kinematics or saved travel-time calibration remain <code>timed</code>. Every native point-to-point cover also exposes a <strong>Minimum position step</strong> (<code>1–5 %</code>) configuration number entity on its device page so <code>min_position_delta</code> can be adjusted in the UI without YAML. You can also set <code>advanced: true</code> (or its alias <code>advanced_shutter: true</code>) explicitly in <code>/config/myhome.yaml</code> — for example when pairing <code>native</code> with <code>slat_tilt: true</code> (see <a href="../troubleshooting/#cover-position-is-wrong">Troubleshooting → Cover position is wrong</a>). Native / advanced covers refuse <code>myhome.calibrate_cover</code> and travel times in <code>myhome.set_cover_travel_time</code>, as they do not need a travel time (a Venetian blind with <code>slat_tilt</code> still accepts <code>slat_time</code> and <code>min_motor_pulse</code> there, and <code>myhome.reset_cover_travel_time</code> resets both back to their YAML or default values).</p>
+<p>Unconfigured point-to-point covers start as <strong>timed</strong> covers until the actuator reports a usable <code>Dimension = 10</code> position (including a <a href="#end-stop-drift">clamped end stop</a>) on its own point-to-point <code>WHERE</code>, at which point they <strong>automatically promote</strong> to <code>native</code> (<code>advanced: true</code>) and remember that promotion across restarts. A level of <code>255</code> (unknown) or a collective <code>Dimension = 10</code> report cannot promote a cover. Point covers ignore collective position reports even during calibration. Explicit YAML kinematics or saved travel times prevent automatic promotion. Every native point-to-point cover also exposes a <strong>Minimum position step</strong> (<code>1–5 %</code>) configuration number entity on its device page so <code>min_position_delta</code> can be adjusted in the UI without YAML. You can also set <code>advanced: true</code> (or its alias <code>advanced_shutter: true</code>) explicitly in <code>/config/myhome.yaml</code> — for example when pairing <code>native</code> with <code>slat_tilt: true</code> (see <a href="../troubleshooting/#cover-position-is-wrong">Troubleshooting → Cover position is wrong</a>). Native / advanced covers refuse <code>myhome.calibrate_cover</code> and travel times in <code>myhome.set_cover_travel_time</code>, as they do not need a travel time (a Venetian blind with <code>slat_tilt</code> still accepts <code>slat_time</code> and <code>min_motor_pulse</code> there, and <code>myhome.reset_cover_travel_time</code> resets both back to their YAML or default values).</p>
 </div>
+<h3 id="end-stop-drift">End-stop drift<a class="headerlink" href="#end-stop-drift" title="Permanent link">&para;</a></h3>
+<p>An Axolute <code>H4661M2</code> can report a level just beyond its learned travel. The <a href="https://github.com/OpenWebNet-HA/MyHOME/issues/1134">#1134 report</a> included moving frames with starting levels of <code>102</code> and <code>252</code>. The latter is consistent with −4 wrapped into an unsigned byte. With an OWNd release containing the fix, the following table describes a <strong>native cover when the report is applied</strong>. OWNd 2.1.0 and earlier treat levels above 100 as unknown.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Raw level</th>
+<th style="text-align: left;">Position when stopped</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>0..100</code></td>
+<td style="text-align: left;">Reported percentage</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>101..125</code></td>
+<td style="text-align: left;">Open at 100%</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>231..254</code></td>
+<td style="text-align: left;">Closed at 0%</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>126..230</code> or <code>255</code></td>
+<td style="text-align: left;">Unknown. The protocol reserves <code>255</code> for unknown position.</td>
+</tr>
+</tbody>
+</table>
+<p>For moving reports, MyHOME uses the level as the starting position. The movement status determines whether the cover is opening or closing. Debug logs for clamped reports retain the raw integer level, for example <code>raw level 252 clamped to 0%</code>.</p>
+<p>Two emulated firmware oracle sweeps verified gateway filtering behavior: an 8-gateway sweep injecting all 256 stopped (<code>10</code>) levels (<code>0..255</code>), and a 15-gateway sweep sampling 13 stopped levels (<code>0</code>, <code>50</code>, <code>100</code>, <code>101</code>, <code>102</code>, <code>125</code>, <code>126</code>, <code>150</code>, <code>230</code>, <code>231</code>, <code>252</code>, <code>254</code>, <code>255</code>), moving states (<code>11..14</code>) at <code>102</code>/<code>150</code>/<code>252</code>/<code>255</code>, and <code>SHUTTER_INFO</code> (<code>12..15</code>) at <code>102</code>/<code>252</code>. <code>MH201 3.6.44</code> (<code>D2</code>), <code>F454 2.0.51</code>, <code>MH202 1.0.24</code> and <code>L4686SDK 1.20.1</code> forwarded all tested levels. <code>F459 2.1.5</code>, <code>MyHomeServer1 2.82.6</code>, <code>F461 2.0.11</code> and <code>3488 3.2.5</code> (channel 1) <a href="../known_limitations/#covers-who-2">dropped levels 101..254</a> on the tested moving (<code>11..14</code>) and <code>SHUTTER_INFO</code> (<code>12..15</code>) frames as well as stopped (<code>10</code>) frames before they reached OpenWebNet (the remaining 7 gateways were silent on <code>409</code>). If the position stays unknown or stale, try a full end-to-end travel or recalibrate the actuator to obtain an in-range report.</p>
+<p>During a Venetian tilt pulse, a gateway such as the F454 may translate a STOP before the direction command. Its stationary level can arrive after the direction echo. MyHOME keeps the automatic STOP armed for this sequence. If only the stationary snapshot arrives, MyHOME reconciles the height without assuming a full slat rotation.</p>
 <h3 id="choosing-the-cover-model-strategy">Choosing the cover model (<code>strategy</code>)<a class="headerlink" href="#choosing-the-cover-model-strategy" title="Permanent link">&para;</a></h3>
 <p>Each WHO=2 cover runs one of four position models. Without <code>strategy</code>, the flags (or calibrated <code>Dimension = 10</code> bus traffic on an unconfigured cover) pick it: <code>advanced: true</code> / <code>advanced_shutter: true</code> (or auto-detected calibrated <code>Dimension = 10</code>) gives <code>native</code>, <code>slat_tilt: true</code> gives <code>venetian</code>, <code>travel_time: 0</code> gives <code>simple</code>, and anything else gives <code>timed</code>. Set <code>strategy</code> in <code>/config/myhome.yaml</code> to name it explicitly:</p>
 <table>
@@ -3670,6 +3723,7 @@ Automated on-bus calibration relies entirely on the actuator emitting a stop fra
 </div>
 <h3 id="method-1-guided-calibration-in-the-myhome-panel-recommended">Method 1: Guided Calibration in the MyHOME Panel (Recommended)<a class="headerlink" href="#method-1-guided-calibration-in-the-myhome-panel-recommended" title="Permanent link">&para;</a></h3>
 <p>Every timed WHO 2 cover device in Home Assistant includes a 1-click internal <strong>configuration link</strong> (<code>homeassistant://myhome?entry_id=...&amp;tab=calibration&amp;cover=...</code>) under <strong>Device info</strong> that opens straight into that cover's <strong>Calibration</strong> view in the <a href="../../sidepanel/"><strong>MyHOME</strong> administration panel</a> (multi-unit OpenZigBee shutter devices with multiple timed units link to <code>homeassistant://myhome?entry_id=...&amp;tab=calibration</code>, while native <code>Dimension 10</code> covers, scope covers, and explicit <code>strategy: simple</code> covers omit this link). Each gateway device also carries a configuration link (<code>homeassistant://myhome?entry_id=...</code>) opening its gateway overview in the panel, where <strong>Covers · WHO 2 → Calibration</strong> (and its <strong>To calibrate</strong> filter) is one or two taps away.</p>
+<p>On a timed cover that also reports positions, <strong>guided panel calibration</strong> ignores stationary Dimension 10 companions and uses plain stop feedback for timing. <strong>Automatic panel calibration</strong> interrupts an active run with <code>unexpected_movement</code> if the actuator reports a usable position on its own point, even in a stationary reply or with explicit <code>strategy: timed</code>. This includes <a href="#end-stop-drift">clamped end stops</a>. A lock can interrupt either mode.</p>
 <p>Inside the <strong>Calibration</strong> view you can run guided <strong>Basic calibration</strong>, add optional <strong>tape-measure refinement</strong> for non-linear roller drums, or assign reusable <strong>shared cover profiles</strong> across identical covers (see the <a href="../../panel-calibration-screens/#current-behaviour">Calibration UI overview</a>). Cutoff Repair dialogs (<code>cover_calibration_cutoff</code> and <code>cover_legacy_calibration_cutoff</code>) also deep-link straight to that cover's Calibration view while retaining the native Repairs <strong>Guided Start → Stop</strong> fallback.</p>
 <h3 id="method-2-automated-on-bus-calibration-via-myhomecalibrate_cover-automations-scripts">Method 2: Automated On-Bus Calibration via <code>myhome.calibrate_cover</code> (Automations &amp; Scripts)<a class="headerlink" href="#method-2-automated-on-bus-calibration-via-myhomecalibrate_cover-automations-scripts" title="Permanent link">&para;</a></h3>
 <p>For automations, scripts, or actuators whose hardware end-stop timer is trimmed to match the cover's physical travel, call the <code>myhome.calibrate_cover</code> service action in <strong>Developer Tools → Actions</strong> (the legacy <code>button.&lt;cover&gt;_calibrate_travel_time</code> and <code>button.&lt;gateway&gt;_calibrate_all_covers</code> entities were retired in <code>v2.1.0</code> in favor of the panel deep-links above, while <code>myhome.calibrate_cover</code> and <code>myhome.stop_cover_calibration</code> remain fully supported):</p>
