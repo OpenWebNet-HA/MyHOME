@@ -114,6 +114,7 @@ __all__ = [
     "AVAILABILITY_GRACE",
     "BusTraceRecorder",
     "COMMAND_SESSION_IDLE_TIMEOUT",
+    "COVER_DIM10_ALL_LEVELS_FORWARDED",
     "COVER_PRE_MOVE_STOP_EMITTED",
     "COVER_PRE_MOVE_STOP_OMITTED",
     "CommandPriorityQueue",
@@ -570,6 +571,16 @@ COVER_PRE_MOVE_STOP_EMITTED = frozenset(
     {"3488", "F453", "F453AV", "F454", "F455", "F459", "F461", "H4684", "MH200", "MH200N", "MYHOMESERVER1"}
 )
 COVER_PRE_MOVE_STOP_OMITTED = frozenset({"L4686SDK", "MH201", "MH202"})
+# Gateways verified across two firmware oracle sweeps (an 8-gateway 256-level
+# stopped sweep 0..255, plus a 15-gateway live sweep testing 13 stopped levels
+# 0/50/100/101/102/125/126/150/230/231/252/254/255, moving states 11..14 at
+# 102/150/252/255, and SHUTTER_INFO 12..15 at 102/252): F454, MH201 (D2),
+# MH202, and L4686SDK forwarded all tested outlier levels, whereas F459,
+# MyHomeServer1, F461, and 3488 (channel 1) dropped 101..254 on stopped,
+# moving, and SHUTTER_INFO frames (remaining 7 gateways were silent on 409),
+# so an advanced cover starting from 102/252 emits only plain *2*1*W## /
+# *2*2*W## on OpenWebNet.
+COVER_DIM10_ALL_LEVELS_FORWARDED = frozenset({"F454", "L4686SDK", "MH201", "MH202"})
 # Gateways confirmed to reject outbound WHO=14 actuator lock/unlock commands (*14*0/1*W##)
 # before the bus:
 # - F450 (020010): nack silent on *14*0*32##, *14*1*32##, *14*0*31#4#01##, *14*0*31#4#02##
@@ -817,6 +828,11 @@ def gateway_emits_cover_pre_move_stop(model: str | None, *, profile: Any = None)
     if key in COVER_PRE_MOVE_STOP_OMITTED:
         return False
     return None
+
+
+def gateway_forwards_all_dim10_levels(model: str | None, *, profile: Any = None) -> bool:
+    """Return True when the gateway forwards WHO 2 Dimension 10 levels 0..255 on moving frames."""
+    return _resolve_model_key(model, profile=profile) in COVER_DIM10_ALL_LEVELS_FORWARDED
 
 
 # A WHO 4 zone address: ``Z`` (0..99), ``#Z``, ``Z#N`` (actuator 0..9), each optionally behind
@@ -1526,6 +1542,15 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Whether the gateway serving WHO 2 injects an SCS STOP (120A) before UP/DOWN (1208/1209)."""
         target = self._who2_target()
         return gateway_emits_cover_pre_move_stop(
+            target.model,
+            profile=getattr(target.gateway, "profile", None),
+        )
+
+    @property
+    def forwards_all_dim10_levels(self) -> bool:
+        """Whether the gateway serving WHO 2 forwards Dimension 10 levels 101..254 on moving frames."""
+        target = self._who2_target()
+        return gateway_forwards_all_dim10_levels(
             target.model,
             profile=getattr(target.gateway, "profile", None),
         )
@@ -4053,30 +4078,27 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         )
         return written
 
-    async def send(self, message: OWNCommand, *, is_cancel: bool = False) -> asyncio.Future[float]:
-        """Queue a command; the returned future resolves to the monotonic write time."""
-        delegated = self._delegated_target(message)
-        if delegated is not None:
-            # Read by ``command_in_flight``: the gateway that writes it, whatever the options say later.
-            setattr(message, "_myhome_handed_to", delegated)
-            if is_cancel:
-                return await delegated.send(message, is_cancel=True)
-            return await delegated.send(message)
-        standby = self._failover_target(message)
-        if standby is not None:
-            # Read by ``command_in_flight``: the gateway that writes it, whatever the options say later.
-            setattr(message, "_myhome_handed_to", standby)
-            if is_cancel:
-                return await standby.send(message, is_cancel=True)
-            return await standby.send(message)
+    async def send(
+        self, message: OWNCommand, *, is_cancel: bool = False, guard: Callable[[], bool] | None = None
+    ) -> asyncio.Future[float]:
+        """Queue a command with an optional last-moment check on the writing gateway."""
+        options: dict[str, Any] = {}
+        if guard is not None:
+            options = {"is_cancel": is_cancel, "guard": guard}
+        elif is_cancel:
+            options = {"is_cancel": True}
+        target = self._delegated_target(message)
+        if target is None:
+            target = self._failover_target(message)
+        if target is not None:
+            # Read by command_in_flight even if the routing options subsequently change.
+            setattr(message, "_myhome_handed_to", target)
+            return await target.send(message, **options)
         tracker = light_hold_tracker_of(self)
         tx_guard = tracker.arm_outbound_command(message) if tracker is not None else []
         queued = False
         try:
-            if is_cancel:
-                written = await self._command_pool.send(message, is_cancel=True)
-            else:
-                written = await self._command_pool.send(message)
+            written = await self._command_pool.send(message, **options)
             queued = True
         finally:
             if not queued and tracker is not None and tx_guard:

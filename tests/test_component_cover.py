@@ -1312,8 +1312,10 @@ class TestMyHOMECoverEntity:
         assert basic_cover.current_cover_position == 20  # did not snap!
         basic_cover.handle_event(stop_msg)
         assert basic_cover.current_cover_position == 20  # plain stop does not snap
-        # Confirmed via Dimension 10
+        # Only the matching point can confirm the height via Dimension 10.
         basic_cover.handle_event(dim10_stop)
+        assert basic_cover.current_cover_position == 20
+        basic_cover.handle_event(OWNMessage.parse("*#2*21*10*10*40*001*0##"))
         assert basic_cover.current_cover_position == 40
         assert basic_cover._slat_tilt is False
         assert basic_cover.device_class == CoverDeviceClass.SHUTTER
