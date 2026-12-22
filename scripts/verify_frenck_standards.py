@@ -4521,6 +4521,7 @@ def _audit_config_and_lifecycle_rules(
     subentries = _sub_mapping(strings_data, "config_subentries")
     expose_sec = _sub_mapping(subentries, "expose")
     thermo_sec = _sub_mapping(subentries, "thermo_switch")
+    motion_sec = _sub_mapping(subentries, "motion_sensor")
     config_errors = set(_sub_mapping(config_sec, "error").keys())
     config_aborts = set(_sub_mapping(config_sec, "abort").keys()) | HA_BUILTIN_ABORT_REASONS
     options_errors = set(_sub_mapping(options_sec, "error").keys())
@@ -4529,6 +4530,8 @@ def _audit_config_and_lifecycle_rules(
     expose_aborts = set(_sub_mapping(expose_sec, "abort").keys()) | HA_BUILTIN_ABORT_REASONS
     thermo_errors = set(_sub_mapping(thermo_sec, "error").keys())
     thermo_aborts = set(_sub_mapping(thermo_sec, "abort").keys()) | HA_BUILTIN_ABORT_REASONS
+    motion_errors = set(_sub_mapping(motion_sec, "error").keys())
+    motion_aborts = set(_sub_mapping(motion_sec, "abort").keys()) | HA_BUILTIN_ABORT_REASONS
     repair_errors: set[str] = set()
     repair_aborts: set[str] = set(HA_BUILTIN_ABORT_REASONS)
     for issue_obj in _sub_mapping(strings_data, "issues").values():
@@ -4545,6 +4548,8 @@ def _audit_config_and_lifecycle_rules(
             return expose_errors, expose_aborts
         if filename == "config_flow_thermo_switch.py":
             return thermo_errors, thermo_aborts
+        if filename == "config_flow_motion_sensor.py":
+            return motion_errors, motion_aborts
         if filename in {"config_flow_options.py", "config_flow_audio.py"}:
             return options_errors, options_aborts
         if filename == "config_flow_topology.py":

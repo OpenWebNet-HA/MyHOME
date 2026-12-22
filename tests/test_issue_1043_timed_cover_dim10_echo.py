@@ -459,7 +459,7 @@ async def test_timed_cover_dim10_terminal_stop_lock_scope_un_echoed_stops_and_ve
         assert cover.current_cover_position == 75
         assert cover._stop_task is None
 
-        # 3. External Area 00 stationary Dim 10 frame during P2P echo window is NOT swallowed as own echo
+        # 3. Area 00 DIM 10 cannot change a point run. A real area STOP can still end it.
         family = CoverFamily()
         family.add(cover)
         with patch("custom_components.myhome.myhome_device.Entity.__init__", return_value=None):
@@ -489,6 +489,12 @@ async def test_timed_cover_dim10_terminal_stop_lock_scope_un_echoed_stops_and_ve
         assert cover._stop_task is not None
         clock.now += 0.01
         cover.handle_event(_parse_event("*#2*00*10*10*60*000*0##"))
+        assert cover.is_closing and cover._stop_task is not None
+        assert cover.current_cover_position == 75
+        cover.handle_event(_parse_event("*2*0*00##"))
+        assert not cover.is_closing and cover._stop_task is None
+        clock.now += ECHO_WINDOW + 0.1
+        cover.handle_event(_parse_event("*#2*0013*10*10*60*000*0##"))
         assert cover.is_closing is False
         assert cover.current_cover_position == 60
         assert cover._stop_task is None
@@ -842,7 +848,7 @@ async def test_dim10_stop_run_generation_in_flight_repairs_idle_poll_promotion_a
         area_00.handle_event(_parse_event("*2*0*00##"))
         assert area_00._stop_pair_until is None
 
-        # 1a. External Area 00 stationary Dim 10 stop arriving while await _async_move() is pending:
+        # 1a. Area DIM 10 is ignored while _async_move() is pending. A real area STOP takes over.
         orig_send = gateway.send
         captured_gens: list[int] = []
 
@@ -852,6 +858,9 @@ async def test_dim10_stop_run_generation_in_flight_repairs_idle_poll_promotion_a
                 captured_gens.append(cover._run_generation)
                 clock.now += 0.01
                 cover.handle_event(_parse_event("*#2*00*10*10*60*000*0##"))
+                assert cover._run_generation == captured_gens[-1]
+                assert cover.current_cover_position == 80
+                cover.handle_event(_parse_event("*2*0*00##"))
             return fut
 
         gateway.send = _send_with_area_stop  # type: ignore[method-assign]
@@ -862,7 +871,7 @@ async def test_dim10_stop_run_generation_in_flight_repairs_idle_poll_promotion_a
         assert cover._run_generation == captured_gens[0] + 1
         assert cover._stop_task is None
         assert cover.is_closing is False
-        assert cover.current_cover_position == 60
+        assert cover.current_cover_position == 80
         assert cover._echo_until is None
         # Resolving fut afterwards in _on_written must NOT re-open _echo_until:
         clock.now += 0.02
@@ -894,9 +903,7 @@ async def test_dim10_stop_run_generation_in_flight_repairs_idle_poll_promotion_a
         await real_sleep(0)
         assert cover._echo_until is None
 
-        # 1c. Area 00 stationary Dim 10 stop while async_stop_cover() is pending in gateway.send
-        # (_handle_echo L4703 clears _pending_cmd before returning False, so had_pending_cmd must
-        # be captured BEFORE _handle_echo to invalidate _track_stop_write._on_written):
+        # 1c. Only an actual area STOP supersedes the pending point STOP.
         captured_gens.clear()
 
         async def _send_stop_with_area_dim10(command: object, **kw: object) -> asyncio.Future[float]:
@@ -905,6 +912,9 @@ async def test_dim10_stop_run_generation_in_flight_repairs_idle_poll_promotion_a
                 captured_gens.append(cover._run_generation)
                 clock.now += 0.01
                 cover.handle_event(_parse_event("*#2*00*10*10*45*000*0##"))
+                assert cover._run_generation == captured_gens[-1]
+                assert cover.current_cover_position == 55
+                cover.handle_event(_parse_event("*2*0*00##"))
             return fut
 
         gateway.send = _send_stop_with_area_dim10  # type: ignore[method-assign]
@@ -912,7 +922,7 @@ async def test_dim10_stop_run_generation_in_flight_repairs_idle_poll_promotion_a
         gateway.send = orig_send  # type: ignore[method-assign]
         assert len(captured_gens) == 1
         assert cover._run_generation == captured_gens[0] + 1
-        assert cover.current_cover_position == 45
+        assert cover.current_cover_position == 55
         clock.now += 0.02
         gateway.deliveries[-1][1].set_result(clock.now)
         await real_sleep(0)
@@ -958,8 +968,7 @@ async def test_dim10_stop_run_generation_in_flight_repairs_idle_poll_promotion_a
         await real_sleep(0)
         assert gateway.deliveries[-1][0] == "*#2*17*#11#001*40##"
 
-        # 4. Scope Dim 10 stop during _pre_move_stop_gen (not own_pre_move_stop) increments _run_generation
-        # and supersedes _async_stop_before_move:
+        # 4. An area STOP supersedes _async_stop_before_move, a scope DIM 10 does not.
         sleep_waiters.clear()
         pre_move_task = asyncio.create_task(
             pre_cover.async_set_cover_position(**{ATTR_POSITION: 40})
@@ -981,11 +990,13 @@ async def test_dim10_stop_run_generation_in_flight_repairs_idle_poll_promotion_a
         pre_cover.handle_event(_parse_event("*#2*0012*10*10*80*000*0##"))
         assert pre_cover._run_generation == pre_gen
 
-        # External Area 00 stationary Dim 10 stop during _pre_move_stop_gen DOES supersede it:
+        # Keep the pre-move generation until the real area command arrives.
         clock.now += 0.05
         pre_cover.handle_event(_parse_event("*#2*00*10*10*60*000*0##"))
+        assert pre_cover._run_generation == pre_gen
+        assert pre_cover.current_cover_position == 80
+        pre_cover.handle_event(_parse_event("*2*0*00##"))
         assert pre_cover._run_generation == pre_gen + 1
-        assert pre_cover.current_cover_position == 60
 
         assert len(sleep_waiters) == 1
         _, wake_pre_settle = sleep_waiters.pop(0)

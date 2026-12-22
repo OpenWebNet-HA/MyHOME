@@ -24,7 +24,7 @@
     "OWNd"
   ],
   "requirements": [
-    "OWNd==2.1.0"
+    "OWNd==2.1.1"
   ],
   "ssdp": [
     {
@@ -108,5 +108,5 @@
       "modelName": "MH201"
     }
   ],
-  "version": "2.1.0"
+  "version": "2.1.1"
 }

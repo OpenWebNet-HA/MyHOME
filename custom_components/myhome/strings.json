@@ -349,6 +349,64 @@
       "abort": {
         "reconfigure_successful": "Thermo actuator / pump updated successfully."
       }
+    },
+    "motion_sensor": {
+      "initiate_flow": {
+        "user": "Add motion sensor (WHO 1)",
+        "reconfigure": "Reconfigure motion sensor"
+      },
+      "entry_type": "Motion sensor",
+      "step": {
+        "user": {
+          "title": "Add WHO=1 motion sensor",
+          "description": "Declare a standalone WHO=1 PIR / motion sensor on an unused point-to-point WHERE address (e.g. a BTicino HS4659 local presence sensor pointed to `1015`, or `1015#4#02` behind an F422 bus interface) or attach a custom timeout override to an existing bus-discovered WHO=1 motion sensor. Configured addresses are never proposed as lights, and end-of-motion frames (`WHAT = 39`) still clear immediately.",
+          "data": {
+            "where": "Motion sensor WHERE address (e.g. 1015, 04, or 1015#4#02)",
+            "name": "Friendly name (optional)",
+            "timeout": "Timeout override (seconds, optional)",
+            "inverted": "Invert state"
+          },
+          "data_description": {
+            "where": "Canonical point-to-point WHO=1 address (`A = 0–10`, `PL = 1–15`), optionally behind `#4#01–#4#09` or `#4#11–#4#15`.",
+            "name": "Custom display name for the motion sensor device. Leave blank to use the default address-based name.",
+            "timeout": "Safety hold duration in seconds (`5–3600`). Wins over Dimension 7 and fallback timers when `WHAT = 39` is missed or unsupported; leave blank for automatic timing.",
+            "inverted": "Invert the reported motion state (for sensors wired or configured with inverted logic)."
+          }
+        },
+        "reconfigure": {
+          "title": "Reconfigure WHO=1 motion sensor",
+          "description": "Update the WHERE address, friendly name, timeout override, or polarity for this WHO=1 motion sensor. Clear the timeout field to return to automatic device / fallback timing.",
+          "data": {
+            "where": "Motion sensor WHERE address (e.g. 1015, 04, or 1015#4#02)",
+            "name": "Friendly name (optional)",
+            "timeout": "Timeout override (seconds, optional)",
+            "inverted": "Invert state"
+          },
+          "data_description": {
+            "where": "Canonical point-to-point WHO=1 address (`A = 0–10`, `PL = 1–15`), optionally behind `#4#01–#4#09` or `#4#11–#4#15`.",
+            "name": "Custom display name for the motion sensor device. Leave blank to use the default address-based name.",
+            "timeout": "Safety hold duration in seconds (`5–3600`). Wins over Dimension 7 and fallback timers when `WHAT = 39` is missed or unsupported; leave blank for automatic timing.",
+            "inverted": "Invert the reported motion state (for sensors wired or configured with inverted logic)."
+          }
+        }
+      },
+      "error": {
+        "where_required": "A WHO=1 point-to-point WHERE address is required (e.g. 1015, 04, or 1015#4#02).",
+        "invalid_where_use_2_digits": "\"{raw}\" uses 4-digit padding, which is only valid when A = 10 or PL = 10–15. For A = {area}, PL = {point}, use \"{suggested}\" (2 digits).",
+        "invalid_where_use_4_digits": "\"{raw}\" uses 3 digits, which is invalid on OpenWebNet. For A = {area}, PL = {point}, use \"{suggested}\" (4 digits with leading zero).",
+        "invalid_where_pl_zero": "\"{raw}\" has PL = 0; WHO 1 motion sensors require a point-to-point address with PL = 1–15 (PL = 0 is the unconfigured default in MyHOME_Suite).",
+        "invalid_where_apl_range": "\"{raw}\" is outside the valid point-to-point range (A = 0–10, PL = 1–15).",
+        "invalid_where_group_or_scope": "WHO 1 motion sensors require a point-to-point A / PL address; general ('0'), area ('00', '1'..'9', '100'), and group ('#N') addresses are not allowed.",
+        "invalid_where_interface": "Invalid local-bus interface suffix. Expected #4#01–#4#09 or #4#11–#4#15 (e.g. 88#4#01 or 0812#4#01).",
+        "invalid_where_apl": "Invalid point-to-point WHERE address. Enter a canonical WHERE such as 88, 08, 1015, 0012, or 1015#4#01 (A = 0–10, PL = 1–15).",
+        "invalid_timeout": "Timeout override must be a whole number between 5 and 3600 seconds, or left blank for automatic timing.",
+        "address_ignored": "This WHO 1 address is listed under Ignored addresses in the gateway options. Remove it from Ignored addresses first.",
+        "address_exposed": "This WHO 1 address is already used by an Exposed entity on the SCS bus. Choose a different address or remove the exposed binding first.",
+        "already_configured": "A WHO=1 motion sensor is already configured for this WHERE address."
+      },
+      "abort": {
+        "reconfigure_successful": "Motion sensor updated successfully."
+      }
     }
   },
   "options": {

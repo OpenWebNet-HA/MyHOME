@@ -349,6 +349,64 @@
       "abort": {
         "reconfigure_successful": "Actionneur thermique / pompe mis à jour avec succès."
       }
+    },
+    "motion_sensor": {
+      "initiate_flow": {
+        "user": "Ajouter un détecteur de mouvement (WHO 1)",
+        "reconfigure": "Reconfigurer le détecteur de mouvement"
+      },
+      "entry_type": "Détecteur de mouvement",
+      "step": {
+        "user": {
+          "title": "Ajouter un détecteur de mouvement WHO=1",
+          "description": "Déclarer un détecteur de mouvement / PIR WHO=1 autonome sur une adresse WHERE point à point inutilisée (par ex. un capteur de présence locale BTicino HS4659 pointant vers `1015`, ou `1015#4#02` derrière une interface bus F422) ou associer une temporisation personnalisée à un détecteur de mouvement WHO=1 déjà découvert sur le bus. Les adresses configurées ne sont jamais proposées comme lumières et les trames de fin de mouvement (`WHAT = 39`) réinitialisent toujours immédiatement le capteur.",
+          "data": {
+            "where": "Adresse WHERE du détecteur de mouvement (ex. 1015, 04 ou 1015#4#02)",
+            "name": "Nom convivial (optionnel)",
+            "timeout": "Temporisation personnalisée (secondes, optionnel)",
+            "inverted": "Inverser l'état"
+          },
+          "data_description": {
+            "where": "Adresse point à point WHO=1 canonique (`A = 0–10`, `PL = 1–15`), éventuellement derrière `#4#01–#4#09` ou `#4#11–#4#15`.",
+            "name": "Nom d'affichage personnalisé pour le détecteur de mouvement. Laissez vide pour utiliser le nom par défaut basé sur l'adresse.",
+            "timeout": "Durée de maintien de sécurité en secondes (`5–3600`). Prioritaire sur la Dimension 7 et les délais de repli lorsque `WHAT = 39` est manqué ou non pris en charge ; laissez vide pour la temporisation automatique.",
+            "inverted": "Inverser l'état de détection rapporté (pour les capteurs câblés ou configurés avec une logique inversée)."
+          }
+        },
+        "reconfigure": {
+          "title": "Reconfigurer le détecteur de mouvement WHO=1",
+          "description": "Mettre à jour l'adresse WHERE, le nom convivial, la temporisation personnalisée ou la polarité de ce détecteur de mouvement WHO=1. Effacez le champ de temporisation pour revenir au délai automatique de l'appareil / de repli.",
+          "data": {
+            "where": "Adresse WHERE du détecteur de mouvement (ex. 1015, 04 ou 1015#4#02)",
+            "name": "Nom convivial (optionnel)",
+            "timeout": "Temporisation personnalisée (secondes, optionnel)",
+            "inverted": "Inverser l'état"
+          },
+          "data_description": {
+            "where": "Adresse point à point WHO=1 canonique (`A = 0–10`, `PL = 1–15`), éventuellement derrière `#4#01–#4#09` ou `#4#11–#4#15`.",
+            "name": "Nom d'affichage personnalisé pour le détecteur de mouvement. Laissez vide pour utiliser le nom par défaut basé sur l'adresse.",
+            "timeout": "Durée de maintien de sécurité en secondes (`5–3600`). Prioritaire sur la Dimension 7 et les délais de repli lorsque `WHAT = 39` est manqué ou non pris en charge ; laissez vide pour la temporisation automatique.",
+            "inverted": "Inverser l'état de détection rapporté (pour les capteurs câblés ou configurés avec une logique inversée)."
+          }
+        }
+      },
+      "error": {
+        "where_required": "Une adresse WHERE point à point WHO=1 est requise (ex. 1015, 04 ou 1015#4#02).",
+        "invalid_where_use_2_digits": "\"{raw}\" utilise 4 chiffres, ce qui n'est valide que lorsque A = 10 ou PL = 10–15. Pour A = {area}, PL = {point}, utilisez \"{suggested}\" (2 chiffres).",
+        "invalid_where_use_4_digits": "\"{raw}\" utilise 3 chiffres, ce qui n'est pas valide en OpenWebNet. Pour A = {area}, PL = {point}, utilisez \"{suggested}\" (4 chiffres avec zéro initial).",
+        "invalid_where_pl_zero": "\"{raw}\" indique PL = 0 ; les détecteurs de mouvement WHO 1 nécessitent une adresse point à point avec PL = 1–15 (PL = 0 est la valeur par défaut non configurée dans MyHOME_Suite).",
+        "invalid_where_apl_range": "\"{raw}\" est en dehors de la plage point à point valide (A = 0–10, PL = 1–15).",
+        "invalid_where_group_or_scope": "Les détecteurs de mouvement WHO 1 nécessitent une adresse point à point A / PL ; les adresses générales ('0'), de zone ('00', '1'..'9', '100') et de groupe ('#N') ne sont pas autorisées.",
+        "invalid_where_interface": "Suffixe d'interface bus local non valide. Attendu : #4#01–#4#09 ou #4#11–#4#15 (ex. 88#4#01 ou 0812#4#01).",
+        "invalid_where_apl": "Adresse WHERE point à point non valide. Saisissez une adresse WHERE canonique telle que 88, 08, 1015, 0012 ou 1015#4#01 (A = 0–10, PL = 1–15).",
+        "invalid_timeout": "La temporisation personnalisée doit être un nombre entier compris entre 5 et 3600 secondes, ou laissée vide pour la temporisation automatique.",
+        "address_ignored": "Cette adresse WHO 1 figure dans les Adresses ignorées des options de la passerelle. Retirez-la d'abord des Adresses ignorées.",
+        "address_exposed": "Cette adresse WHO 1 est déjà utilisée par une entité exposée sur le bus SCS. Choisissez une autre adresse ou supprimez d'abord la liaison exposée.",
+        "already_configured": "Un détecteur de mouvement WHO=1 est déjà configuré pour cette adresse WHERE."
+      },
+      "abort": {
+        "reconfigure_successful": "Détecteur de mouvement mis à jour avec succès."
+      }
     }
   },
   "options": {

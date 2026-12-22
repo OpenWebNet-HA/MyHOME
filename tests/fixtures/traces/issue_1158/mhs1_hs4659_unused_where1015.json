@@ -1,0 +1,131 @@
+{
+  "capture": {
+    "kind": "hand-transcribed excerpt",
+    "title": "BTicino MyHomeServer1 (3.87.13) with HS4659 PIR local presence sensor on dedicated unused WHERE 1015",
+    "reporter": "St3f4n1n0",
+    "sources": [
+      "https://github.com/OpenWebNet-HA/MyHOME/issues/1158"
+    ],
+    "captured_at": "2026-12-19",
+    "abbreviated": true,
+    "abbreviation_note": "Frames transcribed from the reporter's event and command session log in GitHub issue #1158 (not a raw MyHOME Bus Monitor export). A BTicino HS4659 (OWN-DEV-0016) module 1 configured via MyHOME_Suite as 'local presence sensor' (Sensore di presenza locale) points point-to-point to an unused WHO=1 address A=10, PL=15 (WHERE 1015) where no light actuator exists (ON/OFF automatic, timer 30 s, PIR sensitivity maximum, retrigger disabled). Captures the WHAT 34/39 motion cycle on WHERE 1015 and startup DIMENSION 5/7/6 queries answered on the event session with anonymous WHERE=0 replies followed by command-session *#*0## NACKs."
+  },
+  "gateway": {
+    "model": "MyHomeServer1",
+    "firmware": "3.87.13",
+    "connection_type": "tcp",
+    "command_worker_count": 1
+  },
+  "environment": {
+    "ha_version": "2026.12.2",
+    "source_log_note": "Reported from the user's event/command session log in OpenWebNet-HA/MyHOME#1158 (reference fork St3f4n1n0/bticino-myhome-hacs-integration); no raw MyHOME Bus Monitor export attached."
+  },
+  "plant": {
+    "unused_where": "1015",
+    "actuator_present": false,
+    "motion_detector": {
+      "manufacturer": "BTicino",
+      "model": "HS4659",
+      "encyclopedia_device_id": "OWN-DEV-0016",
+      "module_slot": 1,
+      "object_mode": "Local presence sensor (Sensore di presenza locale)",
+      "addressing": "point-to-point",
+      "area": "10",
+      "point": "15",
+      "where": "1015",
+      "operating_mode": "ON/OFF automatic",
+      "retrigger": "disabled",
+      "anonymous_reply_where": "0",
+      "reported_pir_sensitivity": 3,
+      "reported_motion_timeout_s": 30,
+      "reported_illuminance_lx": 0
+    }
+  },
+  "frames": [
+    {
+      "section": "1_dimension_queries_to_unused_where1015",
+      "direction": "tx",
+      "raw": "*#1*1015*5##",
+      "who": 1,
+      "note": "Point-to-point PIR sensitivity (DIMENSION 5) request to unused WHERE 1015"
+    },
+    {
+      "section": "1_dimension_queries_to_unused_where1015",
+      "direction": "rx",
+      "raw": "*#1*0*5*3##",
+      "who": 1,
+      "note": "HS4659 answers on event session with anonymous WHERE=0, PIR sensitivity=3 (maximum/very high); gateway subsequently NACKs command session (*#*0##) because no actuator exists at 1015"
+    },
+    {
+      "section": "1_dimension_queries_to_unused_where1015",
+      "direction": "tx",
+      "raw": "*#1*1015*7##",
+      "who": 1,
+      "note": "Point-to-point motion timeout (DIMENSION 7) request to unused WHERE 1015"
+    },
+    {
+      "section": "1_dimension_queries_to_unused_where1015",
+      "direction": "rx",
+      "raw": "*#1*0*7*0*0*30##",
+      "who": 1,
+      "note": "HS4659 answers on event session with anonymous WHERE=0, motion timeout=0:00:30 (matches configured 30 s timer); gateway subsequently NACKs command session (*#*0##)"
+    },
+    {
+      "section": "1_dimension_queries_to_unused_where1015",
+      "direction": "tx",
+      "raw": "*#1*1015*6##",
+      "who": 1,
+      "note": "Point-to-point illuminance (DIMENSION 6) request to unused WHERE 1015"
+    },
+    {
+      "section": "1_dimension_queries_to_unused_where1015",
+      "direction": "rx",
+      "raw": "*#1*0*6*0##",
+      "who": 1,
+      "note": "HS4659 answers on event session with anonymous WHERE=0, illuminance=0 lx (local presence sensor mode); gateway subsequently NACKs command session (*#*0##)"
+    },
+    {
+      "section": "2_motion_detection_and_end_of_motion_cycle",
+      "direction": "rx",
+      "raw": "*1*34*1015##",
+      "who": 1,
+      "note": "HS4659 detects motion on dedicated unused address WHERE 1015 (WHAT 34); no light actuator exists at 1015"
+    },
+    {
+      "section": "2_motion_detection_and_end_of_motion_cycle",
+      "direction": "rx",
+      "raw": "*1*39*1015##",
+      "who": 1,
+      "note": "HS4659 reports end of motion on dedicated unused address WHERE 1015 (WHAT 39) after the configured 30 s timer expires"
+    }
+  ],
+  "dimension_query_exchanges": [
+    {
+      "dimension": 5,
+      "label": "pir_sensitivity",
+      "request_raw": "*#1*1015*5##",
+      "event_reply_raw": "*#1*0*5*3##",
+      "command_reply_raw": "*#*0##",
+      "decoded_value": 3,
+      "note": "HS4659 replies with WHERE=0 (PIR sensitivity 3 = very high/maximum) on event session; MyHomeServer1 NACKs the command session."
+    },
+    {
+      "dimension": 7,
+      "label": "motion_timeout",
+      "request_raw": "*#1*1015*7##",
+      "event_reply_raw": "*#1*0*7*0*0*30##",
+      "command_reply_raw": "*#*0##",
+      "decoded_value_s": 30,
+      "note": "HS4659 replies with WHERE=0 (motion timeout 0:00:30) on event session; MyHomeServer1 NACKs the command session."
+    },
+    {
+      "dimension": 6,
+      "label": "illuminance",
+      "request_raw": "*#1*1015*6##",
+      "event_reply_raw": "*#1*0*6*0##",
+      "command_reply_raw": "*#*0##",
+      "decoded_value_lx": 0,
+      "note": "HS4659 replies with WHERE=0 (illuminance 0 lx in local presence sensor mode) on event session; MyHomeServer1 NACKs the command session."
+    }
+  ]
+}

@@ -52,6 +52,11 @@ from .media_player_announce import (
     async_register_announce_audio_view,
 )
 from .migrate import migrate_entry_and_registries, prune_stale_devices
+from .motion_sensor import (
+    clear_motion_sensor_subentry_runtime,
+    load_motion_sensor_subentries,
+    prune_stale_configured_motion_sensors,
+)
 from .panel import async_remove_panel_if_last_entry, async_setup_panel, panel_gateway_url
 from .services import async_setup_services
 from .thermo_switch import load_thermo_switch_subentries
@@ -302,6 +307,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         hass, entry, configured_platforms, configured_expose=configured_expose
     )
     load_thermo_switch_subentries(entry, configured_platforms)
+    load_motion_sensor_subentries(entry, configured_platforms)
+    prune_stale_configured_motion_sensors(hass, entry, configured_platforms)
 
     _generate_events = (
         entry.options.get(CONF_GENERATE_EVENTS, False)
@@ -464,7 +471,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         # Prune companions when any MyHOME entity (enabled or disabled) is manually deleted
         install_removed_entity_companion_pruner(hass, entry)
 
-        # Reload the gateway when a subentry (expose / thermo_switch) is deleted in the UI.
+        # Reload the gateway when a subentry (expose / thermo_switch / motion_sensor) is deleted in the UI.
         # HA's config_subentry_delete dispatches SIGNAL_CONFIG_ENTRY_CHANGED without reloading,
         # while OptionsFlowWithReload forbids entry.add_update_listener() (HA 2026.12).
         known_subentry_ids: set[str] = set(getattr(entry, "subentries", None) or ())
@@ -482,6 +489,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
             removed_ids = known_subentry_ids - current_ids
             known_subentry_ids.clear()
             known_subentry_ids.update(current_ids)
+            for removed_id in removed_ids:
+                clear_motion_sensor_subentry_runtime(changed_entry, removed_id)
             if removed_ids and changed_entry.state is ConfigEntryState.LOADED:
                 hass.config_entries.async_schedule_reload(entry.entry_id)
 
