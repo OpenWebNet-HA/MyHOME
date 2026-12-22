@@ -1176,18 +1176,20 @@ class _TiltPulse:
     emits_pre_move_stop: bool
     prior_direction: str | None = None
     committed_prior_direction: str | None = None
-    handover_until: float = 0.0
-    prior_dim10_seen: bool = False
-    prior_plain_seen: bool = False
     prior_owner: _TiltPulse | None = None
     protection_generation: int | None = None
     stop_level: OWNMessage | None = None
     committed: bool = False
+    committed_at: float = 0.0
+    echo_window: float = ECHO_WINDOW
     preamble: bool = False
     # Plain pre-move STOPs already relayed for this command: on the cover's own point (True)
     # and on the scope it was sent to (False).
     pre_move_stops: set[bool] = dataclasses.field(default_factory=set)
     confirmed: bool = False
+    # The halves of this command's own moving pair already relayed: Dimension 10 and plain status.
+    moving_dim10_seen: bool = False
+    moving_plain_seen: bool = False
     # The scope cover whose frame carries this command, for the scope and its followers.
     scope: MyHOMECover | None = None
     snapshot: OWNMessage | None = None
@@ -1197,8 +1199,18 @@ class _TiltPulse:
     guarded: bool = False
     dispatched: bool = False
     forwards_all_dim10: bool = False
+    # The written predecessor whose frames can still be relayed: the capabilities of the gateway
+    # that wrote it, the end of its echo window and how much of its sequence was relayed
+    # (_claim_prior_pre_move). It outlives any number of replacements (_prior_handover).
     prior_forwards_all_dim10: bool = False
-    # How much of the written predecessor's own pre-move sequence was relayed (_claim_prior_pre_move).
+    prior_emits_pre_move_stop: bool = False
+    handover_until: float = 0.0
+    prior_dim10_seen: bool = False
+    prior_plain_seen: bool = False
+    prior_scope_plain_seen: bool = False
+    # Its plain status alone came before it was replaced: only a Dimension 10 can still follow,
+    # with or without that status repeated.
+    prior_plain_first: bool = False
     prior_preamble: bool = False
     prior_pre_move_level: bool = False
     prior_pre_move_stops: set[bool] = dataclasses.field(default_factory=set)
@@ -1220,12 +1232,26 @@ class _TiltPulse:
         """Once the scope command queued ahead is written, it is the predecessor still relayed."""
         if self.prior_owner is None or not self.prior_owner.committed:
             return
+        owner, self.prior_owner = self.prior_owner, None
         self.committed_prior_direction = self.prior_direction
-        self.prior_scope = self.prior_owner.scope
-        self.prior_owner = None
+        self.prior_scope = owner.scope
+        self.prior_emits_pre_move_stop = owner.emits_pre_move_stop
+        self.prior_forwards_all_dim10 = owner.forwards_all_dim10
+        self.handover_until = owner.echo_until
         self.prior_preamble = self.prior_pre_move_level = self.prior_confirmed = False
         self.prior_dim10_seen = self.prior_plain_seen = False
+        self.prior_scope_plain_seen = self.prior_plain_first = False
         self.prior_pre_move_stops = set()
+
+    @property
+    def echo_until(self) -> float:
+        """End of the window, counted from the write, in which this command's own frames arrive."""
+        return (self.owner or self).committed_at + self.echo_window
+
+    def commit(self, at: float) -> None:
+        """The direction frame left for the bus at ``at``."""
+        self.committed = True
+        self.committed_at = at
 
     @property
     def is_committed(self) -> bool:
@@ -1256,7 +1282,7 @@ class _TiltPulse:
         """Commit only at the worker's final check, after reconnect and lock waits."""
         if not self.pre_check():
             return False
-        self.committed = True
+        self.commit(time.monotonic())
         return True
 
 
@@ -2631,7 +2657,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             now = time.monotonic()
             self._echo_until = now + self._echo_window
             if self._is_tilting and self._tilt_pulse is not None:
-                self._tilt_pulse.committed = True
+                self._tilt_pulse.commit(now)
             if (
                 self._pending_cmd in ("open", "close")
                 and not self._is_tilting
@@ -2675,7 +2701,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             if self._is_tilting:
                 # A legacy sender may only report delivery, without a guard.
                 if self._tilt_pulse is not None:
-                    self._tilt_pulse.committed = True
+                    self._tilt_pulse.commit(write_ts)
                 return
             if self._pending_cmd in ("open", "close") and not self._motor_started.is_set():
                 if self.scope is not None or self._following_scope:
@@ -5706,6 +5732,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         previous.adopt_prior_owner()
         if previous.is_committed:
             return {
+                "prior_forwards_all_dim10": previous.forwards_all_dim10,
+                "prior_emits_pre_move_stop": previous.emits_pre_move_stop,
+                "handover_until": previous.echo_until,
+                "prior_dim10_seen": previous.moving_dim10_seen,
+                "prior_plain_seen": previous.moving_plain_seen and previous.moving_dim10_seen,
+                "prior_plain_first": previous.moving_plain_seen and not previous.moving_dim10_seen,
                 "prior_preamble": previous.preamble,
                 "prior_pre_move_level": previous.snapshot is not None,
                 "prior_pre_move_stops": set(previous.pre_move_stops),
@@ -5713,11 +5745,21 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 "prior_scope": previous.scope,
             }
         return {
+            "prior_forwards_all_dim10": previous.prior_forwards_all_dim10,
+            "prior_emits_pre_move_stop": previous.prior_emits_pre_move_stop,
+            "handover_until": previous.handover_until,
+            "prior_dim10_seen": previous.prior_dim10_seen,
+            "prior_plain_seen": previous.prior_plain_seen,
+            "prior_scope_plain_seen": previous.prior_scope_plain_seen,
+            "prior_plain_first": previous.prior_plain_first,
             "prior_preamble": previous.prior_preamble,
             "prior_pre_move_level": previous.prior_pre_move_level,
             "prior_pre_move_stops": set(previous.prior_pre_move_stops),
             "prior_confirmed": (
-                previous.prior_confirmed or previous.prior_dim10_seen or previous.prior_plain_seen
+                previous.prior_confirmed
+                or previous.prior_dim10_seen
+                or previous.prior_plain_seen
+                or previous.prior_scope_plain_seen
             ),
             "prior_scope": previous.prior_scope,
         }
@@ -5741,24 +5783,29 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         )
         if fallback_dir is None:
             return
-        forwards_all_dim10 = self._gateway_forwards_all_dim10()
         self._queue_protective_stop(
             _TiltPulse(
                 pre_check=lambda: False,
                 emits_pre_move_stop=self._gateway_emits_pre_move_stop() is True,
                 prior_direction=fallback_dir,
                 committed_prior_direction=fallback_dir,
-                handover_until=time.monotonic() + self._echo_window,
-                forwards_all_dim10=forwards_all_dim10,
-                prior_forwards_all_dim10=forwards_all_dim10,
                 **(self._prior_handover(pulse) if pulse is not None else {}),
             )
         )
 
     def _rearm_undelivered_protection(self) -> None:
-        """Retry a lost protective STOP once the scope STOP that covered for it is lost too."""
+        """Retry a lost protective STOP once the scope STOP that covered for it is lost too.
+
+        It is the same single retry as the one _protect_tilt_stop makes on another gateway.
+        """
         pulse = self._undelivered_protection
-        if pulse is not None and self._owed_protection() is pulse and self._usable_stop_route() is not None:
+        if (
+            pulse is not None
+            and not pulse.stop_retried
+            and self._owed_protection() is pulse
+            and self._usable_stop_route() is not None
+        ):
+            pulse.stop_retried = True
             self._queue_protective_stop(pulse)
 
     def _active_protection(self) -> _TiltPulse | None:
@@ -5973,17 +6020,17 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._is_tilting = False
         self._move_confirmed = False
         self._tilt_start_time = None
-        self._tilt_direction = None
+        direction, self._tilt_direction = self._tilt_direction, None
         self._tilt_semantic_opening = None
         self._tilt_follows = None
         self._pulse_written = None
         if self._tilt_pulse is not None:
             self._tilt_pulse.armed = False
-            if (
-                unstopped
-                and not self._tilt_pulse.is_committed
-                and self._tilt_pulse.committed_prior_direction is not None
-            ):
+            if unstopped and self._tilt_pulse.is_committed:
+                # What this blind saw of the written pulse outlives it (_follow_pulse).
+                self._tilt_pulse.committed_prior_direction = direction
+                self._carried_prior_pulse = self._tilt_pulse
+            elif unstopped and self._tilt_pulse.committed_prior_direction is not None:
                 self._carried_prior_pulse = self._tilt_pulse
             elif not unstopped:
                 self._carried_prior_pulse = None
@@ -6081,17 +6128,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         committed_prior_direction = (
             protection.prior_direction if protection is not None else None
         )
-        forwards_all_dim10 = self._gateway_forwards_all_dim10()
-        prior_forwards_all_dim10 = (
-            protection.prior_forwards_all_dim10
-            if protection is not None
-            else forwards_all_dim10
-        )
         if carried is not None and committed_prior_direction is None:
             committed_prior_direction = carried.committed_prior_direction
             if prior_direction is None:
                 prior_direction = carried.committed_prior_direction
-                prior_forwards_all_dim10 = carried.prior_forwards_all_dim10
         relayed_by = protection or carried
         # A pulse that follows a completed pulse keeps that pulse's claim on its stopped
         # level, as the blind's own next pulse does (_begin_run): the level may still come.
@@ -6106,11 +6146,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if previous.is_committed:
                     prior_direction = self._tilt_direction
                     committed_prior_direction = self._tilt_direction
-                    prior_forwards_all_dim10 = previous.forwards_all_dim10
                 else:
                     prior_direction = previous.prior_direction
                     committed_prior_direction = previous.committed_prior_direction
-                    prior_forwards_all_dim10 = previous.prior_forwards_all_dim10
                 relayed_by = previous
             self._run_generation += 1  # the pulse's queued stop must not settle anything now
             self._apply_tilt_stop(time.monotonic(), unstopped=True)
@@ -6135,9 +6173,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # The scope owns the timer, while each follower tracks its own pre-move
         # snapshot, reversal handover, and pre-commit protective obligation.
         if isinstance(source := getattr(leader, "_tilt_pulse", None), _TiltPulse):
-            if prior_direction is None and source.prior_direction is not None:
-                prior_direction = source.prior_direction
-                prior_forwards_all_dim10 = source.prior_forwards_all_dim10
+            if prior_direction is None:
+                prior_direction, relayed_by = source.prior_direction, source
             handover = self._prior_handover(relayed_by or source)
             self._tilt_pulse = dataclasses.replace(
                 source,
@@ -6145,12 +6182,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 **handover,
                 prior_direction=prior_direction,
                 committed_prior_direction=committed_prior_direction,
-                handover_until=time.monotonic() + self._echo_window,
-                prior_dim10_seen=False,
-                prior_plain_seen=False,
                 prior_owner=None,
-                forwards_all_dim10=forwards_all_dim10,
-                prior_forwards_all_dim10=prior_forwards_all_dim10,
+                forwards_all_dim10=self._gateway_forwards_all_dim10(),
                 owner=source,
             )
         self._move_confirmed = False
@@ -6388,12 +6421,6 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         committed_prior_direction = (
             protection.prior_direction if protection is not None else None
         )
-        forwards_all_dim10 = self._gateway_forwards_all_dim10()
-        prior_forwards_all_dim10 = (
-            protection.prior_forwards_all_dim10
-            if protection is not None
-            else forwards_all_dim10
-        )
         prior_owner: _TiltPulse | None = None
         relayed_by = protection
         if was_tilting:
@@ -6406,19 +6433,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if previous.is_committed:
                     prior_direction = self._tilt_direction
                     committed_prior_direction = self._tilt_direction
-                    prior_forwards_all_dim10 = previous.forwards_all_dim10
                 elif self._tilt_follows is not None and previous.owner is not None:
                     # A point command does not withdraw a queued scope command ahead of it
                     # in the FIFO; absorb that scope command's moving echo once it commits,
                     # while preserving any unconditional committed point direction owed.
                     prior_direction = self._tilt_direction
                     committed_prior_direction = previous.committed_prior_direction
-                    prior_forwards_all_dim10 = previous.forwards_all_dim10
                     prior_owner = previous.owner
                 else:
                     prior_direction = previous.prior_direction
                     committed_prior_direction = previous.committed_prior_direction
-                    prior_forwards_all_dim10 = previous.prior_forwards_all_dim10
                     prior_owner = previous.prior_owner
                 relayed_by = previous
             # A new pulse while one runs (reversed, or this blind's own under a scope's):
@@ -6449,11 +6473,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             emits_pre_move_stop=self._gateway_emits_pre_move_stop() is True,
             prior_direction=prior_direction,
             committed_prior_direction=committed_prior_direction,
-            handover_until=time.monotonic() + self._echo_window,
+            echo_window=self._echo_window,
             prior_owner=prior_owner,
             scope=self if self.scope is not None else None,
-            forwards_all_dim10=forwards_all_dim10,
-            prior_forwards_all_dim10=prior_forwards_all_dim10,
+            forwards_all_dim10=self._gateway_forwards_all_dim10(),
             **handover,
         )
         try:
@@ -6917,6 +6940,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         return (
             self._tilt_pulse is not None
             and self._tilt_pulse.preamble
+            and self.scope is None
             and leader._stop_task is not None
             and (self._tilt_start_time is None or now < self._tilt_start_time + leader._tilt_duration)
         )
@@ -7017,10 +7041,29 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         A replacement in the same direction claims it itself, unless it was revoked unsent.
         """
         pulse.adopt_prior_owner()
+        half_relayed = self._advanced and not pulse.prior_plain_seen and (
+            pulse.prior_dim10_seen or pulse.prior_plain_first
+        )
         return pulse.protective_direction() == direction and (
             direction != self._tilt_direction
-            or (self._is_revoked_unsent_pulse() and not pulse.prior_confirmed)
+            or (self._is_revoked_unsent_pulse() and (half_relayed or not pulse.prior_confirmed))
         )
+
+    def _note_moving_half(self, direction: str, *, dim10: bool) -> None:
+        """Remember which half of the running direction's moving pair was relayed.
+
+        It outlives the pulse: the other half can arrive once a replacement is queued or revoked.
+        While a replacement in the same direction is only queued, the pair is its predecessor's.
+        """
+        pulse = self._tilt_pulse
+        if pulse is None or direction != self._tilt_direction:
+            return
+        if pulse.is_sent:
+            pulse.moving_dim10_seen |= dim10
+            pulse.moving_plain_seen |= not dim10
+        elif pulse.is_armed and pulse.protective_direction() == direction:
+            pulse.prior_dim10_seen |= dim10
+            pulse.prior_plain_seen |= not dim10
 
     def _claim_prior_pre_move(
         self, message: OWNMessage, now: float, *, own_point: bool, from_cover_poll: bool = False
@@ -7042,13 +7085,24 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if (pulse := pulse or self._owed_protection()) is None:
             return False
         pulse.adopt_prior_owner()
+        if (prior := pulse.protective_direction()) is None:
+            return False
+        what = getattr(message, "effective_what", None)
+        is_translation = getattr(message, "is_translation", None) is True
+        if revoked and is_translation and what in ((2, 12, 14) if prior == "open" else (1, 11, 13)):
+            # Whatever the predecessor relayed so far, this is not its own.
+            self._clear_protection()
+            self._yield_tilt_to_external(now)
+            self._run_generation += 1
+            self._publish_state()
+            return False
         if (
-            not pulse.emits_pre_move_stop
+            not pulse.prior_emits_pre_move_stop
             or pulse.prior_confirmed
             or pulse.prior_dim10_seen
             or pulse.prior_plain_seen
+            or pulse.prior_scope_plain_seen
             or now >= pulse.handover_until
-            or (prior := pulse.protective_direction()) is None
         ):
             return False
         if not own_point:
@@ -7070,16 +7124,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._rebase_restored_tilt(getattr(message, "current_position", None), self._restored_tilt_level)
             self._apply_unconfirmed_level(message, pre_move=True)
             return True
-        what = getattr(message, "effective_what", None)
-        if getattr(message, "is_translation", None) is True:
+        if is_translation:
             if what in (0, 10) or what == (1 if prior == "open" else 2):
                 pulse.prior_preamble = True
                 return revoked
-            if revoked and what in (1, 2):
-                self._clear_protection()
-                self._yield_tilt_to_external(now)
-                self._run_generation += 1
-                self._publish_state()
             return False
         if what not in (0, 10) or not pulse.prior_preamble or own_point in pulse.prior_pre_move_stops:
             return False
@@ -7166,7 +7214,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     is_translation
                     and self._tilt_pulse is not None
                     and self._tilt_pulse.emits_pre_move_stop
-                    and (self._is_own_point_message(message) or self._tilt_follows is not None)
+                    and (
+                        self._is_own_point_message(message)
+                        or self._tilt_follows is not None
+                        or self._is_matching_scope_message(message, self)
+                    )
                     and self._tilt_pulse.is_sent
                 ):
                     self._tilt_pulse.preamble = True
@@ -7609,9 +7661,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._clear_pulse_end()
             pulse = self._tilt_pulse or self._owed_protection()
             is_plain_moving = dimension is None and getattr(message, "what", None) in (1, 2)
+            if moving and dim10_info not in (12, 13, 14) and not from_cover_poll:
+                self._note_moving_half("open" if is_opening else "close", dim10=dimension == 10)
             prior_active = pulse is not None and self._is_prior_direction(pulse, "open" if is_opening else "close")
             allow_bare_plain = (
                 pulse is not None
+                and not pulse.prior_plain_first
                 and (
                     not self._advanced
                     or self._tilt_pulse is None
@@ -7624,11 +7679,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 moving
                 and pulse is not None
                 and prior_active
-                and not self._move_confirmed
+                # What confirmed a pulse that is still unwritten came from its predecessor.
+                and not (self._move_confirmed and pulse.is_sent)
                 and now < pulse.handover_until
                 and dim10_info not in (12, 13, 14)
                 and (
-                    (dimension == 10 and not pulse.prior_dim10_seen)
+                    (
+                        dimension == 10
+                        and not pulse.prior_dim10_seen
+                        and (self._advanced or not pulse.prior_plain_seen)
+                    )
                     or (
                         is_plain_moving
                         and not pulse.prior_plain_seen
@@ -7644,10 +7704,6 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     pulse.prior_dim10_seen = True
                 else:
                     pulse.prior_plain_seen = True
-                if (pulse.prior_dim10_seen and pulse.prior_plain_seen) or (
-                    is_plain_moving and not self._advanced
-                ):
-                    pulse.handover_until = 0.0
                 return
             if (
                 self._advanced and not moving and dimension == 10
@@ -7723,29 +7779,20 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         self._clear_actuator_lock()
         elif not is_translation and moving:
             pulse = self._tilt_pulse or self._owed_protection()
-            scope_target = (
-                self
-                if self.scope is not None
-                else self._tilt_follows
-                if self._tilt_follows is not None and self._tilt_follows.scope is not None
-                else pulse.prior_scope
-                if pulse is not None
-                else None
-            )
+            scope_target = pulse.prior_scope if pulse is not None else None
             if (
                 scope_target is not None
                 and pulse is not None
-                and not self._move_confirmed
+                and not (self._move_confirmed and pulse.is_sent)
                 and dimension is None
                 and getattr(message, "what", None) in (1, 2)
-                and not pulse.prior_plain_seen
+                and not pulse.prior_scope_plain_seen
                 and self._is_prior_direction(pulse, "open" if is_opening else "close")
                 and now < pulse.handover_until
                 and self._is_matching_scope_message(message, scope_target)
             ):
-                pulse.prior_plain_seen = True
-                if pulse.prior_dim10_seen or not self._advanced:
-                    pulse.handover_until = 0.0
+                # The scope's own status; the member's actuators still report on their points.
+                pulse.prior_scope_plain_seen = True
                 return
         if moving:
             self._clear_protection()
