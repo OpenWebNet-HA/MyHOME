@@ -79,7 +79,7 @@ The following table summarizes the completed architectural features and protocol
 | **Cover Live Animation, Tilt Geometry & Calibration** | WHO=2 | ✅ **Shipped** (#778, #834, #847, #870, #900, #1072) | ~1 s interpolated live position during timed runs, drift-bounded full-run settle, `min_position_delta` (`1–5 %` `number`), HA 2026.12 opt-in slat tilt geometry (`-90°..+90°`, two-step homing), and Venetian slat-tilt tracking across intermediate `Dimension 10` stops. |
 | **Expose HA Entities to the Bus** | Core / WHO=1, 2, 4, 13, 18 | ✅ **Shipped** (#750, #883, #904, #993) | Declarative `expose` engine with 2-step `A`/`PL` wizard: virtual WHO 1 / WHO 2 actuators (with `H4652/2` hold-up step-up, retry dedup, and UI action selectors), firmware-gated WHO 4 / WHO 18 virtual probes, and event-loop-safe WHO 13 bus clock. |
 | **Venetian Blinds, Impulse Gates & Cover Start-Up Floor** | WHO=2 / WHO=1 | ✅ **Shipped** (#508, #667, #702, #707, #708) | Slat tilt as timed slat pulses (`slat_tilt`, `slat_time`); impulse garage / gate covers on WHO 1 relays with optional safety approval; per-cover `min_motor_pulse`, full runs at 0 % / 100 %, and timed runs ended at the actuator's stop status. |
-| **Standalone Protocol Engine (P1)** | Core | ✅ **Shipped** (`OWNd==2.1.1b1`) | Extracted into an independent, strongly typed Python library on PyPI; PEP 561 `py.typed` compliance, firmware-oracle-aligned gateway profiles (including `3488` and `3578`), `WHO = 18` load-control builders, and `WHO = 22` sound-diffusion support. |
+| **Standalone Protocol Engine (P1)** | Core | ✅ **Shipped** (`OWNd==2.1.1`) | Extracted into an independent, strongly typed Python library on PyPI; PEP 561 `py.typed` compliance, firmware-oracle-aligned gateway profiles (including `3488` and `3578`), `WHO = 18` load-control builders, and `WHO = 22` sound-diffusion support. |
 | **Lighting Groups & General Debounced Resync (P7)** | WHO=1 | ✅ **Shipped** (#367, #376, #377, #391, #964, #1013) | Declared groups under `light:` in `myhome.yaml` (`where: '#G'`, optional `members:`) with aggregate status or `assumed_state`; 500 ms debounced sweep with echo-loop protection, point-to-point read-back confirmation, and centralized `FrameRouter` integration. |
 | **Strict Typing & Platinum Quality Seal** | Core / IQS | ✅ **Shipped** (`quality_scale.yaml`) | 100% compliance across all Bronze, Silver, Gold, and Platinum rules; strict `mypy` typing with 0 errors across all integration modules. |
 | **CEN / CEN+ UI Device Triggers (P2)** | WHO=15 / 25 | ✅ **Shipped** | First-class Home Assistant UI device triggers with string-preserved addressing (`"0001"`), gateway MAC isolation, and all 8 press/held/release actions. |
@@ -236,7 +236,7 @@ graph LR
 
 #### 4. 🏆 Platinum Engineering Tier — ✅ 100% Complete (3/3)
 
-* **`async-dependency`**: The underlying `OWNd` protocol engine (`OWNd==2.1.1b1`, pinned in `manifest.json`) is a 100% non-blocking asyncio library with zero synchronous blocking socket calls.
+* **`async-dependency`**: The underlying `OWNd` protocol engine (`OWNd==2.1.1`, pinned in `manifest.json`) is a 100% non-blocking asyncio library with zero synchronous blocking socket calls.
 * **`inject-websession`**: Formally exempt (all communication operates over raw OpenWebNet binary/text TCP streams; no HTTP websession required).
 * **`strict-typing`**: Enforces `mypy --strict` with **0 errors across all integration modules**. Cascading type errors were eliminated alongside `OWNd`'s PEP 561 `py.typed` marker (PR #393), guarded in CI by `scripts/typing_ratchet.py`.
 
