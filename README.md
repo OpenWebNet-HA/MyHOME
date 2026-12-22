@@ -1,109 +1,62 @@
-# MyHOME — OpenWebNet Integration for Home Assistant
+# MyHOME — OpenWebNet for Home Assistant
 
-[![Validate with hassfest](https://github.com/OpenWebNet-HA/MyHOME/actions/workflows/hassfest.yml/badge.svg)](https://github.com/OpenWebNet-HA/MyHOME/actions/workflows/hassfest.yml)
-[![Marketplace / HACS Validation](https://github.com/OpenWebNet-HA/MyHOME/actions/workflows/validate.yml/badge.svg)](https://github.com/OpenWebNet-HA/MyHOME/actions/workflows/validate.yml)
-[![test-coverage](https://github.com/OpenWebNet-HA/MyHOME/actions/workflows/test-coverage.yaml/badge.svg)](https://github.com/OpenWebNet-HA/MyHOME/actions/workflows/test-coverage.yaml)
-[![Coverage](coverage.svg)](https://app.codecov.io/gh/OpenWebNet-HA/MyHOME)
-[![Integration Quality Scale](https://github.com/OpenWebNet-HA/MyHOME/actions/workflows/quality-scale.yml/badge.svg)](https://github.com/OpenWebNet-HA/MyHOME/actions/workflows/quality-scale.yml)
-[![Quality scale tier](quality_scale.svg)](custom_components/myhome/quality_scale.yaml)
-[![Home Assistant Marketplace](https://img.shields.io/badge/HA%20Marketplace%20%2F%20HACS-Integration-orange.svg)](https://www.home-assistant.io/integrations/marketplace/)
 [![Latest Release](https://img.shields.io/github/v/release/OpenWebNet-HA/MyHOME?include_prereleases&label=release&logo=github)](https://github.com/OpenWebNet-HA/MyHOME/releases)
-[![Python 3.14](https://img.shields.io/badge/python-3.14-blue.svg)](https://www.python.org/)
-[![mypy](https://img.shields.io/badge/mypy-strict-blue.svg)](https://mypy.readthedocs.io/)
-[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
-[![User Manual](https://img.shields.io/badge/Manual-openwebnet--ha.github.io%2FMyHOME-blue.svg)](https://openwebnet-ha.github.io/MyHOME/)
-[![Discussions](https://img.shields.io/badge/Discussions-Join-blue?logo=github)](https://github.com/OpenWebNet-HA/MyHOME/discussions)
+[![HA Marketplace / HACS](https://img.shields.io/badge/HA%20Marketplace%20%2F%20HACS-Default-41BDF5.svg?logo=homeassistant&logoColor=white)](#installation)
+[![Marketplace / HACS Validation](https://github.com/OpenWebNet-HA/MyHOME/actions/workflows/validate.yml/badge.svg)](https://github.com/OpenWebNet-HA/MyHOME/actions/workflows/validate.yml)
+[![Coverage](coverage.svg)](https://app.codecov.io/gh/OpenWebNet-HA/MyHOME)
+[![Quality scale tier](quality_scale.svg)](custom_components/myhome/quality_scale.yaml)
+[![Home Assistant 2026.8+](https://img.shields.io/badge/Home%20Assistant-2026.8%2B-blue.svg)](https://www.home-assistant.io/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Async-native Home Assistant integration for **BTicino / Legrand MyHOME** SCS bus systems connected via OpenWebNet TCP/IP gateways and **BTicino 3578 / Legrand 088328** OpenZigBee USB gateways, powered by the decoupled [`OWNd`](https://github.com/OpenWebNet-HA/OWNd) protocol engine and maintained by the **[OpenWebNet-HA](https://github.com/OpenWebNet-HA)** community organisation.
+Local-push, async-native Home Assistant integration for **BTicino / Legrand MyHOME** SCS gateways (TCP/IP) and **3578 / 088328 OpenZigBee** USB coordinators, powered by [`OWNd`](https://github.com/OpenWebNet-HA/OWNd).
 
-[📖 User Manual](https://openwebnet-ha.github.io/MyHOME/) • [📦 Installation](#installation) • [⚙️ Quick Start](#quick-start) • [🏛️ Supported Hardware](#supported-hardware) • [📡 Bus Monitor](#bus-monitor--diagnostics) • [💬 Discussions](https://github.com/OpenWebNet-HA/MyHOME/discussions) • [🤝 Contributing](CONTRIBUTING.md) • [📄 License](#license)
-
----
-
-## Highlights
-
-- **MyHOME Administration Sidepanel**: Built-in administrator panel available through the optional sidebar shortcut, **Configure → MyHOME panel**, or 1-click device (`homeassistant://`) and cutoff Repair (`/myhome?...`) deep-links — with gateway status, searchable WHO-grouped device/entity inventory, native Home Assistant name/area editing, guided WHO=2 cover calibration (basic & nonlinear tape refinement) with reusable synchronized travel profiles, and a per-gateway live bus monitor. See the [sidepanel guide](docs/sidepanel.md).
-- **UI-First Setup, Auto-Discovery & USB OpenZigBee (`3578`)**: SSDP/UPnP IP gateway discovery, native USB/serial **OpenZigBee (`BTicino 3578` / `Legrand 088328`)** coordinator onboarding (`19200 8N1`, `WHO=1, 2, 13`), native Config, Options, and Subentry flows, and automatic on-wire SCS entity discovery — with optional `myhome.yaml` declarations for physical `#G` lighting groups, `WHO=6` door-entry locks, and DALI feature locks.
-- **Declarative Hardware Gateway Profiles**: Model-aware session concurrency and adaptive per-target frame scheduling (`FrameScheduler`) across BTicino and Legrand IP and USB/serial OpenZigBee gateway families, prioritizing user commands and immediate cover `STOP` actions ahead of background sweeps.
-- **Lighting, Motorized Covers, Climate & `WHO=18` Load Control**: Smooth dimmer fades, hardware-offloaded DIN actuator countdown timers (`WHO=1`), DALI HSV & DT8 Tunable White (`2000K–6535K`), calibrated shutter and Venetian slat-tilt kinematics with ~1 s live position interpolation (`WHO=2`), Central Unit `3550` / `4695` whole-home climate coordination (`WHO=4`), and `WHO=18` energy metering plus `F522`/`F523` load-control `Dimension 71` status and Enable/Force/End-force controls.
-- **Multi-Room Audio, Native Intercom & Streaming Proxy**: Full room amplifier zone control on both `WHO=16` (`F441`/`F441M`) and `WHO=22`-only gateways (`MyHomeServer1`, `F461`, `3488`), native `MediaPlayerEntityFeature.MEDIA_ANNOUNCE` (`tts.speak`, Assist, Music Assistant) and `myhome.announce` house intercom with chime merging and atomic state restore, `WHO=6`/`8` door-entry strikes and doorbell events, `F500`/`F500N` FM RDS radio tuners, and dynamic `DecoderPool` streaming from **Music Assistant** or **Spotify Connect** with analog gain-staging.
-- **Native Device Triggers & Bus Projection (`expose`)**: All 15 native UI device triggers directly in the Home Assistant automation editor — 3 `WHO=1` point-to-point wall-control hold triggers (`light_hold`, `light_hold_repeat`, `light_hold_release` with optional `direction` and `min_duration`), 9 CEN / CEN+ press, hold, release, and rotary dial triggers (`WHO=15` / `WHO=25`), and 3 gateway centralized shutter triggers (`WHO=2`) — alongside declarative HA-to-SCS bus projection (`WHO=1, 2, 4, 13, 18`) so physical wall pushbuttons can control Home Assistant entities with LED feedback.
-- **Multi-Gateway Topologies & In-Band Diagnostics**: MAC-isolated multi-gateway routing, shared-bus warm-standby failover, self-clearing Home Assistant Repair issues, lossless gzipped background trace recording (`myhome.start_bus_recording`), and a zero-socket built-in `<myhome-openwebnet-bus-monitor>` Lovelace card.
+[Docs](https://openwebnet-ha.github.io/MyHOME/) • [Install](#installation) • [Quick Start](#quick-start) • [Hardware](#supported-hardware) • [Issues](https://github.com/OpenWebNet-HA/MyHOME/issues) • [Discussions](https://github.com/OpenWebNet-HA/MyHOME/discussions) • [Contributing](CONTRIBUTING.md)
 
 ---
 
-## User Manual & Documentation
+## Features
 
-Full setup guides, per-subsystem configuration references, automation recipes, and troubleshooting steps are published in the **MyHOME User Manual**:
-
-👉 **[https://openwebnet-ha.github.io/MyHOME/](https://openwebnet-ha.github.io/MyHOME/)**
-
-| Category | Manual Guides |
-| :--- | :--- |
-| **Getting Started** | [Configuration Overview](https://openwebnet-ha.github.io/MyHOME/latest/configuration/) • [Installation](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/installation/) • [Hardware Compatibility](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/hardware-compatibility/) • [Clean Uninstall](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/removal/) |
-| **Gateways & Bus** | [Gateways & Connection](https://openwebnet-ha.github.io/MyHOME/latest/configuration/gateways/) • [Gateway Identification](https://openwebnet-ha.github.io/MyHOME/latest/configuration/gateway-identification/) • [OpenZigBee USB Gateways](https://openwebnet-ha.github.io/MyHOME/latest/configuration/openzigbee/) • [Expose HA Entities to SCS Bus](https://openwebnet-ha.github.io/MyHOME/latest/configuration/expose/) • [Services Reference](https://openwebnet-ha.github.io/MyHOME/latest/configuration/services/) |
-| **Entity Domains** | [Lights & DALI](https://openwebnet-ha.github.io/MyHOME/latest/configuration/lights/) • [Covers & Travel-Time Calibration](https://openwebnet-ha.github.io/MyHOME/latest/configuration/covers/) • [Climate & Heating](https://openwebnet-ha.github.io/MyHOME/latest/configuration/climate/) • [Sound System & Streaming](https://openwebnet-ha.github.io/MyHOME/latest/configuration/media_player/) • [Intercom & Door Entry](https://openwebnet-ha.github.io/MyHOME/latest/configuration/intercom/) • [CEN / CEN+ Buttons](https://openwebnet-ha.github.io/MyHOME/latest/configuration/cen_cenplus/) • [Switches](https://openwebnet-ha.github.io/MyHOME/latest/configuration/switches/) • [Sensors & Energy](https://openwebnet-ha.github.io/MyHOME/latest/configuration/sensors/) • [Binary Sensors](https://openwebnet-ha.github.io/MyHOME/latest/configuration/binary-sensors/) • [Burglar Alarm](https://openwebnet-ha.github.io/MyHOME/latest/configuration/alarm/) |
-| **Diagnostics & Recipes** | [Administration Sidepanel](https://openwebnet-ha.github.io/MyHOME/latest/sidepanel/) • [Lovelace Bus Monitor Card](https://openwebnet-ha.github.io/MyHOME/latest/configuration/bus_monitor/) • [Home Assistant Repairs](https://openwebnet-ha.github.io/MyHOME/latest/diagnostics/repair-issues/) • [Dashboard Recipes](https://openwebnet-ha.github.io/MyHOME/latest/configuration/lovelace_recipes/) • [Use Cases](https://openwebnet-ha.github.io/MyHOME/latest/configuration/use_cases/) • [Troubleshooting](https://openwebnet-ha.github.io/MyHOME/latest/configuration/troubleshooting/) • [Known Limitations](https://openwebnet-ha.github.io/MyHOME/latest/configuration/known_limitations/) |
-| **Protocol & Specs** | [Supported Functions Matrix](https://openwebnet-ha.github.io/MyHOME/latest/configuration/supported_functions/) • [OpenWebNet WHO Specifications](https://openwebnet-ha.github.io/MyHOME/latest/openwebnet-who-specifications/) • [Official Legrand Developer Portal](https://developer.legrand.com/local-interoperability/#PDF%20documentation) |
+- **Lights, Switches & Covers** — Dimmers, fades, DIN timers, DALI DT8 (`WHO=1`), calibrated shutters & Venetians with nonlinear profiles (`WHO=2`), and impulse gates.
+- **Climate, Load Control & Energy** — Thermostats, fancoils, 0–10 V actuators, `3550`/`4695` central units (`WHO=4`), power/energy meters, and `F522`/`F523` load control (`WHO=18`).
+- **Audio, Intercom & Door Entry** — `WHO=16`/`22` zones, FM RDS tuners, `MEDIA_ANNOUNCE` / `myhome.announce` intercom, `WHO=6`/`8` strikes/doorbells, and Music Assistant / Spotify Connect proxy.
+- **Triggers & Bus Projection** — 15 native UI device triggers (`WHO=1` holds, `WHO=2` centralized shutters, `WHO=15`/`25` CEN/CEN+) plus HA-to-SCS `expose` (`WHO=1, 2, 4, 13, 18`).
+- **Admin Sidepanel & Diagnostics** — Built-in [sidepanel](https://openwebnet-ha.github.io/MyHOME/latest/sidepanel/) (inventory, editing, cover calibration, live bus monitor), multi-gateway failover, Repairs, and gzipped trace recording.
 
 ---
 
 ## Installation
 
-> **Requirement:** Home Assistant **2026.8 or newer** (Python 3.14).
+**Requires:** Home Assistant **2026.8+** (Python 3.14).
 
-### Option 1: Home Assistant Marketplace (`2026.11+`) / HACS (`2026.8 – 2026.10`)
-
+<!-- ha-marketplace:exclude-start -->
 [![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=OpenWebNet-HA&repository=MyHOME&category=integration)
 
-From **Home Assistant 2026.11** on, use the built-in **Home Assistant Marketplace** (**Settings → Marketplace**); existing HACS installations and custom repositories migrate automatically on upgrade. On **Home Assistant 2026.8 – 2026.10**, use **[HACS](https://hacs.xyz)**.
-
-1. **Add or locate the repository:**
-    - **One-click (`2026.11+` Marketplace & `2026.8 – 2026.10` HACS):** Click the **Open Marketplace repository on My Home Assistant** badge above to open `OpenWebNet-HA/MyHOME` directly in your Home Assistant Marketplace (prompting to add the custom repository if not yet in your catalog). On **Home Assistant 2026.8 – 2026.10** with HACS installed, the same badge also works automatically via My Home Assistant's `hacs_repository` legacy redirect fallback.
-    - **Home Assistant 2026.11+ (Marketplace — manual):** Open **Settings → Marketplace** and search for **MyHOME** *(if not yet listed in your catalog, select **Add from link** in the upper-right corner, enter `https://github.com/OpenWebNet-HA/MyHOME`, select **Integration** if prompted, and select **Add**)*.
-    - **Home Assistant 2026.8 – 2026.10 (HACS — manual):** Open **HACS → Integrations** and search for **MyHOME** *(or open `⋮` → **Custom repositories** and add `https://github.com/OpenWebNet-HA/MyHOME` with category **Integration**)*.
-2. **Install & restart:**
-    - On the **MyHOME** repository page (or after selecting **MyHOME** from search results), select **Install** in Marketplace (or **Download** in HACS). To pick a specific release tag, open `⋮` → **Install another version** (Marketplace) or `⋮` → **Redownload** (HACS).
-    - Restart Home Assistant (**Settings → System → Restart**).
-
-> [!CAUTION]
-> **Migrating from a personal fork? Never delete your MyHOME integration entry or click "Delete and uninstall"!**
-> Deleting the integration under *Settings → Devices & services* — or choosing **Delete and uninstall** in Marketplace's "integration in use" dialog — removes all configured gateways, devices, and entities.
->
-> - **If a fork is marked Installed in Marketplace (`2026.11+`):** update `/config/custom_components/myhome/` in place using **Option 2 (Manual / Terminal)** below instead of clicking **Delete and uninstall**.
-> - **If a fork was only added as a link (not installed) in Marketplace (`2026.11+`):** open **Settings → Marketplace → `⋮` → Custom repositories**, click **Remove** next to the fork, and add `OpenWebNet-HA/MyHOME` via **Add from link**.
-> - **On Home Assistant `< 2026.11` (HACS):** open **HACS → `⋮` → Custom repositories**, remove the fork URL, and add `OpenWebNet-HA/MyHOME`.
-
-### Option 2: Manual Archive or Terminal & SSH
-
-*(Also recommended for installing pre-release tags ahead of stable catalog releases — see the [Installation Manual](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/installation/) for 1-click SSH and Docker commands.)*
-
-1. Download `myhome.zip` from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases).
-2. Extract `myhome.zip` into `/config/custom_components/myhome/` (so `manifest.json` is at `/config/custom_components/myhome/manifest.json`).
-3. Restart Home Assistant (**Settings → System → Restart**).
+- **Marketplace (`2026.11+`) / HACS (`2026.8–2026.10`):** Listed in the official default catalog — click the badge above or search for **MyHOME** in **Settings → Marketplace** (or **HACS → Integrations**), install (or download in HACS), and restart Home Assistant.
+- **Manual:** Extract `myhome.zip` from [Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) into `/config/custom_components/myhome/` and restart.
+<!-- ha-marketplace:exclude-end -->
 
 > [!WARNING]
-> **Never keep backup folders inside `/config/custom_components/` (such as `custom_components/myhome.backup`)!** Home Assistant scans every subdirectory under `custom_components/` containing a `manifest.json`, causing import failures (`No module named 'custom_components.myhome.backup'`). Store any safety backups outside `custom_components/` (for example `/config/myhome_backup/`).
+> Keep backups outside `/config/custom_components/` (e.g. `/config/myhome_backup/`). Migrating from a personal fork? Overwrite `/config/custom_components/myhome/` in place — deleting the integration entry removes all configured gateways, devices, and entities.
 
-For clean uninstallation steps, see [Removal & Clean Uninstall](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/removal/).
-
-Upgrading from the previous stable release? Follow the [upgrade guide](https://openwebnet-ha.github.io/MyHOME/latest/migration/upgrade-from-094/).
-
----
+[Install Guide](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/installation/) • [Upgrade Guide](https://openwebnet-ha.github.io/MyHOME/latest/migration/upgrade-from-094/) • [Release Notes](https://github.com/OpenWebNet-HA/MyHOME/releases) • [Clean Uninstall](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/removal/)
 
 ## Quick Start
 
-1. **Add Your Gateway**: Navigate to **Settings → Devices & Services → Add Integration → MyHOME**. Confirm an SSDP/UPnP-discovered gateway (**Configure**), or enter your gateway's IP address, port (default `20000`), and OpenWebNet / HMAC password manually.
-2. **Automatic Bus Discovery**: MyHOME establishes dedicated command (`*99*0##`) and event (`*99*1##`) sessions, identifies your gateway hardware profile, and automatically discovers devices from bus sweeps and live frames.
-3. **Fine-Tune in UI**: Click **Configure** on the MyHOME integration card to adjust command worker concurrency, dimmer transition mode (`software_stepped` or `native`), F500/F500N FM tuner source flags (`source_1_tuner`–`source_4_tuner`), audio decoder pool mappings, exposed Home Assistant entities, probe-less thermo actuator switches, or ignored addresses.
-4. **Optional `myhome.yaml` Overlay**: Physical SCS lighting groups (`#1`–`#255` under `light:`), `WHO=6` video door-entry locks, impulse covers, and DALI `lock_features` declarations can be placed in `/config/myhome.yaml` — see the [Configuration Overview](https://openwebnet-ha.github.io/MyHOME/latest/configuration/).
+1. Go to **Settings → Devices & Services → Add Integration → MyHOME** and confirm SSDP/UPnP discovery, enter host, port (`20000`), and OpenWebNet / HMAC password, or select a USB serial port for OpenZigBee (`19200 8N1`).
+2. Devices auto-discover over command (`*99*0##`) and event (`*99*1##`) sessions with model-aware pacing.
+3. Use **Configure** or the **MyHOME** sidepanel for options, cover calibration, and diagnostics; optional physical `#G` groups, `WHO=6` locks, and DALI `lock_features` go in `/config/myhome.yaml` ([docs](https://openwebnet-ha.github.io/MyHOME/latest/configuration/)).
 
 ---
 
 ## Supported Hardware
 
-### Gateway Profiles
+- **TCP/IP gateways:** `F454`, `F455`, `F459`, `F461`, `F450`, `F452/F453/F453AV`, `MH200`, `MH200N`, `MH201`, `MH202`, `MyHomeServer1`, `3488`, `H4890/AM4890`, `H4684`.
+- **USB / serial OpenZigBee:** `BTicino 3578` / `Legrand 088328` (`WHO=1, 2, 13`).
+- **Unsupported over LAN:** **`F460`** blocks remote OpenWebNet subsystems (`BlockWho`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)) — use **`F461`** instead (mutually exclusive with `F460` per `ST-00002702`).
+- **Domains:** `light`, `switch`, `cover`, `lock`, `climate`, `alarm_control_panel`, `binary_sensor`, `sensor`, `button`, `number`, `media_player`, and `device_trigger`.
+
+<details>
+<summary><strong>Gateway Profiles Matrix (16 models)</strong></summary>
 
 <!-- GATEWAY_PROFILES_START -->
 | Gateway Model | Protocol Support | Max Command Workers | Inter-Frame Delay | UPnP Discovery | Notes |
@@ -126,12 +79,10 @@ Upgrading from the previous stable release? Follow the [upgrade guide](https://o
 | **Legrand 3578 / BTicino 3578** | Serial (USB) | 1 worker | 50 ms | ❌ Serial (USB) | OpenZigBee USB coordinator (`19200 8N1`, `WHO 1, 2, 13`; `Legrand 088328`) |
 <!-- GATEWAY_PROFILES_END -->
 
-*This table is automatically updated from gateway profile definitions and hardware specifications.*
+</details>
 
-> [!WARNING]
-> **BTicino F460 is NOT supported over LAN**: Although TCP port `20000`, HMAC-SHA256 authentication, and `WHO = 13` / `WHO = 1013` model identification (`OBJECT_MODEL = 132`) succeed, BTicino restricts the **F460** exclusively to the **Home + Control** app and blocks remote LAN OpenWebNet subsystems (`BlockWho` on WHO `0, 1, 2, 4, 9, 14, 15, 18, 22, 29`, confirmed live on firmware `2.0.18` in [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). MyHOME detects F460 during setup and at runtime and displays a warning / Repair issue. Use a **BTicino F461** (third-party OpenWebNet server — note that F460 and F461 cannot be installed together on the same plant per BTicino `ST-00002702`) or another supported OpenWebNet gateway.
-
-### Supported Entity Domains & Automations
+<details>
+<summary><strong>Supported Domains & WHO Capabilities (auto-synced)</strong></summary>
 
 <!-- SUPPORTED_DOMAINS_START -->
 | Domain | WHO | Capabilities |
@@ -150,10 +101,12 @@ Upgrading from the previous stable release? Follow the [upgrade guide](https://o
 | **`device_trigger`** *(Automations)* | WHO=1 / 2 / 15 / 25 | Stateless CEN & CEN+ scenario pushbuttons with string-preserved addressing (`"0001"`), gateway MAC isolation, and 15 native UI device trigger types (3 `WHO=1` wall-control hold triggers with optional `direction` & `min_duration` + 9 CEN/CEN+ press, hold, release & rotary triggers + 3 gateway centralized shutter triggers) |
 <!-- SUPPORTED_DOMAINS_END -->
 
-*This table is automatically updated from platform definitions and [`supported_functions.md`](docs/configuration/supported_functions.md).*
+*Auto-synced from code and [`supported_functions.md`](docs/configuration/supported_functions.md).*
+
+</details>
 
 <details>
-<summary><strong>📊 Hardware Trace Availability Matrix (Real-Plant CI Corpus)</strong></summary>
+<summary><strong>Real-Plant Hardware Trace Matrix (CI Corpus)</strong></summary>
 
 <!-- TRACE_MATRIX_START -->
 | Gateway Model | WHO 0<br>Scenario | WHO 1<br>Lights | WHO 2<br>Autom. | WHO 3<br>Load | WHO 4<br>Climate | WHO 5<br>Alarm | WHO 6<br>Door | WHO 7<br>Video | WHO 8<br>Intercom | WHO 9<br>Aux | WHO 13<br>Gateway | WHO 14<br>Lock | WHO 15<br>CEN | WHO 16<br>Audio | WHO 17<br>Scenario | WHO 18<br>Energy | WHO 22<br>Audio Diff. | WHO 25<br>CEN+ | WHO 1001<br>Diag | WHO 1004<br>Diag | WHO 1013<br>Diag | WHO 1022<br>Diag |
@@ -173,33 +126,41 @@ Upgrading from the previous stable release? Follow the [upgrade guide](https://o
 | **MyHomeServer1** |  | ✅ | ✅ |  | ✅ |  |  | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |  | ✅ | ✅ | ✅ | ✅ |  | ✅ |  |
 <!-- TRACE_MATRIX_END -->
 
-*Checkmarks (✅) indicate that at least one anonymized bus capture in `tests/fixtures/` exercises that subsystem on the given gateway model. See [Trace Availability](https://openwebnet-ha.github.io/MyHOME/latest/trace-availability/) and [Issue #466](https://github.com/OpenWebNet-HA/MyHOME/issues/466) to contribute traces.*
+*Anonymized captures in `tests/fixtures/`. See [Trace Availability](https://openwebnet-ha.github.io/MyHOME/latest/trace-availability/) and [Issue #466](https://github.com/OpenWebNet-HA/MyHOME/issues/466) to contribute traces.*
 
 </details>
 
 ---
 
-## Bus Monitor & Diagnostics
+## Administration Sidepanel
 
-MyHOME includes an in-band real-time bus monitor operating over the existing gateway event stream with **zero extra socket connections**:
+Bundled, administrator-only **MyHOME** panel (`/myhome`, responsive, EN/IT, no Lovelace resource or YAML required). Open from the **MyHOME** sidebar shortcut (shown by default), **Configure → MyHOME panel** (also toggles sidebar visibility), or 1-click device (`homeassistant://myhome?...`) and cutoff Repair (`/myhome?...`) deep-links ([sidepanel guide](https://openwebnet-ha.github.io/MyHOME/latest/sidepanel/)):
 
-<p align="center">
-  <img src="docs/images/myhome-bus-card.jpg" alt="MyHOME OpenWebNet Bus Monitor Lovelace Card" width="750">
-</p>
-
-- **Visual Card Picker**: Search for **"MyHOME OpenWebNet Bus Monitor"** under `+ Add Card` in any dashboard (`custom:myhome-openwebnet-bus-monitor`).
-- **Live Frame Stream & Injector**: Subsystem badges (`WHO=1`, `WHO=2`, `WHO=4`, `WHO=15/25`, `WHO=16/22`, `WHO=18`), ACK/NACK highlighting, filtering by `WHO` / `WHERE` / RX/TX, offline trace replay, and syntax-validated manual frame injection.
-- **Sanitized Diagnostics**: One-click diagnostic export from the card or via **Settings → Devices & Services → MyHOME → `⋮` → Download diagnostics**, with automatic credential, IP, MAC, and SSDP redaction.
-
-Read the full [Lovelace Bus Monitor Card Guide](https://openwebnet-ha.github.io/MyHOME/latest/configuration/bus_monitor/).
+- **Gateways & Inventory** — Per-gateway status cards with expandable **Details** (host/serial, firmware, counts; offline/disabled entries stay visible), WHO-grouped device/entity inventory (including **Gateway & hub**, disabled entities, and trigger-only CEN/CEN+ devices), WHO/area/entity-type filters plus free-text search (name, entity ID, WHO, or OpenWebNet address such as `A:00 PL:15`, `#4#02`, `#9`), and inline native HA registry name/area editing.
+- **Cover Calibration & Profiles (`WHO=2`)** — **Devices | Profiles | Calibration** views supporting guided (full or single-direction), automatic, batch (1–20 covers), and tape-measure nonlinear (`slat_roll`) calibration; reusable gateway-scoped profiles (manual or measured, edit with impact preview, duplicate, atomic assignment up to 200 covers, delete unused, JSON export), personal overrides, travel scaling, multi-tab sync, guarded Stop-first exit, and 10-minute session recovery ([calibration guide](https://openwebnet-ha.github.io/MyHOME/latest/panel-calibration-screens/)).
+- **Live Bus Monitor & Diagnostics** — Per-gateway, zero-extra-socket stream (500-frame buffer, preserved across tab switches) with **Pause/Resume**, WHO, `RX/TX/ACK/NACK`, and `where:/what:/dim:/raw:` filtering, **Start Trace / Stop Trace**, **Sweep Bus**, Firmware-Oracle-guarded armed raw frame send, and redacted JSON / Markdown export ([bus monitor](https://openwebnet-ha.github.io/MyHOME/latest/configuration/bus_monitor/)). `custom:myhome-openwebnet-bus-monitor` remains as a compatibility card; use `myhome.start_bus_recording` for lossless multi-day `.jsonl.gz` traces or **⋮ → Download diagnostics** for a redacted config-entry snapshot.
 
 ---
 
-## Quality & Development
+## Documentation
 
-MyHOME enforces 100% statement test coverage across all integration modules, `mypy --strict` type checking, empirical gateway firmware oracle conformance, and deterministic replay of anonymized real-plant OpenWebNet traces. For local setup, test runners, trace anonymization (`scripts/anonymize_plant_fixture.py`), and pull request guidelines, see **[CONTRIBUTING.md](CONTRIBUTING.md)** and **[ROADMAP.md](ROADMAP.md)**.
+Full manual: **[openwebnet-ha.github.io/MyHOME](https://openwebnet-ha.github.io/MyHOME/)**
 
-### Home Assistant Integration Quality Scale
+| Area | Guides |
+| :--- | :--- |
+| **Setup & Tools** | [Hardware](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/hardware-compatibility/) • [Gateways](https://openwebnet-ha.github.io/MyHOME/latest/configuration/gateways/) • [OpenZigBee](https://openwebnet-ha.github.io/MyHOME/latest/configuration/openzigbee/) • [Sidepanel](https://openwebnet-ha.github.io/MyHOME/latest/sidepanel/) • [Expose](https://openwebnet-ha.github.io/MyHOME/latest/configuration/expose/) • [Services](https://openwebnet-ha.github.io/MyHOME/latest/configuration/services/) |
+| **Core Entities** | [Lights](https://openwebnet-ha.github.io/MyHOME/latest/configuration/lights/) • [Covers](https://openwebnet-ha.github.io/MyHOME/latest/configuration/covers/) • [Climate](https://openwebnet-ha.github.io/MyHOME/latest/configuration/climate/) • [Switches](https://openwebnet-ha.github.io/MyHOME/latest/configuration/switches/) • [Sensors](https://openwebnet-ha.github.io/MyHOME/latest/configuration/sensors/) • [Binary Sensors](https://openwebnet-ha.github.io/MyHOME/latest/configuration/binary-sensors/) |
+| **Audio & Events** | [Audio](https://openwebnet-ha.github.io/MyHOME/latest/configuration/media_player/) • [Intercom](https://openwebnet-ha.github.io/MyHOME/latest/configuration/intercom/) • [CEN/CEN+](https://openwebnet-ha.github.io/MyHOME/latest/configuration/cen_cenplus/) • [Alarm](https://openwebnet-ha.github.io/MyHOME/latest/configuration/alarm/) |
+| **Diagnostics & Specs** | [Repairs](https://openwebnet-ha.github.io/MyHOME/latest/diagnostics/repair-issues/) • [Troubleshooting](https://openwebnet-ha.github.io/MyHOME/latest/configuration/troubleshooting/) • [Limitations](https://openwebnet-ha.github.io/MyHOME/latest/configuration/known_limitations/) • [WHO Specs](https://openwebnet-ha.github.io/MyHOME/latest/openwebnet-who-specifications/) • [Legrand PDFs](https://developer.legrand.com/local-interoperability/#PDF%20documentation) |
+
+---
+
+## Quality, Credits & License
+
+**100%** statement coverage, `mypy --strict`, firmware oracle conformance, and real-plant trace replay — see **[CONTRIBUTING.md](CONTRIBUTING.md)** and **[ROADMAP.md](ROADMAP.md)**.
+
+<details>
+<summary><strong>Quality Scale (Platinum) & Per-Module Coverage</strong></summary>
 
 <!-- START_QUALITY_SCALE -->
 
@@ -216,12 +177,7 @@ _Self-audit of [`quality_scale.yaml`](custom_components/myhome/quality_scale.yam
 
 <!-- END_QUALITY_SCALE -->
 
-### Code Coverage
-
 The integration maintains 13383 automated unit tests (100% line coverage across all modules) verified in CI on every pull request.
-
-<details>
-<summary><strong>📊 Per-Module Coverage Breakdown (100% across all integration modules)</strong></summary>
 
 <!-- START_COVERAGE_TABLE -->
 
@@ -335,30 +291,18 @@ The integration maintains 13383 automated unit tests (100% line coverage across 
 
 </details>
 
----
+Maintained by the **[OpenWebNet-HA](https://github.com/OpenWebNet-HA)** community — **[@anotherjulien](https://github.com/anotherjulien)**, **[@GreenGrassBlueOcean](https://github.com/GreenGrassBlueOcean)**, **[@xtimmy86x](https://github.com/xtimmy86x)**, **[@gdluck](https://github.com/gdluck)**, and all [contributors & trace providers](https://github.com/OpenWebNet-HA/MyHOME/graphs/contributors).
 
-## Credits & Attribution
+<details>
+<summary>Community Contributors & Trace Providers</summary>
 
-Developed and maintained by the **[OpenWebNet-HA](https://github.com/OpenWebNet-HA)** community.
+- **[@anotherjulien](https://github.com/anotherjulien)** — original MyHOME integration, `OWNd`, and the [OpenWebNet Encyclopedia](https://github.com/OpenWebNet-HA/OpenWebNet-Encyclopedia)
+- **[@GreenGrassBlueOcean](https://github.com/GreenGrassBlueOcean)** — async architecture, gateway profiles, streaming proxy, and test suite
+- **[@xtimmy86x](https://github.com/xtimmy86x)** — frontend UX, administration panel, cover calibration UI, and diagnostics
+- **[@gdluck](https://github.com/gdluck)** — protocol engineering (`MyHOME`, `OWNd`, `own-firmware-oracle`, `openwebnet-mcp`) and multi-gateway lab verification
+- **@TheDarkWizard**, **[@wave68runner](https://github.com/wave68runner)**, **[@Interstellar0verdrive](https://github.com/Interstellar0verdrive)**, **[@fedem95](https://github.com/fedem95)**, **[@andreasorbelli](https://github.com/andreasorbelli)**, **[@mantovanellimatteo](https://github.com/mantovanellimatteo)**, **[@lyubomirtraykov](https://github.com/lyubomirtraykov)**, **Cedric Rohou**, **[@GianlucaCh](https://github.com/GianlucaCh)** (`OWN DOC.zip`), **[@nicolacavallo84](https://github.com/nicolacavallo84)**
+- **Trace providers & testers:** [@xmavgithub](https://github.com/xmavgithub), [@DinoMesina](https://github.com/DinoMesina), [@SimoneRevool](https://github.com/SimoneRevool), [@flow68000](https://github.com/flow68000), [@manfredgittmaier-afk](https://github.com/manfredgittmaier-afk), [@stefanvitz](https://github.com/stefanvitz), [@eC0y0te](https://github.com/eC0y0te), [@simo72mast-lab](https://github.com/simo72mast-lab), [@lionelser](https://github.com/lionelser), [@caiosweet](https://github.com/caiosweet), [@f18m](https://github.com/f18m), [@gimprota76](https://github.com/gimprota76), [@paoloboatto](https://github.com/paoloboatto), [@andrea-mag](https://github.com/andrea-mag), [@cricri72](https://github.com/cricri72), [@emil-d](https://github.com/emil-d), [@marcob79](https://github.com/marcob79), [@xduss](https://github.com/xduss), [@pakob81](https://github.com/pakob81), [@Depechie](https://github.com/Depechie), [@nce2704](https://github.com/nce2704), [@ricdijk](https://github.com/ricdijk), [@imfreddie](https://github.com/imfreddie), [@theveninjeremy](https://github.com/theveninjeremy), [@Yvan13120](https://github.com/Yvan13120)
 
-Special thanks to:
+</details>
 
-- **[@anotherjulien](https://github.com/anotherjulien)** for creating the original MyHOME integration, laying the `OWNd` protocol foundations, and authoring the **[OpenWebNet Encyclopedia](https://github.com/OpenWebNet-HA/OpenWebNet-Encyclopedia)** & Machine KB whose machine-readable protocol and device-model insights dramatically accelerated `v2.0.0` development.
-- **[@GreenGrassBlueOcean](https://github.com/GreenGrassBlueOcean)** for the modernized async architecture, gateway profiles, streaming proxy, and automated test suite.
-- **[@xtimmy86x](https://github.com/xtimmy86x)** for crafting the frontend user experience, administration panel, cover calibration interfaces, and hardware diagnostics.
-- **[@gdluck](https://github.com/gdluck)** for 328 commits of deep protocol engineering across `MyHOME`, `OWNd`, `own-firmware-oracle`, and `openwebnet-mcp`, live multi-gateway hardware lab verification (`F455`, `F459`, `F461`, `F524`, `MH200`, `3550`, `MyHomeServer1`, `3488 HOMETOUCH`), and the Encyclopedia & Firmware Oracle audits.
-- **[@TheDarkWizard](https://github.com/TheDarkWizard)** for crucial CEN+ wire address captures (KW8011), WHO 1001 diagnostics, and tireless real-world hardware testing across Living Now controls and MyHomeServer1 setups.
-- **[@wave68runner](https://github.com/wave68runner)** for authentic HL4684 touchscreen captures, BTicino 3550 thermoregulation sweeps, and tuner diagnostics.
-- **[@Interstellar0verdrive](https://github.com/Interstellar0verdrive)** for deep hardware actuator analysis, cover timing/concurrency mechanics, and platform extensions.
-- **[@fedem95](https://github.com/fedem95)**, **[@andreasorbelli](https://github.com/andreasorbelli)**, **[@mantovanellimatteo](https://github.com/mantovanellimatteo)**, **[@lyubomirtraykov](https://github.com/lyubomirtraykov)**, and **Cedric Rohou** for key bugfixes, platform extensions, and community testing.
-- **[@GianlucaCh](https://github.com/GianlucaCh)** for preserving and contributing the 15-manual BTicino/Legrand specification archive (`OWN DOC.zip`), the `WHO_24.pdf` Lighting Management specification, and CEN+ community automation references.
-- **[@nicolacavallo84](https://github.com/nicolacavallo84)** for the 70+ device plant captures and H4890 touchscreen multi-gateway traces that form foundational CI replay fixtures.
-- **All community testers and trace providers** whose real-world bus captures keep our test suite grounded in real hardware (*"In traces we find the truth"*): **[@xmavgithub](https://github.com/xmavgithub)**, **[@DinoMesina](https://github.com/DinoMesina)**, **[@SimoneRevool](https://github.com/SimoneRevool)**, **[@flow68000](https://github.com/flow68000)**, **[@manfredgittmaier-afk](https://github.com/manfredgittmaier-afk)**, **[@stefanvitz](https://github.com/stefanvitz)**, **[@eC0y0te](https://github.com/eC0y0te)**, **[@simo72mast-lab](https://github.com/simo72mast-lab)**, **[@lionelser](https://github.com/lionelser)**, **[@caiosweet](https://github.com/caiosweet)**, **[@f18m](https://github.com/f18m)**, **[@gimprota76](https://github.com/gimprota76)**, **[@paoloboatto](https://github.com/paoloboatto)**, **[@andrea-mag](https://github.com/andrea-mag)**, **[@cricri72](https://github.com/cricri72)**, **[@emil-d](https://github.com/emil-d)**, **[@marcob79](https://github.com/marcob79)**, **[@xduss](https://github.com/xduss)**, **[@pakob81](https://github.com/pakob81)**, **[@Depechie](https://github.com/Depechie)**, **[@nce2704](https://github.com/nce2704)**, **[@ricdijk](https://github.com/ricdijk)**, **[@imfreddie](https://github.com/imfreddie)**, **[@theveninjeremy](https://github.com/theveninjeremy)**, and **[@Yvan13120](https://github.com/Yvan13120)**.
-
----
-
-## License
-
-Copyright © 2020–2026 OpenWebNet-HA Community & Contributors.
-
-Licensed under the **[Apache License 2.0](LICENSE)**, the same permissive open-source license used by Home Assistant Core and [`OWNd`](https://github.com/OpenWebNet-HA/OWNd).
+Copyright © 2020–2026 OpenWebNet-HA Community & Contributors. Licensed under the **[Apache License 2.0](LICENSE)**.
