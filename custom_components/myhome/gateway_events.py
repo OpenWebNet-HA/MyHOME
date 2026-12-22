@@ -51,6 +51,7 @@ from .const import (
 )
 from .cover_translation import movement_translation
 from .gateway_confirm import echo_watchdog_of
+from .light_hold import light_hold_tracker_of
 from .myhome_device import gateway_address_family
 from .topology import defined_callable, peer_handles_who
 from .where_grammar import (
@@ -532,6 +533,20 @@ class GatewayEventDispatcher:
             or isinstance(message, OWNAuxEvent)
             or isinstance(message, OWNHeatingEvent)
         ):
+            light_hold_handled = False
+            if isinstance(message, OWNLightingEvent) and self._is_active_for_who(1):
+                hold_tracker = None
+                if getattr(self.handler, "is_standby", False):
+                    pri_fn = getattr(self.handler, "_get_primary_gateway", None)
+                    primary_gw = pri_fn() if callable(pri_fn) else None
+                    if primary_gw is not None:
+                        hold_tracker = light_hold_tracker_of(primary_gw)
+                if hold_tracker is None:
+                    hold_tracker = light_hold_tracker_of(self.handler)
+                if hold_tracker is not None:
+                    light_hold_handled = hold_tracker.observe(
+                        message, receiving_handler=self.handler
+                    )
             if not message.is_translation:
                 if isinstance(message, OWNLightingEvent) and self._is_active_for_who(1):
                     what_val = getattr(message, "what", None)
@@ -698,6 +713,12 @@ class GatewayEventDispatcher:
                             f"myhome_group_automation_event_{self.handler.mac}",
                             group_payload,
                         )
+            elif light_hold_handled:
+                self._logger.debug(
+                    "%s Handled WHO=1 wall-control hold step translation `%s`",
+                    self.handler.log_id,
+                    message,
+                )
             elif (movement := movement_translation(message)) is not None:
                 # Covers hold it and take it as the movement when no status follows (cover_translation).
                 self._logger.debug(

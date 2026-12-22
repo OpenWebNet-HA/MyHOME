@@ -1611,6 +1611,16 @@ def message_has_state(entity: MyHOMEEntity, message: Any) -> bool:
     if message is None:
         return False
 
+    # WHO=1 dimming steps (WHAT 30/31) set is_on=True in OWNd but carry no actuator state.
+    eff_what = getattr(message, "effective_what", None)
+    step_what = eff_what if eff_what is not None else getattr(message, "what", None)
+    if (
+        str(getattr(message, "who", "")) == "1"
+        and getattr(message, "dimension", None) is None
+        and step_what in (30, 31, "30", "31")
+    ):
+        return False
+
     # Cover: advanced or auto-promotable covers need current position or dimension 10 reply;
     # fixed timed/simple covers (calibrated or explicit non-advanced) only query *#2*WHERE##,
     # which a point-to-point status report (*2*0/1/2*WHERE## or *2*10..14*WHERE##) already answers.

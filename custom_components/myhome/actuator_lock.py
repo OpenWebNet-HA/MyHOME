@@ -19,6 +19,7 @@ from .const import CONF_BUS_INTERFACE, CONF_MEMBERS, CONF_WHERE, DOMAIN
 from .data import get_runtime_data
 from .expose import is_exposed_on_bus
 from .where_grammar import (
+    AREA_WHERES,
     ZIGBEE_BROADCAST_WHERE_RE,
     canonical_point_spelling,
     effective_message_where,
@@ -49,8 +50,7 @@ __all__ = [
     "who1_poll_targets_entity",
 ]
 
-_AREA_WHERES = frozenset({"00", "1", "2", "3", "4", "5", "6", "7", "8", "9", "100"})
-AREA_WHERES = _AREA_WHERES
+_AREA_WHERES = AREA_WHERES
 _LOCKABLE_PLATFORMS = frozenset({"light", "switch", "cover"})
 _LOCK_SEQ = itertools.count(1)
 

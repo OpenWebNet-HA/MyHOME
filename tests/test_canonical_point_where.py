@@ -1,8 +1,12 @@
 """The 4-digit spelling of an area-0 point (``0004``) resolves to the 2-digit form the gateways use (#147)."""
 from __future__ import annotations
 
+import ast
 import json
 import logging
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,10 +18,11 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from OWNd.message import OWNEvent
+from OWNd.message import OWNCommand, OWNEvent, OWNLightingCommand, OWNLightingEvent, OWNMessage
+from OWNd.profiles import get_gateway_profile
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.myhome import validate
+from custom_components.myhome import actuator_lock, const, validate, where_grammar
 from custom_components.myhome.binary_sensor import MyHOMEMotionSensor
 from custom_components.myhome.binary_sensor import async_setup_entry as binary_sensor_setup_entry
 from custom_components.myhome.const import (
@@ -52,9 +57,13 @@ from custom_components.myhome.validate import (
     sensor_schema,
 )
 from custom_components.myhome.where_grammar import (
+    AREA_WHERES,
     canonical_point_address,
     canonical_point_spelling,
+    canonicalize_who1_point_where,
+    expose_message_where,
     normalize_expose_where,
+    who1_point_where,
 )
 from tests.conftest import attach_runtime
 
@@ -1121,3 +1130,309 @@ def test_dangling_storage_area_and_labels_are_skipped_during_canonical_carry_ove
     assert ent5_after.area_id is None
     assert ent5_after.name == "Kept Light Name"
     assert ent5_after.labels == {"lamps"}
+
+
+# ── WHO=1 point-to-point canonicalization, message extraction, & Wave 0 contract ──
+
+
+def test_light_hold_contract_constants_and_area_wheres() -> None:
+    """Verify Wave 0 light-hold constants use plain AST Assign and AREA_WHERES is shared."""
+    expected_consts: dict[str, str] = {
+        "EVENT_LIGHT_HOLD": "myhome_light_hold_event",
+        "LIGHT_HOLD_EVENT_START": "hold_start",
+        "LIGHT_HOLD_EVENT_REPEAT": "hold_repeat",
+        "LIGHT_HOLD_EVENT_RELEASE": "hold_release",
+        "LIGHT_HOLD_DIRECTION_ANY": "any",
+        "LIGHT_HOLD_DIRECTION_UP": "up",
+        "LIGHT_HOLD_DIRECTION_DOWN": "down",
+        "CONF_LIGHT_HOLD": "light_hold",
+        "CONF_LIGHT_HOLD_REPEAT": "light_hold_repeat",
+        "CONF_LIGHT_HOLD_RELEASE": "light_hold_release",
+        "CONF_DIRECTION": "direction",
+        "CONF_MIN_DURATION": "min_duration",
+    }
+    for name, value in expected_consts.items():
+        assert getattr(const, name) == value
+
+    # scripts/sync_documentation.py extracts string constants from ast.Assign (not AnnAssign).
+    const_path = Path(const.__file__)
+    tree = ast.parse(const_path.read_text(encoding="utf-8"))
+    plain_assign_strings: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    plain_assign_strings[target.id] = node.value.value
+    for name, value in expected_consts.items():
+        assert plain_assign_strings.get(name) == value
+
+    assert AREA_WHERES == frozenset(
+        {"00", "1", "2", "3", "4", "5", "6", "7", "8", "9", "100"}
+    )
+    assert actuator_lock.AREA_WHERES is where_grammar.AREA_WHERES
+    assert actuator_lock._AREA_WHERES is where_grammar.AREA_WHERES
+
+
+@pytest.mark.parametrize(
+    ("where", "interface", "expected"),
+    (
+        # Valid 2-digit APL (including PL=0 points such as 10, 20 and area-0 01..09)
+        ("01", None, "01"),
+        ("02", None, "02"),
+        ("04", None, "04"),
+        ("09", None, "09"),
+        ("10", None, "10"),
+        ("20", None, "20"),
+        ("90", None, "90"),
+        ("11", None, "11"),
+        ("12", None, "12"),
+        ("99", None, "99"),
+        (10, None, "10"),
+        (12, None, "12"),
+        (99, None, "99"),
+        (" 12 ", None, "12"),
+        # Valid 4-digit AAPL (0001..0009 -> 01..09; 0010..1015 remain 4-digit)
+        ("0001", None, "01"),
+        ("0004", None, "04"),
+        ("0009", None, "09"),
+        (" 0004 ", None, "04"),
+        ("0010", None, "0010"),
+        ("0015", None, "0015"),
+        ("0100", None, "0100"),
+        ("0101", None, "0101"),
+        ("0209", None, "0209"),
+        ("0812", None, "0812"),
+        ("0915", None, "0915"),
+        ("1000", None, "1000"),
+        ("1001", None, "1001"),
+        ("1015", None, "1015"),
+        (1000, None, "1000"),
+        (1015, None, "1015"),
+        # Valid F422 #4#II routing (inline, argument, and consistent pair)
+        ("12#4#1", None, "12#4#01"),
+        ("12#4#01", None, "12#4#01"),
+        ("12#4#9", None, "12#4#09"),
+        ("12#4#09", None, "12#4#09"),
+        ("12#4#10", None, "12#4#10"),
+        ("12#4#15", None, "12#4#15"),
+        (" 12#4#1 ", None, "12#4#01"),
+        ("0004#4#1", None, "04#4#01"),
+        ("0015#4#2", None, "0015#4#02"),
+        ("1000#4#15", None, "1000#4#15"),
+        ("12", "1", "12#4#01"),
+        ("12", "01", "12#4#01"),
+        ("12", 1, "12#4#01"),
+        ("12", 15, "12#4#15"),
+        ("12", " 2 ", "12#4#02"),
+        ("0004", "1", "04#4#01"),
+        ("12", "", "12"),
+        ("12", "   ", "12"),
+        ("12#4#1", "01", "12#4#01"),
+        ("12#4#01", 1, "12#4#01"),
+        ("12#4#01", "", "12#4#01"),
+        ("12#4#01", "   ", "12#4#01"),
+        # Rejected: wrong types, booleans, empty, legacy prefixes (never stripped here)
+        (None, None, None),
+        (True, None, None),
+        (False, None, None),
+        (1.5, None, None),
+        (["12"], None, None),
+        ({"where": "12"}, None, None),
+        ("", None, None),
+        ("   ", None, None),
+        ("1-12", None, None),
+        ("1-04", None, None),
+        ("1-0004", None, None),
+        ("2-12", None, None),
+        # Rejected: General "0" and all AREA_WHERES ("4" is Area 4, never "04")
+        ("0", None, None),
+        (0, None, None),
+        ("00", None, None),
+        ("1", None, None),
+        ("2", None, None),
+        ("3", None, None),
+        ("4", None, None),
+        (4, None, None),
+        ("5", None, None),
+        ("6", None, None),
+        ("7", None, None),
+        ("8", None, None),
+        ("9", None, None),
+        ("100", None, None),
+        (100, None, None),
+        ("0#4#01", None, None),
+        ("00#4#01", None, None),
+        ("4#4#01", None, None),
+        ("100#4#01", None, None),
+        # Rejected: groups, OpenZigBee #9, and foreign hashes
+        ("#1", None, None),
+        ("#9", None, None),
+        ("#1#4#01", None, None),
+        ("#4#01", None, None),
+        ("12345#9", None, None),
+        ("0104#9", None, None),
+        ("12#9", None, None),
+        ("12#9#4#01", None, None),
+        ("12#4#01#9", None, None),
+        ("0#9", None, None),
+        ("12#3", None, None),
+        ("12#1#4#01", None, None),
+        # Rejected: 0000, out-of-range 4-digit APL (never normalize 0016 -> 16), wrong lengths
+        ("0000", None, None),
+        ("0016", None, None),
+        ("0099", None, None),
+        ("0116", None, None),
+        ("1016", None, None),
+        ("1100", None, None),
+        ("1101", None, None),
+        ("9999", None, None),
+        ("001", None, None),
+        ("012", None, None),
+        ("101", None, None),
+        ("123", None, None),
+        ("00001", None, None),
+        ("10150", None, None),
+        # Rejected: non-ASCII digits and non-digit characters
+        ("000²", None, None),
+        ("000４", None, None),
+        ("１２", None, None),
+        ("12#4#0١", None, None),
+        ("12#4#１", None, None),
+        ("12", "０１", None),
+        ("-12", None, None),
+        ("+12", None, None),
+        ("ab", None, None),
+        # Rejected: invalid F422 interfaces, whitespace around #4#, double routing, or mismatch
+        ("12#4#0", None, None),
+        ("12#4#00", None, None),
+        ("12#4#16", None, None),
+        ("12#4#99", None, None),
+        ("12#4#001", None, None),
+        ("12#4#", None, None),
+        ("12#4#abc", None, None),
+        ("12#4# 01", None, None),
+        ("12 #4#01", None, None),
+        ("12#4#01#4#02", None, None),
+        ("12#4#4#01", None, None),
+        ("12", "0", None),
+        ("12", "00", None),
+        ("12", 0, None),
+        ("12", "16", None),
+        ("12", 16, None),
+        ("12", "001", None),
+        ("12", "abc", None),
+        ("12", True, None),
+        ("12", False, None),
+        ("12", 1.5, None),
+        ("12", ["01"], None),
+        ("12#4#01", "02", None),
+        ("12#4#01", 2, None),
+        ("12#4#01", "00", None),
+        ("12#4#01", True, None),
+    ),
+)
+def test_canonicalize_who1_point_where(
+    where: Any, interface: Any, expected: str | None
+) -> None:
+    """Validate WHO=1 point-to-point WHERE canonicalization across all edge inputs."""
+    assert canonicalize_who1_point_where(where, interface) == expected
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected"),
+    (
+        ("*1*1000#30*12##", "12"),
+        ("*1*1000#31*0004##", "04"),
+        ("*1*1000#30*10##", "10"),
+        ("*1*1000#30*1000##", "1000"),
+        ("*1*1000#30*0015##", "0015"),
+        ("*1*1000#30*12#4#01##", "12#4#01"),
+        ("*1*1000#30*12#4#1##", "12#4#01"),
+        ("*1*1000#30*0004#4#15##", "04#4#15"),
+        ("*1*30*12##", "12"),
+        ("*1*31*12#4#02##", "12#4#02"),
+        ("*1*1000#30*12#4#00##", None),
+        ("*1*1000#30*12#4#16##", None),
+        ("*1*1000#30*0016##", None),
+        ("*1*1000#30*0##", None),
+        ("*1*1000#30*00##", None),
+        ("*1*1000#30*4##", None),
+        ("*1*1000#30*100##", None),
+        ("*1*1000#30*#1##", None),
+        ("*1*1000#30*12345#9##", None),
+        ("*1*1000#30*12#9##", None),
+        ("*#1*12##", None),
+        ("*#1*12*1##", None),
+        ("*2*1*12##", None),
+    ),
+)
+def test_who1_point_where_on_ownd_messages(frame: str, expected: str | None) -> None:
+    """who1_point_where handles both OWNLightingEvent and OWNLightingCommand identically."""
+    ev = OWNMessage.parse(frame)
+    cmd = OWNCommand.parse(frame)
+    if expected is not None:
+        assert isinstance(ev, OWNLightingEvent)
+        assert isinstance(cmd, OWNLightingCommand)
+    assert who1_point_where(ev) == expected
+    assert who1_point_where(cmd) == expected
+
+
+def test_who1_point_where_zigbee_and_synthetic_guards() -> None:
+    """who1_point_where rejects OpenZigBee, non-WHO=1, scope flags, and bus conflicts."""
+    zb_profile = get_gateway_profile("3578")
+    zb_event = OWNMessage.parse("*1*1000#30*12345#9##", gateway=zb_profile)
+    assert zb_event.is_zigbee is True
+    assert who1_point_where(zb_event) is None
+
+    assert who1_point_where(None) is None
+    assert who1_point_where(SimpleNamespace(who=True, where="12")) is None
+    assert who1_point_where(SimpleNamespace(who=2, where="12")) is None
+    assert who1_point_where(SimpleNamespace(who="1", where="12")) is None
+    for flag in (
+        "is_zigbee",
+        "is_general",
+        "is_area",
+        "is_group",
+        "is_status_request",
+        "is_dimension_request",
+    ):
+        assert who1_point_where(SimpleNamespace(who=1, where="12", **{flag: True})) is None
+    assert who1_point_where(SimpleNamespace(who=1, where="12", where_param=["9"])) is None
+    assert who1_point_where(SimpleNamespace(who=1, where="12#4#1")) == "12#4#01"
+    assert (
+        who1_point_where(SimpleNamespace(who=1, where="12#4#01", interface="02")) is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("who", "where", "expected"),
+    (
+        (1, "12#4#1", "12#4#01"),
+        (1, "12#4#9", "12#4#09"),
+        (1, "12#4#01", "12#4#01"),
+        (1, "12#4#10", "12#4#10"),
+        (1, "12#4#15", "12#4#15"),
+        (1, "0004#4#1", "04#4#01"),
+        (2, "0009#4#2", "09#4#02"),
+        (1, "0#4#1", "0#4#01"),
+        (1, "#4#4#1", "#4#4#01"),
+        (1, "12#4#0", "12#4#0"),
+        (1, "12#4#00", "12#4#00"),
+        (1, "12#4#16", "12#4#16"),
+        (1, "12#4#001", "12#4#001"),
+        (1, "#4#1", "#4#1"),
+        (1, "12#4#01#4#2", "12#4#01#4#2"),
+        (14, "07#4#2", "07#4#2"),
+    ),
+)
+def test_normalize_expose_where_f422_zero_padding(
+    who: int, where: str, expected: str
+) -> None:
+    """WHO=1/2 expose addresses zero-pad numeric #4#I (1..15) to #4#II without breaking WHO=14."""
+    assert normalize_expose_where(who, where) == expected
+    if who == 1 and where == "12#4#1":
+        assert expose_message_where(OWNMessage.parse("*1*1000#30*12#4#1##")) == "12#4#01"
