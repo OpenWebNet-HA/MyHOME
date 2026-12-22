@@ -894,6 +894,78 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#wall-control-hold-device-triggers-who-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        🎛️ Wall-Control Hold Device Triggers (WHO = 1)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="🎛️ Wall-Control Hold Device Triggers (WHO = 1)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#native-device-triggers-ui-options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Native Device Triggers &amp; UI Options
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#template-variables-myhome_light_hold_event-payload" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Template Variables &amp; myhome_light_hold_event Payload
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#multi-threshold-room-hold-yaml-example" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Multi-Threshold Room-Hold YAML Example
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#exclusions-who-14-actuator-lock-pass-through" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exclusions &amp; WHO = 14 Actuator-Lock Pass-Through
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gateway-compatibility-who-1-wall-control-holds" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gateway Compatibility (WHO = 1 Wall-Control Holds)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#lighting-groups-scs-dali-groups" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2650,6 +2722,78 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#wall-control-hold-device-triggers-who-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        🎛️ Wall-Control Hold Device Triggers (WHO = 1)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="🎛️ Wall-Control Hold Device Triggers (WHO = 1)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#native-device-triggers-ui-options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Native Device Triggers &amp; UI Options
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#template-variables-myhome_light_hold_event-payload" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Template Variables &amp; myhome_light_hold_event Payload
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#multi-threshold-room-hold-yaml-example" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Multi-Threshold Room-Hold YAML Example
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#exclusions-who-14-actuator-lock-pass-through" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exclusions &amp; WHO = 14 Actuator-Lock Pass-Through
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gateway-compatibility-who-1-wall-control-holds" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gateway Compatibility (WHO = 1 Wall-Control Holds)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#lighting-groups-scs-dali-groups" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2845,6 +2989,221 @@
 <li><strong>State-Diff Self-Healing &amp; Poll/Sweep Preservation</strong>: Outbound commands still transmit when <code>actuator_locked: true</code> because physical actuator lock RAM resets on a mains power cycle. Since locked 2nd-gen actuators (<code>F411/4</code>, <code>F418U2</code>) continue answering <code>*#1*&lt;WHERE&gt;##</code> / <code>*#1*&lt;WHERE&gt;*1##</code> status reads (including <code>F418</code> <code>Dimension 4</code> replies while OFF) with their frozen state, startup sweeps (<code>*#1*0##</code>), shared-bus peer sweeps, and status polls preserve a restored <code>actuator_locked: true</code> even when the reported state differs from stale restored state. <code>actuator_locked</code> clears to <code>false</code> only on live (non-poll, non-sweep) point-to-point non-translation <code>WHO = 1</code> state changes — including live <code>F418</code> coarse-preset → <code>Dimension 1</code> brightness refreshes.</li>
 </ul>
 <hr />
+<p><a id="wall-control-hold-triggers"></a></p>
+<h2 id="wall-control-hold-device-triggers-who-1">🎛️ Wall-Control Hold Device Triggers (<code>WHO = 1</code>)<a class="headerlink" href="#wall-control-hold-device-triggers-who-1" title="Permanent link">&para;</a></h2>
+<p>On physical SCS plants where <code>WHO = 1</code> wall controls (such as Living Now <code>K4652M2</code> or <code>H4652/2</code>) are configured in <strong>dimmer mode</strong> while driving point-to-point <strong>relay actuators</strong> (such as <code>F411/4</code>) or dimmers:</p>
+<ul>
+<li>A <strong>short press</strong> toggles the load (<code>*1*1000#1*&lt;WHERE&gt;##</code> / <code>*1*1000#0*&lt;WHERE&gt;##</code>) and emits zero hold events.</li>
+<li><strong>Holding the key</strong> causes the wall control to emit repeated ~0.5 s step frames (<code>*1*1000#30*&lt;WHERE&gt;##</code> brighten/up or <code>*1*1000#31*&lt;WHERE&gt;##</code> dim/down, or extended <code>20D</code> <code>*1*1000#30#&lt;LVL&gt;#&lt;SPD&gt;*&lt;WHERE&gt;##</code>). Because a physical actuator asserts the ~35 ms SCS link-layer ACK on the initial frame, the wall control transitions cleanly into <code>#30</code> / <code>#31</code> stepping. Unlike CEN+ (<code>WHO = 25</code>), there is no dedicated hold-start or release frame on the wire — stepping simply stops when the key is released.</li>
+</ul>
+<p>MyHOME's <code>LightHoldTracker</code> converts those step bursts into native Home Assistant device triggers and <code>myhome_light_hold_event</code> bus events:</p>
+<ul>
+<li><strong>Retry deduplication (<code>0.28 s</code>)</strong>: SCS link-layer retries arriving within <code>0.28 s</code> of the previous accepted step in the same direction are dropped without advancing <code>repeat_count</code>, mutating <code>last_step_at</code>, or resetting the release timer.</li>
+<li><strong>Inferred release (<code>1.2 s</code>) &amp; direction reversal</strong>: <code>1.2 s</code> of silence after the last accepted step emits <code>hold_release</code>. Reversing direction mid-hold (<code>#30</code> ↔ <code>#31</code>) closes the active session with <code>hold_release</code> and immediately starts a fresh hold session in the new direction.</li>
+<li><strong>Mid-hold status immunity</strong>: Status frames (<code>*1*1*&lt;WHERE&gt;##</code> / <code>*1*0*&lt;WHERE&gt;##</code>) and <code>*1*1000#0/1*&lt;WHERE&gt;##</code> frames arriving during a hold do <strong>not</strong> terminate the session — so an automation firing at <code>2.5 s</code> (for example turning on all room lights) will not interrupt holding through to a <code>5.0 s</code> threshold.</li>
+<li><strong>Bus-wide TX echo suppression (<code>1.5 s</code>)</strong>: Outbound <code>*1*30*&lt;WHERE&gt;##</code> / <code>*1*31*&lt;WHERE&gt;##</code> commands sent by Home Assistant arm a <code>1.5 s</code> post-write echo guard across all gateways sharing the physical bus so gateway self-echoes never fire false holds.</li>
+</ul>
+<h3 id="native-device-triggers-ui-options">Native Device Triggers &amp; UI Options<a class="headerlink" href="#native-device-triggers-ui-options" title="Permanent link">&para;</a></h3>
+<p>Every wired SCS point-to-point <code>WHO = 1</code> device with a <code>light</code> or <code>switch</code> entity (including <code>F422</code> <code>#4#II</code> local-bus targets and co-hosted light + PIR devices) exposes three native device triggers:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Trigger Type</th>
+<th style="text-align: left;">UI Label</th>
+<th style="text-align: left;">Fires When</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>light_hold</code></td>
+<td style="text-align: left;"><strong>Wall control held</strong></td>
+<td style="text-align: left;"><strong>Once per hold session</strong>, as soon as the hold is step-confirmed and <code>hold_duration &gt;= min_duration</code> (resets on release or <code>#30</code> ↔ <code>#31</code> reversal).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>light_hold_repeat</code></td>
+<td style="text-align: left;"><strong>Wall control held (repeating)</strong></td>
+<td style="text-align: left;">On every subsequent accepted step (~0.5 s cadence) while <code>hold_duration &gt;= min_duration</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>light_hold_release</code></td>
+<td style="text-align: left;"><strong>Wall control released after hold</strong></td>
+<td style="text-align: left;">Once when the key is released (after <code>1.2 s</code> silence, or before <code>#30</code> ↔ <code>#31</code> reversal) if <code>hold_duration &gt;= min_duration</code>.</td>
+</tr>
+</tbody>
+</table>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p><strong>Home Assistant 2026.10+ Automation Editor</strong>: Wall-control hold triggers appear under <strong>Add Trigger → By type → Device</strong> (select the light or switch device), as well as directly on the light or switch <strong>Device Info page → Automations <code>+</code></strong>.</p>
+</div>
+<p>Each trigger supports two optional capability fields directly in the UI:</p>
+<ul>
+<li><strong><code>direction</code></strong> (<em>Direction</em>, default <code>any</code>):</li>
+<li><code>any</code> (<em>Any direction</em>): matches both <code>#30</code> and <code>#31</code> — recommended for single-key controls like <code>K4652M2</code>, which send <code>#30</code> when starting from OFF and <code>#31</code> when starting from ON.</li>
+<li><code>up</code> (<em>Brighten / up (<code>#30</code>)</em>): matches <code>WHAT = 30</code> only.</li>
+<li><code>down</code> (<em>Dim / down (<code>#31</code>)</em>): matches <code>WHAT = 31</code> only.</li>
+<li><strong><code>min_duration</code></strong> (<em>Minimum hold duration</em>, <code>0.0–60.0 s</code>, step <code>0.5 s</code>, default <code>0.0 s</code>):</li>
+<li>Minimum <code>hold_duration</code> (in seconds) required before the trigger fires.</li>
+<li><strong><code>hold_duration</code> zero-point &amp; <code>step_elapsed</code></strong>: Because a dimmer-mode wall control emits step 1 after ~0.5 s of holding the key, <code>hold_duration</code> begins at <strong><code>0.5 s</code></strong> on step 1, advances as <strong><code>0.5 + (step_at - first_step_at)</code></strong> on each accepted repeat step, and reports <strong><code>0.5 + (last_step_at - first_step_at)</code></strong> on release (rounded to 3 decimal places). The raw elapsed time since step 1 is also published separately as <strong><code>step_elapsed</code></strong> (<code>0.0 s</code> on step 1, <code>step_at - first_step_at</code> on repeats, and <code>last_step_at - first_step_at</code> on release).</li>
+<li><em>Lower-bound jitter note</em>: <code>min_duration</code> uses <code>hold_duration &gt;= min_duration</code>; if TCP buffering delays step 1 slightly so that step 5 reads <code>2.49 s &lt; 2.5 s</code>, step 6 (~0.5 s later) satisfies the threshold and triggers cleanly.</li>
+</ul>
+<h3 id="template-variables-myhome_light_hold_event-payload">Template Variables &amp; <code>myhome_light_hold_event</code> Payload<a class="headerlink" href="#template-variables-myhome_light_hold_event-payload" title="Permanent link">&para;</a></h3>
+<p>Pay attention to the template variable path difference between <strong>device triggers</strong> and direct <strong>event bus</strong> triggers:</p>
+<ul>
+<li>Inside a <strong>device trigger</strong> automation (<code>trigger: device</code>), event fields live directly on <strong><code>trigger.event</code></strong>, for example <code>{{ trigger.event.hold_duration }}</code>, <code>{{ trigger.event.direction }}</code>, and <code>{{ trigger.event.repeat_count }}</code>.</li>
+<li>Inside a direct <strong>event bus</strong> automation (<code>trigger: event</code> on <code>event_type: myhome_light_hold_event</code>), Home Assistant nests the payload under <strong><code>trigger.event.data</code></strong>, for example <code>{{ trigger.event.data.hold_duration }}</code>.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Field</th>
+<th style="text-align: left;">Type</th>
+<th style="text-align: left;">Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>event</code></td>
+<td style="text-align: left;"><code>str</code></td>
+<td style="text-align: left;"><code>"hold_start"</code>, <code>"hold_repeat"</code>, or <code>"hold_release"</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>where</code></td>
+<td style="text-align: left;"><code>str</code></td>
+<td style="text-align: left;">Canonical wired point-to-point <code>WHERE</code> (e.g. <code>"13"</code>, <code>"04"</code>, <code>"0812"</code>, <code>"12#4#01"</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>what</code></td>
+<td style="text-align: left;"><code>int</code></td>
+<td style="text-align: left;">Effective OpenWebNet step code: <code>30</code> (up) or <code>31</code> (down)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>direction</code></td>
+<td style="text-align: left;"><code>str</code></td>
+<td style="text-align: left;"><code>"up"</code> (<code>WHAT = 30</code>) or <code>"down"</code> (<code>WHAT = 31</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>repeat_count</code></td>
+<td style="text-align: left;"><code>int</code></td>
+<td style="text-align: left;"><code>1</code> on <code>hold_start</code>, incrementing per accepted step (preserved on <code>hold_release</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>hold_duration</code></td>
+<td style="text-align: left;"><code>float</code></td>
+<td style="text-align: left;">Estimated total hold time in seconds (<code>0.5</code> on step 1, <code>0.5 + step_elapsed</code> thereafter)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>step_elapsed</code></td>
+<td style="text-align: left;"><code>float</code></td>
+<td style="text-align: left;">Raw elapsed seconds since step 1 (<code>0.0</code> on step 1)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>gateway_mac</code></td>
+<td style="text-align: left;"><code>str</code></td>
+<td style="text-align: left;">Normalized owning gateway MAC address (single-owner across warm-standby failover)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>entry_id</code></td>
+<td style="text-align: left;"><code>str</code></td>
+<td style="text-align: left;">Owning config entry ID (present when attached to a config entry)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>message</code></td>
+<td style="text-align: left;"><code>str</code></td>
+<td style="text-align: left;">Raw OpenWebNet frame string (e.g. <code>"*1*1000#30*13##"</code>)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="multi-threshold-room-hold-yaml-example">Multi-Threshold Room-Hold YAML Example<a class="headerlink" href="#multi-threshold-room-hold-yaml-example" title="Permanent link">&para;</a></h3>
+<p>Because <code>light_hold</code> latches once per session per trigger and mid-hold status echoes do not end the hold, two triggers on the same wall control can implement staged room-wide controls (hold <code>2.5 s</code> to turn on all room lights; keep holding to <code>5.0 s</code> to turn them all off):</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nt">alias</span><span class="p">:</span><span class="w"> </span><span class="s">"Living</span><span class="nv"> </span><span class="s">Room</span><span class="nv"> </span><span class="s">Wall-Hold</span><span class="nv"> </span><span class="s">Room</span><span class="nv"> </span><span class="s">Control"</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nt">description</span><span class="p">:</span><span class="w"> </span><span class="s">"Hold</span><span class="nv"> </span><span class="s">2.5</span><span class="nv"> </span><span class="s">s</span><span class="nv"> </span><span class="s">to</span><span class="nv"> </span><span class="s">turn</span><span class="nv"> </span><span class="s">on</span><span class="nv"> </span><span class="s">all</span><span class="nv"> </span><span class="s">living</span><span class="nv"> </span><span class="s">room</span><span class="nv"> </span><span class="s">lights;</span><span class="nv"> </span><span class="s">keep</span><span class="nv"> </span><span class="s">holding</span><span class="nv"> </span><span class="s">to</span><span class="nv"> </span><span class="s">5.0</span><span class="nv"> </span><span class="s">s</span><span class="nv"> </span><span class="s">to</span><span class="nv"> </span><span class="s">turn</span><span class="nv"> </span><span class="s">them</span><span class="nv"> </span><span class="s">all</span><span class="nv"> </span><span class="s">off"</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="nt">mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">parallel</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="nt">triggers</span><span class="p">:</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">trigger</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">device</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">    </span><span class="nt">domain</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">    </span><span class="nt">device_id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3c9b7410de884218a4521400e2345678</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">    </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light_hold</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">    </span><span class="nt">direction</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">any</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">    </span><span class="nt">min_duration</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2.5</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">    </span><span class="nt">id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">room_on</span>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">trigger</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">device</span>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="w">    </span><span class="nt">domain</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome</span>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="w">    </span><span class="nt">device_id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3c9b7410de884218a4521400e2345678</span>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="w">    </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light_hold</span>
+</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a><span class="w">    </span><span class="nt">direction</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">any</span>
+</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a><span class="w">    </span><span class="nt">min_duration</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5.0</span>
+</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a><span class="w">    </span><span class="nt">id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">room_off</span>
+</span><span id="__span-1-19"><a id="__codelineno-1-19" name="__codelineno-1-19" href="#__codelineno-1-19"></a><span class="nt">actions</span><span class="p">:</span>
+</span><span id="__span-1-20"><a id="__codelineno-1-20" name="__codelineno-1-20" href="#__codelineno-1-20"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">choose</span><span class="p">:</span>
+</span><span id="__span-1-21"><a id="__codelineno-1-21" name="__codelineno-1-21" href="#__codelineno-1-21"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">conditions</span><span class="p">:</span>
+</span><span id="__span-1-22"><a id="__codelineno-1-22" name="__codelineno-1-22" href="#__codelineno-1-22"></a><span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">condition</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">trigger</span>
+</span><span id="__span-1-23"><a id="__codelineno-1-23" name="__codelineno-1-23" href="#__codelineno-1-23"></a><span class="w">            </span><span class="nt">id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">room_on</span>
+</span><span id="__span-1-24"><a id="__codelineno-1-24" name="__codelineno-1-24" href="#__codelineno-1-24"></a><span class="w">        </span><span class="nt">sequence</span><span class="p">:</span>
+</span><span id="__span-1-25"><a id="__codelineno-1-25" name="__codelineno-1-25" href="#__codelineno-1-25"></a><span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light.turn_on</span>
+</span><span id="__span-1-26"><a id="__codelineno-1-26" name="__codelineno-1-26" href="#__codelineno-1-26"></a><span class="w">            </span><span class="nt">target</span><span class="p">:</span>
+</span><span id="__span-1-27"><a id="__codelineno-1-27" name="__codelineno-1-27" href="#__codelineno-1-27"></a><span class="w">              </span><span class="nt">area_id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">living_room</span>
+</span><span id="__span-1-28"><a id="__codelineno-1-28" name="__codelineno-1-28" href="#__codelineno-1-28"></a><span class="w">            </span><span class="nt">data</span><span class="p">:</span>
+</span><span id="__span-1-29"><a id="__codelineno-1-29" name="__codelineno-1-29" href="#__codelineno-1-29"></a><span class="w">              </span><span class="nt">brightness_pct</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">100</span>
+</span><span id="__span-1-30"><a id="__codelineno-1-30" name="__codelineno-1-30" href="#__codelineno-1-30"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">conditions</span><span class="p">:</span>
+</span><span id="__span-1-31"><a id="__codelineno-1-31" name="__codelineno-1-31" href="#__codelineno-1-31"></a><span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">condition</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">trigger</span>
+</span><span id="__span-1-32"><a id="__codelineno-1-32" name="__codelineno-1-32" href="#__codelineno-1-32"></a><span class="w">            </span><span class="nt">id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">room_off</span>
+</span><span id="__span-1-33"><a id="__codelineno-1-33" name="__codelineno-1-33" href="#__codelineno-1-33"></a><span class="w">        </span><span class="nt">sequence</span><span class="p">:</span>
+</span><span id="__span-1-34"><a id="__codelineno-1-34" name="__codelineno-1-34" href="#__codelineno-1-34"></a><span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light.turn_off</span>
+</span><span id="__span-1-35"><a id="__codelineno-1-35" name="__codelineno-1-35" href="#__codelineno-1-35"></a><span class="w">            </span><span class="nt">target</span><span class="p">:</span>
+</span><span id="__span-1-36"><a id="__codelineno-1-36" name="__codelineno-1-36" href="#__codelineno-1-36"></a><span class="w">              </span><span class="nt">area_id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">living_room</span>
+</span></code></pre></div>
+<h3 id="exclusions-who-14-actuator-lock-pass-through">Exclusions &amp; <code>WHO = 14</code> Actuator-Lock Pass-Through<a class="headerlink" href="#exclusions-who-14-actuator-lock-pass-through" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Excluded targets</strong>:</li>
+<li>Collective / broadcast scopes: General (<code>0</code>), Area (<code>00</code>, <code>1</code>–<code>9</code>, <code>100</code>), and SCS Groups (<code>#1</code>–<code>#255</code>).</li>
+<li>OpenZigBee <code>#9</code> addresses and USB OpenZigBee (<code>3578</code> / <code>088328</code>) gateways.</li>
+<li>Virtual responder addresses configured via <a href="../expose/">Expose to Bus</a> — handled by <code>ExposeManager</code> and automatically excluded from <code>LightHoldTracker</code>.</li>
+<li>Non-light / non-switch <code>WHO = 1</code> devices: standalone PIR <code>binary_sensor</code>, standalone lux <code>sensor</code>, and <code>WHO = 1</code> impulse <code>cover</code> devices do not expose hold triggers (co-hosted light + PIR devices and disabled <code>light</code> / <code>switch</code> devices retain them).</li>
+<li><strong><code>WHO = 14</code> actuator-lock pass-through</strong>: Locking a physical relay actuator (<code>*14*0*&lt;WHERE&gt;##</code>, for example to keep a decoupled smart bulb continuously powered) blocks physical relay switching, while dimmer-mode wall controls still emit <code>*1*1000#30/31*&lt;WHERE&gt;##</code> frames onto the bus. <code>LightHoldTracker</code> intentionally passes holds through even when <code>actuator_locked: true</code>, so decoupled wall-control holds remain fully usable for automations.</li>
+</ul>
+<h3 id="gateway-compatibility-who-1-wall-control-holds">Gateway Compatibility (<code>WHO = 1</code> Wall-Control Holds)<a class="headerlink" href="#gateway-compatibility-who-1-wall-control-holds" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Gateway Family</th>
+<th style="text-align: center;">Status</th>
+<th style="text-align: left;">Frame Acceptance &amp; Firmware Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong><code>MyHomeServer1</code>, <code>F461</code>, <code>3488</code>, <code>F454</code>, <code>F459</code>, <code>MH200N</code>, <code>F453</code>, <code>F453AV</code></strong></td>
+<td style="text-align: center;">✅ Supported</td>
+<td style="text-align: left;">Strict <code>1000#30</code> / <code>1000#31</code> command translation (and extended <code>1000#30/31#&lt;LVL&gt;#&lt;SPD&gt;</code> across point-to-point &amp; <code>F422</code> <code>#4#II</code> local buses). Live-verified on <code>MyHomeServer1</code> (FW <code>2.87.13</code>, <code>F411/4</code> + <code>K4652M2</code>); NACK-but-OUT outbound <code>*1*30/31*W##</code> echoes on <code>MyHomeServer1</code> / <code>F461</code> / <code>3488</code> are absorbed by the TX echo guard.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>MH201</code>, <code>H4890</code>, <code>F455</code>, <code>L4686SDK</code>, <code>H/L4684</code> (FW <code>≥ 5.0</code>)</strong></td>
+<td style="text-align: center;">✅ Supported</td>
+<td style="text-align: left;">Strict <code>1000#30</code> / <code>1000#31</code> command translation. Bare-metal gateways (<code>F455</code>, <code>MH201</code>, <code>L4686SDK</code>) emit <code>1000#30/31</code> for standard short <code>12 03/04</code> frames (including <code>F422</code> <code>#4#II</code>) while extended <code>20D 03/04</code> is silent on RX (verified on live <code>F455</code> FW <code>1.0.76</code> and emulated <code>F455</code> <code>1.1.2</code>, <code>MH201</code> <code>3.6.44</code>, <code>L4686SDK</code> <code>1.20.1</code>). <code>F455</code> self-echoes outbound TCP <code>*1*30/31*W##</code> as plain <code>*1*30/31*W##</code>, which is ignored by both the strict translation gate and the TX echo guard.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>MH202</code></strong></td>
+<td style="text-align: center;">✅ Supported</td>
+<td style="text-align: left;">Accepts standard <code>1000#30</code> / <code>1000#31</code> translations <strong>and</strong> extended <code>20D</code> plain <code>*1*30/31#&lt;LVL&gt;#&lt;SPD&gt;*W##</code> frames (<code>≥ 2</code> parameters); rejects bare <code>*1*30/31*W##</code> <code>B8</code> quirk frames and absorbs <code>MH202</code>'s <code>1000#</code> outbound self-echoes via the TX echo guard.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>MH200</code>, <code>H4684</code> (FW <code>&lt; 5.0</code>)</strong></td>
+<td style="text-align: center;">✅ Supported <em>(profile-gated)</em></td>
+<td style="text-align: left;">Firmware never emits <code>1000#</code> and decodes inbound SCS <code>12 03/04</code> directly as plain <code>*1*30*W##</code> / <code>*1*31*W##</code>. The <code>H4684</code> fallback fails closed unless confirmed firmware <code>&lt; 5.0.0</code> is reported; <code>LGRMH200N</code> is resolved to <code>MH200N</code> and stays strict <code>1000#</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>F452</code>, <code>F452V</code></strong></td>
+<td style="text-align: center;">⚠️ Strict <code>1000#</code> <em>(unmeasured)</em></td>
+<td style="text-align: left;">Uses the default strict <code>1000#30</code> / <code>1000#31</code> translation gate; not yet firmware-dumped or live-measured.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>F450</code>, OpenZigBee <code>3578</code> / <code>088328</code> (<code>#9</code>)</strong></td>
+<td style="text-align: center;">❌ Unsupported</td>
+<td style="text-align: left;"><code>F450</code> is a <code>WHO = 4</code>-only BACnet/thermo gateway; OpenZigBee <code>#9</code> uses wireless <code>WHAT = 32</code> toggle events (<code>myhome_zigbee_light_event</code>) rather than wired SCS <code>#30</code>/<code>#31</code> stepping.</td>
+</tr>
+</tbody>
+</table>
+<hr />
 <h2 id="lighting-groups-scs-dali-groups">💡 Lighting Groups (SCS &amp; DALI Groups)<a class="headerlink" href="#lighting-groups-scs-dali-groups" title="Permanent link">&para;</a></h2>
 <p>In MyHOME systems, lighting actuators can be grouped physically via configurators or MyHOME Suite into <strong>SCS Groups</strong> (<code>WHERE = #1</code> through <code>#255</code>), which is also the standard mechanism used to group fixtures on DALI gateway interfaces such as the <strong>F429G</strong>.</p>
 <h3 id="approach-1-home-assistant-native-light-groups-recommended">Approach 1: Home Assistant Native Light Groups (Recommended)<a class="headerlink" href="#approach-1-home-assistant-native-light-groups-recommended" title="Permanent link">&para;</a></h3>
@@ -2863,15 +3222,15 @@
 <hr />
 <h3 id="approach-2-physical-scs-hardware-groups-where-g-via-myhomeyaml">Approach 2: Physical SCS Hardware Groups (<code>where: '#G'</code>) via <code>myhome.yaml</code><a class="headerlink" href="#approach-2-physical-scs-hardware-groups-where-g-via-myhomeyaml" title="Permanent link">&para;</a></h3>
 <p>If your actuators are physically configured into an SCS group (e.g. <code>WHERE = #1</code> programmed via physical configurators or MyHOME_Suite) and you prefer Home Assistant to transmit single group frames directly on the bus, declare the group under <code>light:</code> in <code>/config/myhome.yaml</code> (nested under your gateway's <code>&lt;MAC&gt;:</code> key on multi-gateway setups):</p>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="c1"># /config/myhome.yaml</span>
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nt">light</span><span class="p">:</span>
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span><span class="nt">living_room_group</span><span class="p">:</span>
-</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="w">    </span><span class="nt">where</span><span class="p">:</span><span class="w"> </span><span class="s">'#1'</span>
-</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Living Room Group</span>
-</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">    </span><span class="nt">members</span><span class="p">:</span>
-</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">'11'</span>
-</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">'12'</span>
-</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">'13'</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="c1"># /config/myhome.yaml</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="nt">light</span><span class="p">:</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span><span class="nt">living_room_group</span><span class="p">:</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="w">    </span><span class="nt">where</span><span class="p">:</span><span class="w"> </span><span class="s">'#1'</span>
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Living Room Group</span>
+</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="w">    </span><span class="nt">members</span><span class="p">:</span>
+</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">'11'</span>
+</span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">'12'</span>
+</span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">'13'</span>
 </span></code></pre></div>
 <ul>
 <li><strong>With <code>members:</code> list</strong>: Home Assistant tracks individual member states and calculates an accurate aggregate state (on/off and brightness).</li>
@@ -2880,37 +3239,37 @@
 <hr />
 <h3 id="synchronizing-physical-wall-switches-scs-group-buttons">Synchronizing Physical Wall Switches (SCS Group Buttons)<a class="headerlink" href="#synchronizing-physical-wall-switches-scs-group-buttons" title="Permanent link">&para;</a></h3>
 <p>If you have physical BTicino wall switches configured to trigger an SCS group (e.g. <code>WHERE = #1</code>), the integration automatically dispatches a bus event named <code>myhome_group_light_event</code> whenever a group frame with a state (<code>on</code> / <code>off</code>) is intercepted on the SCS bus; <code>myhome_area_light_event</code> and <code>myhome_general_light_event</code> do the same for an area and the general address. A relative dim step to the scope (<code>*1*30*#1##</code> / <code>*1*31*#1##</code>, also <code>*1*30#2#100*#1##</code>) fires no event, as it does not say whether the lights are on; it only triggers the member re-sync. The WHO 2 counterparts for shutters are described under <a href="../covers/#bus-events-for-scope-commands-myhome__automation_event">Bus Events for Scope Commands</a>. You can keep your Home Assistant Light Group perfectly synchronized with a simple automation:</p>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nt">alias</span><span class="p">:</span><span class="w"> </span><span class="s">"Sync</span><span class="nv"> </span><span class="s">MyHOME</span><span class="nv"> </span><span class="s">Group</span><span class="nv"> </span><span class="s">1</span><span class="nv"> </span><span class="s">Wall</span><span class="nv"> </span><span class="s">Switch"</span>
-</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="nt">trigger</span><span class="p">:</span>
-</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">platform</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">event</span>
-</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="w">    </span><span class="nt">event_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome_group_light_event</span>
-</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="w">    </span><span class="nt">event_data</span><span class="p">:</span>
-</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="w">      </span><span class="nt">group</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
-</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="nt">action</span><span class="p">:</span>
-</span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">service</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light.turn_{{ trigger.event.data.event }}</span>
-</span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="w">    </span><span class="nt">target</span><span class="p">:</span>
-</span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a><span class="w">      </span><span class="nt">entity_id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light.living_room_dali_lights</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nt">alias</span><span class="p">:</span><span class="w"> </span><span class="s">"Sync</span><span class="nv"> </span><span class="s">MyHOME</span><span class="nv"> </span><span class="s">Group</span><span class="nv"> </span><span class="s">1</span><span class="nv"> </span><span class="s">Wall</span><span class="nv"> </span><span class="s">Switch"</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="nt">trigger</span><span class="p">:</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">platform</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">event</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="w">    </span><span class="nt">event_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome_group_light_event</span>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="w">    </span><span class="nt">event_data</span><span class="p">:</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="w">      </span><span class="nt">group</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="nt">action</span><span class="p">:</span>
+</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">service</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light.turn_{{ trigger.event.data.event }}</span>
+</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="w">    </span><span class="nt">target</span><span class="p">:</span>
+</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="w">      </span><span class="nt">entity_id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light.living_room_dali_lights</span>
 </span></code></pre></div>
 <h3 id="wireless-openzigbee-toggle-senders-myhome_zigbee_light_event">Wireless OpenZigBee Toggle Senders (<code>myhome_zigbee_light_event</code>)<a class="headerlink" href="#wireless-openzigbee-toggle-senders-myhome_zigbee_light_event" title="Permanent link">&para;</a></h3>
 <p>On USB OpenZigBee gateways (<code>BTicino 3578</code> / <code>Legrand 088328</code>), battery-powered wireless switches and senders emit <code>WHO = 1</code>, <code>WHAT = 32</code> toggle events (<code>*1*32*&lt;ADDR&gt;&lt;UNIT&gt;#9##</code>) when pressed (<code>ownkb:record:r000288</code>). Because wireless senders are not controllable actuators and may sleep, they are never auto-discovered as <code>light</code> entities or polled. Instead, the integration fires <code>myhome_zigbee_light_event</code> onto the Home Assistant event bus with <code>message</code>, <code>where</code>, <code>event: "toggle"</code>, <code>gateway_mac</code>, and (when attached to a config entry) <code>entry_id</code>:</p>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nt">alias</span><span class="p">:</span><span class="w"> </span><span class="s">"React</span><span class="nv"> </span><span class="s">to</span><span class="nv"> </span><span class="s">OpenZigBee</span><span class="nv"> </span><span class="s">wireless</span><span class="nv"> </span><span class="s">toggle"</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="nt">trigger</span><span class="p">:</span>
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">platform</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">event</span>
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="w">    </span><span class="nt">event_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome_zigbee_light_event</span>
-</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="w">    </span><span class="nt">event_data</span><span class="p">:</span>
-</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="w">      </span><span class="nt">where</span><span class="p">:</span><span class="w"> </span><span class="s">"32818401#9"</span>
-</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="w">      </span><span class="nt">event</span><span class="p">:</span><span class="w"> </span><span class="s">"toggle"</span>
-</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="nt">action</span><span class="p">:</span>
-</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">service</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light.toggle</span>
-</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="w">    </span><span class="nt">target</span><span class="p">:</span>
-</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="w">      </span><span class="nt">entity_id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light.hallway</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nt">alias</span><span class="p">:</span><span class="w"> </span><span class="s">"React</span><span class="nv"> </span><span class="s">to</span><span class="nv"> </span><span class="s">OpenZigBee</span><span class="nv"> </span><span class="s">wireless</span><span class="nv"> </span><span class="s">toggle"</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="nt">trigger</span><span class="p">:</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">platform</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">event</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="w">    </span><span class="nt">event_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome_zigbee_light_event</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="w">    </span><span class="nt">event_data</span><span class="p">:</span>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="w">      </span><span class="nt">where</span><span class="p">:</span><span class="w"> </span><span class="s">"32818401#9"</span>
+</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="w">      </span><span class="nt">event</span><span class="p">:</span><span class="w"> </span><span class="s">"toggle"</span>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="nt">action</span><span class="p">:</span>
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">service</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light.toggle</span>
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a><span class="w">    </span><span class="nt">target</span><span class="p">:</span>
+</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a><span class="w">      </span><span class="nt">entity_id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">light.hallway</span>
 </span></code></pre></div>
 <h3 id="simultaneous-hardware-broadcasts-eliminating-sequential-pacing">Simultaneous Hardware Broadcasts (Eliminating Sequential Pacing)<a class="headerlink" href="#simultaneous-hardware-broadcasts-eliminating-sequential-pacing" title="Permanent link">&para;</a></h3>
 <p>If you have a large DALI group and want to broadcast a simultaneous color temperature or dimming level across all ballasts in a single on-wire frame (avoiding sequential command pacing), you can send an OpenWebNet frame directly using <code>myhome.send_message</code>:</p>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="c1"># Example: Broadcast 153 mireds (6500K) to SCS Group #1 via DALI interface</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome.send_message</span>
-</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="nt">data</span><span class="p">:</span>
-</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="w">  </span><span class="nt">message</span><span class="p">:</span><span class="w"> </span><span class="s">"*#1*#1*#14*153##"</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1"># Example: Broadcast 153 mireds (6500K) to SCS Group #1 via DALI interface</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome.send_message</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="nt">data</span><span class="p">:</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="w">  </span><span class="nt">message</span><span class="p">:</span><span class="w"> </span><span class="s">"*#1*#1*#14*153##"</span>
 </span></code></pre></div>
 <hr />
 <h2 id="adaptive-circadian-lighting">☀️ Adaptive &amp; Circadian Lighting<a class="headerlink" href="#adaptive-circadian-lighting" title="Permanent link">&para;</a></h2>

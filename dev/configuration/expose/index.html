@@ -3082,6 +3082,11 @@
 <hr />
 <h2 id="virtual-dimmers-myhome_suite-wall-control-modes-who-1-vs-cen">💡 Virtual Dimmers &amp; <code>MyHOME_Suite</code> Wall Control Modes (<code>WHO = 1</code> vs <code>CEN+</code>)<a class="headerlink" href="#virtual-dimmers-myhome_suite-wall-control-modes-who-1-vs-cen" title="Permanent link">&para;</a></h2>
 <p>When using a physical 2-wire SCS wall control (such as BTicino <code>H4652/2</code>, <code>L4652/2</code>, <code>AM5832/2</code>, <code>K4652M2</code>, or Legrand <code>067552</code>) to dim a Home Assistant light on an <strong>unpopulated</strong> SCS address (an address with no physical BTicino actuator wired on the 2-wire bus):</p>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p><strong>Physical Actuators vs. Virtual <code>expose</code> Responder Addresses</strong>:
+If the wall control drives a <strong>physical</strong> SCS <code>WHO = 1</code> relay or dimmer (for example a <code>K4652M2</code> wired to an <code>F411/4</code>), you do <strong>not</strong> need <code>expose</code>: the physical <code>light</code> or <code>switch</code> device already exposes native <code>light_hold</code>, <code>light_hold_repeat</code>, and <code>light_hold_release</code> device triggers directly — see <a href="../lights/#wall-control-hold-triggers">Wall-Control Hold Device Triggers</a>. Virtual addresses configured under <code>expose</code> are automatically excluded from <code>LightHoldTracker</code> so <code>ExposeManager</code> handles their wall-control steps cleanly without double-firing.</p>
+</div>
 <h3 id="1-recommended-myhome_suite-modes-for-who-1-expose">1. Recommended <code>MyHOME_Suite</code> Modes for <code>WHO = 1</code> Expose<a class="headerlink" href="#1-recommended-myhome_suite-modes-for-who-1-expose" title="Permanent link">&para;</a></h3>
 <p>In <strong>MyHOME_Suite</strong>, configure the wall control channel as <strong>Light control</strong> (<code>Object 400</code>, <em>Beleuchtung/schalten</em>) with <strong>Point-to-point</strong> addressing (<code>A</code> / <code>PL</code>, e.g. <code>A = 8, PL = 3</code> → <code>WHERE = 83</code>) and either of the two standard two-button (<code>O/I</code>) dimmer modalities:</p>
 <ul>
