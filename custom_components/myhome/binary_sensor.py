@@ -92,6 +92,8 @@ from .motion_sensor import (
     load_motion_sensor_subentries,
     parse_motion_sensor_timeout,
     prune_stale_configured_motion_sensors,
+    resolve_who1_device_meta,
+    shares_who1_device,
 )
 from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
@@ -358,17 +360,33 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
                 )
         raw_sub_id = cfg.get("subentry_id")
         subentry_id = str(raw_sub_id) if raw_sub_id else None
+        norm_where = binary_sensor_canonical_where("1", where) or where
+        mfg = cfg.get(CONF_MANUFACTURER) or default_mfg
+        model = cfg.get(CONF_DEVICE_MODEL) or "Motion Sensor"
+        if not cfg or shares_who1_device(gateway, device_id, norm_where):
+            name, mfg, model = resolve_who1_device_meta(
+                hass,
+                gateway,
+                runtime.platforms,
+                norm_where,
+                config_entry_id=config_entry.entry_id,
+                default_name=name,
+                default_manufacturer=mfg,
+                default_model=model,
+                include_motion=False,
+                require_registry_co_resident=bool(cfg),
+            )
         motion = MyHOMEMotionSensor(
             hass=hass,
             device_id=device_id,
             who="1",
-            where=binary_sensor_canonical_where("1", where) or where,
+            where=norm_where,
             name=name,
             entity_name=cfg.get(CONF_ENTITY_NAME),
             inverted=bool(cfg.get(CONF_INVERTED, False)),
             device_class=BinarySensorDeviceClass.MOTION,
-            manufacturer=cfg.get(CONF_MANUFACTURER) or default_mfg,
-            model=cfg.get(CONF_DEVICE_MODEL) or "Motion Sensor",
+            manufacturer=mfg,
+            model=model,
             gateway=gateway,
             timeout=timeout_override,
             subentry_id=subentry_id,

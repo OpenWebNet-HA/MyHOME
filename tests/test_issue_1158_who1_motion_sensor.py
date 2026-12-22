@@ -72,10 +72,12 @@ from custom_components.myhome.config_flow_motion_sensor import (
 from custom_components.myhome.const import (
     CONF_BUS_INTERFACE,
     CONF_DEVICE_CLASS,
+    CONF_DEVICE_MODEL,
     CONF_ENTITIES,
     CONF_FILE_PATH,
     CONF_IGNORED_ADDRESSES,
     CONF_INVERTED,
+    CONF_MANUFACTURER,
     CONF_SERIAL_PORT,
     CONF_TIMEOUT,
     CONF_WHERE,
@@ -105,6 +107,8 @@ from custom_components.myhome.motion_sensor import (
     parse_motion_sensor_timeout,
     parse_motion_sensor_where,
     prune_stale_configured_motion_sensors,
+    resolve_who1_device_meta,
+    shares_who1_device,
 )
 from custom_components.myhome.sensor import MyHOMEIlluminanceSensor
 from custom_components.myhome.sensor import async_setup_entry as sensor_setup_entry
@@ -3762,3 +3766,893 @@ async def test_unrelated_subentry_preserves_untracked_and_yaml_parse_error_motio
     assert surviving_dev2.area_id == hallway.id
     assert surviving_dev2.labels == {motion_label.label_id}
     assert entry2.options[CONF_MOTION_SUBENTRY_ADDRESSES] == ["1014"]
+
+
+@pytest.mark.asyncio
+async def test_who1_illuminance_preserves_yaml_subentry_and_light_device_names_and_heals_clobbered(
+    hass: HomeAssistant,
+) -> None:
+    """Auto-discovered/restored illuminance sensors never clobber WHO=1 co-resident device metadata (#1158).
+
+    Covers @St3f4n1n0's Finding 1 across all real EntityPlatform scenarios:
+    (a) YAML WHO=1 motion sensor ("Presenza Corridoio Notte") + dynamic Dim 6 0 lx discovery.
+    (b) Previously clobbered device ("Illuminance 1015" / "Light Sensor") + disabled lux entity
+        heals on reload in BOTH platform startup orders (sensor-first AND binary_sensor-first).
+    (c) UI motion_sensor subentry with custom name + dynamic 0 lx lux + reload.
+    (d) Co-hosted #777 YAML light + bus-discovered motion sensor + dynamic illuminance sensor.
+    (e) Co-hosted YAML WHO=1 switch + dynamic illuminance sensor.
+    (f) Previously clobbered bus-discovered motion + illuminance pair (no YAML/subentry).
+    (g) Standalone bus-discovered illuminance sensor + explicit YAML illuminance sensor.
+    (h) F422 bus isolation (local 1015 name does not leak onto 1015#4#02).
+    """
+    from homeassistant.components.sensor import SensorDeviceClass
+
+    from custom_components.myhome.switch import async_setup_entry as switch_setup_entry
+
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    created_platforms: list[EntityPlatform] = []
+
+    def _plat(entry_obj: MockConfigEntry, domain: str) -> EntityPlatform:
+        p = _make_real_platform(hass, entry_obj, domain)
+        created_platforms.append(p)
+        return p
+
+    try:
+        # (a) YAML motion sensor ("Presenza Corridoio Notte") + dynamic 0 lx illuminance
+        mac_a = "00:03:50:11:58:31"
+        gw_a, pool_a = _make_pool_gateway(hass, mac_a)
+        entry_a = _mock_entry(
+            hass,
+            gw_a,
+            platforms={
+                "binary_sensor": {
+                    "1015": {
+                        CONF_WHO: "1",
+                        CONF_WHERE: "1015",
+                        CONF_NAME: "Presenza Corridoio Notte",
+                        CONF_DEVICE_CLASS: BinarySensorDeviceClass.MOTION,
+                        CONF_TIMEOUT: 45,
+                    }
+                }
+            },
+        )
+        bs_plat_a = _plat(entry_a, "binary_sensor")
+        sens_plat_a = _plat(entry_a, "sensor")
+        await binary_sensor_setup_entry(
+            hass, entry_a, bs_plat_a._async_schedule_add_entities_for_entry
+        )
+        await sensor_setup_entry(
+            hass, entry_a, sens_plat_a._async_schedule_add_entities_for_entry
+        )
+        await hass.async_block_till_done()
+
+        pool_a._in_flight_messages.append(OWNMessage.parse("*#1*1015*6##"))
+        async_dispatcher_send(hass, f"myhome_message_{mac_a}", OWNEvent.parse("*#1*0*6*0##"))
+        await hass.async_block_till_done()
+
+        bs_id_a = ent_reg.async_get_entity_id("binary_sensor", DOMAIN, f"{mac_a}-1015-motion")
+        lux_id_a = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{mac_a}-1015-illuminance")
+        assert bs_id_a is not None and lux_id_a is not None
+        bs_row_a = ent_reg.async_get(bs_id_a)
+        lux_row_a = ent_reg.async_get(lux_id_a)
+        assert bs_row_a is not None and lux_row_a is not None
+        assert bs_row_a.device_id == lux_row_a.device_id
+        dev_a = dev_reg.async_get(bs_row_a.device_id) if bs_row_a.device_id else None
+        assert dev_a is not None
+        assert dev_a.name == "Presenza Corridoio Notte"
+        assert dev_a.model == "Motion Sensor"
+        motion_state_a = hass.states.get(bs_id_a)
+        assert motion_state_a is not None
+        assert motion_state_a.attributes["friendly_name"].startswith("Presenza Corridoio Notte")
+
+        # (h) F422 bus isolation on the same gateway: local 1015 name must NOT leak onto 1015#4#02
+        pool_a._in_flight_messages.append(OWNMessage.parse("*#1*1015#4#02*6##"))
+        async_dispatcher_send(
+            hass, f"myhome_message_{mac_a}", OWNEvent.parse("*#1*00#4#02*6*250##")
+        )
+        await hass.async_block_till_done()
+        routed_lux_id = ent_reg.async_get_entity_id(
+            "sensor", DOMAIN, f"{mac_a}-1015#4#02-illuminance"
+        )
+        assert routed_lux_id is not None
+        routed_lux_row = ent_reg.async_get(routed_lux_id)
+        assert routed_lux_row is not None and routed_lux_row.device_id is not None
+        routed_dev = dev_reg.async_get(routed_lux_row.device_id)
+        assert routed_dev is not None
+        assert routed_dev.name == "Illuminance 1015I02"
+        assert routed_dev.model == "Light Sensor"
+
+        # (b) Previously clobbered registry + disabled illuminance entity heals in BOTH orders
+        for order_idx, sensor_first in enumerate((True, False)):
+            mac_b = f"00:03:50:11:58:3{2 + order_idx}"
+            gw_b = _mock_gateway(mac_b)
+            entry_b = _mock_entry(
+                hass,
+                gw_b,
+                platforms={
+                    "binary_sensor": {
+                        "presenza_corridoio_notte": {
+                            CONF_WHO: "1",
+                            CONF_WHERE: "1015",
+                            CONF_NAME: "Presenza Corridoio Notte",
+                            CONF_DEVICE_CLASS: BinarySensorDeviceClass.MOTION,
+                            CONF_TIMEOUT: 45,
+                        }
+                    }
+                },
+            )
+            clobbered_dev = dev_reg.async_get_or_create(
+                config_entry_id=entry_b.entry_id,
+                identifiers={(DOMAIN, f"{mac_b}-1-1015")},
+                name="Illuminance 1015",
+                manufacturer="BTicino",
+                model="Light Sensor",
+            )
+            ent_reg.async_get_or_create(
+                "binary_sensor",
+                DOMAIN,
+                f"{mac_b}-1015-motion",
+                config_entry=entry_b,
+                device_id=clobbered_dev.id,
+                original_device_class=BinarySensorDeviceClass.MOTION,
+            )
+            ent_reg.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                f"{mac_b}-1015-illuminance",
+                config_entry=entry_b,
+                device_id=clobbered_dev.id,
+                original_device_class=SensorDeviceClass.ILLUMINANCE,
+                disabled_by=er.RegistryEntryDisabler.USER,
+            )
+            bs_plat_b = _plat(entry_b, "binary_sensor")
+            sens_plat_b = _plat(entry_b, "sensor")
+            if sensor_first:
+                await sensor_setup_entry(
+                    hass, entry_b, sens_plat_b._async_schedule_add_entities_for_entry
+                )
+                await binary_sensor_setup_entry(
+                    hass, entry_b, bs_plat_b._async_schedule_add_entities_for_entry
+                )
+            else:
+                await binary_sensor_setup_entry(
+                    hass, entry_b, bs_plat_b._async_schedule_add_entities_for_entry
+                )
+                await sensor_setup_entry(
+                    hass, entry_b, sens_plat_b._async_schedule_add_entities_for_entry
+                )
+            await hass.async_block_till_done()
+            healed = dev_reg.async_get(clobbered_dev.id)
+            assert healed is not None
+            assert healed.name == "Presenza Corridoio Notte"
+            assert healed.model == "Motion Sensor"
+
+        # (c) UI motion_sensor subentry with custom name + dynamic 0 lx illuminance
+        mac_c = "00:03:50:11:58:34"
+        gw_c, pool_c = _make_pool_gateway(hass, mac_c)
+        entry_c = _mock_entry(
+            hass,
+            gw_c,
+            subentries=[
+                {
+                    "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                    "subentry_id": "sub_corridoio",
+                    "title": "Corridoio Notte",
+                    "unique_id": None,
+                    "data": {
+                        CONF_WHO: "1",
+                        CONF_WHERE: "1015",
+                        CONF_NAME: "Corridoio Notte",
+                        CONF_TIMEOUT: 45,
+                    },
+                }
+            ],
+        )
+        bs_plat_c = _plat(entry_c, "binary_sensor")
+        sens_plat_c = _plat(entry_c, "sensor")
+        await binary_sensor_setup_entry(
+            hass, entry_c, bs_plat_c._async_schedule_add_entities_for_entry
+        )
+        await sensor_setup_entry(
+            hass, entry_c, sens_plat_c._async_schedule_add_entities_for_entry
+        )
+        await hass.async_block_till_done()
+        pool_c._in_flight_messages.append(OWNMessage.parse("*#1*1015*6##"))
+        async_dispatcher_send(hass, f"myhome_message_{mac_c}", OWNEvent.parse("*#1*0*6*0##"))
+        await hass.async_block_till_done()
+        dev_c = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{mac_c}-1-1015"), config_entry_id=entry_c.entry_id
+        )
+        assert dev_c is not None
+        assert dev_c.name == "Corridoio Notte"
+        assert dev_c.model == "Motion Sensor"
+
+        # (d) Co-hosted #777 YAML light + bus-discovered motion sensor + dynamic illuminance
+        mac_d = "00:03:50:11:58:35"
+        gw_d, pool_d = _make_pool_gateway(hass, mac_d)
+        entry_d = _mock_entry(
+            hass,
+            gw_d,
+            platforms={
+                "light": {
+                    "1-15": {CONF_WHO: "1", CONF_WHERE: "15", CONF_NAME: "Hallway Light"},
+                },
+                "switch": {
+                    "1-16": {CONF_WHO: "1", CONF_WHERE: "16", CONF_NAME: "Boiler Relay"},
+                },
+                "sensor": {
+                    "garden_lux": {
+                        CONF_WHO: "1",
+                        CONF_WHERE: "32",
+                        CONF_NAME: "Garden Lux",
+                        CONF_DEVICE_CLASS: SensorDeviceClass.ILLUMINANCE,
+                    }
+                },
+            },
+        )
+        light_plat_d = _plat(entry_d, "light")
+        switch_plat_d = _plat(entry_d, "switch")
+        bs_plat_d = _plat(entry_d, "binary_sensor")
+        sens_plat_d = _plat(entry_d, "sensor")
+        with patch("custom_components.myhome.light.async_register_turn_on_timed_service"):
+            await light_setup_entry(
+                hass, entry_d, light_plat_d._async_schedule_add_entities_for_entry
+            )
+        await switch_setup_entry(
+            hass, entry_d, switch_plat_d._async_schedule_add_entities_for_entry
+        )
+        await binary_sensor_setup_entry(
+            hass, entry_d, bs_plat_d._async_schedule_add_entities_for_entry
+        )
+        await sensor_setup_entry(
+            hass, entry_d, sens_plat_d._async_schedule_add_entities_for_entry
+        )
+        await hass.async_block_till_done()
+
+        # Bus-discovered motion + illuminance on co-hosted light 15
+        async_dispatcher_send(hass, f"myhome_message_{mac_d}", OWNEvent.parse("*1*34*15##"))
+        async_dispatcher_send(hass, f"myhome_message_{mac_d}", OWNEvent.parse("*#1*15*6*200##"))
+        # (e) Dynamic illuminance on co-hosted WHO=1 switch 16
+        async_dispatcher_send(hass, f"myhome_message_{mac_d}", OWNEvent.parse("*#1*16*6*300##"))
+        # (g) Standalone bus-discovered illuminance on unused 31
+        async_dispatcher_send(hass, f"myhome_message_{mac_d}", OWNEvent.parse("*#1*31*6*400##"))
+        await hass.async_block_till_done()
+
+        dev_d_light = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{mac_d}-1-15"), config_entry_id=entry_d.entry_id
+        )
+        assert dev_d_light is not None
+        assert dev_d_light.name == "Hallway Light"
+        assert dev_d_light.model == "Lighting Device"
+
+        dev_d_switch = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{mac_d}-1-16"), config_entry_id=entry_d.entry_id
+        )
+        assert dev_d_switch is not None
+        assert dev_d_switch.name == "Boiler Relay"
+        assert dev_d_switch.model == "Switch / Relay"
+
+        dev_d_standalone = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{mac_d}-1-31"), config_entry_id=entry_d.entry_id
+        )
+        assert dev_d_standalone is not None
+        assert dev_d_standalone.name == "Illuminance 31"
+        assert dev_d_standalone.model == "Light Sensor"
+
+        dev_d_yaml_lux = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{mac_d}-1-garden_lux"), config_entry_id=entry_d.entry_id
+        )
+        assert dev_d_yaml_lux is not None
+        assert dev_d_yaml_lux.name == "Garden Lux"
+        assert dev_d_yaml_lux.model == "Light Sensor"
+
+        # (f) Previously clobbered bus-discovered motion + illuminance (no YAML/subentry)
+        mac_f = "00:03:50:11:58:36"
+        gw_f = _mock_gateway(mac_f)
+        entry_f = _mock_entry(hass, gw_f)
+        clobbered_bus_dev = dev_reg.async_get_or_create(
+            config_entry_id=entry_f.entry_id,
+            identifiers={(DOMAIN, f"{mac_f}-1-22")},
+            name="Illuminance 22",
+            manufacturer="BTicino",
+            model="Light Sensor",
+        )
+        ent_reg.async_get_or_create(
+            "binary_sensor",
+            DOMAIN,
+            f"{mac_f}-22-motion",
+            config_entry=entry_f,
+            device_id=clobbered_bus_dev.id,
+            original_device_class=BinarySensorDeviceClass.MOTION,
+        )
+        ent_reg.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            f"{mac_f}-22-illuminance",
+            config_entry=entry_f,
+            device_id=clobbered_bus_dev.id,
+            original_device_class=SensorDeviceClass.ILLUMINANCE,
+        )
+        sens_plat_f = _plat(entry_f, "sensor")
+        bs_plat_f = _plat(entry_f, "binary_sensor")
+        await sensor_setup_entry(
+            hass, entry_f, sens_plat_f._async_schedule_add_entities_for_entry
+        )
+        await binary_sensor_setup_entry(
+            hass, entry_f, bs_plat_f._async_schedule_add_entities_for_entry
+        )
+        await hass.async_block_till_done()
+        healed_f = dev_reg.async_get(clobbered_bus_dev.id)
+        assert healed_f is not None
+        assert healed_f.name == "Motion Sensor 22"
+        assert healed_f.model == "Motion Sensor"
+
+        # (i) Co-hosted #777 YAML light/switch + UI motion_sensor subentry (blank name) loaded
+        #     light/switch -> sensor -> binary_sensor must preserve light/switch device metadata
+        #     with zero flapping, while symbolic-key YAML binary_sensor keeps its separate device.
+        mac_i = "00:03:50:11:58:37"
+        gw_i, _pool_i = _make_pool_gateway(hass, mac_i)
+        entry_i = _mock_entry(
+            hass,
+            gw_i,
+            platforms={
+                "light": {
+                    "1-1015": {CONF_WHO: "1", CONF_WHERE: "1015", CONF_NAME: "Hallway Light"},
+                    "1-1013": {CONF_WHERE: "1013", CONF_NAME: "Landing Light"},
+                },
+                "switch": {
+                    "1-1014": {CONF_WHO: "1", CONF_WHERE: "1014", CONF_NAME: "Hallway Relay"},
+                },
+                "binary_sensor": {
+                    "landing_pir": {
+                        CONF_WHO: "1",
+                        CONF_WHERE: "1013",
+                        CONF_NAME: "Landing PIR",
+                        CONF_DEVICE_CLASS: BinarySensorDeviceClass.MOTION,
+                    },
+                },
+            },
+            subentries=[
+                {
+                    "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                    "subentry_id": "sub_cohost_light",
+                    "title": "Motion Sensor (WHO 1 / WHERE 1015)",
+                    "unique_id": None,
+                    "data": {CONF_WHO: "1", CONF_WHERE: "1015", CONF_TIMEOUT: 60},
+                },
+                {
+                    "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                    "subentry_id": "sub_cohost_switch",
+                    "title": "Motion Sensor (WHO 1 / WHERE 1014)",
+                    "unique_id": None,
+                    "data": {CONF_WHO: "1", CONF_WHERE: "1014", CONF_TIMEOUT: 60},
+                },
+            ],
+        )
+        light_plat_i = _plat(entry_i, "light")
+        switch_plat_i = _plat(entry_i, "switch")
+        sens_plat_i = _plat(entry_i, "sensor")
+        bs_plat_i = _plat(entry_i, "binary_sensor")
+        with patch("custom_components.myhome.light.async_register_turn_on_timed_service"):
+            await light_setup_entry(
+                hass, entry_i, light_plat_i._async_schedule_add_entities_for_entry
+            )
+        await switch_setup_entry(
+            hass, entry_i, switch_plat_i._async_schedule_add_entities_for_entry
+        )
+        await sensor_setup_entry(
+            hass, entry_i, sens_plat_i._async_schedule_add_entities_for_entry
+        )
+        await binary_sensor_setup_entry(
+            hass, entry_i, bs_plat_i._async_schedule_add_entities_for_entry
+        )
+        await hass.async_block_till_done()
+
+        dev_i_light = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{mac_i}-1-1015"), config_entry_id=entry_i.entry_id
+        )
+        assert dev_i_light is not None
+        assert dev_i_light.name == "Hallway Light"
+        assert dev_i_light.model == "Lighting Device"
+        dev_i_switch = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{mac_i}-1-1014"), config_entry_id=entry_i.entry_id
+        )
+        assert dev_i_switch is not None
+        assert dev_i_switch.name == "Hallway Relay"
+        assert dev_i_switch.model == "Switch / Relay"
+        # Symbolic YAML binary_sensor owns its own separate device while light keeps 1013
+        dev_i_landing_light = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{mac_i}-1-1013"), config_entry_id=entry_i.entry_id
+        )
+        dev_i_landing_pir = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{mac_i}-1-landing_pir"), config_entry_id=entry_i.entry_id
+        )
+        assert dev_i_landing_light is not None
+        assert dev_i_landing_light.name == "Landing Light"
+        assert dev_i_landing_pir is not None
+        assert dev_i_landing_pir.name == "Landing PIR"
+
+        # (j) Standalone UI motion_sensor subentry Reconfigure rename applies immediately
+        mac_j = "00:03:50:11:58:38"
+        gw_j = _mock_gateway(mac_j)
+        entry_j = _mock_entry(
+            hass,
+            gw_j,
+            subentries=[
+                {
+                    "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                    "subentry_id": "sub_rename",
+                    "title": "New Corridor",
+                    "unique_id": None,
+                    "data": {
+                        CONF_WHO: "1",
+                        CONF_WHERE: "1015",
+                        CONF_NAME: "New Corridor",
+                        CONF_TIMEOUT: 45,
+                    },
+                }
+            ],
+        )
+        old_dev_j = dev_reg.async_get_or_create(
+            config_entry_id=entry_j.entry_id,
+            identifiers={(DOMAIN, f"{mac_j}-1-1015")},
+            name="Old Corridor",
+            manufacturer="BTicino",
+            model="Motion Sensor",
+        )
+        bs_plat_j = _plat(entry_j, "binary_sensor")
+        await binary_sensor_setup_entry(
+            hass, entry_j, bs_plat_j._async_schedule_add_entities_for_entry
+        )
+        await hass.async_block_till_done()
+        renamed_j = dev_reg.async_get(old_dev_j.id)
+        assert renamed_j is not None
+        assert renamed_j.name == "New Corridor"
+        assert renamed_j.model == "Motion Sensor"
+
+        # (k) Bus-discovered / registry-only (non-YAML) WHO=1 light & switch + UI motion_sensor
+        #     subentry + illuminance in BOTH platform load orders (including healing previously
+        #     clobbered Motion Sensor / Light Sensor devices) — @gdluck review finding (#1173).
+        for order_idx, binary_last in enumerate((True, False)):
+            mac_k = f"00:03:50:11:58:4{order_idx}"
+            gw_k = _mock_gateway(mac_k)
+            entry_k = _mock_entry(
+                hass,
+                gw_k,
+                subentries=[
+                    {
+                        "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                        "subentry_id": "sub_bus_light",
+                        "title": "Motion Sensor (WHO 1 / WHERE 1015)",
+                        "unique_id": None,
+                        "data": {CONF_WHO: "1", CONF_WHERE: "1015", CONF_TIMEOUT: 60},
+                    },
+                    {
+                        "subentry_type": SUBENTRY_TYPE_MOTION_SENSOR,
+                        "subentry_id": "sub_bus_switch",
+                        "title": "Motion Sensor (WHO 1 / WHERE 1014)",
+                        "unique_id": None,
+                        "data": {
+                            CONF_WHO: "1",
+                            CONF_WHERE: "1014",
+                            CONF_NAME: "Hallway PIR",
+                            CONF_TIMEOUT: 45,
+                        },
+                    },
+                ],
+            )
+            # Non-YAML bus-discovered light on 1015 (custom device model / name preserved)
+            bus_light_dev = dev_reg.async_get_or_create(
+                config_entry_id=entry_k.entry_id,
+                identifiers={(DOMAIN, f"{mac_k}-1-1015")},
+                name="Light 1015",
+                manufacturer="BTicino",
+                model="Lighting Device",
+            )
+            ent_reg.async_get_or_create(
+                "light",
+                DOMAIN,
+                f"{mac_k}-1-1015",
+                config_entry=entry_k,
+                device_id=bus_light_dev.id,
+            )
+            ent_reg.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                f"{mac_k}-1015-illuminance",
+                config_entry=entry_k,
+                device_id=bus_light_dev.id,
+                original_device_class=SensorDeviceClass.ILLUMINANCE,
+            )
+            # Non-YAML registry-only switch on 1014 previously clobbered to Motion Sensor
+            clobbered_sw_dev = dev_reg.async_get_or_create(
+                config_entry_id=entry_k.entry_id,
+                identifiers={(DOMAIN, f"{mac_k}-1-1014")},
+                name="Motion Sensor 1014",
+                manufacturer="BTicino",
+                model="Motion Sensor",
+            )
+            ent_reg.async_get_or_create(
+                "switch",
+                DOMAIN,
+                f"{mac_k}-1-1014",
+                config_entry=entry_k,
+                device_id=clobbered_sw_dev.id,
+            )
+            ent_reg.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                f"{mac_k}-1014-illuminance",
+                config_entry=entry_k,
+                device_id=clobbered_sw_dev.id,
+                original_device_class=SensorDeviceClass.ILLUMINANCE,
+            )
+
+            sw_plat_k = _plat(entry_k, "switch")
+            sens_plat_k = _plat(entry_k, "sensor")
+            bs_plat_k = _plat(entry_k, "binary_sensor")
+            if binary_last:
+                await switch_setup_entry(
+                    hass, entry_k, sw_plat_k._async_schedule_add_entities_for_entry
+                )
+                await sensor_setup_entry(
+                    hass, entry_k, sens_plat_k._async_schedule_add_entities_for_entry
+                )
+                await binary_sensor_setup_entry(
+                    hass, entry_k, bs_plat_k._async_schedule_add_entities_for_entry
+                )
+            else:
+                await binary_sensor_setup_entry(
+                    hass, entry_k, bs_plat_k._async_schedule_add_entities_for_entry
+                )
+                await switch_setup_entry(
+                    hass, entry_k, sw_plat_k._async_schedule_add_entities_for_entry
+                )
+                await sensor_setup_entry(
+                    hass, entry_k, sens_plat_k._async_schedule_add_entities_for_entry
+                )
+            await hass.async_block_till_done()
+
+            dev_k_light = dev_reg.async_get(bus_light_dev.id)
+            assert dev_k_light is not None
+            assert dev_k_light.name == "Light 1015"
+            assert dev_k_light.model == "Lighting Device"
+            dev_k_sw = dev_reg.async_get(clobbered_sw_dev.id)
+            assert dev_k_sw is not None
+            assert dev_k_sw.name == "Switch 1014"
+            assert dev_k_sw.model == "Switch / Relay"
+    finally:
+        for plat in created_platforms:
+            await plat.async_reset()
+
+
+def test_resolve_who1_device_meta_edge_cases_and_100pct_coverage(
+    hass: HomeAssistant,
+) -> None:
+    """Cover every defensive guard and fallback branch in resolve_who1_device_meta (#1158)."""
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    mac = "00:03:50:11:58:39"
+    gw = _mock_gateway(mac)
+    entry = _mock_entry(hass, gw)
+
+    # 1. platforms=None + missing mac/config_entry_id returns caller defaults
+    assert resolve_who1_device_meta(
+        hass,
+        SimpleNamespace(mac=None),
+        None,
+        "1015",
+        config_entry_id=entry.entry_id,
+        default_name="Illuminance 1015",
+        default_manufacturer="BTicino",
+        default_model="Light Sensor",
+    ) == ("Illuminance 1015", "BTicino", "Light Sensor")
+
+    # 2. Non-mapping platform section, non-WHO=1 entries, non-motion WHO=1 binary_sensor,
+    #    non-matching address, and blank CONF_NAME/CONF_MANUFACTURER/CONF_DEVICE_MODEL
+    platforms: dict[str, Any] = {
+        "light": "not-a-mapping",
+        "switch": {
+            "bad_item": "not-a-dict",
+            "who4_sw": {CONF_WHO: "4", CONF_WHERE: "1015", CONF_NAME: "Thermo"},
+        },
+        "binary_sensor": {
+            "dry": {CONF_WHO: "25", CONF_WHERE: "1015", CONF_NAME: "Dry"},
+            "non_motion": {
+                CONF_WHO: "1",
+                CONF_WHERE: "1015",
+                CONF_DEVICE_CLASS: BinarySensorDeviceClass.DOOR,
+                CONF_NAME: "Wrong Class",
+            },
+            "other_addr": {CONF_WHO: "1", CONF_WHERE: "1014", CONF_NAME: "Other"},
+            "1015": {
+                CONF_WHO: "1",
+                CONF_WHERE: "0004",
+                CONF_NAME: "  ",
+                CONF_MANUFACTURER: "",
+                CONF_DEVICE_MODEL: " ",
+            },
+        },
+    }
+    assert resolve_who1_device_meta(
+        hass,
+        gw,
+        platforms,
+        "04",
+        config_entry_id=entry.entry_id,
+        default_name="Illuminance 04",
+        default_manufacturer="BTicino",
+        default_model="Light Sensor",
+    ) == ("Motion Sensor 04", "BTicino", "Motion Sensor")
+
+    # 3. Registry lookup errors (dr.async_get and er.async_get) fail closed to defaults
+    with patch(
+        "custom_components.myhome.motion_sensor.dr.async_get",
+        side_effect=RuntimeError("no dr"),
+    ):
+        assert resolve_who1_device_meta(
+            hass,
+            gw,
+            {},
+            "1015",
+            config_entry_id=entry.entry_id,
+            default_name="Illuminance 1015",
+            default_manufacturer="BTicino",
+            default_model="Light Sensor",
+        ) == ("Illuminance 1015", "BTicino", "Light Sensor")
+
+    # 4. Existing non-generic device preserved (incl. ZigBee identifier lookup)
+    zb_gw = _mock_gateway(mac)
+    zb_gw.is_zigbee_address_family = True
+    dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-zigbee-7004444")},
+        name="ZigBee Hallway",
+        manufacturer="Legrand",
+        model="067723",
+    )
+    assert resolve_who1_device_meta(
+        hass,
+        zb_gw,
+        {},
+        "700444401#9",
+        config_entry_id=entry.entry_id,
+        default_name="Illuminance 700444401#9",
+        default_manufacturer="Legrand / BTicino",
+        default_model="Light Sensor",
+    ) == ("ZigBee Hallway", "Legrand", "067723")
+
+    # 5. Generic Illuminance device with er.async_get error falls back to defaults
+    clobbered_err = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-41")},
+        name="Illuminance 41",
+        manufacturer="BTicino",
+        model="Light Sensor",
+    )
+    with patch(
+        "custom_components.myhome.motion_sensor.er.async_get",
+        side_effect=RuntimeError("no er"),
+    ):
+        assert resolve_who1_device_meta(
+            hass,
+            gw,
+            {},
+            "41",
+            config_entry_id=entry.entry_id,
+            default_name="Illuminance 41",
+            default_manufacturer="BTicino",
+            default_model="Light Sensor",
+        ) == ("Illuminance 41", "BTicino", "Light Sensor")
+
+    # 6. include_motion=False ignores generic Motion Sensor 42 and heals when light co-exists
+    dev_motion_only = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-42")},
+        name="Motion Sensor 42",
+        manufacturer="BTicino",
+        model="Motion Sensor",
+    )
+    ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{mac}-42-motion",
+        config_entry=entry,
+        device_id=dev_motion_only.id,
+    )
+    assert resolve_who1_device_meta(
+        hass,
+        gw,
+        {},
+        "42",
+        config_entry_id=entry.entry_id,
+        default_name="Motion Sensor 42",
+        default_manufacturer="BTicino",
+        default_model="Motion Sensor",
+        include_motion=False,
+    ) == ("Motion Sensor 42", "BTicino", "Motion Sensor")
+
+    # Co-resident light on clobbered device 41 heals to Light 41 / Lighting Device
+    ent_reg.async_get_or_create(
+        "light",
+        DOMAIN,
+        f"{mac}-1-41",
+        config_entry=entry,
+        device_id=clobbered_err.id,
+    )
+    assert resolve_who1_device_meta(
+        hass,
+        gw,
+        {},
+        "41",
+        config_entry_id=entry.entry_id,
+        default_name="Illuminance 41",
+        default_manufacturer="BTicino",
+        default_model="Light Sensor",
+    ) == ("Light 41", "BTicino", "Lighting Device")
+
+    # 7. Legacy DeviceRegistry fallback (lacking async_get_device_by_identifier) + config_entry scoping
+    other_entry = _mock_entry(hass, _mock_gateway("00:03:50:11:58:99"))
+
+    class _LegacyDeviceRegistry:
+        def __init__(self, target_dev: Any) -> None:
+            self._target_dev = target_dev
+
+        def async_get_device(self, *, identifiers: set[tuple[str, str]]) -> Any:
+            return self._target_dev
+
+    with patch(
+        "custom_components.myhome.motion_sensor.dr.async_get",
+        return_value=_LegacyDeviceRegistry(clobbered_err),
+    ):
+        # Matching config_entry_id heals via fallback registry
+        assert resolve_who1_device_meta(
+            hass,
+            gw,
+            {},
+            "41",
+            config_entry_id=entry.entry_id,
+            default_name="Illuminance 41",
+            default_manufacturer="BTicino",
+            default_model="Light Sensor",
+        ) == ("Light 41", "BTicino", "Lighting Device")
+        # Different config_entry_id must NOT leak cross-gateway device metadata
+        assert resolve_who1_device_meta(
+            hass,
+            gw,
+            {},
+            "41",
+            config_entry_id=other_entry.entry_id,
+            default_name="Illuminance 41",
+            default_manufacturer="BTicino",
+            default_model="Light Sensor",
+        ) == ("Illuminance 41", "BTicino", "Light Sensor")
+
+    # 8. Non-canonical primary ("0004") matches canonical ("04") in DeviceRegistry + shares_who1_device
+    dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-04")},
+        name="Kitchen PIR",
+        manufacturer="BTicino",
+        model="Motion Sensor",
+    )
+    assert resolve_who1_device_meta(
+        hass,
+        gw,
+        {},
+        "0004",
+        config_entry_id=entry.entry_id,
+        default_name="Illuminance 0004",
+        default_manufacturer="BTicino",
+        default_model="Light Sensor",
+    ) == ("Kitchen PIR", "BTicino", "Motion Sensor")
+    assert shares_who1_device(gw, "1-1015", "1015") is True
+    assert shares_who1_device(gw, "hallway_presence", "1015") is False
+    assert shares_who1_device(zb_gw, "custom_key", "700444401#9") is True
+    # Explicit CONF_WHO: None on a configured light still resolves via default_who="1"
+    assert resolve_who1_device_meta(
+        hass,
+        gw,
+        {"light": {"1-1015": {CONF_WHO: None, CONF_WHERE: "1015", CONF_NAME: "Hall Light"}}},
+        "1015",
+        config_entry_id=entry.entry_id,
+        default_name="Motion Sensor 1015",
+        default_manufacturer="BTicino",
+        default_model="Motion Sensor",
+        include_motion=False,
+        require_registry_co_resident=True,
+    ) == ("Hall Light", "BTicino", "Lighting Device")
+
+
+@pytest.mark.asyncio
+async def test_live_mhs1_hs4659_jsonl_bus_monitor_trace_replay(
+    hass: HomeAssistant,
+) -> None:
+    """Replay the address-filtered v2.1.1 MyHomeServer1 (3.87.13) + HS4659 Bus Monitor JSONL trace (#1158)."""
+    jsonl_path = (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "traces"
+        / "issue_1158"
+        / "myhome_trace_MyHomeServer1_HS4659_where1015_2026-12-21.jsonl"
+    )
+    records = [
+        json.loads(line)
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    header = records[0]
+    assert header["schema"] == "myhome_bus_trace_v1"
+    assert header["gateway_model"] == "MyHomeServer1"
+    assert header["firmware_version"] == "3.87.13"
+    assert header["redacted"] is True
+    assert header["abbreviated"] is True
+
+    # Privacy invariant: fixture contains strictly WHO=1 WHERE=1015 and anonymous WHERE=0 DIM 5/7 frames
+    frames = [r for r in records if r.get("type") == "frame"]
+    assert len(frames) == 16
+    for rec in frames:
+        assert rec["who"] == "1"
+        assert rec["where"] in ("1015", "0")
+        if rec["where"] == "0":
+            assert rec["dimension"] in ("5", "7")
+
+    # Replay Reload 1 (timeout=45, WHAT 34 -> WHAT 39 early clear) & Reload 2 (timeout=10, override-only)
+    mac = "00:03:50:11:58:40"
+    gw, pool = _make_pool_gateway(hass, mac)
+    entry = _mock_entry(
+        hass,
+        gw,
+        platforms={
+            "binary_sensor": {
+                "1015": {
+                    CONF_WHO: "1",
+                    CONF_WHERE: "1015",
+                    CONF_NAME: "Presenza Corridoio Notte",
+                    CONF_DEVICE_CLASS: BinarySensorDeviceClass.MOTION,
+                    CONF_TIMEOUT: 45,
+                }
+            }
+        },
+    )
+    added: list[MyHOMEMotionSensor] = []
+    await binary_sensor_setup_entry(hass, entry, lambda ents: added.extend(ents))  # type: ignore[arg-type]
+    assert len(added) == 1
+    sensor = added[0]
+    sensor.hass = hass
+    sensor.entity_id = "binary_sensor.presenza_corridoio_notte_motion"
+    sensor.async_write_ha_state = MagicMock()
+    sensor.async_schedule_update_ha_state = MagicMock()
+
+    # Reload 1 startup exchanges (seq 8..16) + WHAT 39 (seq 274)
+    reload1_frames = [r for r in frames if r["seq"] <= 274]
+    for rec in reload1_frames:
+        if rec["direction"] == "tx":
+            pool._in_flight_messages.append(OWNMessage.parse(rec["raw"]))
+        elif rec["channel"] == "event":
+            async_dispatcher_send(hass, f"myhome_message_{mac}", OWNEvent.parse(rec["raw"]))
+            await hass.async_block_till_done()
+    assert sensor.extra_state_attributes["Sensitivity"] == "very high"
+    assert sensor.extra_state_attributes["Device timeout"] == 30.0
+    assert sensor.extra_state_attributes["Timeout"] == 45.0
+    assert sensor.extra_state_attributes["Supports motion end"] is True
+    assert sensor.is_on is False
+    assert sensor._timeout_unsub is None
+
+    # Reload 2 override-only cycle (timeout=10 s, seq 1021 WHAT 34 without WHAT 39)
+    sensor._timeout_override = timedelta(seconds=10)
+    sensor._attr_extra_state_attributes["Timeout"] = 10.0
+    seq_1021 = next(r for r in frames if r["seq"] == 1021)
+    t0 = dt_util.utcnow()
+    with patch("custom_components.myhome.binary_sensor.dt_util.utcnow", return_value=t0):
+        async_dispatcher_send(hass, f"myhome_message_{mac}", OWNEvent.parse(seq_1021["raw"]))
+        await hass.async_block_till_done()
+    assert sensor.is_on is True
+    assert sensor._timeout_unsub is not None
+    async_fire_time_changed_exact(hass, t0 + timedelta(seconds=9.5))
+    await hass.async_block_till_done()
+    assert sensor.is_on is True
+    async_fire_time_changed_exact(hass, t0 + timedelta(seconds=10.1))
+    await hass.async_block_till_done()
+    assert sensor.is_on is False

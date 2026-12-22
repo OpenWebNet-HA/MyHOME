@@ -122,6 +122,7 @@ from .migrate import _carry_entity_customisations
 from .motion_sensor import (
     load_motion_sensor_subentries,
     prune_stale_configured_motion_sensors,
+    resolve_who1_device_meta,
 )
 from .myhome_device import (
     MyHOMEEntity,
@@ -660,9 +661,27 @@ async def async_setup_entry(
             if gateway_address_family(gateway) == "zigbee"
             else "BTicino"
         )
+        dev_name, dev_mfg, dev_model = resolve_who1_device_meta(
+            hass,
+            gateway,
+            runtime.platforms,
+            primary,
+            config_entry_id=config_entry.entry_id,
+            default_name=f"Illuminance {label_addr.suffix}",
+            default_manufacturer=default_mfg,
+            default_model="Light Sensor",
+            include_motion=True,
+        )
         sensor = MyHOMEIlluminanceSensor(
-            hass=hass, device_id=primary, who="1", where=primary, name=f"Illuminance {label_addr.suffix}",
-            device_class=SensorDeviceClass.ILLUMINANCE, manufacturer=default_mfg, model="Light Sensor", gateway=gateway,
+            hass=hass,
+            device_id=primary,
+            who="1",
+            where=primary,
+            name=dev_name,
+            device_class=SensorDeviceClass.ILLUMINANCE,
+            manufacturer=dev_mfg,
+            model=dev_model,
+            gateway=gateway,
         )
         if ctx.registry_entry is not None:
             # yaml-era ids are `{mac}-1-{where}-illuminance`; a rebuilt id would orphan
