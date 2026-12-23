@@ -1806,7 +1806,7 @@ def _build_announce_clip_url(
 def _muted_decoder_entities(
     hass: HomeAssistant, decoder_id: str, target_decoder: str
 ) -> list[str]:
-    """Return backend decoder entities currently reporting ``is_volume_muted=True``."""
+    """Return online backend decoder entities currently reporting ``is_volume_muted=True``."""
     entities = [target_decoder]
     if decoder_id != target_decoder:
         entities.append(decoder_id)
@@ -1814,6 +1814,7 @@ def _muted_decoder_entities(
         eid
         for eid in entities
         if (st := hass.states.get(eid)) is not None
+        and st.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
         and st.attributes.get("is_volume_muted") is True
     ]
 

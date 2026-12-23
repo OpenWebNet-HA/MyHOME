@@ -8946,6 +8946,286 @@ async def test_who22_prepare_bus_rollback_fallback_echo_and_zone_lock_rescan(
         z._cancel_auto_off()
 
 
+@pytest.mark.asyncio
+async def test_cross_module_cold_boot_power_cut_case_a_announce_and_case_bc_refusal(
+    hass: HomeAssistant,
+) -> None:
+    """Combined E2E: Case A offline primary + fixed-vol Cast + 172.30.232.1 cold-boot healing, and Case B/C refusal."""
+    import ipaddress
+
+    from homeassistant.components.http import ApiConfig
+    from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+
+    ent_reg = er.async_get(hass)
+    ca_cfg = MockConfigEntry(domain="cambridge_audio", data={"host": "192.0.2.203"})
+    ca_cfg.add_to_hass(hass)
+    cast_cfg = MockConfigEntry(domain="cast", data={})
+    cast_cfg.add_to_hass(hass)
+
+    ca_ent = ent_reg.async_get_or_create(
+        "media_player",
+        "cambridge_audio",
+        "ca_mxn10",
+        config_entry=ca_cfg,
+        suggested_object_id="cambridge_primary",
+    )
+    cast_ent = ent_reg.async_get_or_create(
+        "media_player",
+        "cast",
+        "cast_mxn10",
+        config_entry=cast_cfg,
+        suggested_object_id="cast_companion",
+    )
+
+    gw = _make_gateway()
+    gw_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"mac": gw.mac, "host": "192.0.2.40"},
+        options={
+            CONF_SOURCE_NAME.format(1): "Radio",
+            CONF_SOURCE_NAME.format(2): "Cambridge",
+        },
+        title="MH200 Gateway",
+    )
+    gw_entry.add_to_hass(hass)
+    runtime = MyHOMERuntimeData(gateway=gw)
+    gw_entry.runtime_data = runtime
+    pool = DecoderPool(
+        hass,
+        {ca_ent.entity_id: 2},
+        pre_gain_map={ca_ent.entity_id: 20},
+        companion_map={ca_ent.entity_id: cast_ent.entity_id},
+    )
+    runtime.decoder_pool = pool
+    coord = AnnouncementCoordinator(
+        hass, runtime, config_entry=gw_entry, entry_title="MH200 Gateway"
+    )
+    runtime.announcement_coordinator = coord
+
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z11.platform.config_entry = gw_entry
+    z11._attr_state = MediaPlayerState.OFF
+    z11._attr_source = "Radio"
+    z11._attr_volume_level = 8 / 31.0
+
+    # 1. Exact power-cut incident:
+    #    - cambridge_audio primary is unavailable on stale IP with stale is_volume_muted=True & pre_gain=20
+    #    - cast companion is OFF with fixed line-out features (NO VOLUME_SET)
+    #    - HA Core froze api.local_ip to HAOS docker0 172.30.232.1 while live LAN IP is 192.0.2.131
+    primary_feats = int(
+        MediaPlayerEntityFeature.TURN_ON
+        | MediaPlayerEntityFeature.VOLUME_SET
+        | MediaPlayerEntityFeature.VOLUME_MUTE
+        | MediaPlayerEntityFeature.STOP
+        | MediaPlayerEntityFeature.PLAY_MEDIA
+    )
+    cast_fixed_feats = int(
+        MediaPlayerEntityFeature.TURN_ON
+        | MediaPlayerEntityFeature.STOP
+        | MediaPlayerEntityFeature.PLAY_MEDIA
+        | MediaPlayerEntityFeature.MEDIA_ANNOUNCE
+    )
+    hass.states.async_set(
+        ca_ent.entity_id,
+        STATE_UNAVAILABLE,
+        {
+            "is_volume_muted": True,
+            "volume_level": 0.3,
+            ATTR_SUPPORTED_FEATURES: primary_feats,
+        },
+    )
+    hass.states.async_set(
+        cast_ent.entity_id,
+        MediaPlayerState.OFF,
+        {
+            "is_volume_muted": False,
+            ATTR_SUPPORTED_FEATURES: cast_fixed_feats,
+        },
+    )
+
+    # Unit check: _muted_decoder_entities ignores unavailable/unknown entities with stale is_volume_muted=True
+    assert _muted_decoder_entities(hass, ca_ent.entity_id, cast_ent.entity_id) == []
+    hass.states.async_set(ca_ent.entity_id, STATE_UNKNOWN, {"is_volume_muted": True})
+    assert _muted_decoder_entities(hass, ca_ent.entity_id, cast_ent.entity_id) == []
+    hass.states.async_set(
+        ca_ent.entity_id,
+        STATE_UNAVAILABLE,
+        {
+            "is_volume_muted": True,
+            "volume_level": 0.3,
+            ATTR_SUPPORTED_FEATURES: primary_feats,
+        },
+    )
+
+    hass.config.internal_url = None
+    hass.config.external_url = None
+    hass.config.components.add("network")
+    hass.config.api = ApiConfig("172.30.232.1", "0.0.0.0", 8123, False)
+
+    svc_calls: list[tuple[str, str, dict[str, Any]]] = []
+    downloaded_urls: list[str] = []
+
+    async def _fake_ffmpeg(*args: Any, **_kw: Any) -> Any:
+        with open(args[-1], "wb") as fh:
+            fh.write(b"\xff" * 24000)
+        proc = MagicMock(returncode=0)
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    def _local_session(_hass: HomeAssistant) -> MagicMock:
+        sess = _fake_aiohttp_session([b"ID3mp3"])
+        orig_get = sess.get
+
+        def _rec(u: str, **kw: Any) -> Any:
+            downloaded_urls.append(u)
+            return orig_get(u, **kw)
+
+        sess.get = MagicMock(side_effect=_rec)
+        return sess
+
+    async def _fake_svc(
+        domain: str, service: str, data: Any = None, **_kw: Any
+    ) -> None:
+        payload = dict(data or {})
+        svc_calls.append((domain, service, payload))
+        if domain == "media_player" and payload.get("entity_id") == cast_ent.entity_id:
+            if service == "turn_on":
+                hass.states.async_set(
+                    cast_ent.entity_id,
+                    MediaPlayerState.IDLE,
+                    {
+                        "app_id": CAST_DEFAULT_RECEIVER_APP_ID,
+                        ATTR_SUPPORTED_FEATURES: cast_fixed_feats,
+                    },
+                )
+            elif service == "play_media":
+                url = str(payload["media_content_id"])
+                hass.states.async_set(
+                    cast_ent.entity_id,
+                    MediaPlayerState.PLAYING,
+                    {
+                        "media_content_id": url,
+                        "app_id": CAST_DEFAULT_RECEIVER_APP_ID,
+                        ATTR_SUPPORTED_FEATURES: cast_fixed_feats,
+                    },
+                )
+                hass.loop.call_soon(
+                    hass.states.async_set,
+                    cast_ent.entity_id,
+                    MediaPlayerState.IDLE,
+                    {
+                        "media_content_id": url,
+                        "app_id": CAST_DEFAULT_RECEIVER_APP_ID,
+                        ATTR_SUPPORTED_FEATURES: cast_fixed_feats,
+                    },
+                )
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()),
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_adapters",
+            AsyncMock(
+                return_value=[
+                    {
+                        "name": "docker0",
+                        "enabled": True,
+                        "ipv4": [{"address": "172.30.232.1", "network_prefix": 23}],
+                        "ipv6": [],
+                    }
+                ]
+            ),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._load_live_ifaddr_adapters",
+            return_value=[
+                ("docker0", ["172.30.232.1"]),
+                ("end0", ["192.0.2.131"]),
+            ],
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._probe_outbound_source_ip",
+            return_value=ipaddress.IPv4Address("192.0.2.131"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._resolve_ffmpeg_binary",
+            AsyncMock(return_value="/usr/bin/ffmpeg"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.asyncio.create_subprocess_exec",
+            side_effect=_fake_ffmpeg,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_get_clientsession",
+            side_effect=_local_session,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fake_svc),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="/local/speech.mp3",
+                pre_announce_url="/local/chime.mp3",
+                volume=0.6,
+                restore=True,
+            )
+        )
+
+    # Zero calls of ANY kind (turn_on, volume_set, volume_mute, play_media, media_stop) hit offline primary!
+    primary_calls = [c for c in svc_calls if c[2].get("entity_id") == ca_ent.entity_id]
+    assert primary_calls == []
+    # Fixed-volume Cast received turn_on, play_media (with healed 192.0.2.131 URL!), and media_stop — zero volume_set/volume_mute
+    cast_services = [c[1] for c in svc_calls if c[2].get("entity_id") == cast_ent.entity_id]
+    assert cast_services == ["turn_on", "play_media", "media_stop"]
+    play_call = next(c[2] for c in svc_calls if c[1] == "play_media")
+    assert str(play_call["media_content_id"]).startswith(
+        "http://192.0.2.131:8123/api/myhome/announce/"
+    )
+    assert "172.30.232.1" not in str(play_call["media_content_id"])
+    assert set(downloaded_urls) == {
+        "http://192.0.2.131:8123/local/chime.mp3",
+        "http://192.0.2.131:8123/local/speech.mp3",
+    }
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._attr_volume_level == pytest.approx(8 / 31.0)
+    assert pool.is_borrowed(ca_ent.entity_id) is False
+
+    # 2. Case B (primary idle + companion unavailable) -> announce_no_compatible_decoders, zero SCS frames!
+    gw.send.reset_mock()
+    hass.states.async_set(ca_ent.entity_id, MediaPlayerState.IDLE)
+    hass.states.async_set(cast_ent.entity_id, STATE_UNAVAILABLE)
+    with pytest.raises(ServiceValidationError) as exc_case_b:
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="https://cdn.example.com/msg.mp3",
+                lead_in_ms=0,
+            )
+        )
+    assert exc_case_b.value.translation_key == "announce_no_compatible_decoders"
+    gw.send.assert_not_awaited()
+
+    # 3. Case C (single-entity decoder unavailable / unknown) -> announce_no_compatible_decoders, zero SCS frames!
+    single_pool = DecoderPool(hass, {"media_player.single_dec": 2})
+    runtime.decoder_pool = single_pool
+    for dead_state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        gw.send.reset_mock()
+        hass.states.async_set("media_player.single_dec", dead_state)
+        with pytest.raises(ServiceValidationError) as exc_case_c:
+            await coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=("media_player.zone_11",),
+                    media_content_id="https://cdn.example.com/msg.mp3",
+                    lead_in_ms=0,
+                )
+            )
+        assert exc_case_c.value.translation_key == "announce_no_compatible_decoders"
+        gw.send.assert_not_awaited()
+
+
+
 
 
 
