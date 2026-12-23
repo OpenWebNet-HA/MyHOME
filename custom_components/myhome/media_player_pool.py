@@ -92,6 +92,8 @@ def refresh_pool_companions(
     config_entry: MyHOMEConfigEntry,
     pool: DecoderPool,
     media_players: Mapping[str, Any] | None = None,
+    *,
+    persist: bool = True,
 ) -> bool:
     """Re-evaluate streaming companions for all configured decoders in ``pool``.
 
@@ -188,7 +190,9 @@ def refresh_pool_companions(
     async_sync_decoder_config_issues(
         hass, config_entry.entry_id, ISSUE_AMBIGUOUS_COMPANION, ambiguous
     )
-    changed = pool.update_companions(companion_map, stream_incompatible)
+    changed = pool.update_companions(
+        companion_map, stream_incompatible, persist=persist
+    )
     if changed and media_players:
         for zone in list(media_players.values()):
             zone._track_decoders()
@@ -349,5 +353,5 @@ def build_pool(hass: HomeAssistant, config_entry: MyHOMEConfigEntry) -> DecoderP
         pre_gain_map,
         store=decoder_pool_store(hass, config_entry.entry_id),
     )
-    refresh_pool_companions(hass, config_entry, pool)
+    refresh_pool_companions(hass, config_entry, pool, persist=False)
     return pool

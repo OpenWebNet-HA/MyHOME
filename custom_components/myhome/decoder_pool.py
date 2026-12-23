@@ -140,6 +140,19 @@ class DecoderPool(DecoderAllocationMixin):
             self._saved = snapshot
             self._store.async_delay_save(self._snapshot, _SAVE_DELAY)
 
+    def update_companions(
+        self,
+        companion_map: Mapping[str, str],
+        stream_incompatible: Collection[str],
+        *,
+        persist: bool = True,
+    ) -> bool:
+        """Update live companion bindings and persist snapshot changes when requested."""
+        changed = super().update_companions(companion_map, stream_incompatible)
+        if persist and changed:
+            self._persist()
+        return changed
+
     async def async_load(self) -> None:
         """Restore the books saved before the last restart, if there are any."""
         if self._store is None:

@@ -1734,3 +1734,80 @@ def test_companion_books_persistence_and_live_update_companions(hass):
     )
     assert fresh.restored_companions == {"media_player.cxn": "media_player.cxn_dlna"}
 
+
+@pytest.mark.asyncio
+async def test_legacy_storage_upgrade_and_live_update_companions_persist_to_store(hass):
+    """Legacy .storage without 'companions' flushes on drop_unregistered; live update_companions persists."""
+    # 1a. Legacy v2.1.1 .storage dict has no 'companions' key while build_pool already bound a companion:
+    #     async_load() keeps _saved aligned with disk so drop_unregistered() flushes 'companions'.
+    legacy_disk = {
+        "assignments": {"media_player.cxn": "media_player.zone_22"},
+        "sources": {"media_player.cxn": 1},
+        "groups": {},
+        "environments": {"media_player.zone_22": "2"},
+    }
+    store = _fake_store(loaded=legacy_disk)
+    pool = DecoderPool(
+        hass,
+        {"media_player.cxn": 1, "media_player.cxn2": 2},
+        companion_map={"media_player.cxn": "media_player.cxn_dlna"},
+        store=store,
+    )
+    await pool.async_load()
+    store.async_delay_save.assert_not_called()
+
+    await pool.drop_unregistered(lambda _eid: True)
+    store.async_delay_save.assert_called_once()
+    flushed = store.async_delay_save.call_args.args[0]()
+    assert flushed["companions"] == {"media_player.cxn": "media_player.cxn_dlna"}
+
+    # When disk ALREADY had matching 'companions', async_load() + drop_unregistered() does NOT re-write
+    store_in_sync = _fake_store(
+        loaded={
+            **legacy_disk,
+            "companions": {"media_player.cxn": "media_player.cxn_dlna"},
+        }
+    )
+    pool_in_sync = DecoderPool(
+        hass,
+        {"media_player.cxn": 1},
+        companion_map={"media_player.cxn": "media_player.cxn_dlna"},
+        store=store_in_sync,
+    )
+    await pool_in_sync.async_load()
+    await pool_in_sync.drop_unregistered(lambda _eid: True)
+    store_in_sync.async_delay_save.assert_not_called()
+
+    # 1b. Live Case D convergence (update_companions with default persist=True) schedules async_delay_save,
+    #     while persist=False (used during build_pool before async_load) does not.
+    store.async_delay_save.reset_mock()
+    assert (
+        pool.update_companions(
+            {
+                "media_player.cxn": "media_player.cxn_dlna",
+                "media_player.cxn2": "media_player.cxn2_cast",
+            },
+            stream_incompatible=(),
+            persist=False,
+        )
+        is True
+    )
+    store.async_delay_save.assert_not_called()
+
+    assert (
+        pool.update_companions(
+            {
+                "media_player.cxn": "media_player.cxn_cast",
+                "media_player.cxn2": "media_player.cxn2_cast",
+            },
+            stream_incompatible=(),
+        )
+        is True
+    )
+    store.async_delay_save.assert_called_once()
+    assert store.async_delay_save.call_args.args[0]()["companions"] == {
+        "media_player.cxn": "media_player.cxn_cast",
+        "media_player.cxn2": "media_player.cxn2_cast",
+    }
+
+

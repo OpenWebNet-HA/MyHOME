@@ -107,6 +107,7 @@ class DecoderAllocationMixin:
         for zone, environment in (environments.items() if isinstance(environments, dict) else ()):
             if isinstance(zone, str) and isinstance(environment, str):
                 self._environments[zone] = environment
+        loaded_companions: dict[str, str] = {}
         companions = data.get("companions")
         for dec_id, comp_id in (companions.items() if isinstance(companions, dict) else ()):
             if (
@@ -115,6 +116,7 @@ class DecoderAllocationMixin:
                 and comp_id
                 and comp_id != dec_id
             ):
+                loaded_companions[dec_id] = comp_id
                 self._restored_companions[dec_id] = comp_id
         for zone in rewired:
             LOGGER.info(
@@ -130,7 +132,12 @@ class DecoderAllocationMixin:
             *self._groups,
             *(member for members in self._groups.values() for member in members),
         }
-        self._saved = self._snapshot()
+        saved = self._snapshot()
+        if loaded_companions:
+            saved["companions"] = loaded_companions
+        else:
+            saved.pop("companions", None)
+        self._saved = saved
         if self._unconfirmed:
             LOGGER.info(
                 "DecoderPool: restored books for %d zone(s), waiting for the bus to confirm them",

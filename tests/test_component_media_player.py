@@ -9559,10 +9559,17 @@ async def test_case_d_late_companion_convergence_and_dhcp_split_retention(
     await hass.async_block_till_done()
     assert pool.companion_map == {}
 
-    hass.config_entries.async_update_entry(
-        cam_entry, data={"host": "192.0.2.17"}
-    )
-    await hass.async_block_till_done()
+    with patch.object(
+        pool._store, "async_delay_save", wraps=pool._store.async_delay_save
+    ) as spy_delay_save:
+        hass.config_entries.async_update_entry(
+            cam_entry, data={"host": "192.0.2.17"}
+        )
+        await hass.async_block_till_done()
+        spy_delay_save.assert_called_once()
+        assert spy_delay_save.call_args.args[0]()["companions"] == {
+            "media_player.cxn_cold": "media_player.cxn_cold_dlna"
+        }
 
     assert pool.companion_map == {"media_player.cxn_cold": "media_player.cxn_cold_dlna"}
     assert "media_player.cxn_cold" not in pool.stream_incompatible
@@ -9642,14 +9649,18 @@ async def test_case_d_late_companion_convergence_and_dhcp_split_retention(
         assert "media_player.cxn_cold" not in reboot_pool.stream_incompatible
         reboot_incompat = f"{ISSUE_INCOMPATIBLE_DECODER}_gw_reboot_media_player_cxn_cold"
         assert (DOMAIN, reboot_incompat) not in issue_reg.issues
+        # Matching saved_books["companions"] on disk scheduled zero spurious writes at setup
+        mock_store.async_delay_save.assert_not_called()
 
         # 5. Once cxn_cold comes back ONLINE ("unavailable" -> "idle") still on .17 (while dlna is on .88),
-        #    live state recovery watcher re-evaluates and drops the mismatched companion!
+        #    live state recovery watcher re-evaluates, drops the mismatched companion, and persists!
         hass.states.async_set("media_player.cxn_cold", MediaPlayerState.IDLE)
         await hass.async_block_till_done()
         assert reboot_pool.companion_map == {}
         assert "media_player.cxn_cold" in reboot_pool.stream_incompatible
         assert (DOMAIN, reboot_incompat) in issue_reg.issues
+        mock_store.async_delay_save.assert_called_once()
+        assert "companions" not in mock_store.async_delay_save.call_args.args[0]()
 
         # 6. Ambiguous companion via device rename (EVENT_DEVICE_REGISTRY_UPDATED) and deduplicated refresh
         cast_e1 = MockConfigEntry(domain="cast")
