@@ -1559,3 +1559,178 @@ async def test_restore_books_deleted_owner_and_mark_decoder_released_avoid_pause
         pool.mark_decoder_released("media_player.dec1")
         assert pool.is_externally_paused("media_player.dec1") is False
         assert await pool.claim("media_player.zone_22") == ("media_player.dec1", 1)
+
+
+# -- Tests: Multi-entity companion resilience (Cases A, B, C, persistence) ----
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary_state", ["unavailable", "unknown"])
+@pytest.mark.parametrize("companion_state", ["off", "idle", "on", "standby"])
+async def test_case_a_offline_primary_with_healthy_idle_companion_is_claimable(
+    hass, primary_state, companion_state
+):
+    """Case A: offline primary decoder + online idle streaming companion is claimable and borrowable."""
+    pool = DecoderPool(
+        hass,
+        {"media_player.cambridge": 1},
+        companion_map={"media_player.cambridge": "media_player.cambridge_cast"},
+    )
+    hass.states.async_set("media_player.cambridge", primary_state)
+    hass.states.async_set("media_player.cambridge_cast", companion_state)
+
+    assert await pool.claim("media_player.zone_21", environment="2") == (
+        "media_player.cambridge",
+        1,
+    )
+    await pool.release("media_player.zone_21")
+
+    borrowed = await pool.borrow_for_announcement(preferred_source=1)
+    assert borrowed == ("media_player.cambridge", 1)
+    pool.release_borrowed_decoder("media_player.cambridge")
+
+
+@pytest.mark.asyncio
+async def test_case_a_offline_primary_respects_companion_pause_takeover_and_unregistered_guard(
+    hass,
+):
+    """Case A: PAUSE_TAKEOVER_AFTER protects a paused companion; unregistered companion is not claimed."""
+    pool = DecoderPool(
+        hass,
+        {"media_player.cambridge": 1},
+        companion_map={"media_player.cambridge": "media_player.cambridge_cast"},
+    )
+    hass.states.async_set("media_player.cambridge", "unavailable")
+
+    # 1. Offline primary + unregistered companion (state is None) -> NOT claimable or borrowable
+    assert await pool.claim("media_player.zone_21") is None
+    assert await pool.borrow_for_announcement(preferred_source=1) is None
+
+    # 2. Offline primary + externally paused companion (< PAUSE_TAKEOVER_AFTER) -> blocked for claim,
+    #    allowed for urgent announcement borrow, and claimable once PAUSE_TAKEOVER_AFTER elapses.
+    hass.states.async_set("media_player.cambridge_cast", MediaPlayerState.PAUSED)
+    assert await pool.claim("media_player.zone_21") is None
+
+    borrowed = await pool.borrow_for_announcement(preferred_source=1)
+    assert borrowed == ("media_player.cambridge", 1)
+    pool.release_borrowed_decoder("media_player.cambridge")
+
+    later = dt_util.utcnow() + timedelta(seconds=PAUSE_TAKEOVER_AFTER + 1)
+    with patch("custom_components.myhome.decoder_pool.dt_util.utcnow", return_value=later):
+        assert await pool.claim("media_player.zone_21") == ("media_player.cambridge", 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("companion_state", ["unavailable", "unknown"])
+async def test_case_b_healthy_primary_with_offline_companion_not_claimed_or_borrowed(
+    hass, companion_state
+):
+    """Case B: healthy primary + unavailable/unknown streaming companion is never claimed for streams."""
+    pool_single = DecoderPool(
+        hass,
+        {"media_player.cambridge": 1},
+        companion_map={"media_player.cambridge": "media_player.cambridge_cast"},
+    )
+    hass.states.async_set("media_player.cambridge", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.cambridge_cast", companion_state)
+
+    assert await pool_single.claim("media_player.zone_21") is None
+    assert await pool_single.borrow_for_announcement(preferred_source=1) is None
+
+    # With a second decoder: claim picks idle dec2; borrow picks playing dec2 over dead companion!
+    pool_dual = DecoderPool(
+        hass,
+        {"media_player.cambridge": 1, "media_player.squeezelite": 2},
+        companion_map={"media_player.cambridge": "media_player.cambridge_cast"},
+    )
+    hass.states.async_set("media_player.squeezelite", MediaPlayerState.IDLE)
+    assert await pool_dual.claim("media_player.zone_21", preferred_source=1) == (
+        "media_player.squeezelite",
+        2,
+    )
+    hass.states.async_set("media_player.squeezelite", MediaPlayerState.PLAYING)
+    borrowed = await pool_dual.borrow_for_announcement(preferred_source=1)
+    assert borrowed == ("media_player.squeezelite", 2)
+    pool_dual.release_borrowed_decoder("media_player.squeezelite")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offline_state", ["unavailable", "unknown"])
+async def test_case_c_single_entity_offline_decoder_not_claimed_or_borrowed(
+    hass, offline_state
+):
+    """Case C: single-entity decoder in unavailable/unknown state is never claimed or borrowed."""
+    pool = DecoderPool(hass, {"media_player.solo": 1})
+    hass.states.async_set("media_player.solo", offline_state)
+
+    assert await pool.claim("media_player.zone_21") is None
+    assert await pool.borrow_for_announcement(preferred_source=1) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_active", ["playing", "buffering"])
+async def test_native_playback_on_primary_blocks_claim_even_when_companion_is_idle(
+    hass, native_active
+):
+    """Active native playback (e.g. Spotify Connect) on primary blocks claim even if companion is idle."""
+    pool = DecoderPool(
+        hass,
+        {"media_player.cambridge": 1},
+        companion_map={"media_player.cambridge": "media_player.cambridge_cast"},
+    )
+    hass.states.async_set("media_player.cambridge", native_active)
+    hass.states.async_set("media_player.cambridge_cast", MediaPlayerState.OFF)
+
+    assert await pool.claim("media_player.zone_21") is None
+
+
+def test_companion_books_persistence_and_live_update_companions(hass):
+    """books()/restore() persist non-empty companions and update_companions tracks diffs."""
+    pool = DecoderPool(
+        hass,
+        {"media_player.cxn": 1, "media_player.sq": 2},
+        companion_map={"media_player.cxn": "media_player.cxn_cast"},
+    )
+    assert pool.configured_decoder_ids == frozenset({"media_player.cxn", "media_player.sq"})
+    assert pool.restored_companions == {"media_player.cxn": "media_player.cxn_cast"}
+    saved = pool.books()
+    assert saved["companions"] == {"media_player.cxn": "media_player.cxn_cast"}
+
+    # No-op update returns False (ignoring unconfigured / self-referential entries)
+    assert (
+        pool.update_companions(
+            {
+                "media_player.cxn": "media_player.cxn_cast",
+                "media_player.unknown": "media_player.other",
+                "media_player.sq": "media_player.sq",
+            },
+            stream_incompatible={"media_player.unknown"},
+        )
+        is False
+    )
+
+    # Real change returns True and updates companion_map, stream_incompatible, and restored_companions
+    assert (
+        pool.update_companions(
+            {"media_player.cxn": "media_player.cxn_dlna"},
+            stream_incompatible={"media_player.sq"},
+        )
+        is True
+    )
+    assert pool.companion_map == {"media_player.cxn": "media_player.cxn_dlna"}
+    assert pool.stream_incompatible == frozenset({"media_player.sq"})
+    assert pool.restored_companions["media_player.cxn"] == "media_player.cxn_dlna"
+
+    # Restoring into a fresh pool loads valid companions and ignores malformed ones
+    fresh = DecoderPool(hass, {"media_player.cxn": 1})
+    fresh.restore(
+        {
+            "companions": {
+                "media_player.cxn": "media_player.cxn_dlna",
+                "media_player.unconfigured": "media_player.other",
+                "media_player.bad_self": "media_player.bad_self",
+            }
+        }
+    )
+    assert fresh.restored_companions == {"media_player.cxn": "media_player.cxn_dlna"}
+

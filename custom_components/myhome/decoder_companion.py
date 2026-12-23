@@ -13,7 +13,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -65,8 +68,38 @@ def _pick(cands: Iterable[er.RegistryEntry], step: str) -> CompanionMatch | None
     return CompanionMatch(None, step, tuple(cand.entity_id for cand in best))
 
 
-def _is_streaming_player(cand: er.RegistryEntry) -> bool:
-    return cand.domain == "media_player" and cand.platform in STREAMING_COMPANION_PLATFORMS
+def is_streaming_companion_entry(cand: er.RegistryEntry) -> bool:
+    """Return True if ``cand`` is an enabled streaming companion media_player."""
+    return (
+        cand.domain == "media_player"
+        and cand.platform in STREAMING_COMPANION_PLATFORMS
+        and not cand.disabled
+    )
+
+
+def _entry_host(cfg: ConfigEntry[Any]) -> str | None:
+    """Extract a normalized host or IP from a config entry's data.
+
+    Supports direct ``host`` / ``ip_address`` fields (e.g. ``cambridge_audio``)
+    as well as HTTP(S) ``url`` / ``location`` endpoints (e.g. ``dlna_dmr``).
+    """
+    raw_host = cfg.data.get("host") or cfg.data.get("ip_address")
+    if isinstance(raw_host, str) and raw_host.strip():
+        cleaned = raw_host.strip()
+        if "://" not in cleaned:
+            return cleaned.lower().rstrip(".").strip("[]") or None
+        raw_url: object = cleaned
+    else:
+        raw_url = cfg.data.get("url") or cfg.data.get("location")
+    if isinstance(raw_url, str) and "://" in raw_url:
+        try:
+            parsed = urlsplit(raw_url.strip())
+            parsed_host = parsed.hostname
+        except ValueError:
+            return None
+        if parsed.scheme in ("http", "https") and parsed_host:
+            return parsed_host.lower().rstrip(".") or None
+    return None
 
 
 def _mac_set(device: dr.DeviceEntry) -> set[str]:
@@ -111,7 +144,7 @@ def async_resolve_streaming_companion(
             (
                 cand
                 for cand in er.async_entries_for_device(ent_reg, entry.device_id)
-                if cand.entity_id != entity_id and _is_streaming_player(cand)
+                if cand.entity_id != entity_id and is_streaming_companion_entry(cand)
             ),
             "same_device",
         )
@@ -126,7 +159,7 @@ def async_resolve_streaming_companion(
     candidates = [
         (cand, other_dev)
         for cand in ent_reg.entities.values()
-        if _is_streaming_player(cand)
+        if is_streaming_companion_entry(cand)
         and cand.device_id
         and (device is None or cand.device_id != device.id)
         and (other_dev := dev_reg.async_get(cand.device_id)) is not None
@@ -154,17 +187,17 @@ def async_resolve_streaming_companion(
     if entry.config_entry_id:
         cfg = hass.config_entries.async_get_entry(entry.config_entry_id)
         if cfg:
-            host = cfg.data.get("host") or cfg.data.get("ip_address")
+            host = _entry_host(cfg)
     if host:
         by_host: list[er.RegistryEntry] = []
         for other_entry in hass.config_entries.async_entries():
             if other_entry.entry_id == entry.config_entry_id:
                 continue
-            if (other_entry.data.get("host") or other_entry.data.get("ip_address")) == host:
+            if _entry_host(other_entry) == host:
                 by_host.extend(
                     cand
                     for cand in er.async_entries_for_config_entry(ent_reg, other_entry.entry_id)
-                    if _is_streaming_player(cand)
+                    if is_streaming_companion_entry(cand)
                 )
         match = _pick(by_host, "host")
         if match:

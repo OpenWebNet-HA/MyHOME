@@ -254,11 +254,16 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         """Return the streaming decoder target (companion if present, else decoder_id)."""
         if not decoder_id:
             return None
+        pool = self._get_pool()
+        if (
+            pool
+            and hasattr(pool, "companion_map")
+            and isinstance(pool.companion_map, dict)
+            and decoder_id in pool.companion_map
+        ):
+            return pool.companion_map[decoder_id]
         if hasattr(self, "_companion_cache") and self._companion_cache:
             return self._companion_cache.get(decoder_id, decoder_id)
-        pool = self._get_pool()
-        if pool and hasattr(pool, "companion_map") and isinstance(pool.companion_map, dict):
-            return pool.companion_map.get(decoder_id, decoder_id)
         return decoder_id
 
     def _decoder_platform(self, decoder_id: str) -> str | None:

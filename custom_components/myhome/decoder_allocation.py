@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -58,6 +58,7 @@ class DecoderAllocationMixin:
     _environments: dict[str, str]
     _stream_incompatible: frozenset[str]
     _companion_map: dict[str, str]
+    _restored_companions: dict[str, str]
     _former_leaders: dict[str, tuple[str, float]]
     _saved: dict[str, Any] | None
     _released_at: dict[str, datetime]
@@ -70,12 +71,15 @@ class DecoderAllocationMixin:
 
     def _snapshot(self) -> dict[str, Any]:
         """Return the books in the form that is saved."""
-        return {
+        snap: dict[str, Any] = {
             "assignments": {dec: zone for dec, zone in self._assignments.items() if zone},
             "sources": {dec: self._decoder_map[dec] for dec, zone in self._assignments.items() if zone},
             "groups": {leader: sorted(members) for leader, members in self._groups.items() if members},
             "environments": dict(self._environments),
         }
+        if self._companion_map:
+            snap["companions"] = dict(self._companion_map)
+        return snap
 
     def restore(self, data: object) -> None:
         """Take over saved books, ignoring whatever no longer fits the configuration."""
@@ -103,6 +107,15 @@ class DecoderAllocationMixin:
         for zone, environment in (environments.items() if isinstance(environments, dict) else ()):
             if isinstance(zone, str) and isinstance(environment, str):
                 self._environments[zone] = environment
+        companions = data.get("companions")
+        for dec_id, comp_id in (companions.items() if isinstance(companions, dict) else ()):
+            if (
+                dec_id in self._decoder_map
+                and isinstance(comp_id, str)
+                and comp_id
+                and comp_id != dec_id
+            ):
+                self._restored_companions[dec_id] = comp_id
         for zone in rewired:
             LOGGER.info(
                 "DecoderPool: decoder for %s was rewired while Home Assistant was down, dropping its claim",
@@ -193,6 +206,44 @@ class DecoderAllocationMixin:
     def companion_map(self) -> dict[str, str]:
         """Return mapping of decoder_id -> streaming companion entity_id."""
         return dict(self._companion_map)
+
+    @property
+    def configured_decoder_ids(self) -> frozenset[str]:
+        """Return all configured primary decoder entity IDs."""
+        return frozenset(self._decoder_map)
+
+    @property
+    def restored_companions(self) -> dict[str, str]:
+        """Return last known decoder_id -> streaming companion pairings."""
+        return dict(self._restored_companions)
+
+    def update_companions(
+        self,
+        companion_map: Mapping[str, str],
+        stream_incompatible: Collection[str],
+    ) -> bool:
+        """Update live companion bindings and incompatible decoder set.
+
+        Returns ``True`` when either ``companion_map`` or ``stream_incompatible``
+        changed from the current pool state.
+        """
+        new_companions = {
+            dec: comp
+            for dec, comp in companion_map.items()
+            if dec in self._decoder_map and comp and comp != dec
+        }
+        new_incompatible = frozenset(
+            dec for dec in stream_incompatible if dec in self._decoder_map
+        )
+        self._restored_companions.update(new_companions)
+        if (
+            new_companions == self._companion_map
+            and new_incompatible == self._stream_incompatible
+        ):
+            return False
+        self._companion_map = new_companions
+        self._stream_incompatible = new_incompatible
+        return True
 
     def get_streaming_decoder(self, decoder_id: str) -> str:
         """Return the streaming companion entity for decoder_id if one exists, else decoder_id."""

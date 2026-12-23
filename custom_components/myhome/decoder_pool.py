@@ -32,6 +32,7 @@ from datetime import datetime
 from typing import Any
 
 from homeassistant.components.media_player.const import MediaPlayerState
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -84,6 +85,7 @@ class DecoderPool(DecoderAllocationMixin):
         "standby",
         None,  # entity not yet registered / state unknown
     })
+    _OFFLINE_STATES: frozenset[str] = frozenset({STATE_UNAVAILABLE, STATE_UNKNOWN})
 
     def __init__(
         self,
@@ -105,6 +107,7 @@ class DecoderPool(DecoderAllocationMixin):
         self._environments: dict[str, str] = {}
         self._stream_incompatible: frozenset[str] = frozenset(stream_incompatible)
         self._companion_map: dict[str, str] = dict(companion_map or {})
+        self._restored_companions: dict[str, str] = dict(companion_map or {})
         self._former_leaders: dict[str, tuple[str, float]] = {}
         self._lock = asyncio.Lock()
         self._store = store
@@ -179,17 +182,32 @@ class DecoderPool(DecoderAllocationMixin):
 
     # ── Public API & Bus / HA State Orchestration ─────────────────────────────
 
+    def _is_streaming_target_online(self, dec_id: str) -> bool:
+        """Return True if the entity receiving streams for ``dec_id`` is not offline."""
+        target_dec_id = self.get_streaming_decoder(dec_id)
+        target_state = self._hass.states.get(target_dec_id)
+        target_state_val = target_state.state if target_state else None
+        if target_state_val in self._OFFLINE_STATES:
+            return False
+        if target_dec_id != dec_id and target_state_val is None:
+            state = self._hass.states.get(dec_id)
+            if state is not None and state.state in self._OFFLINE_STATES:
+                return False
+        return True
+
     def _is_decoder_hw_idle(self, dec_id: str) -> bool:
-        """Return True if decoder entity (and any companion) is in an idle state."""
+        """Return True if decoder slot has an online streaming target and neither entity is playing."""
+        if not self._is_streaming_target_online(dec_id):
+            return False
         state = self._hass.states.get(dec_id)
         state_val = state.state if state else None
         target_dec_id = self.get_streaming_decoder(dec_id)
-        target_state = (
-            self._hass.states.get(target_dec_id) if target_dec_id != dec_id else None
-        )
+        if target_dec_id == dec_id:
+            return state_val in self._IDLE_STATES
+        target_state = self._hass.states.get(target_dec_id)
         target_state_val = target_state.state if target_state else None
-        return state_val in self._IDLE_STATES and (
-            target_dec_id == dec_id or target_state_val in self._IDLE_STATES
+        return target_state_val in self._IDLE_STATES and (
+            state_val in self._IDLE_STATES or state_val in self._OFFLINE_STATES
         )
 
     def _paused_while_ours(self, dec_id: str, paused_at: datetime) -> bool:
@@ -350,7 +368,12 @@ class DecoderPool(DecoderAllocationMixin):
                     chosen = dec_id
                     break
             if chosen is None:
-                chosen = candidates[0]
+                for dec_id in candidates:
+                    if self._is_streaming_target_online(dec_id):
+                        chosen = dec_id
+                        break
+            if chosen is None:
+                return None
             self._borrowed_decoders.add(chosen)
             return (chosen, self._decoder_map[chosen])
 
