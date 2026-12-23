@@ -8561,8 +8561,12 @@ async def test_self_healing_end_to_end_merged_unmerged_ssrf_and_ma_preservation(
     assert played_urls == ["http://192.168.1.50:8123/media/local/doorbell.mp3?authSig=signed_jwt"]
 
     # When healed_lan_base is None (host truly has no LAN IP yet) and local_ip is 127.0.0.1,
-    # HomeAssistantError from async_process_play_media_url propagates cleanly.
-    with pytest.raises(HomeAssistantError, match="Unable to determine Home Assistant URL"):
+    # HomeAssistantError from async_process_play_media_url propagates cleanly
+    # (HA Core <= 2026.10 uses English text; newer HA Core uses translation_key "no_url_available").
+    with pytest.raises(
+        HomeAssistantError,
+        match=r"Unable to determine Home Assistant URL|no_url_available",
+    ):
         await coord._async_resolve_media_url(
             message=None,
             tts_entity=None,

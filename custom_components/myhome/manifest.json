@@ -5,6 +5,7 @@
     "frontend",
     "http",
     "lovelace",
+    "network",
     "usb"
   ],
   "categories": [
