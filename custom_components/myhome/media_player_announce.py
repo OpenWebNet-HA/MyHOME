@@ -31,8 +31,11 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urljoin, urlsplit
 
 import aiohttp
+import ifaddr
+import yarl
 from aiohttp import web
 from aiohttp.abc import AbstractResolver, ResolveResult
+from homeassistant.components import network as ha_network
 from homeassistant.components.media_player.browse_media import (
     async_process_play_media_url,
 )
@@ -42,8 +45,10 @@ from homeassistant.components.media_player.const import (
     MediaType,
 )
 from homeassistant.components.media_source import async_resolve_media, is_media_source_id
+from homeassistant.components.network.const import MDNS_TARGET_IP, PUBLIC_TARGET_IP
 from homeassistant.const import (
     ATTR_SUPPORTED_FEATURES,
+    CONF_HOST,
     EVENT_HOMEASSISTANT_CLOSE,
     EVENT_HOMEASSISTANT_STOP,
     STATE_UNAVAILABLE,
@@ -57,6 +62,7 @@ from homeassistant.core import (
     callback,
 )
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
@@ -65,6 +71,7 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url, is_hass_
 from homeassistant.util import dt as dt_util
 from homeassistant.util import ssl as ssl_util
 from homeassistant.util.hass_dict import HassKey
+from homeassistant.util.network import normalize_url
 from OWNd.message import OWNSoundCommand, OWNSoundDiffusionCommand
 
 from .command_delivery import COMMAND_DELIVERY_TIMEOUT, _consume_future_exception
@@ -107,6 +114,15 @@ ANNOUNCE_VOLUME_REPORT_GRACE = 0.25
 CAST_DEFAULT_RECEIVER_APP_ID = "CC1AD845"
 _IPV6_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV6_COMPAT_V4 = ipaddress.IPv6Network("::/96")
+_HAOS_SUPERVISOR_NET = ipaddress.IPv4Network("172.30.32.0/23")
+_HAOS_DOCKER_NET = ipaddress.IPv4Network("172.30.232.0/23")
+_CONTAINER_BRIDGE_IFACE_RE = re.compile(
+    r"^(?:docker\d*|hassio\d*|veth[0-9a-f]+|br-[0-9a-f]{12}|virbr\d*|cni\d*|podman\d*|flannel\..*|lxcbr\d*)$",
+    re.IGNORECASE,
+)
+_SLOW_POLL_DECODER_PLATFORMS = frozenset({"dlna_dmr", "upnp"})
+_DECODER_HOST_KEYS = ("host", "ip_address", "address", "ip")
+_DECODER_URL_KEYS = ("url", "location", "base_url")
 _DECODER_COLD_STATES = frozenset({MediaPlayerState.OFF, "standby"})
 _CAST_IDLE_APP_IDS = frozenset({"", "E8C28D3C"})
 _EPHEMERAL_URL_MARKERS = ("/api/tts_proxy/", f"{ANNOUNCE_AUDIO_URL_BASE}/")
@@ -289,6 +305,7 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
         self._hass = hass
         self._clips: dict[str, tuple[bytes, float]] = {}
         self._expiry_unsubs: dict[str, CALLBACK_TYPE] = {}
+        self._fetched_tokens: set[str] = set()
         self._registered = False
         self._unsub_stop: CALLBACK_TYPE | None = None
         self._ensure_stop_listener()
@@ -341,11 +358,17 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
         def _on_expire(_now: Any) -> None:
             self._expiry_unsubs.pop(token, None)
             self._clips.pop(token, None)
+            self._fetched_tokens.discard(token)
 
         self._expiry_unsubs[token] = async_call_later(
             self._hass, effective_ttl, _on_expire
         )
         return token, f"{ANNOUNCE_AUDIO_URL_BASE}/{token}.mp3"
+
+    @callback
+    def was_clip_fetched(self, token: str) -> bool:
+        """Return True if at least one HTTP ``GET`` served audio bytes for ``token``."""
+        return token in self._fetched_tokens
 
     @callback
     def revoke_token(self, token: str) -> None:
@@ -354,6 +377,7 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
         if unsub is not None:
             unsub()
         self._clips.pop(token, None)
+        self._fetched_tokens.discard(token)
 
     @callback
     def clear(self) -> None:
@@ -361,7 +385,9 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
         if self._unsub_stop is not None:
             self._unsub_stop()
             self._unsub_stop = None
-        for token in set(self._clips) | set(self._expiry_unsubs):
+        for token in (
+            set(self._clips) | set(self._expiry_unsubs) | set(self._fetched_tokens)
+        ):
             self.revoke_token(token)
 
     def _lookup(self, token: str) -> bytes | None:
@@ -408,6 +434,7 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
                 )
             start, end = parsed
             chunk = data[start : end + 1]
+            self._fetched_tokens.add(token)
             return web.Response(
                 status=206,
                 body=chunk,
@@ -419,6 +446,7 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
                     **_NO_STORE_HEADERS,
                 },
             )
+        self._fetched_tokens.add(token)
         return web.Response(
             status=200,
             body=data,
@@ -691,12 +719,475 @@ async def async_close_announce_http_session(hass: HomeAssistant) -> None:
         await session.close()
 
 
-def _is_hass_url_safe(hass: HomeAssistant, url: str) -> bool:
+def _origin_tuple(raw_url: str) -> tuple[str, str, int] | None:
+    """Return normalized ``(scheme, host, effective_port)`` for an HTTP(S) URL."""
+    try:
+        parsed = urlsplit(raw_url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not host:
+        return None
+    addr = _parse_ip_unwrapped(host)
+    norm_host = str(addr) if addr is not None else host.rstrip(".").lower()
+    eff_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
+    return (parsed.scheme, norm_host, eff_port)
+
+
+def _same_http_origin(url_a: str, url_b: str) -> bool:
+    """Return True when ``url_a`` and ``url_b`` share the exact HTTP(S) origin."""
+    orig_a = _origin_tuple(url_a)
+    return orig_a is not None and orig_a == _origin_tuple(url_b)
+
+
+def _extract_url_origin(raw_url: str | None) -> str:
+    """Return credential-free ``scheme://host[:port]`` origin for diagnostics."""
+    if not raw_url:
+        return "<unknown>"
+    try:
+        parsed = urlsplit(raw_url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return "<unknown>"
+    if parsed.scheme not in ("http", "https") or not host:
+        return "<unknown>"
+    host_fmt = f"[{host}]" if ":" in host else host
+    if port is not None:
+        return f"{parsed.scheme}://{host_fmt}:{port}"
+    return f"{parsed.scheme}://{host_fmt}"
+
+
+def _rewrite_url_origin(url: str, new_base: str) -> str:
+    """Replace ``url``'s ``scheme://authority`` with ``new_base``, keeping path and query."""
+    parsed = urlsplit(url)
+    base = new_base.rstrip("/")
+    suffix = parsed.path or "/"
+    if parsed.query:
+        suffix = f"{suffix}?{parsed.query}"
+    return f"{base}{suffix}"
+
+
+def _parse_ip_unwrapped(
+    raw_host: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an IPv4/IPv6 literal, stripping ``%scope`` and unwrapping IPv4-mapped IPv6."""
+    clean = raw_host.strip().split("%", 1)[0]
+    if not clean:
+        return None
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _is_container_bridge_adapter(name: str) -> bool:
+    """Return True if interface ``name`` is a container or virtual-only bridge."""
+    return bool(_CONTAINER_BRIDGE_IFACE_RE.fullmatch(name.strip()))
+
+
+def _is_usable_lan_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    container_only_ips: Collection[ipaddress.IPv4Address | ipaddress.IPv6Address] = (),
+) -> bool:
+    """Return True when ``addr`` is a LAN-reachable host unicast address."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if (
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_reserved
+    ):
+        return False
+    if isinstance(addr, ipaddress.IPv4Address) and (
+        addr in _HAOS_SUPERVISOR_NET or addr in _HAOS_DOCKER_NET
+    ):
+        return False
+    return addr not in container_only_ips
+
+
+def _is_http_bound_loopback_only(hass: HomeAssistant) -> bool:
+    """Return True when ``hass.http.server_host`` binds exclusively to loopback."""
+    server_hosts = getattr(getattr(hass, "http", None), "server_host", None)
+    if not isinstance(server_hosts, (list, tuple)) or not server_hosts:
+        return False
+    for raw in server_hosts:
+        if not isinstance(raw, str):
+            return False
+        host = raw.strip().rstrip(".").lower()
+        if host == "localhost" or host.endswith(".localhost"):
+            continue
+        addr = _parse_ip_unwrapped(host)
+        if addr is None or not addr.is_loopback:
+            return False
+    return True
+
+
+def _partition_ha_adapter_ips(
+    ha_adapters: Iterable[Mapping[str, Any]],
+) -> tuple[
+    set[ipaddress.IPv4Address | ipaddress.IPv6Address],
+    list[ipaddress.IPv4Address | ipaddress.IPv6Address],
+]:
+    """Partition HA network adapters into ``(bridge_ips, enabled_non_bridge_lan_ips)``."""
+    bridge_ips: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    lan_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for adapter in ha_adapters:
+        name = str(adapter.get("name") or "").strip()
+        if not name or name.lower() == "lo":
+            continue
+        is_bridge = _is_container_bridge_adapter(name)
+        is_enabled = bool(adapter.get("enabled"))
+        for family_key in ("ipv4", "ipv6"):
+            for item in adapter.get(family_key) or ():
+                raw_addr = item.get("address") if isinstance(item, Mapping) else None
+                parsed = (
+                    _parse_ip_unwrapped(raw_addr)
+                    if isinstance(raw_addr, str)
+                    else None
+                )
+                if parsed is None:
+                    continue
+                if is_bridge:
+                    bridge_ips.add(parsed)
+                elif is_enabled and parsed not in lan_ips:
+                    lan_ips.append(parsed)
+    return bridge_ips, lan_ips
+
+
+def _load_live_ifaddr_adapters() -> list[tuple[str, list[str]]]:
+    """Read current OS network interfaces via ``ifaddr`` off the event loop."""
+    rows: list[tuple[str, list[str]]] = []
+    for adapter in ifaddr.get_adapters():
+        ips: list[str] = []
+        for ip_cfg in adapter.ips:
+            raw_ip = ip_cfg.ip[0] if isinstance(ip_cfg.ip, tuple) else ip_cfg.ip
+            ips.append(raw_ip)
+        rows.append((adapter.nice_name, ips))
+    return rows
+
+
+def _probe_outbound_source_ip(
+    target_ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Query the OS routing table for the outbound source IP reaching ``target_ip``."""
+    family = (
+        socket.AF_INET6
+        if isinstance(target_ip, ipaddress.IPv6Address)
+        else socket.AF_INET
+    )
+    try:
+        sock = socket.socket(family, socket.SOCK_DGRAM)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        sock.setblocking(False)
+        sock.connect((str(target_ip), 80))
+        sock_addr = sock.getsockname()[0]
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        sock.close()
+    return _parse_ip_unwrapped(str(sock_addr))
+
+
+def _discover_entity_ips(
+    hass: HomeAssistant,
+    entity_id: str,
+    *,
+    container_only_ips: Collection[ipaddress.IPv4Address | ipaddress.IPv6Address] = (),
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Discover literal usable LAN IPs for ``entity_id`` from Device & Config registries."""
+    found: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+
+    def _add_candidate(raw: Any, *, is_url: bool = False) -> None:
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        host = _extract_url_hostname(raw) if is_url else raw.strip()
+        if not host:
+            return
+        addr = _parse_ip_unwrapped(host)
+        if (
+            addr is not None
+            and _is_usable_lan_ip(addr, container_only_ips)
+            and addr not in found
+        ):
+            found.append(addr)
+
+    ent_entry = er.async_get(hass).async_get(entity_id)
+    if ent_entry is None:
+        return found
+
+    cfg_ids: list[str] = []
+    if ent_entry.config_entry_id:
+        cfg_ids.append(ent_entry.config_entry_id)
+
+    if ent_entry.device_id:
+        dev_entry = dr.async_get(hass).async_get(ent_entry.device_id)
+        if dev_entry is not None:
+            _add_candidate(getattr(dev_entry, "configuration_url", None), is_url=True)
+            if dev_entry.config_entry_id and dev_entry.config_entry_id not in cfg_ids:
+                cfg_ids.append(dev_entry.config_entry_id)
+
+    get_entry = getattr(getattr(hass, "config_entries", None), "async_get_entry", None)
+    if callable(get_entry):
+        for cid in cfg_ids:
+            cfg = get_entry(cid)
+            if cfg is None:
+                continue
+            for mapping in (cfg.data, cfg.options):
+                for h_key in _DECODER_HOST_KEYS:
+                    _add_candidate(mapping.get(h_key), is_url=False)
+                for u_key in _DECODER_URL_KEYS:
+                    _add_candidate(mapping.get(u_key), is_url=True)
+    return found
+
+
+def _extract_gateway_host(
+    runtime: MyHOMERuntimeData,
+    config_entry: MyHOMEConfigEntry | None = None,
+) -> str | None:
+    """Extract the configured MyHOME gateway host/IP string if TCP-backed."""
+    gw_handler = getattr(runtime, "gateway", None)
+    own_gw = getattr(gw_handler, "gateway", None)
+    gw_cfg = getattr(gw_handler, "config_entry", None)
+    candidates: tuple[Any, ...] = (
+        config_entry.data.get(CONF_HOST)
+        if config_entry is not None
+        and isinstance(getattr(config_entry, "data", None), Mapping)
+        else None,
+        gw_cfg.data.get(CONF_HOST)
+        if gw_cfg is not None and isinstance(getattr(gw_cfg, "data", None), Mapping)
+        else None,
+        getattr(own_gw, "host", None),
+        getattr(own_gw, "address", None),
+        getattr(gw_handler, "host", None),
+    )
+    for raw in candidates:
+        if isinstance(raw, str) and (stripped := raw.strip()):
+            return stripped
+    return None
+
+
+async def _async_resolve_announce_lan_base_url(
+    hass: HomeAssistant,
+    *,
+    target_decoder: str | None = None,
+    decoder_id: str | None = None,
+    gateway_host: str | None = None,
+) -> str | None:
+    """Return a self-healed ``http://<lan_ip>:<port>`` base URL when automatic ``local_ip`` is stale.
+
+    Returns ``None`` whenever explicit ``internal_url``, ``use_ssl=True``, a loopback-only
+    ``http.server_host`` bind, or an already-healthy automatic LAN URL is active.
+    """
+    config = getattr(hass, "config", None)
+    internal_url = getattr(config, "internal_url", None)
+    if isinstance(internal_url, str) and internal_url.strip():
+        return None
+    api = getattr(config, "api", None)
+    if api is None or getattr(api, "use_ssl", False):
+        return None
+    if _is_http_bound_loopback_only(hass):
+        return None
+
+    components = getattr(config, "components", ())
+    ha_adapters: list[Mapping[str, Any]] = []
+    if "network" in components:
+        with contextlib.suppress(Exception):
+            ha_adapters = list(await ha_network.async_get_adapters(hass))
+
+    boot_bridge_ips, boot_lan_ips = _partition_ha_adapter_ips(ha_adapters)
+    boot_container_only = boot_bridge_ips - set(boot_lan_ips)
+
+    auto_internal: str | None = None
+    with contextlib.suppress(NoURLAvailableError, ValueError):
+        auto_internal = get_url(hass, allow_external=False, allow_cloud=False)
+
+    if auto_internal is not None and (
+        auto_host := _extract_url_hostname(auto_internal)
+    ) is not None:
+        auto_addr = _parse_ip_unwrapped(auto_host)
+        if auto_addr is None or _is_usable_lan_ip(auto_addr, boot_container_only):
+            return None
+
+    live_rows: list[tuple[str, list[str]]] = []
+    with contextlib.suppress(Exception):
+        live_rows = await hass.async_add_executor_job(_load_live_ifaddr_adapters)
+
+    all_bridge_ips = set(boot_bridge_ips)
+    lan_candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = list(
+        boot_lan_ips
+    )
+    for iface_name, raw_ips in live_rows:
+        if iface_name.strip().lower() == "lo":
+            continue
+        is_bridge = _is_container_bridge_adapter(iface_name)
+        for raw_ip in raw_ips:
+            parsed_ip = _parse_ip_unwrapped(raw_ip)
+            if parsed_ip is None:
+                continue
+            if is_bridge:
+                all_bridge_ips.add(parsed_ip)
+            elif parsed_ip not in lan_candidates:
+                lan_candidates.append(parsed_ip)
+
+    container_only_ips = all_bridge_ips - set(lan_candidates)
+
+    def _accept(
+        candidate: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+        if candidate is not None and _is_usable_lan_ip(candidate, container_only_ips):
+            return candidate
+        return None
+
+    resolved_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+
+    # Tier 1: Outbound route toward target/primary decoder IP(s).
+    seen_eids: list[str] = []
+    for eid in (target_decoder, decoder_id):
+        if eid and eid not in seen_eids:
+            seen_eids.append(eid)
+    for eid in seen_eids:
+        for peer_ip in _discover_entity_ips(
+            hass, eid, container_only_ips=container_only_ips
+        ):
+            if (resolved_ip := _accept(_probe_outbound_source_ip(peer_ip))) is not None:
+                break
+        if resolved_ip is not None:
+            break
+
+    # Tier 2: Outbound route toward MyHOME gateway IP/host.
+    if resolved_ip is None and gateway_host:
+        gw_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+        if (gw_lit := _parse_ip_unwrapped(gateway_host)) is not None:
+            if _is_usable_lan_ip(gw_lit, container_only_ips):
+                gw_ips.append(gw_lit)
+        else:
+            loop = getattr(hass, "loop", None) or asyncio.get_running_loop()
+            with contextlib.suppress(OSError):
+                infos = await loop.getaddrinfo(
+                    gateway_host, 80, type=socket.SOCK_DGRAM
+                )
+                for _fam, _stype, _proto, _canon, sockaddr in infos:
+                    if (
+                        (g_ip := _parse_ip_unwrapped(str(sockaddr[0]))) is not None
+                        and _is_usable_lan_ip(g_ip, container_only_ips)
+                        and g_ip not in gw_ips
+                    ):
+                        gw_ips.append(g_ip)
+        for gw_ip in gw_ips:
+            if (resolved_ip := _accept(_probe_outbound_source_ip(gw_ip))) is not None:
+                break
+
+    # Tier 3: Default mDNS / WAN route probe + HA network.async_get_source_ip fallback.
+    if resolved_ip is None:
+        for route_target in (MDNS_TARGET_IP, PUBLIC_TARGET_IP):
+            target_addr = ipaddress.ip_address(route_target)
+            if (
+                resolved_ip := _accept(_probe_outbound_source_ip(target_addr))
+            ) is not None:
+                break
+    if resolved_ip is None and "network" in components:
+        for net_target in (MDNS_TARGET_IP, None):
+            with contextlib.suppress(Exception):
+                raw_src = (
+                    await ha_network.async_get_source_ip(hass, target_ip=net_target)
+                    if net_target is not None
+                    else await ha_network.async_get_source_ip(hass)
+                )
+                if (
+                    isinstance(raw_src, str)
+                    and (resolved_ip := _accept(_parse_ip_unwrapped(raw_src)))
+                    is not None
+                ):
+                    break
+
+    # Tier 4: Live non-container interface scan (preferring IPv4 over IPv6).
+    if resolved_ip is None:
+        usable_v4 = [
+            ip
+            for ip in lan_candidates
+            if isinstance(ip, ipaddress.IPv4Address)
+            and _is_usable_lan_ip(ip, container_only_ips)
+        ]
+        usable_v6 = [
+            ip
+            for ip in lan_candidates
+            if isinstance(ip, ipaddress.IPv6Address)
+            and _is_usable_lan_ip(ip, container_only_ips)
+        ]
+        if usable_v4:
+            resolved_ip = usable_v4[0]
+        elif usable_v6:
+            resolved_ip = usable_v6[0]
+
+    if resolved_ip is None:
+        return None
+
+    port = int(getattr(api, "port", 8123) or 8123)
+    healed_base = normalize_url(
+        str(yarl.URL.build(scheme="http", host=str(resolved_ip), port=port))
+    )
+    LOGGER.debug(
+        "MyHOME announce: self-healed non-LAN Home Assistant base URL (%s -> %s)",
+        auto_internal or "unavailable",
+        healed_base,
+    )
+    return healed_base
+
+
+def _likely_completed_short_poll_clip(
+    hass: HomeAssistant,
+    target_decoder: str,
+    *,
+    media_url: str | None,
+    pre_play_content_id: str | None,
+    start_budget: float,
+) -> bool:
+    """Return True if a slow-polling DLNA/UPnP renderer likely finished a short unmerged clip."""
+    if not media_url:
+        return False
+    ent_entry = er.async_get(hass).async_get(target_decoder)
+    if ent_entry is None or ent_entry.platform not in _SLOW_POLL_DECODER_PLATFORMS:
+        return False
+    cur_st = hass.states.get(target_decoder)
+    if cur_st is None or cur_st.state != MediaPlayerState.IDLE:
+        return False
+    cur_cid = cur_st.attributes.get("media_content_id")
+    if (
+        not isinstance(cur_cid, str)
+        or cur_cid != media_url
+        or cur_cid == pre_play_content_id
+    ):
+        return False
+    raw_dur = cur_st.attributes.get("media_duration")
+    return (
+        isinstance(raw_dur, (int, float))
+        and not isinstance(raw_dur, bool)
+        and 0.0 < float(raw_dur) < start_budget
+    )
+
+
+def _is_hass_url_safe(
+    hass: HomeAssistant,
+    url: str,
+    *,
+    trusted_hass_base: str | None = None,
+) -> bool:
     """Return True if ``url`` targets this HA instance, tolerating invalid api.local_ip."""
     try:
-        return is_hass_url(hass, url)
+        if is_hass_url(hass, url):
+            return True
     except ValueError:
-        return False
+        pass
+    return trusted_hass_base is not None and _same_http_origin(url, trusted_hass_base)
 
 
 def _validate_hass_audio_path(raw_path: str) -> None:
@@ -711,6 +1202,7 @@ def _validate_resolved_media_url(
     url: str,
     *,
     allow_ma_local: bool = False,
+    trusted_hass_base: str | None = None,
 ) -> None:
     """Validate URL scheme/port and HA audio-path allowlist before signing or playback."""
     try:
@@ -734,7 +1226,7 @@ def _validate_resolved_media_url(
         raise _InvalidMediaUrlError("Invalid port in audio URL") from err
     if allow_ma_local and _is_ma_stream_url(hass, url):
         return
-    if _is_hass_url_safe(hass, url):
+    if _is_hass_url_safe(hass, url, trusted_hass_base=trusted_hass_base):
         _validate_hass_audio_path(parsed.path)
 
 
@@ -760,6 +1252,7 @@ async def _async_validate_download_url(
     allow_hass: bool = True,
     allow_ma_local: bool = False,
     is_redirect: bool = False,
+    trusted_hass_base: str | None = None,
 ) -> bool:
     """Enforce HTTP(S) scheme, HA audio path allowlist, and DNS-resolved SSRF bounds.
 
@@ -784,7 +1277,7 @@ async def _async_validate_download_url(
         raise _InvalidMediaUrlError("Invalid port in audio URL") from err
     if allow_ma_local and not is_redirect and _is_ma_stream_url(hass, url):
         return True
-    if _is_hass_url_safe(hass, url):
+    if _is_hass_url_safe(hass, url, trusted_hass_base=trusted_hass_base):
         if not allow_hass:
             raise _PrivateHostError("Blocked redirect to private or local address")
         _validate_hass_audio_path(parsed.path)
@@ -822,14 +1315,18 @@ async def _async_download_audio(
     url: str,
     *,
     allow_ma_local: bool = False,
+    trusted_hass_base: str | None = None,
 ) -> bytes:
     """Download audio bytes from an ``http://`` or ``https://`` URL with safety bounds."""
     is_local = await _async_validate_download_url(
-        hass, url, allow_ma_local=allow_ma_local
+        hass,
+        url,
+        allow_ma_local=allow_ma_local,
+        trusted_hass_base=trusted_hass_base,
     )
-    allow_hass = _is_hass_url_safe(hass, url) and not (
-        allow_ma_local and _is_ma_stream_url(hass, url)
-    )
+    allow_hass = _is_hass_url_safe(
+        hass, url, trusted_hass_base=trusted_hass_base
+    ) and not (allow_ma_local and _is_ma_stream_url(hass, url))
     timeout = aiohttp.ClientTimeout(total=AUDIO_DOWNLOAD_TIMEOUT)
     current_url = url
 
@@ -846,7 +1343,11 @@ async def _async_download_audio(
                 location = resp.headers.get("Location")
                 next_url = urljoin(current_url, location) if location else ""
                 is_local = await _async_validate_download_url(
-                    hass, next_url, allow_hass=allow_hass, is_redirect=True
+                    hass,
+                    next_url,
+                    allow_hass=allow_hass,
+                    is_redirect=True,
+                    trusted_hass_base=trusted_hass_base,
                 )
                 allow_hass = is_local
                 current_url = next_url
@@ -987,6 +1488,7 @@ async def async_merge_audio_stream(
     max_duration: float = 315.0,
     log_missing_as_warning: bool = True,
     allow_ma_local_urls: Collection[str] = (),
+    trusted_hass_base: str | None = None,
 ) -> tuple[bytes, float] | None:
     """Merge 1–2 audio URLs with lead-in/trailing silence into a single CBR 192k MP3.
 
@@ -1004,14 +1506,20 @@ async def async_merge_audio_stream(
     if len(urls) == 1:
         payloads = [
             await _async_download_audio(
-                hass, urls[0], allow_ma_local=urls[0] in ma_allowed
+                hass,
+                urls[0],
+                allow_ma_local=urls[0] in ma_allowed,
+                trusted_hass_base=trusted_hass_base,
             )
         ]
     else:
         payloads = await _async_gather_or_raise(
             *(
                 _async_download_audio(
-                    hass, url, allow_ma_local=url in ma_allowed
+                    hass,
+                    url,
+                    allow_ma_local=url in ma_allowed,
+                    trusted_hass_base=trusted_hass_base,
                 )
                 for url in urls
             )
@@ -1279,8 +1787,15 @@ def _normalize_extra_volume(extra: Mapping[str, Any]) -> float | None:
     return None
 
 
-def _build_announce_clip_url(hass: HomeAssistant, url_path: str) -> str:
+def _build_announce_clip_url(
+    hass: HomeAssistant,
+    url_path: str,
+    *,
+    base_url: str | None = None,
+) -> str:
     """Build an absolute clip URL without appending HA ``?authSig=`` query parameters."""
+    if base_url is not None:
+        return f"{base_url.rstrip('/')}{url_path}"
     try:
         base = get_url(hass)
     except NoURLAvailableError:
@@ -1610,6 +2125,7 @@ class AnnouncementCoordinator:
         target_media_player: str,
         entity_id: str,
         allow_ma_local: bool = False,
+        healed_lan_base: str | None = None,
     ) -> str:
         """Resolve a TTS message, ``media-source://`` URI, or relative path into a full URL."""
         raw_id = media_id
@@ -1677,7 +2193,10 @@ class AnnouncementCoordinator:
                 ) from err
         try:
             _validate_resolved_media_url(
-                self._hass, resolved_url, allow_ma_local=allow_ma_local
+                self._hass,
+                resolved_url,
+                allow_ma_local=allow_ma_local,
+                trusted_hass_base=healed_lan_base,
             )
         except _InvalidMediaUrlError as err:
             reason = _redact_url_secrets(str(err))
@@ -1687,7 +2206,25 @@ class AnnouncementCoordinator:
                 translation_key="announce_invalid_media_url",
                 translation_placeholders={"entity_id": entity_id, "error": reason},
             ) from err
-        return async_process_play_media_url(self._hass, resolved_url)
+        is_ma_url = allow_ma_local and _is_ma_stream_url(self._hass, resolved_url)
+        is_ha_audio = not is_ma_url and (
+            resolved_url.startswith("/")
+            or _is_hass_url_safe(
+                self._hass, resolved_url, trusted_hass_base=healed_lan_base
+            )
+        )
+        try:
+            processed = async_process_play_media_url(self._hass, resolved_url)
+        except HomeAssistantError:
+            if healed_lan_base is None or not resolved_url.startswith("/"):
+                raise
+            signed_rel = async_process_play_media_url(
+                self._hass, resolved_url, allow_relative_url=True
+            )
+            return f"{healed_lan_base.rstrip('/')}{signed_rel}"
+        if healed_lan_base is not None and is_ha_audio:
+            return _rewrite_url_origin(processed, healed_lan_base)
+        return processed
 
     async def _async_prepare_media(
         self,
@@ -1696,6 +2233,7 @@ class AnnouncementCoordinator:
         *,
         entity_id: str,
         lead_in_ms: int | None = None,
+        healed_lan_base: str | None = None,
     ) -> tuple[list[str], tuple[bytes, float] | None]:
         """Resolve URLs and optionally merge into one MP3 payload (stored after bus wake).
 
@@ -1711,6 +2249,7 @@ class AnnouncementCoordinator:
             target_media_player=target_decoder,
             entity_id=entity_id,
             allow_ma_local=request.from_music_assistant,
+            healed_lan_base=healed_lan_base,
         )
         if request.pre_announce_url:
             pre_coro = self._async_resolve_media_url(
@@ -1721,6 +2260,7 @@ class AnnouncementCoordinator:
                 media_id=request.pre_announce_url,
                 target_media_player=target_decoder,
                 entity_id=entity_id,
+                healed_lan_base=healed_lan_base,
             )
             main_url, pre_url = await _async_gather_or_raise(main_coro, pre_coro)
             urls_to_merge = [pre_url, main_url]
@@ -1749,6 +2289,7 @@ class AnnouncementCoordinator:
                     allow_ma_local_urls=(
                         (main_url,) if request.from_music_assistant else ()
                     ),
+                    trusted_hass_base=healed_lan_base,
                 )
             except _InvalidMediaUrlError as err:
                 reason = _redact_url_secrets(str(err))
@@ -2314,6 +2855,7 @@ class AnnouncementCoordinator:
         merged_duration: float | None,
         timeout: float,
         start_playback: Callable[[], Awaitable[None]] | None = None,
+        media_url: str | None = None,
     ) -> None:
         """Two-phase unique-token tracker: pre-arm listener, confirm start, enforce floor, await idle."""
         loop = asyncio.get_running_loop()
@@ -2412,6 +2954,59 @@ class AnnouncementCoordinator:
                 await asyncio.wait_for(started_ev.wait(), timeout=start_budget)
             except TimeoutError:
                 if _is_idle_now():
+                    cur_st = self._hass.states.get(target_decoder)
+                    cur_state = cur_st.state if cur_st is not None else "missing"
+                    origin = _extract_url_origin(media_url)
+                    redacted_url = _redact_url_secrets(media_url or "<unknown>")
+                    view = (
+                        self._hass.data.get(DATA_ANNOUNCE_AUDIO_VIEW)
+                        if token is not None
+                        else None
+                    )
+                    clip_fetched = (
+                        token is not None
+                        and isinstance(view, MyHOMEAnnounceAudioView)
+                        and view.was_clip_fetched(token)
+                    )
+                    if clip_fetched or (
+                        token is None
+                        and _likely_completed_short_poll_clip(
+                            self._hass,
+                            target_decoder,
+                            media_url=media_url,
+                            pre_play_content_id=pre_play_content_id,
+                            start_budget=start_budget,
+                        )
+                    ):
+                        LOGGER.debug(
+                            "MyHOME announce (%s): decoder %s fetched or completed %s (origin=%s) "
+                            "without pushing playing state within %.1fs (state=%s)",
+                            self._entry_title,
+                            target_decoder,
+                            redacted_url,
+                            origin,
+                            start_budget,
+                            cur_state,
+                        )
+                    else:
+                        reason = (
+                            "ephemeral clip was never fetched from Home Assistant"
+                            if token is not None
+                            else "decoder never entered playing/buffering"
+                        )
+                        LOGGER.warning(
+                            "MyHOME announce (%s): decoder %s (state=%s) did not start playback "
+                            "within %.1fs for %s (origin=%s; %s). Verify that the decoder can "
+                            "reach Home Assistant over the LAN (check network/VLAN firewall rules "
+                            "or Settings -> System -> Network -> Home Assistant URL)",
+                            self._entry_title,
+                            target_decoder,
+                            cur_state,
+                            start_budget,
+                            redacted_url,
+                            origin,
+                            reason,
+                        )
                     if merged_duration is not None:
                         remaining = min(timeout, merged_duration + 2.0) - (
                             loop.time() - play_start
@@ -3088,12 +3683,21 @@ class AnnouncementCoordinator:
                     else DEFAULT_ANNOUNCE_LEAD_IN_MS
                 )
             )
+            healed_lan_base = await _async_resolve_announce_lan_base_url(
+                self._hass,
+                target_decoder=target_decoder,
+                decoder_id=decoder_id,
+                gateway_host=_extract_gateway_host(
+                    self._runtime, self._config_entry
+                ),
+            )
             media_task = self._hass.async_create_task(
                 self._async_prepare_media(
                     request,
                     target_decoder,
                     entity_id=leader.entity_id,
                     lead_in_ms=effective_lead_in_ms,
+                    healed_lan_base=healed_lan_base,
                 ),
                 name="myhome_announce_prepare_media",
             )
@@ -3155,7 +3759,11 @@ class AnnouncementCoordinator:
                     ttl=min(max(30.0, merged_duration + 15.0), request.timeout + 15.0),
                 )
                 tokens_to_revoke.append(token)
-                play_urls = [_build_announce_clip_url(self._hass, url_path)]
+                play_urls = [
+                    _build_announce_clip_url(
+                        self._hass, url_path, base_url=healed_lan_base
+                    )
+                ]
 
             forward_announce = _explicitly_supports_feature(
                 self._hass, target_decoder, MediaPlayerEntityFeature.MEDIA_ANNOUNCE
@@ -3197,6 +3805,7 @@ class AnnouncementCoordinator:
                     merged_duration=merged_duration if idx == 0 else None,
                     timeout=remaining_timeout,
                     start_playback=_call_play,
+                    media_url=url,
                 )
                 cur_st = self._hass.states.get(target_decoder)
                 cur_cid = (

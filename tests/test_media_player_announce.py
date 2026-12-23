@@ -7857,5 +7857,1096 @@ def test_pr1082_l6_redact_userinfo_and_m8_caller_extra_keys(
     )
 
 
+# ── Cold-Boot Self-Healing LAN Base URL & Playback-Start Timeout Diagnostics ─
+
+
+def test_lan_url_helpers_parsing_origin_bridges_and_loopback_bind(
+    hass: HomeAssistant,
+) -> None:
+    """Unit-test IP unwrapping, origin helpers, container bridge classification, and loopback HTTP bind checks."""
+    import ipaddress
+
+    from homeassistant.helpers import device_registry as dr
+
+    from custom_components.myhome.media_player_announce import (
+        _discover_entity_ips,
+        _extract_gateway_host,
+        _extract_url_origin,
+        _is_container_bridge_adapter,
+        _is_hass_url_safe,
+        _is_http_bound_loopback_only,
+        _is_usable_lan_ip,
+        _load_live_ifaddr_adapters,
+        _origin_tuple,
+        _parse_ip_unwrapped,
+        _partition_ha_adapter_ips,
+        _probe_outbound_source_ip,
+        _rewrite_url_origin,
+        _same_http_origin,
+    )
+
+    # _parse_ip_unwrapped
+    assert _parse_ip_unwrapped("   ") is None
+    assert _parse_ip_unwrapped("%eth0") is None
+    assert _parse_ip_unwrapped("homeassistant.local") is None
+    assert _parse_ip_unwrapped("192.0.2.50") == ipaddress.IPv4Address("192.0.2.50")
+    assert _parse_ip_unwrapped("fd00::50%eth0") == ipaddress.IPv6Address("fd00::50")
+    assert _parse_ip_unwrapped("::ffff:192.0.2.50") == ipaddress.IPv4Address("192.0.2.50")
+
+    # _origin_tuple, _same_http_origin, _extract_url_origin, _rewrite_url_origin
+    assert _origin_tuple("http://[invalid") is None
+    assert _origin_tuple("ftp://192.0.2.10/a.mp3") is None
+    assert _origin_tuple("http://192.0.2.10/a.mp3") == ("http", "192.0.2.10", 80)
+    assert _origin_tuple("https://HA.Example.COM./a.mp3") == ("https", "ha.example.com", 443)
+    assert _same_http_origin("http://192.0.2.10:8123/a", "http://[::ffff:192.0.2.10]:8123/b") is True
+    assert _same_http_origin("http://192.0.2.10:8123/a", "http://192.0.2.10:8124/a") is False
+
+    assert _extract_url_origin(None) == "<unknown>"
+    assert _extract_url_origin("") == "<unknown>"
+    assert _extract_url_origin("http://[invalid") == "<unknown>"
+    assert _extract_url_origin("/local/chime.mp3") == "<unknown>"
+    assert (
+        _extract_url_origin(
+            "://".join(("http", "alice:secret@192.0.2.10:8123/api/myhome/announce/tok.mp3"))
+        )
+        == "http://192.0.2.10:8123"
+    )
+    assert _extract_url_origin("https://cdn.example.com/clip.mp3") == "https://cdn.example.com"
+    assert _extract_url_origin("http://[fd00::50]:8123/clip.mp3") == "http://[fd00::50]:8123"
+
+    assert (
+        _rewrite_url_origin(
+            "http://172.30.232.1:8123/media/local/chime.mp3?authSig=jwt123",
+            "http://192.0.2.50:8123/",
+        )
+        == "http://192.0.2.50:8123/media/local/chime.mp3?authSig=jwt123"
+    )
+    assert _rewrite_url_origin("http://172.30.232.1:8123", "http://[fd00::50]:8123") == (
+        "http://[fd00::50]:8123/"
+    )
+
+    # _is_hass_url_safe tolerates ValueError from is_hass_url and checks trusted_hass_base
+    with patch(
+        "custom_components.myhome.media_player_announce.is_hass_url",
+        side_effect=ValueError("bad local_ip"),
+    ):
+        assert _is_hass_url_safe(hass, "http://192.0.2.50:8123/local/a.mp3") is False
+        assert (
+            _is_hass_url_safe(
+                hass,
+                "http://192.0.2.50:8123/local/a.mp3",
+                trusted_hass_base="http://192.0.2.50:8123",
+            )
+            is True
+        )
+
+    # _is_container_bridge_adapter: matches container bridges, never user LAN bridges br0 / br-lan
+    for bridge_name in (
+        "docker0",
+        "hassio",
+        "veth1a2b3c",
+        "br-0123456789ab",
+        "virbr0",
+        "cni0",
+        "podman0",
+        "flannel.1",
+        "lxcbr0",
+    ):
+        assert _is_container_bridge_adapter(bridge_name) is True, bridge_name
+    for lan_name in ("eth0", "end0", "enp3s0", "wlan0", "bond0", "br0", "br-lan"):
+        assert _is_container_bridge_adapter(lan_name) is False, lan_name
+
+    # _is_usable_lan_ip
+    docker_only = {ipaddress.IPv4Address("172.17.0.1")}
+    assert _is_usable_lan_ip(ipaddress.IPv6Address("::ffff:192.168.1.50")) is True
+    assert _is_usable_lan_ip(ipaddress.IPv6Address("fd00::50")) is True
+    assert _is_usable_lan_ip(ipaddress.IPv4Address("172.16.10.5"), docker_only) is True
+    for bad_ip_str in (
+        "127.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "169.254.10.20",
+        "fe80::1",
+        "224.0.0.251",
+        "0.0.0.0",
+        "240.0.0.1",
+        "172.30.32.1",
+        "172.30.232.1",
+        "64:ff9b::192.0.2.1",
+        "::192.0.2.1",
+        "172.17.0.1",
+    ):
+        parsed = ipaddress.ip_address(bad_ip_str)
+        assert _is_usable_lan_ip(parsed, docker_only) is False, bad_ip_str
+
+    # _is_http_bound_loopback_only
+    with patch.object(hass, "http", None, create=True):
+        assert _is_http_bound_loopback_only(hass) is False
+    with patch.object(hass, "http", SimpleNamespace(server_host=[]), create=True):
+        assert _is_http_bound_loopback_only(hass) is False
+    with patch.object(hass, "http", SimpleNamespace(server_host=[123]), create=True):
+        assert _is_http_bound_loopback_only(hass) is False
+    with patch.object(hass, "http", SimpleNamespace(server_host=["0.0.0.0", "::"]), create=True):
+        assert _is_http_bound_loopback_only(hass) is False
+    with patch.object(
+        hass,
+        "http",
+        SimpleNamespace(server_host=["127.0.0.1", "::1", "localhost", "sub.localhost."]),
+        create=True,
+    ):
+        assert _is_http_bound_loopback_only(hass) is True
+
+    # _partition_ha_adapter_ips & _load_live_ifaddr_adapters
+    bridge_ips, lan_ips = _partition_ha_adapter_ips(
+        [
+            {"name": "lo", "enabled": True, "ipv4": [{"address": "127.0.0.1"}], "ipv6": []},
+            {"name": "", "enabled": True, "ipv4": [], "ipv6": []},
+            {
+                "name": "docker0",
+                "enabled": True,
+                "ipv4": [{"address": "172.17.0.1"}, {"address": "bad-ip"}, "bad-item"],
+                "ipv6": [],
+            },
+            {
+                "name": "end0",
+                "enabled": True,
+                "ipv4": [{"address": "192.168.1.50"}, {"address": "192.168.1.50"}],
+                "ipv6": [{"address": "fd00::50"}],
+            },
+            {
+                "name": "eth1",
+                "enabled": False,
+                "ipv4": [{"address": "10.0.0.50"}],
+                "ipv6": [],
+            },
+        ]
+    )
+    assert bridge_ips == {ipaddress.IPv4Address("172.17.0.1")}
+    assert lan_ips == [
+        ipaddress.IPv4Address("192.168.1.50"),
+        ipaddress.IPv6Address("fd00::50"),
+    ]
+
+    fake_ifaddr = [
+        SimpleNamespace(
+            nice_name="end0",
+            ips=[
+                SimpleNamespace(ip="192.168.1.50"),
+                SimpleNamespace(ip=("fd00::50", 0, 2)),
+            ],
+        )
+    ]
+    with patch(
+        "custom_components.myhome.media_player_announce.ifaddr.get_adapters",
+        return_value=fake_ifaddr,
+    ):
+        assert _load_live_ifaddr_adapters() == [("end0", ["192.168.1.50", "fd00::50"])]
+
+    # _probe_outbound_source_ip: socket blocked, connect error, IPv4 & IPv6 success
+    with patch(
+        "custom_components.myhome.media_player_announce.socket.socket",
+        side_effect=RuntimeError("SocketBlockedError"),
+    ):
+        assert _probe_outbound_source_ip(ipaddress.IPv4Address("192.168.1.5")) is None
+
+    err_sock = MagicMock()
+    err_sock.connect.side_effect = OSError("ENETUNREACH")
+    with patch(
+        "custom_components.myhome.media_player_announce.socket.socket",
+        return_value=err_sock,
+    ):
+        assert _probe_outbound_source_ip(ipaddress.IPv4Address("192.168.1.5")) is None
+    err_sock.close.assert_called_once()
+
+    v6_sock = MagicMock()
+    v6_sock.getsockname.return_value = ("fd00::50", 51234, 0, 0)
+    with patch(
+        "custom_components.myhome.media_player_announce.socket.socket",
+        return_value=v6_sock,
+    ) as sock_ctor:
+        assert _probe_outbound_source_ip(ipaddress.IPv6Address("fd00::99")) == (
+            ipaddress.IPv6Address("fd00::50")
+        )
+        assert sock_ctor.call_args.args[0] == socket.AF_INET6
+    v6_sock.close.assert_called_once()
+
+    # _discover_entity_ips across shared-device cast + dlna_dmr + vendor config entries
+    assert _discover_entity_ips(hass, "media_player.nonexistent") == []
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+
+    cast_cfg = MockConfigEntry(domain="cast", data={})
+    cast_cfg.add_to_hass(hass)
+    dlna_cfg = MockConfigEntry(
+        domain="dlna_dmr",
+        data={"url": "http://192.168.1.85:49152/description.xml", "host": "   "},
+        options={"base_url": "http://[invalid"},
+    )
+    dlna_cfg.add_to_hass(hass)
+    vendor_cfg = MockConfigEntry(
+        domain="cambridge_audio",
+        data={"host": "192.168.1.86", "ip_address": "127.0.0.1"},
+    )
+    vendor_cfg.add_to_hass(hass)
+
+    dev = dev_reg.async_get_or_create(
+        config_entry_id=dlna_cfg.entry_id,
+        identifiers={("cast", "uuid_1")},
+        configuration_url="http://192.168.1.86:8080/index.html",
+    )
+
+    # Entity without its own config_entry_id inherits dev.config_entry_id + dev.configuration_url
+    cast_ent = ent_reg.async_get_or_create(
+        "media_player",
+        "cast",
+        "uuid_1",
+        device_id=dev.id,
+        suggested_object_id="streamer_cast",
+    )
+    vendor_ent = ent_reg.async_get_or_create(
+        "media_player",
+        "cambridge_audio",
+        "unit_1",
+        config_entry=vendor_cfg,
+        suggested_object_id="streamer_hw",
+    )
+    tmp_wiim_cfg = MockConfigEntry(domain="wiim", data={})
+    tmp_wiim_cfg.add_to_hass(hass)
+    orphan_ent = ent_reg.async_get_or_create(
+        "media_player",
+        "wiim",
+        "wiim_1",
+        config_entry=tmp_wiim_cfg,
+        suggested_object_id="orphan_wiim",
+    )
+    with patch.object(hass.config_entries, "async_get_entry", return_value=None):
+        assert _discover_entity_ips(hass, orphan_ent.entity_id) == []
+    # Malformed URL with empty hostname (e.g. "http:///path") is ignored safely
+    bad_url_cfg = MockConfigEntry(domain="dlna_dmr", data={"url": "http:///desc.xml"})
+    bad_url_cfg.add_to_hass(hass)
+    bad_url_ent = ent_reg.async_get_or_create(
+        "media_player",
+        "dlna_dmr",
+        "bad_url_1",
+        config_entry=bad_url_cfg,
+        suggested_object_id="bad_url_dmr",
+    )
+    assert _discover_entity_ips(hass, bad_url_ent.entity_id) == []
+    assert _discover_entity_ips(hass, cast_ent.entity_id) == [
+        ipaddress.IPv4Address("192.168.1.86"),
+        ipaddress.IPv4Address("192.168.1.85"),
+    ]
+    assert _discover_entity_ips(hass, vendor_ent.entity_id) == [
+        ipaddress.IPv4Address("192.168.1.86"),
+    ]
+
+    # _extract_gateway_host: handles config_entry, handler.config_entry, OWNGateway, direct .host, and MagicMock
+    mock_gw, mock_rt, _pool, _coord = _make_announce_env(hass)
+    assert _extract_gateway_host(mock_rt, None) is None
+
+    ce = MockConfigEntry(domain=DOMAIN, data={"host": " 192.168.1.5 "})
+    assert _extract_gateway_host(mock_rt, ce) == "192.168.1.5"
+
+    gw_with_own = SimpleNamespace(
+        config_entry=SimpleNamespace(data={}),
+        gateway=SimpleNamespace(host=None, address="192.168.1.6"),
+    )
+    assert _extract_gateway_host(MyHOMERuntimeData(gateway=gw_with_own), None) == "192.168.1.6"  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_self_healing_lan_base_url_cascade_and_guardrails(
+    hass: HomeAssistant,
+) -> None:
+    """Verify guardrails, HA Core frozen Network.adapters bypass, and 4-tier LAN IP resolution cascade."""
+    import ipaddress
+
+    from homeassistant.components.http import ApiConfig
+
+    from custom_components.myhome.media_player_announce import (
+        _async_resolve_announce_lan_base_url,
+    )
+
+    # 1. Guardrails: api=None, explicit internal_url, use_ssl=True, loopback-only server_host, healthy URL
+    hass.config.internal_url = None
+    hass.config.api = None
+    assert await _async_resolve_announce_lan_base_url(hass) is None
+
+    hass.config.internal_url = "https://ha.home.arpa:8123"
+    hass.config.api = ApiConfig("172.30.232.1", "0.0.0.0", 8123, False)
+    assert await _async_resolve_announce_lan_base_url(hass) is None
+
+    hass.config.internal_url = None
+    hass.config.api = ApiConfig("172.30.232.1", "0.0.0.0", 8123, True)
+    assert await _async_resolve_announce_lan_base_url(hass) is None
+
+    hass.config.api = ApiConfig("172.30.232.1", "127.0.0.1", 8123, False)
+    with patch.object(hass, "http", SimpleNamespace(server_host=["127.0.0.1"]), create=True):
+        assert await _async_resolve_announce_lan_base_url(hass) is None
+
+    # Healthy LAN IP or non-IP hostname returns None without probing sockets
+    hass.config.api = ApiConfig("192.168.1.50", "0.0.0.0", 8123, False)
+    assert await _async_resolve_announce_lan_base_url(hass) is None
+
+    with patch(
+        "custom_components.myhome.media_player_announce.get_url",
+        return_value="http://homeassistant.local:8123",
+    ):
+        assert await _async_resolve_announce_lan_base_url(hass) is None
+
+    # User Linux LAN bridge br0 on 172.16.10.50 is respected (NOT treated as a Docker bridge)
+    hass.config.components.add("network")
+    hass.config.api = ApiConfig("172.16.10.50", "0.0.0.0", 8123, False)
+    with patch(
+        "custom_components.myhome.media_player_announce.ha_network.async_get_adapters",
+        AsyncMock(
+            return_value=[
+                {
+                    "name": "br0",
+                    "enabled": True,
+                    "ipv4": [{"address": "172.16.10.50", "network_prefix": 24}],
+                    "ipv6": [],
+                }
+            ]
+        ),
+    ):
+        assert await _async_resolve_announce_lan_base_url(hass) is None
+
+    # 2. Tier 1 (Decoder IP route probe) heals HAOS docker0 172.30.232.1 -> IoT VLAN 192.168.20.50
+    ent_reg = er.async_get(hass)
+    dlna_entry = MockConfigEntry(
+        domain="dlna_dmr",
+        data={"url": "http://192.168.20.85:49152/desc.xml"},
+    )
+    dlna_entry.add_to_hass(hass)
+    dec_ent = ent_reg.async_get_or_create(
+        "media_player",
+        "dlna_dmr",
+        "dmr_iot",
+        config_entry=dlna_entry,
+        suggested_object_id="iot_dmr",
+    )
+    hass.config.api = ApiConfig("172.30.232.1", "0.0.0.0", 8123, False)
+
+    def _probe_tier1(target: ipaddress.IPv4Address | ipaddress.IPv6Address):
+        if str(target) == "192.168.20.85":
+            return ipaddress.IPv4Address("192.168.20.50")
+        return None
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_adapters",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._load_live_ifaddr_adapters",
+            return_value=[("lo", ["127.0.0.1"]), ("eth0.20", ["192.168.20.50"])],
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._probe_outbound_source_ip",
+            side_effect=_probe_tier1,
+        ),
+    ):
+        healed = await _async_resolve_announce_lan_base_url(
+            hass,
+            target_decoder=dec_ent.entity_id,
+            decoder_id=dec_ent.entity_id,
+            gateway_host="192.168.1.5",
+        )
+    assert healed == "http://192.168.20.50:8123"
+
+    # 3. Tier 2 (MyHOME gateway IP & hostname resolution) heals Linux Docker 172.17.0.1 on port 80
+    hass.config.api = ApiConfig("172.17.0.1", "0.0.0.0", 80, False)
+    boot_docker_adapters = [
+        {
+            "name": "docker0",
+            "enabled": True,
+            "ipv4": [{"address": "172.17.0.1", "network_prefix": 16}],
+            "ipv6": [],
+        }
+    ]
+
+    def _probe_tier2(target: ipaddress.IPv4Address | ipaddress.IPv6Address):
+        if str(target) == "192.168.1.5":
+            return ipaddress.IPv4Address("192.168.1.50")
+        return ipaddress.IPv4Address("172.17.0.1")
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_adapters",
+            AsyncMock(return_value=boot_docker_adapters),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._load_live_ifaddr_adapters",
+            return_value=[
+                ("docker0", ["172.17.0.1"]),
+                ("end0", ["not-an-ip", "192.168.1.50"]),
+            ],
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._probe_outbound_source_ip",
+            side_effect=_probe_tier2,
+        ),
+    ):
+        assert (
+            await _async_resolve_announce_lan_base_url(
+                hass,
+                target_decoder=dec_ent.entity_id,
+                gateway_host="192.168.1.5",
+            )
+            == "http://192.168.1.50"
+        )
+        # Also test gateway hostname resolution via loop.getaddrinfo
+        with patch.object(
+            hass.loop,
+            "getaddrinfo",
+            AsyncMock(return_value=_addrinfo_for("192.168.1.5", 80)),
+        ):
+            assert (
+                await _async_resolve_announce_lan_base_url(
+                    hass,
+                    gateway_host="mh200n.local",
+                )
+                == "http://192.168.1.50"
+            )
+
+    # 4. Tier 3 & Frozen Network.adapters Regression:
+    #    ha_network.async_get_source_ip returns frozen 172.30.32.1 on first call and valid
+    #    192.168.1.50 on second call; direct UDP probe fails; gateway getaddrinfo raises OSError.
+    hass.config.api = ApiConfig("172.30.32.1", "0.0.0.0", 8123, False)
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_adapters",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._load_live_ifaddr_adapters",
+            return_value=[],
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._probe_outbound_source_ip",
+            return_value=None,
+        ),
+        patch.object(hass.loop, "getaddrinfo", AsyncMock(side_effect=OSError("NXDOMAIN"))),
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_source_ip",
+            AsyncMock(side_effect=["172.30.32.1", "192.168.1.50"]),
+        ),
+    ):
+        assert (
+            await _async_resolve_announce_lan_base_url(
+                hass, gateway_host="unresolvable.local"
+            )
+            == "http://192.168.1.50:8123"
+        )
+
+    # Direct Tier 3 mDNS UDP probe succeeds when decoder & gateway IPs are absent
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_adapters",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._load_live_ifaddr_adapters",
+            return_value=[],
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._probe_outbound_source_ip",
+            side_effect=lambda t: (
+                ipaddress.IPv4Address("192.168.1.51")
+                if str(t) == "224.0.0.251"
+                else None
+            ),
+        ),
+    ):
+        assert (
+            await _async_resolve_announce_lan_base_url(hass)
+            == "http://192.168.1.51:8123"
+        )
+
+    # 5. Tier 4 (Live ifaddr interface scan fallback: IPv4 preferred, IPv6 ULA fallback, None when isolated)
+    hass.config.api = ApiConfig("127.0.0.1", "0.0.0.0", 8123, False)
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_adapters",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_source_ip",
+            AsyncMock(return_value="172.30.32.1"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._probe_outbound_source_ip",
+            return_value=None,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._load_live_ifaddr_adapters",
+            return_value=[("end0", ["fd00::50", "192.168.1.52"])],
+        ),
+    ):
+        assert (
+            await _async_resolve_announce_lan_base_url(hass)
+            == "http://192.168.1.52:8123"
+        )
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_adapters",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_source_ip",
+            AsyncMock(return_value="172.30.32.1"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._probe_outbound_source_ip",
+            return_value=None,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._load_live_ifaddr_adapters",
+            return_value=[("end0", ["fe80::1", "fd00::50"])],
+        ),
+    ):
+        assert (
+            await _async_resolve_announce_lan_base_url(hass)
+            == "http://[fd00::50]:8123"
+        )
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_adapters",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.ha_network.async_get_source_ip",
+            AsyncMock(return_value="127.0.0.1"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._probe_outbound_source_ip",
+            return_value=None,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._load_live_ifaddr_adapters",
+            return_value=[("docker0", ["172.30.232.1"])],
+        ),
+    ):
+        assert await _async_resolve_announce_lan_base_url(hass) is None
+
+
+@pytest.mark.asyncio
+async def test_self_healing_end_to_end_merged_unmerged_ssrf_and_ma_preservation(
+    hass: HomeAssistant,
+) -> None:
+    """End-to-end cold-boot healing for merged clips, unmerged signed /media/ paths, SSRF, and MA streams."""
+    from homeassistant.components.http import ApiConfig
+
+    gw, runtime, _pool, coord = _make_announce_env(hass)
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z11._attr_state = MediaPlayerState.OFF
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    # 1. Cold-boot HAOS docker0 (172.30.232.1) -> merged clip downloads local chime via trusted_hass_base
+    #    and hands http://192.168.1.50:8123/api/myhome/announce/<token>.mp3 to decoder
+    hass.config.internal_url = None
+    hass.config.external_url = None
+    hass.config.api = ApiConfig("172.30.232.1", "0.0.0.0", 8123, False)
+
+    played_urls: list[str] = []
+    downloaded_urls: list[str] = []
+
+    async def _fake_exec_mp3(*args: Any, **_kwargs: Any) -> Any:
+        with open(args[-1], "wb") as fh:
+            fh.write(b"\xff" * 24000)
+        proc = MagicMock(returncode=0)
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    def _local_session_factory(_hass: HomeAssistant) -> MagicMock:
+        session = _fake_aiohttp_session([b"ID3localmp3"])
+        orig_get = session.get
+
+        def _record_get(u: str, **kw: Any) -> Any:
+            downloaded_urls.append(u)
+            return orig_get(u, **kw)
+
+        session.get = MagicMock(side_effect=_record_get)
+        return session
+
+    async def _svc_play(domain: str, service: str, data: Any = None, **_kw: Any) -> None:
+        if domain == "media_player" and service == "play_media" and data:
+            url = str(data["media_content_id"])
+            played_urls.append(url)
+            hass.states.async_set(
+                "media_player.dec1",
+                MediaPlayerState.PLAYING,
+                {"media_content_id": url},
+            )
+            hass.loop.call_soon(
+                hass.states.async_set, "media_player.dec1", MediaPlayerState.IDLE
+            )
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce._async_resolve_announce_lan_base_url",
+            AsyncMock(return_value="http://192.168.1.50:8123"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._resolve_ffmpeg_binary",
+            AsyncMock(return_value="/usr/bin/ffmpeg"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.asyncio.create_subprocess_exec",
+            side_effect=_fake_exec_mp3,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_get_clientsession",
+            side_effect=_local_session_factory,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_svc_play),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="/local/speech.mp3",
+                pre_announce_url="/local/chime.mp3",
+                lead_in_ms=500,
+            )
+        )
+
+    assert set(downloaded_urls) == {
+        "http://192.168.1.50:8123/local/chime.mp3",
+        "http://192.168.1.50:8123/local/speech.mp3",
+    }
+    assert len(played_urls) == 1
+    assert played_urls[0].startswith("http://192.168.1.50:8123/api/myhome/announce/")
+    assert "authSig" not in played_urls[0]
+
+    # 2. Loopback api.local_ip (127.0.0.1) with NO external/cloud URL + unmerged signed /media/ clip:
+    #    2-arg async_process_play_media_url raises HomeAssistantError, heals via allow_relative_url=True!
+    hass.config.api = ApiConfig("127.0.0.1", "0.0.0.0", 8123, False)
+    played_urls.clear()
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce._async_resolve_announce_lan_base_url",
+            AsyncMock(return_value="http://192.168.1.50:8123"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_sign_path",
+            side_effect=lambda _h, p, _t: f"{p}?authSig=signed_jwt",
+            create=True,
+        ),
+        patch(
+            "homeassistant.components.media_player.browse_media.async_sign_path",
+            side_effect=lambda _h, p, _t: f"{p}?authSig=signed_jwt",
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_resolve_media",
+            AsyncMock(return_value=SimpleNamespace(url="/media/local/doorbell.mp3")),
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_svc_play),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="media-source://media_source/local/doorbell.mp3",
+                lead_in_ms=0,
+            )
+        )
+    assert played_urls == ["http://192.168.1.50:8123/media/local/doorbell.mp3?authSig=signed_jwt"]
+
+    # When healed_lan_base is None (host truly has no LAN IP yet) and local_ip is 127.0.0.1,
+    # HomeAssistantError from async_process_play_media_url propagates cleanly.
+    with pytest.raises(HomeAssistantError, match="Unable to determine Home Assistant URL"):
+        await coord._async_resolve_media_url(
+            message=None,
+            tts_entity=None,
+            language=None,
+            tts_options=None,
+            media_id="/local/chime.mp3",
+            target_media_player="media_player.dec1",
+            entity_id="media_player.zone_11",
+            healed_lan_base=None,
+        )
+
+    # 3. Music Assistant /announcement/ stream URL is NEVER rewritten to HA port 8123
+    MockConfigEntry(
+        domain="music_assistant", data={"url": "http://192.168.1.60:8095"}
+    ).add_to_hass(hass)
+    ma_resolved = await coord._async_resolve_media_url(
+        message=None,
+        tts_entity=None,
+        language=None,
+        tts_options=None,
+        media_id="http://192.168.1.60:8097/announcement/tts.flac",
+        target_media_player="media_player.dec1",
+        entity_id="media_player.zone_11",
+        allow_ma_local=True,
+        healed_lan_base="http://192.168.1.50:8123",
+    )
+    assert ma_resolved == "http://192.168.1.60:8097/announcement/tts.flac"
+
+    # 4. SSRF bounds on trusted_hass_base: non-audio HA paths & external->healed redirects are blocked!
+    with pytest.raises(ServiceValidationError) as exc_bad_path:
+        await coord._async_resolve_media_url(
+            message=None,
+            tts_entity=None,
+            language=None,
+            tts_options=None,
+            media_id="http://192.168.1.50:8123/api/config",
+            target_media_player="media_player.dec1",
+            entity_id="media_player.zone_11",
+            healed_lan_base="http://192.168.1.50:8123",
+        )
+    assert exc_bad_path.value.translation_key == "announce_invalid_media_url"
+
+    with (
+        patch.object(
+            hass.loop,
+            "getaddrinfo",
+            AsyncMock(return_value=_addrinfo_for("93.184.216.34", 443)),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._async_get_external_session",
+            return_value=_fake_aiohttp_session(
+                [],
+                responses=[
+                    (302, {"Location": "http://192.168.1.50:8123/local/secret.mp3"}, [])
+                ],
+            ),
+        ),
+        pytest.raises(_PrivateHostError, match="Blocked redirect to private or local address"),
+    ):
+        await _async_download_audio(
+            hass,
+            "https://cdn.example.com/public.mp3",
+            trusted_hass_base="http://192.168.1.50:8123",
+        )
+
+
+@pytest.mark.asyncio
+async def test_playback_start_timeout_diagnostics_and_dlna_short_clip_suppression(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify actionable redacted warnings on start timeout and false-alarm suppression for DLNA renderers."""
+    import logging
+
+    from custom_components.myhome.media_player_announce import (
+        _likely_completed_short_poll_clip,
+    )
+
+    _gw, _runtime, _pool, coord = _make_announce_env(hass)
+    ent_reg = er.async_get(hass)
+    dlna_cfg = MockConfigEntry(domain="dlna_dmr", data={})
+    dlna_cfg.add_to_hass(hass)
+    dlna_ent = ent_reg.async_get_or_create(
+        "media_player",
+        "dlna_dmr",
+        "dmr_1",
+        config_entry=dlna_cfg,
+        suggested_object_id="slow_dlna",
+    )
+
+    # 1. MyHOMEAnnounceAudioView.was_clip_fetched tracks GET 200 & 206, ignores HEAD & 416, clears on revoke/expire
+    view = async_register_announce_audio_view(hass)
+    tok1, path1 = view.store_clip(b"0123456789", ttl=30.0)
+    assert view.was_clip_fetched(tok1) is False
+    assert (await view.head(make_mocked_request("HEAD", path1), tok1)).status == 200
+    assert view.was_clip_fetched(tok1) is False
+    bad_range = make_mocked_request("GET", path1, headers={"Range": "bytes=50-60"})
+    assert (await view.get(bad_range, tok1)).status == 416
+    assert view.was_clip_fetched(tok1) is False
+    part_range = make_mocked_request("GET", path1, headers={"Range": "bytes=0-3"})
+    assert (await view.get(part_range, tok1)).status == 206
+    assert view.was_clip_fetched(tok1) is True
+    view.revoke_token(tok1)
+    assert view.was_clip_fetched(tok1) is False
+
+    # 2. Merged clip NEVER fetched by Cast decoder -> emits secret-redacted LOGGER.warning
+    tok_unfetched, path_unfetched = view.store_clip(b"MP3DATA", ttl=30.0)
+    unfetched_url = f"http://172.30.232.1:8123{path_unfetched}?authSig=eyJSECRET"
+    hass.states.async_set("media_player.cast_speaker", MediaPlayerState.IDLE)
+    caplog.set_level(logging.DEBUG, logger="custom_components.myhome")
+    caplog.clear()
+
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_START_BUDGET_IDLE", 0.01),
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()),
+    ):
+        await coord._async_wait_for_playback(
+            "media_player.cast_speaker",
+            "media_player.cast_speaker",
+            token=tok_unfetched,
+            pre_play_content_id=None,
+            was_playing=False,
+            merged_duration=1.5,
+            timeout=5.0,
+            media_url=unfetched_url,
+        )
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "media_player.cast_speaker (state=idle)" in warnings[0]
+    assert "origin=http://172.30.232.1:8123" in warnings[0]
+    assert f"{ANNOUNCE_AUDIO_URL_BASE}/[REDACTED].mp3?authSig=[REDACTED]" in warnings[0]
+    assert "ephemeral clip was never fetched from Home Assistant" in warnings[0]
+    assert tok_unfetched not in warnings[0]
+    assert "eyJSECRET" not in warnings[0]
+
+    # 3. Merged clip WAS fetched via HTTP GET by non-eventing DLNA renderer -> ZERO warning (DEBUG only)
+    assert (await view.get(make_mocked_request("GET", path_unfetched), tok_unfetched)).status == 200
+    assert view.was_clip_fetched(tok_unfetched) is True
+    hass.states.async_set(dlna_ent.entity_id, MediaPlayerState.IDLE)
+    caplog.clear()
+
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_START_BUDGET_IDLE", 0.01),
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()),
+    ):
+        await coord._async_wait_for_playback(
+            dlna_ent.entity_id,
+            dlna_ent.entity_id,
+            token=tok_unfetched,
+            pre_play_content_id=None,
+            was_playing=False,
+            merged_duration=1.5,
+            timeout=5.0,
+            media_url=f"http://192.168.1.50:8123{path_unfetched}",
+        )
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert any(
+        "fetched or completed" in r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.DEBUG
+    )
+    view.clear()
+
+    # 4. _likely_completed_short_poll_clip conditions & unmerged timeout warning vs short DLNA suppression
+    chime_url = "http://192.168.1.50:8123/local/chime.mp3"
+    assert (
+        _likely_completed_short_poll_clip(
+            hass,
+            dlna_ent.entity_id,
+            media_url=None,
+            pre_play_content_id=None,
+            start_budget=8.0,
+        )
+        is False
+    )
+    assert (
+        _likely_completed_short_poll_clip(
+            hass,
+            "media_player.cast_speaker",
+            media_url=chime_url,
+            pre_play_content_id=None,
+            start_budget=8.0,
+        )
+        is False
+    )
+    hass.states.async_set(dlna_ent.entity_id, MediaPlayerState.OFF)
+    assert (
+        _likely_completed_short_poll_clip(
+            hass,
+            dlna_ent.entity_id,
+            media_url=chime_url,
+            pre_play_content_id=None,
+            start_budget=8.0,
+        )
+        is False
+    )
+    # DLNA cached SetAVTransportURI without decoding MP3 duration (media_duration=None) -> NOT suppressed!
+    hass.states.async_set(
+        dlna_ent.entity_id,
+        MediaPlayerState.IDLE,
+        {"media_content_id": chime_url, "media_duration": None},
+    )
+    caplog.clear()
+    with patch("custom_components.myhome.media_player_announce.ANNOUNCE_START_BUDGET_IDLE", 0.01):
+        await coord._async_wait_for_playback(
+            dlna_ent.entity_id,
+            dlna_ent.entity_id,
+            token=None,
+            pre_play_content_id=None,
+            was_playing=False,
+            merged_duration=None,
+            timeout=5.0,
+            media_url="://".join(
+                ("http", "bob:topsecret@192.168.1.50:8123/local/chime.mp3?token=abc")
+            ),
+        )
+    unmerged_warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(unmerged_warns) == 1
+    assert "decoder never entered playing/buffering" in unmerged_warns[0]
+    assert "topsecret" not in unmerged_warns[0]
+    assert "token=abc" not in unmerged_warns[0]
+    assert "origin=http://192.168.1.50:8123" in unmerged_warns[0]
+
+    # Unchanged pre_play_content_id -> NOT suppressed
+    hass.states.async_set(
+        dlna_ent.entity_id,
+        MediaPlayerState.IDLE,
+        {"media_content_id": chime_url, "media_duration": 0.6},
+    )
+    assert (
+        _likely_completed_short_poll_clip(
+            hass,
+            dlna_ent.entity_id,
+            media_url=chime_url,
+            pre_play_content_id=chime_url,
+            start_budget=8.0,
+        )
+        is False
+    )
+
+    # DLNA loaded new chime_url AND decoded finite short duration (0.6s < 8.0s) -> suppressed (DEBUG only)
+    caplog.clear()
+    with patch("custom_components.myhome.media_player_announce.ANNOUNCE_START_BUDGET_IDLE", 1.0):
+        orig_wait_for = asyncio.wait_for
+
+        async def _fast_timeout(aw: Any, timeout: float | None = None) -> Any:
+            aw.close()
+            raise TimeoutError
+
+        with patch(
+            "custom_components.myhome.media_player_announce.asyncio.wait_for",
+            side_effect=_fast_timeout,
+        ):
+            await coord._async_wait_for_playback(
+                dlna_ent.entity_id,
+                dlna_ent.entity_id,
+                token=None,
+                pre_play_content_id="http://192.168.1.50:8123/local/old.mp3",
+                was_playing=False,
+                merged_duration=None,
+                timeout=5.0,
+                media_url=chime_url,
+            )
+        _ = orig_wait_for
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+async def test_who22_prepare_bus_rollback_fallback_echo_and_zone_lock_rescan(
+    hass: HomeAssistant,
+) -> None:
+    """Cover WHO=22 _async_prepare_bus routing/rollback, stamp_fallback_area_echo rollback, and zone_locks rescan."""
+    from homeassistant.const import CONF_MAC
+
+    from custom_components.myhome.media_player import MyHOMEMediaPlayer
+    from tests.conftest import attach_platform
+
+    gw22, rt22, _pool22, coord22 = _make_announce_env(hass)
+    gw22.profile_supports_who = MagicMock(side_effect=lambda who: who == 22)
+    opts = {CONF_SOURCE_NAME.format(1): "Radio", CONF_SOURCE_NAME.format(2): "Streamer"}
+    w11 = MyHOMEMediaPlayer(
+        hass, "W11", None, "11#22", "22", "11", "BTicino", "Audio", gw22
+    )
+    w11.hass = hass
+    w11.entity_id = "media_player.w11"
+    w11.async_write_ha_state = MagicMock()
+    entry_m = MagicMock(entry_id="e22_prep", data={CONF_MAC: gw22.mac}, options=dict(opts))
+    entry_m.runtime_data = rt22
+    attach_platform(w11, entry_m)
+    rt22.media_players["media_player.w11"] = w11
+    w11._attr_state = MediaPlayerState.OFF
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    # 1. stamp_fallback_area_echo rollback & success on area-0 WHO=22 zone ("06#22")
+    w06 = MyHOMEMediaPlayer(
+        hass, "W06", None, "06#22", "22", "06", "BTicino", "Audio", gw22
+    )
+    w06.hass = hass
+    w06.entity_id = "media_player.w06"
+    w06.async_write_ha_state = MagicMock()
+    attach_platform(w06, entry_m)
+
+    gw22.send = AsyncMock(side_effect=OSError("bus down"))
+    with pytest.raises(OSError, match="bus down"):
+        await coord22._async_send_frame(
+            w06, w06._cmd_turn_on(), [], stamp_fallback_area_echo=True
+        )
+    gw22.send = AsyncMock(side_effect=lambda _cmd: _done_future())
+    await coord22._async_send_frame(
+        w06, w06._cmd_turn_on(), [], stamp_fallback_area_echo=True
+    )
+
+    # 2. WHO=22 _async_prepare_bus first-frame failure rolls back touched_envs & disconnected_envs
+    call_idx = 0
+
+    async def _fail_on_who22_disconnect(cmd: Any) -> asyncio.Future[float]:
+        nonlocal call_idx
+        call_idx += 1
+        if str(cmd) == "*22*0#4#1*6##":
+            raise OSError("who22 disconnect failed")
+        return _done_future()
+
+    gw22.send = AsyncMock(side_effect=_fail_on_who22_disconnect)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+    ):
+        with pytest.raises(OSError, match="who22 disconnect failed"):
+            await coord22.async_announce(
+                AnnouncementRequest(
+                    target_zones=("media_player.w11",),
+                    media_content_id="https://cdn.example.com/a.mp3",
+                    lead_in_ms=0,
+                )
+            )
+
+    # 3. WHO=22 _async_prepare_bus full route success + zone_locks rescan when media_players mutates mid-acquire
+    gw22.send = AsyncMock(side_effect=lambda _cmd: _done_future())
+    w11._attr_state = MediaPlayerState.OFF
+
+    class _MutatingLock:
+        def __init__(self, real_lock: asyncio.Lock) -> None:
+            self._lock = real_lock
+            self._mutated = False
+
+        async def __aenter__(self) -> None:
+            await self._lock.__aenter__()
+            if not self._mutated:
+                self._mutated = True
+                w21 = MyHOMEMediaPlayer(
+                    hass, "W21", None, "21#22", "22", "21", "BTicino", "Audio", gw22
+                )
+                w21.hass = hass
+                w21.entity_id = "media_player.w21"
+                w21.async_write_ha_state = MagicMock()
+                attach_platform(w21, entry_m)
+                rt22.media_players["media_player.w21"] = w21
+
+        async def __aexit__(self, *exc: Any) -> None:
+            await self._lock.__aexit__(*exc)
+
+    w11._teardown_lock = _MutatingLock(asyncio.Lock())  # type: ignore[assignment]
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord22, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord22.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.w11",),
+                media_content_id="https://cdn.example.com/a.mp3",
+                lead_in_ms=0,
+            )
+        )
+    sent_who22 = [str(c.args[0]) for c in gw22.send.call_args_list]
+    assert "*22*0#4#1*6##" in sent_who22
+    assert "*22*1#4#1*2#2##" in sent_who22
+    for z in rt22.media_players.values():
+        z._cancel_auto_off()
+
+
+
+
 
 

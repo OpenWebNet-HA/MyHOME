@@ -161,6 +161,16 @@ Two conditions must be met for a MyHOME room to appear and accept playback in Mu
 
 Every playing zone claims one decoder; map more decoders or stop playback in another room.
 
+### Announcements succeed without error, but no audio plays from the speaker (or fails after a power outage)
+
+Log: `MyHOME announce (<gateway>): decoder <entity_id> (state=<state>) did not start playback within 8.0s for http://<host>:8123/api/myhome/announce/[REDACTED].mp3 (origin=http://<host>:8123; ephemeral clip was never fetched from Home Assistant).`
+
+- **Cold-boot power-outage self-healing**: When Home Assistant boots faster than your router or DHCP server and **Internal URL** is left on *Automatic*, Home Assistant Core can freeze its internal IP onto a container bridge (`172.30.232.1` / `172.30.32.1`), link-local (`169.254.x.x`), or loopback (`127.0.0.1`) address. MyHOME automatically detects non-LAN automatic addresses and resolves the live outbound LAN IP toward your streamer or MyHOME gateway at announcement time.
+- **If the warning still appears**:
+  1. Check the `origin=http://<host>:<port>` printed in the warning and verify that your network streamer (Google Cast, DLNA DMR, WiiM, Squeezelite) can reach that address and TCP port (`8123` by default) across VLANs and host firewalls.
+  2. If Home Assistant runs behind a TLS reverse proxy or custom hostname, set **Settings → System → Network → Home Assistant URL → Local Network** (`internal_url`) explicitly to a URL your speakers trust and can reach on the LAN.
+  3. If `state=unavailable` or `state=off`, check that the backend streamer integration reconnected after the router assigned DHCP leases (for two-entity streamers such as Cambridge Audio, pairing its Google Cast or DLNA DMR **Streaming companion** lets streams recover via mDNS/SSDP).
+
 ### Reporting an audio problem
 
 Download the MyHOME diagnostics (*Devices & services → MyHOME → ⋮ → Download diagnostics*) and attach it to the issue; its `audio` block shows every zone, decoder and group without room names. Add the Music Assistant log only if the problem is on the Music Assistant side. See [Reporting an audio problem](media_player.md#reporting-an-audio-problem).
