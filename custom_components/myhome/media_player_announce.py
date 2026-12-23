@@ -153,6 +153,7 @@ _DATA_ANNOUNCE_HTTP_SESSION_UNSUB: HassKey[CALLBACK_TYPE] = HassKey(
 _REDACT_ANNOUNCE_TOKEN_RE = re.compile(
     rf"{re.escape(ANNOUNCE_AUDIO_URL_BASE)}/[^/\s'\"]+\.mp3"
 )
+_REDACT_TTS_PROXY_TOKEN_RE = re.compile(r"/api/tts_proxy/[^/?#\s'\"]+")
 _REDACT_QUERY_SECRET_RE = re.compile(
     r"(?<=[?&])([^=&\s'\"]*(?:sig|token|key|pass|secret|auth|cred)[^=&\s'\"]*)=[^&\s'\"]+",
     re.IGNORECASE,
@@ -252,10 +253,11 @@ class _BusMutations:
 
 
 def _redact_url_secrets(text: str) -> str:
-    """Mask ephemeral announce tokens, query auth secrets, and URL credentials."""
+    """Mask ephemeral announce/TTS tokens, query auth secrets, and URL credentials."""
     redacted = _REDACT_ANNOUNCE_TOKEN_RE.sub(
         f"{ANNOUNCE_AUDIO_URL_BASE}/[REDACTED].mp3", text
     )
+    redacted = _REDACT_TTS_PROXY_TOKEN_RE.sub("/api/tts_proxy/[REDACTED]", redacted)
     redacted = _REDACT_QUERY_SECRET_RE.sub(r"\1=[REDACTED]", redacted)
     return _REDACT_USERINFO_RE.sub("://[REDACTED]@", redacted)
 
@@ -1071,10 +1073,11 @@ async def _async_resolve_announce_lan_base_url(
                 gw_ips.append(gw_lit)
         else:
             loop = getattr(hass, "loop", None) or asyncio.get_running_loop()
-            with contextlib.suppress(OSError):
-                infos = await loop.getaddrinfo(
-                    gateway_host, 80, type=socket.SOCK_DGRAM
-                )
+            with contextlib.suppress(OSError, TimeoutError):
+                async with asyncio.timeout(1.5):
+                    infos = await loop.getaddrinfo(
+                        gateway_host, 80, type=socket.SOCK_DGRAM
+                    )
                 for _fam, _stype, _proto, _canon, sockaddr in infos:
                     if (
                         (g_ip := _parse_ip_unwrapped(str(sockaddr[0]))) is not None

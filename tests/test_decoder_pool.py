@@ -1810,4 +1810,71 @@ async def test_legacy_storage_upgrade_and_live_update_companions_persist_to_stor
         "media_player.cxn2": "media_player.cxn2_cast",
     }
 
+    # 1c. Pruning dropped companions & excluding explicit overrides from persistable_companions
+    store.async_delay_save.reset_mock()
+    assert (
+        pool.update_companions(
+            {"media_player.cxn": "media_player.wrong_tv"},
+            stream_incompatible=(),
+            persistable_companions={},
+        )
+        is True
+    )
+    assert pool.companion_map == {"media_player.cxn": "media_player.wrong_tv"}
+    assert pool.restored_companions == {}
+    assert "companions" not in pool.books()
+    store.async_delay_save.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_claim_fast_path_rechecks_exclude_offline_and_pins_mid_stream_target(hass):
+    """claim() pins active companion until release and drops already-owned excluded/offline decoders."""
+    from homeassistant.const import STATE_UNAVAILABLE
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.cast1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dlna1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+
+    pool = DecoderPool(
+        hass,
+        {"media_player.dec1": 1, "media_player.dec2": 2},
+        companion_map={"media_player.dec1": "media_player.cast1"},
+    )
+    # 1. Zone claims dec1 -> pins active target cast1 even if companion_map re-pairs mid-stream
+    res = await pool.claim("media_player.zone_1", preferred_source=1)
+    assert res == ("media_player.dec1", 1)
+    assert pool.get_streaming_decoder("media_player.dec1") == "media_player.cast1"
+
+    pool.update_companions(
+        {"media_player.dec1": "media_player.dlna1"},
+        stream_incompatible=(),
+        persist=False,
+    )
+    # Still pinned to cast1 while zone_1 owns dec1, and both cast1 & dlna1 remain tracked
+    assert pool.get_streaming_decoder("media_player.dec1") == "media_player.cast1"
+    assert "media_player.cast1" in pool.decoder_entity_ids
+    assert "media_player.dlna1" in pool.decoder_entity_ids
+
+    # Releasing clears the pin so subsequent streams use the converged dlna1 companion
+    assert await pool.release("media_player.zone_1") == "media_player.dec1"
+    assert pool.get_streaming_decoder("media_player.dec1") == "media_player.dlna1"
+
+    # 2. Fast-path re-claim respects exclude (e.g. offline primary excluded for native preset)
+    assert await pool.claim("media_player.zone_1", preferred_source=1) == ("media_player.dec1", 1)
+    reclaimed = await pool.claim(
+        "media_player.zone_1",
+        preferred_source=1,
+        exclude={"media_player.dec1"},
+    )
+    assert reclaimed == ("media_player.dec2", 2)
+    assert pool.get_decoder_owner("media_player.dec1") is None
+
+    # 3. Fast-path re-claim detects when already-owned streaming target went offline
+    hass.states.async_set("media_player.dec2", STATE_UNAVAILABLE)
+    reclaimed_online = await pool.claim("media_player.zone_1", preferred_source=2)
+    assert reclaimed_online == ("media_player.dec1", 1)
+    assert pool.get_decoder_owner("media_player.dec2") is None
+
+
 

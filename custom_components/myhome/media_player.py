@@ -201,14 +201,16 @@ async def async_setup_entry(
     runtime = config_entry.runtime_data
 
     # ── Build and store the decoder pool ─────────────────────────────────────
-    pool = build_pool(hass, config_entry)
+    # Load persisted pool books (including auto-discovered companions) BEFORE the
+    # initial companion resolution so a cold-boot DHCP split never churns
+    # ISSUE_INCOMPATIBLE_DECODER transiently on startup.
+    pool = build_pool(hass, config_entry, resolve_companions=False)
     # The amplifiers keep playing through a restart or reload: pick the groups
     # up again, and let the bus vouch for each zone (or not) as it reports.
     await pool.async_load()
-    if pool.restored_companions:
-        refresh_pool_companions(
-            hass, config_entry, pool, runtime.media_players, persist=False
-        )
+    refresh_pool_companions(
+        hass, config_entry, pool, runtime.media_players, persist=False
+    )
     # A zone renamed or deleted meanwhile cannot report under its old id.
     ent_reg = er.async_get(hass)
     await pool.drop_unregistered(lambda entity_id: ent_reg.async_get(entity_id) is not None)

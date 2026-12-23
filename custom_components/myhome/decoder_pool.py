@@ -108,6 +108,7 @@ class DecoderPool(DecoderAllocationMixin):
         self._stream_incompatible: frozenset[str] = frozenset(stream_incompatible)
         self._companion_map: dict[str, str] = dict(companion_map or {})
         self._restored_companions: dict[str, str] = dict(companion_map or {})
+        self._active_targets: dict[str, str] = {}
         self._former_leaders: dict[str, tuple[str, float]] = {}
         self._lock = asyncio.Lock()
         self._store = store
@@ -145,10 +146,15 @@ class DecoderPool(DecoderAllocationMixin):
         companion_map: Mapping[str, str],
         stream_incompatible: Collection[str],
         *,
+        persistable_companions: Mapping[str, str] | None = None,
         persist: bool = True,
     ) -> bool:
         """Update live companion bindings and persist snapshot changes when requested."""
-        changed = super().update_companions(companion_map, stream_incompatible)
+        changed = super().update_companions(
+            companion_map,
+            stream_incompatible,
+            persistable_companions=persistable_companions,
+        )
         if persist and changed:
             self._persist()
         return changed
@@ -405,6 +411,9 @@ class DecoderPool(DecoderAllocationMixin):
                 return None
             for dec_id, owner in self._assignments.items():
                 if owner == zone_entity_id and dec_id not in self._borrowed_decoders:
+                    if dec_id in exclude or not self._is_streaming_target_online(dec_id):
+                        self._unassign_locked(dec_id)
+                        break
                     LOGGER.debug(
                         "Decoder %s already claimed by %s", dec_id, zone_entity_id
                     )
@@ -416,6 +425,9 @@ class DecoderPool(DecoderAllocationMixin):
                         and self.owned_decoder(prev_leader) is None
                     ):
                         self._displaced_zones.add(prev_leader)
+                    self._active_targets.setdefault(
+                        dec_id, self._companion_map.get(dec_id, dec_id)
+                    )
                     self.mark_claim_epoch(dec_id)
                     return (dec_id, self._decoder_map[dec_id])
 
@@ -508,6 +520,9 @@ class DecoderPool(DecoderAllocationMixin):
                     ):
                         self._displaced_zones.add(prev_leader)
                     self._assignments[dec_id] = zone_entity_id
+                    self._active_targets[dec_id] = self._companion_map.get(
+                        dec_id, dec_id
+                    )
                     if environment is not None:
                         self._environments[zone_entity_id] = environment
                     self.mark_claim_epoch(dec_id)

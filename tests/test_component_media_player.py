@@ -9697,3 +9697,267 @@ async def test_case_d_late_companion_convergence_and_dhcp_split_retention(
         hass.set_state(prev_state)
 
 
+@pytest.mark.asyncio
+async def test_companion_refresh_review_hardening_stale_ip_override_prune_and_two_pass(hass):
+    """Cover PR #1176 review blockers: stale-IP hijack protection, drop/override pruning, 2-pass slots, zero startup churn."""
+    from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PASSWORD, CONF_PORT
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers import issue_registry as ir
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import (
+        CONF_DECODER_COMPANION,
+        CONF_FIRMWARE,
+    )
+    from custom_components.myhome.media_player_pool import (
+        build_pool,
+        refresh_pool_companions,
+    )
+    from custom_components.myhome.repairs import (
+        ISSUE_AMBIGUOUS_COMPANION,
+        ISSUE_INCOMPATIBLE_DECODER,
+    )
+
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    issue_reg = ir.async_get(hass)
+
+    # --- 1. Offline primary stale-IP host match must NOT hijack valid prior Cast companion ---
+    cam_entry = MockConfigEntry(domain="cambridge_audio", data={"host": "192.0.2.203"})
+    cam_entry.add_to_hass(hass)
+    cam_dev = dev_reg.async_get_or_create(
+        config_entry_id=cam_entry.entry_id,
+        identifiers={("cambridge_audio", "cxn-hijack")},
+        name="Living Streamer",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cambridge_audio",
+        "cxn_hijack_uid",
+        config_entry=cam_entry,
+        device_id=cam_dev.id,
+        suggested_object_id="cxn_hijack",
+    )
+    cast_entry = MockConfigEntry(domain="cast", data={"host": "192.0.2.17"})
+    cast_entry.add_to_hass(hass)
+    cast_dev = dev_reg.async_get_or_create(
+        config_entry_id=cast_entry.entry_id,
+        identifiers={("cast", "cxn-hijack-cast")},
+        name="Living Streamer",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cast",
+        "cxn_hijack_cast_uid",
+        config_entry=cast_entry,
+        device_id=cast_dev.id,
+        suggested_object_id="cxn_hijack_cast",
+    )
+    hass.states.async_set("media_player.cxn_hijack", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.cxn_hijack_cast", MediaPlayerState.IDLE)
+
+    myhome_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="gw_review_1",
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cxn_hijack",
+            CONF_DECODER_SOURCE.format(1): 1,
+        },
+    )
+    myhome_entry.add_to_hass(hass)
+    pool = build_pool(hass, myhome_entry)
+    assert pool.companion_map == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+    assert pool.restored_companions == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+
+    # Primary goes offline on stale .203 while an unrelated bedroom TV takes DHCP lease .203!
+    hass.states.async_set("media_player.cxn_hijack", "unavailable")
+    tv_entry = MockConfigEntry(
+        domain="dlna_dmr",
+        data={"url": "http://192.0.2.203:8080/description.xml"},
+    )
+    tv_entry.add_to_hass(hass)
+    tv_dev = dev_reg.async_get_or_create(
+        config_entry_id=tv_entry.entry_id,
+        identifiers={("dlna_dmr", "bedroom-tv")},
+        name="Bedroom TV",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "dlna_dmr",
+        "bedroom_tv_uid",
+        config_entry=tv_entry,
+        device_id=tv_dev.id,
+        suggested_object_id="bedroom_tv",
+    )
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is False
+    # Valid prior Cast companion is retained; bedroom TV does NOT hijack it!
+    assert pool.companion_map == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+
+    # Once primary returns online on .17 (still no matching DLNA at .17, matches Cast by name),
+    # or on .203, authoritative host matching resumes cleanly.
+    hass.config_entries.async_update_entry(cam_entry, data={"host": "192.0.2.17"})
+    hass.states.async_set("media_player.cxn_hijack", MediaPlayerState.IDLE)
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is False
+    assert pool.companion_map == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+
+    # --- 2a. Rejected / ambiguous online pairing is pruned from _restored_companions & never resurrects ---
+    cast2_entry = MockConfigEntry(domain="cast", data={"host": "192.0.2.99"})
+    cast2_entry.add_to_hass(hass)
+    cast2_dev = dev_reg.async_get_or_create(
+        config_entry_id=cast2_entry.entry_id,
+        identifiers={("cast", "cxn-hijack-cast2")},
+        name="Living Streamer",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cast",
+        "cxn_hijack_cast2_uid",
+        config_entry=cast2_entry,
+        device_id=cast2_dev.id,
+        suggested_object_id="cxn_hijack_cast2",
+    )
+    # Remove host match so name match becomes ambiguous while online
+    hass.config_entries.async_update_entry(cam_entry, data={"host": "192.0.2.250"})
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is True
+    assert pool.companion_map == {}
+    assert pool.restored_companions == {}
+    assert "media_player.cxn_hijack" in pool.stream_incompatible
+    ambig_id = f"{ISSUE_AMBIGUOUS_COMPANION}_gw_review_1_media_player_cxn_hijack"
+    assert (DOMAIN, ambig_id) in issue_reg.issues
+
+    # Subsequent brief offline flap must NOT resurrect the dropped companion (also covers offline ambiguous Pass 2!)
+    hass.states.async_set("media_player.cxn_hijack", "unavailable")
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is False
+    assert pool.companion_map == {}
+    assert pool.restored_companions == {}
+    assert (DOMAIN, ambig_id) in issue_reg.issues
+
+    # --- 2b. Explicit override is never persisted to restored_companions and clearing it while offline sticks ---
+    hass.config_entries.async_update_entry(
+        myhome_entry,
+        options={
+            **myhome_entry.options,
+            CONF_DECODER_COMPANION.format(1): "media_player.bedroom_tv",
+        },
+    )
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is True
+    assert pool.companion_map == {"media_player.cxn_hijack": "media_player.bedroom_tv"}
+    assert pool.restored_companions == {}
+    assert "companions" not in pool.books()
+
+    # Clear override while primary is still offline -> bedroom_tv does NOT resurrect!
+    hass.config_entries.async_update_entry(
+        myhome_entry,
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cxn_hijack",
+            CONF_DECODER_SOURCE.format(1): 1,
+        },
+    )
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is True
+    assert pool.companion_map == {}
+    assert pool.restored_companions == {}
+
+    # Offline primary with NO prior_comp still accepts an unclaimed host/name match in Pass 2
+    dev_reg.async_update_device(cast2_dev.id, name_by_user="Unrelated Speaker")
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is True
+    assert pool.companion_map == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+    assert pool.restored_companions == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+
+    # --- 3. Two-pass slot resolution: offline Slot 1 cannot steal a companion claimed by online Slot 2 ---
+    slot2_entry = MockConfigEntry(domain="cambridge_audio", data={"host": "192.0.2.17"})
+    slot2_entry.add_to_hass(hass)
+    slot2_dev = dev_reg.async_get_or_create(
+        config_entry_id=slot2_entry.entry_id,
+        identifiers={("cambridge_audio", "cxn-slot2")},
+        name="Dining Streamer",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cambridge_audio",
+        "cxn_slot2_uid",
+        config_entry=slot2_entry,
+        device_id=slot2_dev.id,
+        suggested_object_id="cxn_slot2",
+    )
+    hass.states.async_set("media_player.cxn_hijack", "unavailable")
+    hass.states.async_set("media_player.cxn_slot2", MediaPlayerState.IDLE)
+    # Remove name match on slot1 so slot1 only has prior_comp=cxn_hijack_cast, while slot2 matches it by host .17!
+    dev_reg.async_update_device(cast_dev.id, name_by_user="Shared Cast")
+    two_slot_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="gw_review_2slot",
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cxn_hijack",
+            CONF_DECODER_SOURCE.format(1): 1,
+            CONF_DECODER_ENTITY.format(2): "media_player.cxn_slot2",
+            CONF_DECODER_SOURCE.format(2): 2,
+        },
+    )
+    two_slot_entry.add_to_hass(hass)
+    two_pool = build_pool(hass, two_slot_entry, resolve_companions=False)
+    two_pool.restore({"companions": {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}})
+    assert refresh_pool_companions(hass, two_slot_entry, two_pool, persist=False) is True
+    # Slot 2 claimed cxn_hijack_cast in Pass 1; offline Slot 1 does NOT duplicate-bind it in Pass 2!
+    assert two_pool.companion_map == {"media_player.cxn_slot2": "media_player.cxn_hijack_cast"}
+    assert "media_player.cxn_hijack" in two_pool.stream_incompatible
+    assert "media_player.cxn_slot2" not in two_pool.stream_incompatible
+
+    # --- 4. Zero startup repair-issue churn when saved .storage["companions"] covers an offline primary ---
+    mac_nochurn = "00:03:50:00:99:03"
+    nochurn_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="gw_nochurn",
+        unique_id=mac_nochurn,
+        title="MH200 NoChurn",
+        data={
+            CONF_HOST: "192.0.2.42",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: None,
+            CONF_MAC: mac_nochurn,
+            CONF_NAME: "MH200 NoChurn",
+            CONF_FIRMWARE: "2.0",
+        },
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cxn_hijack",
+            CONF_DECODER_SOURCE.format(1): 1,
+        },
+    )
+    nochurn_entry.add_to_hass(hass)
+    nochurn_store = MagicMock()
+    nochurn_store.async_load = AsyncMock(
+        return_value={"companions": {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}}
+    )
+    nochurn_store.async_save = AsyncMock()
+    nochurn_store.async_delay_save = MagicMock()
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_pool.decoder_pool_store",
+            return_value=nochurn_store,
+        ),
+        patch(
+            "custom_components.myhome.media_player_pool.async_create_incompatible_decoder_issue"
+        ) as spy_create_incompat,
+        patch(
+            "custom_components.myhome.gateway.OWNSession.test_connection",
+            return_value={"Success": True, "Message": None},
+        ),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.sending_loop"),
+    ):
+        assert await hass.config_entries.async_setup(nochurn_entry.entry_id)
+        await hass.async_block_till_done()
+        spy_create_incompat.assert_not_called()
+        assert nochurn_entry.runtime_data.decoder_pool.companion_map == {
+            "media_player.cxn_hijack": "media_player.cxn_hijack_cast"
+        }
+        assert (
+            DOMAIN,
+            f"{ISSUE_INCOMPATIBLE_DECODER}_gw_nochurn_media_player_cxn_hijack",
+        ) not in issue_reg.issues
+        assert await hass.config_entries.async_unload(nochurn_entry.entry_id)
+        await hass.async_block_till_done()
+
+
+

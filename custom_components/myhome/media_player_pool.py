@@ -39,6 +39,7 @@ from .const import (
 )
 from .data import MyHOMEConfigEntry, get_runtime_data
 from .decoder_companion import (
+    CompanionMatch,
     async_decoder_platform_problem,
     async_resolve_streaming_companion,
     is_streaming_companion_entry,
@@ -80,6 +81,14 @@ def sync_multiple_audio_gateways(hass: HomeAssistant) -> None:
     async_sync_multiple_audio_gateways_issue(hass, titles)
 
 
+# Match steps backed by explicit user config or hardware identity (device/MAC)
+# that are safe to supersede a previously paired companion while the primary
+# hardware decoder is offline on a potentially stale DHCP IP.
+_STRONG_OFFLINE_MATCH_STEPS: frozenset[str] = frozenset(
+    {"override", "same_device", "mac"}
+)
+
+
 def _is_primary_decoder_offline(hass: HomeAssistant, entity_id: str) -> bool:
     """Return True when ``entity_id`` has no state yet or is unavailable/unknown."""
     state = hass.states.get(entity_id)
@@ -97,27 +106,74 @@ def refresh_pool_companions(
 ) -> bool:
     """Re-evaluate streaming companions for all configured decoders in ``pool``.
 
-    Handles late companion discovery after cold boot, DHCP IP convergence across
-    separate config entries, and retention of a previously paired companion while
-    the primary hardware decoder is offline on a stale DHCP IP.
+    Uses a two-pass resolution strategy:
+    - **Pass 1 (Authoritative):** Resolves all online primaries and strong
+      hardware/explicit matches (``override``, ``same_device``, ``mac``).
+    - **Pass 2 (Offline fallback):** For remaining offline primaries, retains a
+      previously auto-discovered companion ahead of weak ``host``/``name`` or
+      ambiguous matches (preventing stale-IP hijacking by unrelated renderers),
+      and never steals a companion authoritatively claimed in Pass 1.
 
-    Returns ``True`` when ``pool.companion_map`` or ``pool.stream_incompatible``
-    changed.
+    Explicit ``override`` pairings are kept in ``pool.companion_map`` but
+    excluded from ``.storage``/``restored_companions`` so clearing an override
+    while the primary is offline takes effect immediately and across reloads.
+
+    Returns ``True`` when ``pool.companion_map``, ``pool.stream_incompatible``,
+    or persisted auto-discovered companions changed.
     """
     options = config_entry.options
     ent_reg = er.async_get(hass)
     companion_map: dict[str, str] = {}
+    persistable_companions: dict[str, str] = {}
     stream_incompatible: set[str] = set()
     ambiguous: set[str] = set()
     prev_companions = pool.companion_map
     prev_incompatible = pool.stream_incompatible
     restored_companions = pool.restored_companions
     configured_ids = pool.configured_decoder_ids
+    deferred_offline: list[tuple[str, er.RegistryEntry | None, CompanionMatch]] = []
+    seen_slots: set[str] = set()
 
+    def _record_unpaired(
+        entity_id: str,
+        reg_entry: er.RegistryEntry | None,
+        match: CompanionMatch,
+    ) -> None:
+        if match.ambiguous:
+            if entity_id not in prev_incompatible or entity_id in prev_companions:
+                LOGGER.warning(
+                    "MyHOME media player: decoder %s matches several possible companions (%s); "
+                    "none is used until one is chosen in the decoder options",
+                    entity_id,
+                    ", ".join(match.ambiguous),
+                )
+            ambiguous.add(entity_id)
+            stream_incompatible.add(entity_id)
+            async_delete_incompatible_decoder_issue(
+                hass, config_entry.entry_id, entity_id
+            )
+            async_create_decoder_config_issue(
+                hass,
+                config_entry.entry_id,
+                entity_id,
+                ISSUE_AMBIGUOUS_COMPANION,
+                {"candidates": ", ".join(match.ambiguous)},
+            )
+        else:
+            stream_incompatible.add(entity_id)
+            async_create_incompatible_decoder_issue(
+                hass,
+                config_entry.entry_id,
+                entity_id,
+                reg_entry.platform if reg_entry else "unknown",
+            )
+
+    # Pass 1: Authoritative matches across all configured slots.
     for i in range(1, CONF_DECODER_SLOTS + 1):
         entity_id = str(options.get(CONF_DECODER_ENTITY.format(i), "") or "").strip()
-        if not entity_id or entity_id not in configured_ids:
+        if not entity_id or entity_id not in configured_ids or entity_id in seen_slots:
             continue
+        seen_slots.add(entity_id)
         reg_entry = ent_reg.async_get(entity_id)
         override = str(options.get(CONF_DECODER_COMPANION.format(i), "") or "").strip() or None
         wants_companion = bool(override) or (
@@ -130,7 +186,10 @@ def refresh_pool_companions(
         # An explicit choice is authoritative for any platform: control and
         # volume stay on the decoder, stream URLs go to the companion.
         match = async_resolve_streaming_companion(hass, entity_id, override)
-        if match.entity_id:
+        is_offline = _is_primary_decoder_offline(hass, entity_id)
+        if match.entity_id and (
+            not is_offline or match.step in _STRONG_OFFLINE_MATCH_STEPS
+        ):
             if prev_companions.get(entity_id) != match.entity_id:
                 LOGGER.info(
                     "MyHOME media player: decoder %s has streaming companion %s (matched by %s) — dynamic DLNA bridge enabled",
@@ -139,59 +198,57 @@ def refresh_pool_companions(
                     match.step,
                 )
             companion_map[entity_id] = match.entity_id
+            if match.step != "override":
+                persistable_companions[entity_id] = match.entity_id
             async_delete_incompatible_decoder_issue(hass, config_entry.entry_id, entity_id)
-        elif match.ambiguous:
-            if entity_id not in prev_incompatible or entity_id in prev_companions:
-                LOGGER.warning(
-                    "MyHOME media player: decoder %s matches several possible companions (%s); "
-                    "none is used until one is chosen in the decoder options",
-                    entity_id,
-                    ", ".join(match.ambiguous),
-                )
-            ambiguous.add(entity_id)
-            stream_incompatible.add(entity_id)
-            async_delete_incompatible_decoder_issue(hass, config_entry.entry_id, entity_id)
-            async_create_decoder_config_issue(
-                hass,
-                config_entry.entry_id,
-                entity_id,
-                ISSUE_AMBIGUOUS_COMPANION,
-                {"candidates": ", ".join(match.ambiguous)},
-            )
+        elif is_offline:
+            deferred_offline.append((entity_id, reg_entry, match))
         else:
-            prior_comp = prev_companions.get(entity_id) or restored_companions.get(entity_id)
-            prior_reg = ent_reg.async_get(prior_comp) if prior_comp else None
-            if (
-                prior_comp
-                and prior_comp != entity_id
-                and prior_comp not in companion_map.values()
-                and prior_reg is not None
-                and is_streaming_companion_entry(prior_reg)
-                and _is_primary_decoder_offline(hass, entity_id)
-            ):
-                if prev_companions.get(entity_id) != prior_comp:
-                    LOGGER.info(
-                        "MyHOME media player: retaining previously paired streaming companion %s "
-                        "for offline decoder %s until DHCP/config converges",
-                        prior_comp,
-                        entity_id,
-                    )
-                companion_map[entity_id] = prior_comp
-                async_delete_incompatible_decoder_issue(hass, config_entry.entry_id, entity_id)
-            else:
-                stream_incompatible.add(entity_id)
-                async_create_incompatible_decoder_issue(
-                    hass,
-                    config_entry.entry_id,
+            _record_unpaired(entity_id, reg_entry, match)
+
+    # Pass 2: Offline primary fallback against the completed Pass 1 map.
+    for entity_id, reg_entry, match in deferred_offline:
+        prior_comp = restored_companions.get(entity_id)
+        prior_reg = ent_reg.async_get(prior_comp) if prior_comp else None
+        if (
+            prior_comp
+            and prior_comp != entity_id
+            and prior_comp not in companion_map.values()
+            and prior_reg is not None
+            and is_streaming_companion_entry(prior_reg)
+        ):
+            if prev_companions.get(entity_id) != prior_comp:
+                LOGGER.info(
+                    "MyHOME media player: retaining previously paired streaming companion %s "
+                    "for offline decoder %s until DHCP/config converges",
+                    prior_comp,
                     entity_id,
-                    reg_entry.platform if reg_entry else "unknown",
                 )
+            companion_map[entity_id] = prior_comp
+            persistable_companions[entity_id] = prior_comp
+            async_delete_incompatible_decoder_issue(hass, config_entry.entry_id, entity_id)
+        elif match.entity_id and match.entity_id not in companion_map.values():
+            if prev_companions.get(entity_id) != match.entity_id:
+                LOGGER.info(
+                    "MyHOME media player: decoder %s has streaming companion %s (matched by %s) — dynamic DLNA bridge enabled",
+                    entity_id,
+                    match.entity_id,
+                    match.step,
+                )
+            companion_map[entity_id] = match.entity_id
+            persistable_companions[entity_id] = match.entity_id
+            async_delete_incompatible_decoder_issue(hass, config_entry.entry_id, entity_id)
+        else:
+            _record_unpaired(entity_id, reg_entry, match)
 
     async_sync_decoder_config_issues(
         hass, config_entry.entry_id, ISSUE_AMBIGUOUS_COMPANION, ambiguous
     )
     changed = pool.update_companions(
-        companion_map, stream_incompatible, persist=persist
+        companion_map,
+        stream_incompatible,
+        persistable_companions=persistable_companions,
+        persist=persist,
     )
     if changed and media_players:
         for zone in list(media_players.values()):
@@ -298,7 +355,12 @@ def install_pool_companion_watcher(
         config_entry.async_on_unload(_unsub_started)
 
 
-def build_pool(hass: HomeAssistant, config_entry: MyHOMEConfigEntry) -> DecoderPool:
+def build_pool(
+    hass: HomeAssistant,
+    config_entry: MyHOMEConfigEntry,
+    *,
+    resolve_companions: bool = True,
+) -> DecoderPool:
     """Build a :class:`DecoderPool` from the current options entry.
 
     Called from :func:`~.media_player.async_setup_entry`, which an options change
@@ -353,5 +415,6 @@ def build_pool(hass: HomeAssistant, config_entry: MyHOMEConfigEntry) -> DecoderP
         pre_gain_map,
         store=decoder_pool_store(hass, config_entry.entry_id),
     )
-    refresh_pool_companions(hass, config_entry, pool, persist=False)
+    if resolve_companions:
+        refresh_pool_companions(hass, config_entry, pool, persist=False)
     return pool

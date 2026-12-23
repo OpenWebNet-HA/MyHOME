@@ -9229,6 +9229,52 @@ async def test_cross_module_cold_boot_power_cut_case_a_announce_and_case_bc_refu
         gw.send.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_tier2_gateway_dns_timeout_falls_through_and_tts_proxy_redaction(hass):
+    """Tier 2 hostname getaddrinfo timeout falls through cleanly and _redact_url_secrets masks /api/tts_proxy/."""
+    import ipaddress
+
+    from homeassistant.components.http import ApiConfig
+
+    from custom_components.myhome.media_player_announce import (
+        _async_resolve_announce_lan_base_url,
+        _redact_url_secrets,
+    )
+
+    # 1. TTS proxy path token redaction alongside announce token, authSig, and userinfo
+    assert (
+        _redact_url_secrets(
+            "http://user:pass@192.0.2.131:8123/api/tts_proxy/secret_hash_98765.mp3?authSig=eyJ0eXAi"
+        )
+        == "http://[REDACTED]@192.0.2.131:8123/api/tts_proxy/[REDACTED]?authSig=[REDACTED]"
+    )
+
+    # 2. Tier 2 DNS timeout on hostname gateway falls through cleanly to Tier 3/4
+    hass.config.internal_url = None
+    hass.config.api = ApiConfig("172.30.232.1", "0.0.0.0", 8123, False)
+
+    async def _slow_dns(*_args, **_kwargs):
+        raise TimeoutError("DNS timeout")
+
+    with (
+        patch.object(hass.loop, "getaddrinfo", side_effect=_slow_dns),
+        patch(
+            "custom_components.myhome.media_player_announce._load_live_ifaddr_adapters",
+            return_value=[("docker0", ["172.30.232.1"]), ("end0", ["192.0.2.131"])],
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._probe_outbound_source_ip",
+            return_value=ipaddress.IPv4Address("192.0.2.131"),
+        ),
+    ):
+        healed = await _async_resolve_announce_lan_base_url(
+            hass,
+            gateway_host="mh200.local",
+        )
+    assert healed == "http://192.0.2.131:8123"
+
+
+
 
 
 
