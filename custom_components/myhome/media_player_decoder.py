@@ -65,10 +65,19 @@ class ZoneDecoderLayer(ZoneSourceLayer):
     """Playback state, metadata and volume of the decoder a zone hears."""
 
     def _needs_feed_volume_sync(self, entity_id: str, feed_volume: float) -> bool:
-        """Return ``True`` when ``entity_id`` does not yet report ``feed_volume``."""
+        """Return ``True`` when ``entity_id`` is online, supports volume_set, and differs from ``feed_volume``."""
         state = self.hass.states.get(entity_id) if self.hass else None
         if state is None:
             return True
+        if state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return False
+        raw_features = state.attributes.get(ATTR_SUPPORTED_FEATURES)
+        if (
+            isinstance(raw_features, int)
+            and not isinstance(raw_features, bool)
+            and not (raw_features & int(MediaPlayerEntityFeature.VOLUME_SET))
+        ):
+            return False
         cur_vol = state.attributes.get("volume_level")
         if isinstance(cur_vol, bool) or not isinstance(cur_vol, (int, float)):
             return True
@@ -179,6 +188,50 @@ class ZoneDecoderLayer(ZoneSourceLayer):
             if is_media_src or media_type not in accepted:
                 refusing.add(decoder_id)
         return refusing
+
+    def _resolve_decoder_play_target(
+        self, decoder_id: str, media_type: str, media_id: str
+    ) -> str:
+        """Return the entity (primary or companion) that should execute ``play_media``."""
+        companion_id = self._streaming_target(decoder_id)
+        if not companion_id or companion_id == decoder_id:
+            return decoder_id
+        accepted = STREAM_INCOMPATIBLE_PLATFORMS.get(
+            self._decoder_platform(decoder_id) or "", frozenset()
+        )
+        if (
+            media_type not in accepted
+            or (bool(media_id) and media_source.is_media_source_id(media_id))
+        ):
+            return companion_id
+        dec_state = self.hass.states.get(decoder_id) if self.hass else None
+        if (
+            dec_state is not None
+            and dec_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            and media_id.startswith(("http://", "https://"))
+        ):
+            return companion_id
+        return decoder_id
+
+    def _decoders_requiring_offline_primary(
+        self, pool: DecoderPool, media_type: str, media_id: str = ""
+    ) -> set[str]:
+        """Return companion-paired decoders whose primary is required for this media but offline."""
+        if not self.hass:
+            return set()
+        offline: set[str] = set()
+        for decoder_id in pool.configured_decoder_ids:
+            companion_id = self._streaming_target(decoder_id)
+            if not companion_id or companion_id == decoder_id:
+                continue
+            if self._resolve_decoder_play_target(decoder_id, media_type, media_id) == decoder_id:
+                dec_state = self.hass.states.get(decoder_id)
+                if dec_state is not None and dec_state.state in (
+                    STATE_UNAVAILABLE,
+                    STATE_UNKNOWN,
+                ):
+                    offline.add(decoder_id)
+        return offline
 
     @callback
     def _track_decoders(self) -> None:
@@ -315,20 +368,23 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         if not self.hass:
             return None
         companion = self._streaming_target(decoder_id)
-        if companion and companion != decoder_id:
-            comp_state = self.hass.states.get(companion)
-            if comp_state and comp_state.state in _ACTIVE_PLAYBACK_STATES:
-                return MediaPlayerState(comp_state.state)
+        comp_state = (
+            self.hass.states.get(companion)
+            if companion and companion != decoder_id
+            else None
+        )
+        if comp_state is not None and comp_state.state in _ACTIVE_PLAYBACK_STATES:
+            return MediaPlayerState(comp_state.state)
 
         dec_state = self.hass.states.get(decoder_id)
-        if dec_state:
-            valid_states: tuple[MediaPlayerState, ...] = (
-                (*_ACTIVE_PLAYBACK_STATES, MediaPlayerState.IDLE)
-                if allow_idle
-                else _ACTIVE_PLAYBACK_STATES
-            )
-            if dec_state.state in valid_states:
-                return MediaPlayerState(dec_state.state)
+        if dec_state is not None and dec_state.state in _ACTIVE_PLAYBACK_STATES:
+            return MediaPlayerState(dec_state.state)
+
+        if allow_idle:
+            if dec_state is not None and dec_state.state == MediaPlayerState.IDLE:
+                return MediaPlayerState.IDLE
+            if comp_state is not None and comp_state.state == MediaPlayerState.IDLE:
+                return MediaPlayerState.IDLE
         return None
 
     @property
@@ -490,11 +546,23 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         eff_dec = self._effective_decoder
         if not eff_dec or not self.hass:
             return None
-        primary_state = self.hass.states.get(eff_dec)
+        raw_primary = self.hass.states.get(eff_dec)
+        primary_state = (
+            raw_primary
+            if raw_primary is not None
+            and raw_primary.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            else None
+        )
         companion = self._streaming_target(eff_dec)
-        comp_state = (
+        raw_comp = (
             self.hass.states.get(companion)
             if companion and companion != eff_dec
+            else None
+        )
+        comp_state = (
+            raw_comp
+            if raw_comp is not None
+            and raw_comp.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
             else None
         )
         if comp_state is not None and comp_state.state in _ACTIVE_PLAYBACK_STATES:
@@ -535,7 +603,7 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         partner_id = target_dec if event_entity == watched else watched
         partner_state = self.hass.states.get(partner_id)
         partner_val = partner_state.state if partner_state is not None else None
-        if partner_val in (None, "unavailable", "unknown"):
+        if partner_val in (None, STATE_UNAVAILABLE, STATE_UNKNOWN):
             return new_state_val
         states = {new_state_val, partner_val}
         if states & _DECODER_PLAYING_STATES:
@@ -765,7 +833,7 @@ class ZoneDecoderLayer(ZoneSourceLayer):
             state.state
             for entity_id in {decoder_id, self._streaming_target(decoder_id) or decoder_id}
             if (state := self.hass.states.get(entity_id)) is not None
-            and state.state not in ("unavailable", "unknown")
+            and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
         }
         if not states or states & _DECODER_PLAYING_STATES:
             return
