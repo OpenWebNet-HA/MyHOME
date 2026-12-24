@@ -1686,6 +1686,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#announcements-succeed-without-error-but-no-audio-plays-from-the-speaker-or-fails-after-a-power-outage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Announcements succeed without error, but no audio plays from the speaker (or fails after a power outage)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#reporting-an-audio-problem" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3120,6 +3131,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#announcements-succeed-without-error-but-no-audio-plays-from-the-speaker-or-fails-after-a-power-outage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Announcements succeed without error, but no audio plays from the speaker (or fails after a power outage)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#reporting-an-audio-problem" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3411,6 +3433,15 @@
 </ul>
 <h3 id="all-audio-matrix-inputs-are-currently-in-use">"All audio matrix inputs are currently in use"<a class="headerlink" href="#all-audio-matrix-inputs-are-currently-in-use" title="Permanent link">&para;</a></h3>
 <p>Every playing zone claims one decoder; map more decoders or stop playback in another room.</p>
+<h3 id="announcements-succeed-without-error-but-no-audio-plays-from-the-speaker-or-fails-after-a-power-outage">Announcements succeed without error, but no audio plays from the speaker (or fails after a power outage)<a class="headerlink" href="#announcements-succeed-without-error-but-no-audio-plays-from-the-speaker-or-fails-after-a-power-outage" title="Permanent link">&para;</a></h3>
+<p>Log: <code>MyHOME announce (&lt;gateway&gt;): decoder &lt;entity_id&gt; (state=&lt;state&gt;) did not start playback within 8.0s for http://&lt;host&gt;:8123/api/myhome/announce/[REDACTED].mp3 (origin=http://&lt;host&gt;:8123; ephemeral clip was never fetched from Home Assistant).</code></p>
+<ul>
+<li><strong>Cold-boot power-outage self-healing</strong>: When Home Assistant boots faster than your router or DHCP server and <strong>Internal URL</strong> is left on <em>Automatic</em>, Home Assistant Core can freeze its internal IP onto a container bridge (<code>172.30.232.1</code> / <code>172.30.32.1</code>), link-local (<code>169.254.x.x</code>), or loopback (<code>127.0.0.1</code>) address. MyHOME automatically detects non-LAN automatic addresses and resolves the live outbound LAN IP toward your streamer or MyHOME gateway at announcement time.</li>
+<li><strong>If the warning still appears</strong>:</li>
+<li>Check the <code>origin=http://&lt;host&gt;:&lt;port&gt;</code> printed in the warning and verify that your network streamer (Google Cast, DLNA DMR, WiiM, Squeezelite) can reach that address and TCP port (<code>8123</code> by default) across VLANs and host firewalls.</li>
+<li>If Home Assistant runs behind a TLS reverse proxy or custom hostname, set <strong>Settings → System → Network → Home Assistant URL → Local Network</strong> (<code>internal_url</code>) explicitly to a URL your speakers trust and can reach on the LAN.</li>
+<li>If <code>state=unavailable</code> or <code>state=off</code>, check that the backend streamer integration reconnected after the router assigned DHCP leases (for two-entity streamers such as Cambridge Audio, pairing its Google Cast or DLNA DMR <strong>Streaming companion</strong> lets streams recover via mDNS/SSDP).</li>
+</ul>
 <h3 id="reporting-an-audio-problem">Reporting an audio problem<a class="headerlink" href="#reporting-an-audio-problem" title="Permanent link">&para;</a></h3>
 <p>Download the MyHOME diagnostics (<em>Devices &amp; services → MyHOME → ⋮ → Download diagnostics</em>) and attach it to the issue; its <code>audio</code> block shows every zone, decoder and group without room names. Add the Music Assistant log only if the problem is on the Music Assistant side. See <a href="../media_player/#reporting-an-audio-problem">Reporting an audio problem</a>.</p>
 <h2 id="bus-and-gateway-behaviour">Bus and gateway behaviour<a class="headerlink" href="#bus-and-gateway-behaviour" title="Permanent link">&para;</a></h2>
