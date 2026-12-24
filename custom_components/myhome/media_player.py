@@ -139,8 +139,9 @@ from .media_player_announce import AnnouncementCoordinator, is_music_assistant_a
 from .media_player_decoder import DEFAULT_DECODER_FEED_LEVEL, decoder_feed_volume
 from .media_player_group import ZoneGroupLayer
 from .media_player_pool import (
-    STREAM_INCOMPATIBLE_PLATFORMS,
     build_pool,
+    install_pool_companion_watcher,
+    refresh_pool_companions,
     sync_multiple_audio_gateways,
 )
 from .media_player_power import (
@@ -200,14 +201,21 @@ async def async_setup_entry(
     runtime = config_entry.runtime_data
 
     # ── Build and store the decoder pool ─────────────────────────────────────
-    pool = build_pool(hass, config_entry)
+    # Load persisted pool books (including auto-discovered companions) BEFORE the
+    # initial companion resolution so a cold-boot DHCP split never churns
+    # ISSUE_INCOMPATIBLE_DECODER transiently on startup.
+    pool = build_pool(hass, config_entry, resolve_companions=False)
     # The amplifiers keep playing through a restart or reload: pick the groups
     # up again, and let the bus vouch for each zone (or not) as it reports.
     await pool.async_load()
+    refresh_pool_companions(
+        hass, config_entry, pool, runtime.media_players, persist=False
+    )
     # A zone renamed or deleted meanwhile cannot report under its old id.
     ent_reg = er.async_get(hass)
     await pool.drop_unregistered(lambda entity_id: ent_reg.async_get(entity_id) is not None)
     runtime.decoder_pool = pool
+    install_pool_companion_watcher(hass, config_entry)
     coord = AnnouncementCoordinator(
         hass, runtime, config_entry=config_entry, entry_title=config_entry.title
     )
@@ -912,7 +920,13 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             route = self._routing_configured()
             # Decoders whose integration cannot take this media are skipped rather
             # than claimed and failed, so another idle decoder can play it.
-            exclude = self._decoders_refusing(pool, media_type, media_id)
+            incompatible_exclude = self._decoders_refusing(
+                pool, str(media_type), media_id
+            )
+            offline_primary_exclude = self._decoders_requiring_offline_primary(
+                pool, str(media_type), media_id
+            )
+            exclude = incompatible_exclude | offline_primary_exclude
             # Playing on a member takes it out of its group (claim() detaches it);
             # the leader's group_members has to be republished.
             old_leader = pool.get_leader(self.entity_id)
@@ -929,9 +943,11 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             displaced_on = self._reconcile_pool_loss(pool, schedule_off=False)
             if result is None:
                 self._schedule_displaced_fallback_off(pool, displaced_on)
-                if exclude and set(pool.decoder_entity_ids) <= exclude:
+                if incompatible_exclude and not pool.has_compatible_decoder(
+                    incompatible_exclude
+                ):
                     # Nothing is busy: no configured decoder can take this media.
-                    decoder_id = sorted(exclude)[0]
+                    decoder_id = sorted(incompatible_exclude)[0]
                     platform = self._decoder_platform(decoder_id)
                     raise HomeAssistantError(
                         f"{self.entity_id}: decoder {decoder_id} ({platform}) does not support "
@@ -955,13 +971,9 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             self._claim_gen += 1
             claim_gen = self._claim_gen
 
-        target_decoder = decoder_id
-        companion_id = self._streaming_target(decoder_id)
-        if companion_id and companion_id != decoder_id:
-            platform = self._decoder_platform(decoder_id)
-            accepted = STREAM_INCOMPATIBLE_PLATFORMS.get(platform or "", frozenset())
-            if media_type not in accepted or media_source.is_media_source_id(media_id):
-                target_decoder = companion_id
+        target_decoder = self._resolve_decoder_play_target(
+            decoder_id, str(media_type), media_id
+        )
 
         def _claim_still_valid() -> bool:
             return (
@@ -996,8 +1008,35 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 if not _claim_still_valid():
                     return
 
+            if target_decoder != decoder_id:
+                hw_state = self.hass.states.get(decoder_id)
+                if (
+                    hw_state is not None
+                    and hw_state.state in (MediaPlayerState.OFF, "standby")
+                    and self._entity_supports_feature(
+                        decoder_id, MediaPlayerEntityFeature.TURN_ON
+                    )
+                ):
+                    try:
+                        await self.hass.services.async_call(
+                            "media_player", "turn_on", {"entity_id": decoder_id}
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        LOGGER.debug(
+                            "%s: failed to wake hardware decoder %s: %s",
+                            self.entity_id,
+                            decoder_id,
+                            err,
+                        )
+
             dec_state = self.hass.states.get(target_decoder)
-            if dec_state and dec_state.state == MediaPlayerState.OFF:
+            if (
+                dec_state
+                and dec_state.state == MediaPlayerState.OFF
+                and self._entity_supports_feature(
+                    target_decoder, MediaPlayerEntityFeature.TURN_ON
+                )
+            ):
                 try:
                     await self.hass.services.async_call(
                         "media_player", "turn_on", {"entity_id": target_decoder}
