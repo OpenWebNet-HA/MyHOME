@@ -147,6 +147,7 @@ from .cover_calibration import (
 from .cover_geometry import model_name, motion_from_settings
 from .cover_motion import (
     DEFAULT_TILT_GEOMETRY,
+    DIM10_REST_TOLERANCE,
     ECHO_WINDOW,
     END_SETTLE_MARGIN,
     END_STOP_TOLERANCE,
@@ -1461,6 +1462,17 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._live_position_seen: bool = False
         self._tilt_assumed_from_end: bool = False
         self._restored_tilt_level: int | None = None
+        # The actuator's own stopped Dimension 10 level that goes with the motion model's
+        # resting position (None: a run has started since), and the one before a command
+        # that has not moved the motor yet. A level that differs at rest is a movement
+        # Home Assistant did not see (#1178).
+        self._last_dim10_level: int | None = None
+        self._pre_run_dim10_level: int | None = None
+        # The level before a slat pulse that has ended and the range its own stop can report,
+        # until a level comes: the actuator counts the pulse as travel.
+        self._pulse_levels: tuple[int, float, float] | None = None
+        # When a plain *2*0*WHERE## ended a closing run whose level may still follow.
+        self._closing_stopped_at: float | None = None
         # Set once a real curtain run or slat pulse finishes (never by a static
         # *2*0*WHERE## poll reply while idle, nor by an aborted write).
         self._ran_since_start: bool = False
@@ -1938,7 +1950,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 elif self._move_confirmed:
                     self._freeze_position(time.monotonic())
                 else:
-                    self._abort_motion()
+                    self._abort_motion(stop_motion_at=time.monotonic())
                     return
                 self._publish_state()
                 return
@@ -1961,6 +1973,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             if self._pending_cmd in ("open", "close")
             else bool(self._attr_is_opening)
         )
+        if (
+            self._follows_motion_model()
+            and (model := self._motion.model) is not None
+            and (position := self._motion.sample(time.monotonic())) is not None
+        ):
+            # Its slats may still have to close although the curtain is down.
+            end = MotionPosition.at_height(1 if opening else 0)
+            return model.duration(position, end, opening=opening) <= self._echo_window
         if self._start_position is not None:
             rem = self._strategy.remaining_travel_for(
                 self._start_position, opening, entity=self
@@ -2003,6 +2023,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                for item in self._effective_cover_settings.values()):
             self._promote_to_timed_strategy()
         self._motion.configure(motion_from_settings(self._effective_cover_settings))
+        if self._follows_motion_model() and self._motion.position is None:
+            # A linear estimate is no height of this model: unknown everywhere, not only there.
+            self._attr_current_cover_position = self._start_position = None
+            self._forget_dim10_level()
         self._travel_time_up = self._effective_cover_settings["opening"]["value"]
         self._travel_time_down = self._effective_cover_settings["closing"]["value"]
         self._travel_time = self._travel_time_down
@@ -2137,6 +2161,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         elapsed = max(0.0, now - started_at)
         self._last_stop_at = now
         self._ran_since_start = True
+        self._forget_dim10_level()
         self._run_generation += 1
         self._last_run = {
             "seconds": round(elapsed, 2),
@@ -2152,7 +2177,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if end_stop:
             end_pos = 100 if is_opening else 0
             if self._motion.model is not None:
-                self._motion.confirm(end_pos)
+                self._confirm_dim10_level(end_pos)
             self._attr_current_cover_position = end_pos
             self._start_position = end_pos
             self._attr_is_closed = self._closed_for_current_position()
@@ -2642,6 +2667,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if prot is not None:
             prot.protection_generation = self._run_generation
         self._pending_cmd = cmd
+        self._closing_stopped_at = None
+        if cmd != "stop":
+            self._pulse_levels = None
+            if self._motion.anchor is not None:
+                self._pre_run_dim10_level = None  # an earlier run already left that level
+            elif self._last_dim10_level is not None:
+                self._pre_run_dim10_level = self._last_dim10_level
+            self._last_dim10_level = None
         self._echo_until = time.monotonic() + WRITE_TIMEOUT + self._echo_window
         self._motor_started = asyncio.Event()
         self._stop_translation_seen = False
@@ -2731,7 +2764,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         and not self._move_confirmed
                         and self._has_lock_tracking()
                     ):
-                        self._settle_unconfirmed_stop()
+                        self._settle_unconfirmed_stop(write_ts + MOTOR_STOP_DELAY)
                     else:
                         self._freeze_position(write_ts + MOTOR_STOP_DELAY)
                         self._motor_started.set()
@@ -2827,6 +2860,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _anchor_run(self, at: float) -> None:
         """Anchor the running estimate and the run measurement on the motor start."""
+        self._pulse_levels = None
+        self._last_dim10_level = None
+        self._closing_stopped_at = None
         if self._motion.model is not None:
             self._motion.start(at)
         self._move_start_time = at
@@ -2887,6 +2923,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         still the end stop (the actuator's own limit stop on a full run, see
         END_STOP_TOLERANCE); 0 for a stop HA or a keypad commanded.
         """
+        self._pre_run_dim10_level = None
         self._stop_live_refresh()
         if self._calibration is not None:
             # The panel is measuring these timings; they cannot confirm its drift.
@@ -3007,7 +3044,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._attr_is_closed = None
         self._apply_pending_cover_profile()
 
-    def _settle_unconfirmed_stop(self) -> None:
+    def _settle_unconfirmed_stop(self, stop_at: float | None = None) -> None:
         """Clear unconfirmed optimistic motion on stop without drifting position or slats."""
         self._stop_live_refresh()
         self._move_written = None
@@ -3035,11 +3072,28 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         else:
             self._start_position = None
             self._attr_is_closed = self._is_closed_before_move
+        self._stop_motion_model(stop_at if stop_at is not None else time.monotonic())
+        self._motion.abort()
+        self._return_to_pre_run_level()
         self._refresh_travel_attributes()
         self._motor_started.set()
 
-    def _abort_motion(self, *, cancel_stop_task: bool = True) -> None:
-        """Abort motion state when a command frame failed to reach the bus."""
+    def _abort_motion(
+        self, *, cancel_stop_task: bool = True, stop_motion_at: float | None = None
+    ) -> None:
+        """Abort motion state when a command frame failed to reach the bus.
+
+        ``stop_motion_at``: when the bus proved the motor stopped or locked. An earlier run
+        that the command was to replace then ended at that time; without that proof it
+        goes on until its own stop (#1178).
+        """
+        # Nothing pends on the model once a run is confirmed; before that, an anchor without
+        # a pending direction is the aborted command's own, set at its write.
+        earlier_run = (
+            self._motion.anchor
+            if stop_motion_at is None and (self._motion.pending is not None or self._move_confirmed)
+            else None
+        )
         self._clear_protection()
         self._stop_live_refresh()
         if cancel_stop_task:
@@ -3078,11 +3132,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._start_position = None
             self._position_drift_bound = None
             self._attr_is_closed = self._is_closed_before_move
-        if self._motion.model is not None:
+        if earlier_run is not None:
+            self._resume_earlier_run(earlier_run)
+        else:
+            self._stop_motion_model(
+                stop_motion_at if stop_motion_at is not None else time.monotonic()
+            )
             self._motion.abort()
-            if self._motion.anchor is not None:
-                self._attr_is_opening = self._motion.opening
-                self._attr_is_closing = not self._motion.opening
+            self._return_to_pre_run_level()
         self._apply_pending_cover_profile()
         self._refresh_travel_attributes()
         self._publish_state()
@@ -3131,15 +3188,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         )
         if self._gateway_emits_pre_move_stop() is None and not at_target_limit:
             self._learned_stop_before_move = True
-        if (
-            stop_pos is not None
-            and self._attr_current_cover_position is None
-            and not self._strategy.assumed_state
-        ):
+        follows_model = self._follows_motion_model()
+        known = self.current_cover_position if follows_model else self._attr_current_cover_position
+        if stop_pos is not None and known is None and not self._strategy.assumed_state:
+            if follows_model:
+                self._motion.confirm(stop_pos)
             self._attr_current_cover_position = stop_pos
             self._start_position = stop_pos
             self._attr_is_closed = stop_pos == 0
-            self._position_drift_bound = 0.0
+            if self._level_resets_drift(stop_pos):
+                self._position_drift_bound = 0.0
             if stop_pos in (0, 100):
                 self._strategy.on_position_confirmed(self, stop_pos, "end_stop")
         self._clear_relay_hold()
@@ -3151,7 +3209,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._gateway_handler.log_id,
             self._full_where,
         )
-        self._abort_motion()
+        self._abort_motion(stop_motion_at=stop_at)
+        if stop_pos is not None:
+            self._settle_rest_level(stop_pos)
 
     def _is_unconfirmed_lock_tracked_p2p_run(self) -> bool:
         """Return True while a timed P2P run on a lock-tracking gateway is still unconfirmed."""
@@ -3223,7 +3283,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     ) -> float:
         """Probe ``*#2*WHERE##`` when ``ECHO_WINDOW`` expires without a P2P motor-start echo."""
         if self.actuator_locked is True:
-            self._abort_motion()
+            self._abort_motion(stop_motion_at=time.monotonic())
             raise _MoveSuperseded
         if self._pending_cmd in ("open", "close"):
             self._probing_p2p_direction = self._pending_cmd
@@ -3266,7 +3326,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if not self._run_may_finish_in_echo_window():
                     self._actuation_unconfirmed = True
                 self._clear_relay_hold()
-                self._abort_motion()
+                self._abort_motion(stop_motion_at=time.monotonic())
                 raise _MoveSuperseded
             self._move_confirmed = True
             return self._move_start_time if self._move_start_time is not None else time.monotonic()
@@ -3560,8 +3620,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         record: Mapping[str, Any],
         *,
         saved_unavailable: bool,
+        missed_travel: int = 0,
     ) -> None:
-        """Restore saved slat tilt unless live motion already moved the slats since startup."""
+        """Restore saved slat tilt unless live motion already moved the slats since startup.
+
+        ``missed_travel``: how far, and which way, the startup sweep found a cover with a
+        motion model moved. Its height is on another scale than the level (#1178).
+        """
         if not (
             self._slat_tilt
             and not self._ran_since_start
@@ -3580,7 +3645,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         except (ValueError, TypeError, OverflowError):
             return
         restored_level: int | None = None
-        compare_level = self._advanced or self._live_position_seen
+        compare_level = (
+            self._advanced or self._live_position_seen
+        ) and not self._follows_motion_model()
         if compare_level:
             raw_level = (
                 None
@@ -3603,6 +3670,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     pass
         self._attr_current_cover_tilt_position = restored_tilt
         self._tilt_assumed_from_end = False
+        if missed_travel:
+            self._turn_slats_for_run(time.monotonic(), None, missed_travel > 0, missed_travel < 0)
         if compare_level and restored_level is not None:
             if self._attr_current_cover_position is None:
                 self._restored_tilt_level = restored_level
@@ -3644,6 +3713,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # misses write-settled/timer stops and is also set by static *2*0*WHERE##
         # status polls received while idle before restore finishes.
         ran_since_start = self._ran_since_start
+        missed_travel = 0
         if (model := self._motion.model) is not None:
             # Only the model state saved with the same motion model gives both the
             # curtain height and the slat phase; anything else is unknown, never
@@ -3655,7 +3725,22 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 position = await self._async_restored_motion(model)
                 # A real frame can arrive while the restore cache is being read.
                 if generation == self._run_generation:
+                    live_level = self._last_dim10_level
                     self._motion.position = position
+                    self._last_dim10_level = self._restored_dim10_level(record, position)
+                    if live_level is not None:
+                        # The startup sweep was faster: compare its level with the saved one.
+                        if self._keeps_model_position(live_level, time.monotonic()):
+                            self._note_dim10_level(live_level)
+                        else:
+                            if (saved_level := self._last_dim10_level) is not None:
+                                missed_travel = live_level - saved_level
+                                if abs(missed_travel) <= DIM10_REST_TOLERANCE:
+                                    missed_travel = 0
+                            elif position is not None:
+                                missed_travel = live_level - round(position.height * 100)
+                            self._confirm_dim10_level(live_level)
+                        position = self._motion.position
                     self._attr_current_cover_position = self._start_position = (
                         round(position.height * 100) if position is not None else None
                     )
@@ -3721,7 +3806,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if moving_on_add:
                     self._run_start_position = self._start_position
 
-        self._restore_tilt_from_state(last_state, record, saved_unavailable=saved_unavailable)
+        self._restore_tilt_from_state(
+            last_state, record, saved_unavailable=saved_unavailable, missed_travel=missed_travel
+        )
         if (
             not self._advanced
             and not ran_since_start
@@ -3828,6 +3915,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if (model is not None and motion_position is not None and self._motion.anchor is None
                 and not self._attr_is_opening and not self._attr_is_closing):
             data["motion"] = {"height": motion_position.height, "slats": motion_position.slats, "model": _motion_fingerprint(model)}
+            if self._last_dim10_level is not None:
+                data["last_dim10_level"] = self._last_dim10_level
         if self._last_run:
             data["last_run"] = dict(self._last_run)
         if self._actuator_locked is not None and self.scope is None:
@@ -3847,6 +3936,23 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return MotionPosition(motion["height"], motion["slats"])
         except (KeyError, ValueError):
             return None
+
+    @staticmethod
+    def _restored_dim10_level(
+        record: Mapping[str, Any], position: MotionPosition | None
+    ) -> int | None:
+        """The actuator level saved with a restored model position.
+
+        A record without one (before v2.1.2) tells it at an end, where both scales agree.
+        """
+        if position is None:
+            return None
+        level = record.get("last_dim10_level")
+        if type(level) is int and 0 <= level <= 100:
+            return level
+        if position in (MotionPosition(0, 0), MotionPosition(1, 1)):
+            return round(position.height * 100)
+        return None
 
     async def _async_last_restore_record(self) -> dict[str, Any]:
         """The record ``extra_restore_state_data`` stored before the restart (empty if none)."""
@@ -5020,6 +5126,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _finish_end_of_run_settle(self, opening: bool) -> None:
         """Publish the end position once ``travel_time + END_SETTLE_MARGIN`` has elapsed."""
+        self._pre_run_dim10_level = None
         self._stop_live_refresh()
         self._ran_since_start = True
         self._attr_current_cover_position = 100 if opening else 0
@@ -5030,7 +5137,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._strategy.on_position_confirmed(self, self._start_position, "end_stop")
         self._position_drift_bound = 0.0
         if self._motion.model is not None:
-            self._motion.confirm(self._start_position)
+            # The actuator's own clock may still run; at the end both scales agree.
+            self._confirm_dim10_level(self._start_position)
         self._move_written = None
         self._move_start_time = None
         self._run_started_at = None
@@ -5894,6 +6002,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._end_echo_window()
         self._clear_stop_pair()
         self._is_tilting = False
+        self._return_to_pre_run_level()
         self._move_confirmed = False
         self._tilt_start_time = None
         self._tilt_direction = None
@@ -5982,7 +6091,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._unconfirmed_tilt_end is not None
                 or self._attr_current_cover_tilt_position is not None
             )
+            levels = self._own_pulse_levels(stopped_at)
             self._abort_tilt(cancel_followup=not keep_followup)
+            self._await_pulse_level(levels)
             self._apply_unconfirmed_level(pulse.stop_level or snapshot, pre_move=True)
             if pulse.stop_level is not None:
                 position = self._attr_current_cover_position
@@ -6013,6 +6124,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._ran_since_start = True
             self._tilt_assumed_from_end = False
             self._restored_tilt_level = None
+        self._pulse_levels = self._own_pulse_levels(stopped_at)
+        self._pre_run_dim10_level = None
         # The pulse is over: a direction frame from now on is a keypad press, not its echo.
         self._end_echo_window()
         if arm_pair:
@@ -6913,14 +7026,213 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return None
         return pulse.snapshot or pulse.rejection
 
-    def _apply_unconfirmed_level(self, message: OWNMessage, *, pre_move: bool = False) -> None:
-        """Reconcile a stopped height without inferring any slat motion."""
+    def _follows_motion_model(self) -> bool:
+        """Whether the position comes from a panel ``slat_roll`` model, not from the actuator."""
+        return (
+            self._motion.model is not None
+            and not self._advanced
+            and not self._strategy.assumed_state
+        )
+
+    def _keeps_model_position(self, level: int, now: float, *, closing: bool = False) -> bool:
+        """Whether a stopped ``Dimension 10`` level must leave the model's position alone (#1178).
+
+        The actuator counts its level linearly from its own run time; it knows neither the
+        slat phase nor the roll, so 62 was a measured 49 % on the reported shutter. Only
+        its ends are physical. At level 0 the slats may still be open on the sill, which
+        the actuator cannot tell either: only a closing run proves them closed. A cover
+        without a known position keeps nothing: any level is better than none. Neither does
+        one whose level changed at rest: it ran while Home Assistant was not listening, and
+        that level is all there is to know of it.
+        """
+        if not self._follows_motion_model() or (position := self._motion.sample(now)) is None:
+            return False
+        last = self._last_dim10_level
+        if last is not None and abs(level - last) > DIM10_REST_TOLERANCE:
+            return False
+        if level == 0:
+            return not closing and position.height == 0 and position.slats > 0
+        return level < 100
+
+    def _is_physically_closing(self) -> bool:
+        """Whether the motor itself runs down, not only a close nobody confirmed."""
+        if self._move_confirmed or not self._has_lock_tracking():
+            return bool(self._attr_is_closing)
+        return self._motion.anchor is not None and not self._motion.opening
+
+    def _own_pulse_levels(self, at: float) -> tuple[int, float, float] | None:
+        """The level before the running slat pulse and the stopped levels the pulse explains.
+
+        The actuator counts the pulse as travel, from that level, in the pulse's direction and
+        for no longer than since its write. Its own clock is not shorter than the real travel.
+        Any other level is another movement (#868). None: no level to compare with.
+        """
+        before, pulse = self._pre_run_dim10_level, self._tilt_pulse
+        if before is None or pulse is None or not self._follows_motion_model():
+            return None
+        opening = self._tilt_direction == "open"
+        ran = max(0.0, at - (pulse.owner or pulse).committed_at) if pulse.is_committed else 0.0
+        own = 100 * ran / self._travel_for(opening)
+        return (
+            before,
+            before - DIM10_REST_TOLERANCE - (0.0 if opening else own),
+            before + DIM10_REST_TOLERANCE + (own if opening else 0.0),
+        )
+
+    def _await_pulse_level(self, levels: tuple[int, float, float] | None) -> None:
+        """A pulse without a motor start may have run all the same: its level may differ."""
+        if levels is not None:
+            self._last_dim10_level, self._pulse_levels = None, levels
+
+    def _learn_pre_pulse_level(self, level: int | None) -> None:
+        """A stopped level during a slat pulse that has none to compare with.
+
+        It is where the pulse starts from, also when the pulse replaced another one whose
+        stop is only reported now.
+        """
+        if self._pre_run_dim10_level is None and self._follows_motion_model():
+            self._pre_run_dim10_level = level
+
+    def _level_beyond_own_pulse(self, level: int, now: float) -> bool:
+        """Whether a stopped level during our slat pulse came from another movement."""
+        levels = self._own_pulse_levels(now)
+        return levels is not None and not levels[1] <= level <= levels[2]
+
+    def _adopt_missed_level(self, level: int, before: int | None) -> None:
+        """At rest: a movement nobody saw left the cover at ``level``.
+
+        The slats turned the way the level went from ``before`` (None: not known).
+        """
+        self._confirm_dim10_level(level)
+        if not self._calibrating and self._calibration is None:
+            self._position_drift_bound = 0.0 if self._level_resets_drift(level) else None
+        if before is not None and abs(level - before) > DIM10_REST_TOLERANCE:
+            self._turn_slats_for_run(time.monotonic(), None, level > before, level < before)
+        self._settle_at_model_position()
+
+    def _adopt_level_before_pulse(self, level: int, before: int) -> None:
+        """A written slat pulse has yet to start its motor: another movement came before it.
+
+        Only the height and the angle it starts from change. The motor starts next, so the
+        pulse keeps its automatic STOP.
+        """
+        self._confirm_dim10_level(level)
+        self._last_dim10_level, self._pre_run_dim10_level = None, level
+        self._attr_current_cover_position = self._start_position = level
+        self._attr_is_closed = level == 0
+        self._position_drift_bound = None
+        self._tilt_initial_position = 100 if level > before else 0
+        self._attr_current_cover_tilt_position = self._tilt_initial_position
+
+    def _settle_rest_level(self, level: int) -> None:
+        """The level at rest after a command that never ran: one that changed is adopted."""
+        before = self._last_dim10_level
+        if (
+            before is None
+            or not self._follows_motion_model()
+            or abs(level - before) <= DIM10_REST_TOLERANCE
+        ):
+            self._note_dim10_level(level)
+            return
+        self._adopt_missed_level(level, before)
+        self._publish_state()
+
+    def _note_dim10_level(self, level: int) -> None:
+        """Remember the level the actuator reports where the model rests.
+
+        A known one stays: jitter must not creep, and a different level has to be found
+        by the next report at rest. The first one after a slat pulse is adopted instead
+        when that pulse does not explain it.
+        """
+        if self._last_dim10_level is None and self._follows_motion_model():
+            pulse, self._pulse_levels = self._pulse_levels, None
+            if pulse is not None and not pulse[1] <= level <= pulse[2]:
+                # More than the slat pulse that just ended can have moved it.
+                self._clear_pulse_end()
+                self._cancel_tilt_followup(invalidate=True)
+                self._adopt_missed_level(level, pulse[0])
+                return
+            self._last_dim10_level = level
+
+    def _confirm_dim10_level(self, level: int) -> None:
+        """Take the model's position from the actuator's level."""
+        self._motion.confirm(level)
+        self._last_dim10_level = level
+        self._pre_run_dim10_level = self._pulse_levels = None
+
+    def _forget_dim10_level(self) -> None:
+        """No level goes with the model's position any more."""
+        self._last_dim10_level = self._pre_run_dim10_level = self._pulse_levels = None
+
+    def _return_to_pre_run_level(self) -> None:
+        """The command never moved the motor: its level from before still stands."""
+        if self._last_dim10_level is None:
+            self._last_dim10_level = self._pre_run_dim10_level
+        self._pre_run_dim10_level = None
+
+    def _level_resets_drift(self, level: int) -> bool:
+        """Whether an adopted level ends the drift: on a model's cover only a physical end does."""
+        return self._motion.model is None or level in (0, 100)
+
+    def _stop_motion_model(self, at: float) -> None:
+        """End the model's run under an unconfirmed command once the motor is proven stopped."""
+        if self._motion.model is None or self._motion.anchor is None:
+            return
+        if self._motion.pending is not None:
+            self._motion.stop(at)  # the earlier run, which the command was to replace
+        else:
+            # The clock of the command itself, started at its write: the motor never moved.
+            self._motion.anchor = None
+        self._settle_at_model_position()
+
+    def _resume_earlier_run(self, anchor: float) -> None:
+        """Go on with the run an aborted command was to replace, up to its own end."""
+        position = self._motion.position
+        self._motion.abort()
+        self._attr_is_opening = opening = self._motion.opening
+        self._attr_is_closing = not opening
+        self._attr_is_closed = False
+        self._move_confirmed = True  # its own stop must freeze it
+        # Where it was at its anchor, from which both the clock and the settle count.
+        self._start_position = round(position.height * 100) if position is not None else None
+        self._anchor_run(anchor)
+        self._arm_wall_settle(opening)
+
+    def _settle_at_model_position(self) -> None:
+        """Show the cover at rest where the motion model has it."""
+        self._attr_is_opening = False
+        self._attr_is_closing = False
+        self._attr_current_cover_position = self._start_position = self.current_cover_position
+        self._attr_is_closed = self._closed_for_current_position()
+
+    def _apply_unconfirmed_model_level(
+        self, message: OWNMessage, level: int, *, closing: bool
+    ) -> None:
+        """Reconcile a panel cover's height with the level of a command that was not executed."""
+        if getattr(message, "is_opening", False) or getattr(message, "is_closing", False):
+            return  # The level an earlier run, still in progress, started from.
+        if self._keeps_model_position(level, time.monotonic(), closing=closing):
+            self._note_dim10_level(level)
+            self._settle_at_model_position()
+        else:
+            self._adopt_missed_level(level, self._last_dim10_level)
+
+    def _apply_unconfirmed_level(
+        self, message: OWNMessage, *, pre_move: bool = False, closing: bool = False
+    ) -> None:
+        """Reconcile a stopped height without inferring any slat motion.
+
+        ``closing``: the refused command was to replace a closing run, which this level ended.
+        """
         if pre_move and not self._advanced and automation_dim10_info(message) != 14:
             # Timed covers deliberately use a different height scale (#1043).
             return
         position = getattr(message, "current_position", None)
         if position is not None and 0 <= position <= 100:
             self._restored_tilt_level = None
+            if self._follows_motion_model():
+                self._apply_unconfirmed_model_level(message, position, closing=closing)
+                return
             if not self._strategy.assumed_state:
                 self._attr_current_cover_position = position
                 if not self._advanced:
@@ -7011,8 +7323,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._run_generation += 1
             if self._move_confirmed:
                 self._apply_tilt_stop(now)
+                if self._stop_pair_until is not None:
+                    # Its *2*0*WHERE## companion ends the pair.
+                    self._arm_stop_pair(now, ("dim10",))
             else:
+                levels = self._own_pulse_levels(now)
                 self._withdraw_tilt()
+                self._await_pulse_level(levels)
             self._apply_unconfirmed_level(message)
             return True
         if self._tilt_preamble_active(now) or (
@@ -7021,6 +7338,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             and (not self._advanced or position == self._attr_current_cover_position)
         ):
             pulse.snapshot = message
+            self._learn_pre_pulse_level(position)
             if self._advanced:
                 if not self._move_confirmed:
                     self._rebase_restored_tilt(position, self._restored_tilt_level)
@@ -7276,7 +7594,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     and not self._move_confirmed
                     and self._has_lock_tracking()
                 ):
-                    self._settle_unconfirmed_stop()
+                    self._settle_unconfirmed_stop(now)
                 else:
                     self._freeze_position(now + MOTOR_STOP_DELAY)
                     self._motor_started.set()
@@ -7293,7 +7611,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     and not self._move_confirmed
                     and self._has_lock_tracking()
                 ):
-                    self._settle_unconfirmed_stop()
+                    self._settle_unconfirmed_stop(now)
                 else:
                     self._freeze_position(now)
                     self._motor_started.set()
@@ -7321,7 +7639,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     and not self._move_confirmed
                     and self._has_lock_tracking()
                 ):
-                    self._settle_unconfirmed_stop()
+                    self._settle_unconfirmed_stop(now)
                 else:
                     stopped_at = now + MOTOR_STOP_DELAY
                     self._freeze_position(stopped_at)
@@ -7600,6 +7918,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 and (self._attr_is_opening or self._attr_is_closing or self._is_tilting)
                 and not self._move_confirmed
             ):
+                closing_run = False
                 if self._is_tilting:
                     pulse = self._tilt_pulse
                     if pulse is not None and pulse.is_committed:
@@ -7615,7 +7934,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._withdraw_tilt()
                 else:
                     self._run_generation += 1
-                    self._abort_motion()
+                    closing_run = (
+                        self._motion.anchor is not None
+                        and self._motion.pending is not None
+                        and not self._motion.opening
+                    )
+                    # A stopped refusal ends the run the command was to replace as well.
+                    self._abort_motion(stop_motion_at=None if moving else now)
                     if (
                         position is not None
                         and self._advanced
@@ -7631,7 +7956,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                             position < self._restored_tilt_level,
                         )
                         self._ran_since_start = True
-                self._apply_unconfirmed_level(message)
+                self._apply_unconfirmed_level(message, closing=closing_run)
                 self._finish_handle_event(promoted)
                 return
             elif dim10_info == 14:
@@ -7826,13 +8151,17 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # A timed cover (not self._advanced) whose actuator speaks Dimension 10 still
         # gets *#2*WHERE*10*10*LEVEL*…## on the gateway's pre-move STOP and on our own
         # timed STOP (#1043): consume it as an echo like *2*0*WHERE##.
-        had_pending_cmd = self._pending_cmd in ("open", "close") or (
+        reported_level = position
+        moves_next = self._pending_cmd in ("open", "close")
+        had_pending_cmd = moves_next or (
             self._pending_cmd == "stop" and is_in_echo_window(self._echo_until, now)
         )
         if (
             position is None
             or (not self._advanced and not self._is_tilting)
         ) and self._handle_echo(message, now):
+            if reported_level is not None and not moves_next:
+                self._note_dim10_level(reported_level)
             self._publish_state()
             return
         if (
@@ -7843,10 +8172,40 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         ):
             self._last_stop_at = now
             self._stopped_event.set()
+            if reported_level is not None:
+                self._note_dim10_level(reported_level)
             self._finish_handle_event(promoted)
             return
+        stopped_level: int | None = None
+        if (
+            position is not None
+            and not self._is_tilting
+            and self._keeps_model_position(
+                position,
+                now,
+                closing=self._is_physically_closing()
+                # The level of the plain stop just before it, in the other order.
+                or (
+                    not from_cover_poll
+                    and self._closing_stopped_at is not None
+                    and now - self._closing_stopped_at <= self._echo_window
+                ),
+            )
+        ):
+            if not (self._attr_is_opening or self._attr_is_closing):
+                # At rest the level says nothing new, but its actuator's relay is open.
+                self._note_dim10_level(position)
+                self._clear_relay_hold()
+                self._clear_pulse_end()
+                self._finish_handle_event(promoted)
+                return
+            # The run has stopped, where the model says: the same as a plain *2*0*WHERE##.
+            stopped_level, position = position, None
         if position is not None:
-            previous_position = self._attr_current_cover_position
+            follows_model = self._follows_motion_model()
+            previous_position = (
+                self.current_cover_position if follows_model else self._attr_current_cover_position
+            )
             restored_level = self._restored_tilt_level
             self._restored_tilt_level = None
             was_tilting_on_entry = self._is_tilting
@@ -7855,11 +8214,30 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 # while a slat pulse is active: a pre-move Dim 10 frame whose level differs
                 # from the pre-restart height would otherwise cancel _stop_task and leave
                 # the motor running unstopped.
-                level_changed = previous_position is not None and position != previous_position
+                # A poll reply may be older than the pulse: it cannot end it.
+                beyond = not from_cover_poll and self._level_beyond_own_pulse(position, now)
+                before = self._pre_run_dim10_level if beyond else None
+                if (
+                    before is not None
+                    and not self._move_confirmed
+                    and self._tilt_pulse is not None
+                    and self._tilt_pulse.is_sent
+                    and 0 < position < 100
+                ):
+                    self._adopt_level_before_pulse(position, before)
+                    self._finish_handle_event(promoted)
+                    return
+                keeps_position = not beyond and self._keeps_model_position(position, now)
+                level_changed = beyond or (
+                    not keeps_position
+                    and previous_position is not None
+                    and position != previous_position
+                )
                 # A blind that follows a scope cover's pulse is stopped by the scope's stop frame.
                 stop_in_flight = self._tilt_stop_in_flight()
-                if not self._advanced and stop_in_flight and own_point:
+                if not self._advanced and stop_in_flight and own_point and not beyond:
                     self._apply_tilt_stop(now)
+                    self._note_dim10_level(position)
                     self._arm_stop_pair(now, ("dim10",))
                     self._attr_is_closed = (
                         self._attr_current_cover_position == 0
@@ -7870,6 +8248,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     return
                 if (
                     level_changed
+                    and not beyond
                     and previous_position is not None  # (narrowing for the type checker)
                     and stop_in_flight
                     and (position > previous_position) == (self._tilt_direction == "open")
@@ -7883,7 +8262,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 elif (
                     level_changed
                     and previous_position is not None
-                    and not self._level_change_is_own_pulse(now, previous_position, position)
+                    and (
+                        beyond
+                        or not self._level_change_is_own_pulse(now, previous_position, position)
+                    )
                 ):
                     # External movement took over the motor during a slat pulse (#868).
                     # If the queued reversal has not committed yet, withdraw it while
@@ -7901,13 +8283,23 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     # Routine status/poll reply during a slat pulse: update position
                     # but preserve active pulse state and auto-stop task.
                     self._rebase_restored_tilt(position, restored_level)
+                    if keeps_position:
+                        self._learn_pre_pulse_level(position)
+                        self._finish_handle_event(promoted)
+                        return
                     if level_changed:
                         self._clear_pulse_end()  # that pulse's level has come: the next one is not its own
                     if not self._strategy.assumed_state:
+                        if follows_model:
+                            self._confirm_dim10_level(position)
                         self._attr_current_cover_position = position
                         if not self._advanced:
                             self._start_position = position
-                            if not self._calibrating and self._calibration is None:
+                            if (
+                                not self._calibrating
+                                and self._calibration is None
+                                and self._level_resets_drift(position)
+                            ):
                                 self._position_drift_bound = 0.0
                     if (is_closed := getattr(message, "is_closed", None)) is not None:
                         self._attr_is_closed = bool(is_closed)
@@ -7915,9 +8307,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         self._attr_is_closed = position == 0
                     self._finish_handle_event(promoted)
                     return
+                if beyond:
+                    self._last_dim10_level = before  # the slats turn the way the level went
 
             if previous_position is None and restored_level is not None:
                 previous_position = restored_level
+            # A model's height is no level: what moved shows against the level before,
+            # beyond the difference that still is the same resting place.
+            tilt_reference, tilt_tolerance = previous_position, 0
+            if follows_model and self._last_dim10_level is not None:
+                tilt_reference, tilt_tolerance = self._last_dim10_level, DIM10_REST_TOLERANCE
             was_opening = bool(self._attr_is_opening)
             was_closing = bool(self._attr_is_closing)
             raw_stop_where = getattr(message, "where", None)
@@ -7935,8 +8334,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 and (own_point if self.scope is None else stop_where == self._full_where)
                 and self._pre_move_stop_gen == self._run_generation
             )
-            if not self._strategy.assumed_state and self._motion.model is not None:
-                self._motion.confirm(position)
+            if follows_model:
+                self._confirm_dim10_level(position)
             self._stop_live_refresh()
             self._cancel_stop_task()
             self._end_echo_window()
@@ -7959,7 +8358,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if not self._strategy.assumed_state:
                     self._start_position = position
                     if not self._calibrating and self._calibration is None:
-                        self._position_drift_bound = 0.0
+                        self._position_drift_bound = (
+                            0.0 if self._level_resets_drift(position) else None
+                        )
                 self._move_written = None
                 self._run_start_position = None
                 self._run_start_tilt = None
@@ -7977,11 +8378,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             if self._slat_tilt and not self._is_tilting:
                 if was_opening or was_closing:
                     self._turn_slats_for_run(now, self._run_started_at, was_opening, was_closing)
-                elif position != previous_position and previous_position is not None:
+                elif tilt_reference is not None and abs(position - tilt_reference) > tilt_tolerance:
                     # External position jump / level change without prior movement frames (#868).
                     # Downward movement closes slats, upward movement opens slats. The level
                     # our own slat pulse left behind is not one: the angle stays as timed.
-                    self._apply_stopped_tilt_change(now, previous_position, position)
+                    self._apply_stopped_tilt_change(now, tilt_reference, position)
                 elif (
                     position != previous_position
                     and position in (0, 100)
@@ -8002,6 +8403,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._last_stop_at = now
                 self._ran_since_start = True
                 self._stopped_event.set()
+                if follows_model:
+                    # Its *2*0*WHERE## companion is the same stop, not another one.
+                    self._arm_stop_pair(now, ("dim10",))
                 if self._run_started_at is not None:
                     self._last_run = {
                         "seconds": round(max(0.0, now - self._run_started_at), 2),
@@ -8198,7 +8602,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._run_generation += 1
                 self._last_stop_at = now
                 self._stopped_event.set()
-                self._abort_motion()
+                self._abort_motion(stop_motion_at=now)
+                if stopped_level is not None:
+                    self._settle_rest_level(stopped_level)
+                    self._arm_stop_pair(now, ("dim10",))
                 return
             if (
                 not is_translation
@@ -8300,6 +8707,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         scope_where=msg_where if (is_general and msg_where) else None
                     )
                 self._freeze_position(stop_at, end_stop_tolerance=end_stop_tolerance)
+                if stopped_level is not None:
+                    self._note_dim10_level(stopped_level)
+                    self._arm_stop_pair(now, ("dim10",))
+                elif was_closing and own_point and not is_translation:
+                    self._closing_stopped_at = now
                 if stop_ctx is not None:
                     self._pending_stop_context = stop_ctx
                     self._pending_cmd = "stop"
@@ -8334,7 +8746,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     )
             self._attr_is_opening = False
             self._attr_is_closing = False
-            if (is_closed := getattr(message, "is_closed", None)) is not None:
+            if stopped_level is None and (is_closed := getattr(message, "is_closed", None)) is not None:
                 self._attr_is_closed = bool(is_closed)
             elif self._attr_current_cover_position is not None:
                 self._attr_is_closed = self._closed_for_current_position()

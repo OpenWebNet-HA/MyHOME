@@ -276,6 +276,11 @@ END_STOP_TOLERANCE: float = 0.5
 SEGMENT_STOP_DRIFT: float = 0.5
 SEGMENT_TRAVEL_DRIFT_FACTOR: float = 0.15
 
+# Largest change of an actuator's stopped Dimension 10 level that still is the same
+# resting place (#1178): a chosen allowance for a whole-percent level, not a measured
+# jitter. A larger change is a movement Home Assistant did not see.
+DIM10_REST_TOLERANCE: int = 2
+
 
 def quantize_position_delta(
     curr_pos: int | None,

@@ -104,6 +104,43 @@ already passed results in an immediate Stop request. The estimate continues
 until Stop is actually written, including queue delay, rather than snapping to
 the requested percentage.
 
+An actuator's stopped `Dimension 10` level is linear motor time on the actuator's
+own clock, not height, so an intermediate one (`1..99`) never replaces a known
+model position ([#1178](https://github.com/OpenWebNet-HA/MyHOME/issues/1178)).
+While the cover moves it is a plain Stop. At rest the first level after a run is
+kept as the reference that goes with the model position (`last_dim10_level` in the
+restore record, not a state attribute). A later level within 2 % of it changes
+nothing; a larger difference is a movement Home Assistant did not see, and that
+level is adopted. A record saved before `v2.1.2` has no reference: at a fully closed
+or fully open position it is taken as `0` or `100`, otherwise the first level sets it.
+A full run that settles on its timer, or on the late Stop of a scope move, sets it to
+its end as well. On Venetian blinds the slats turn the way the level went.
+A command that never moved the motor puts the earlier reference back. The level that
+proves it came to nothing (`SHUTTER_INFO = 14`, the reply to the status request after
+the echo window, or a Stop in the echo window without a motor start) is compared with
+that reference at once, so an earlier unseen movement does not wait for another report.
+
+The actuator counts a slat pulse as travel too. A stopped level during the pulse, or the
+first one after it, belongs to the pulse when it lies between the reference and the
+pulse's own motor time since its write, as a share of the travel time, in its direction
+(2 % either way). It then only becomes the new reference. Any other level is another
+movement ([#868](https://github.com/OpenWebNet-HA/MyHOME/issues/868)): it ends the pulse
+and is adopted. Before the pulse's motor has started, an intermediate one changes the
+height only and the automatic Stop stays armed. A pulse without a reference takes the
+first stopped level reported under it, such as the one of the gateway's pre-move Stop or
+of the pulse it replaced.
+
+`100` confirms the open end. `0` confirms the closed end, unless the model has open
+slats on the sill, the reference did not change, and the motor was not closing. With
+actuator lock tracking only a confirmed closing run counts, not a requested one. The
+Stop and its level may arrive in either order within the echo window.
+
+A reversal that does not start ends the earlier run at the time of the Stop, lock or
+refusal (`SHUTTER_INFO = 14`, also with the unknown level `255`), or when the status
+request after the echo window stays unanswered. A reversal that never reached the
+bus, or was refused while the motor still ran, leaves the earlier run in progress
+with its original anchor and end-of-run timer.
+
 After first enabling geometry or restarting HA, a saved integer percentage does
 not establish the hidden slat state. Intermediate position requests are refused
 with an actionable message until a complete opening/closing run establishes an
