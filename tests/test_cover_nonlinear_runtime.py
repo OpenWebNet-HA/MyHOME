@@ -114,10 +114,21 @@ async def test_runtime_stop_and_reversal_inside_slats_and_external_status(hass, 
     with patch('custom_components.myhome.cover.time.monotonic', return_value=100.5):
         cover.handle_event(OWNMessage.parse('*2*0*11##'))
         assert cover._motion.position.slats == pytest.approx(0.25)
-    # A genuine position report supplies an explicit state even for a timed cover.
-    event = OWNMessage.parse('*2*0*11##')
-    with patch.object(type(event), 'current_position', new_callable=lambda: property(lambda _: 75)):
-        cover.handle_event(event)
+    # A stopped level is counted by the actuator's own linear clock (#1178): the first one after a
+    # run only says which level goes with the calibrated position, and a poll repeats it.
+    for level in (75, 75, 77):
+        cover.handle_event(OWNMessage.parse(f'*#2*11*10*10*{level}*001*0##'))
+        assert cover.current_cover_position == 0 and not cover.is_closed
+        assert cover._motion.position.slats == pytest.approx(0.25)
+    # Another level without a run between them is a movement nobody relayed: it is adopted, as an
+    # end is, and as any level is while the position is unknown.
+    for level in (0, 75, 100, 0):
+        cover.handle_event(OWNMessage.parse(f'*#2*11*10*10*{level}*001*0##'))
+        assert cover._motion.position == MotionPosition.at_height(level / 100)
+        assert cover.current_cover_position == level and cover.is_closed is (level == 0)
+    cover._motion.position = None
+    cover.handle_event(OWNMessage.parse('*#2*11*10*10*75*001*0##'))
+    assert cover._motion.position == MotionPosition.at_height(0.75)
     assert cover.current_cover_position == 75
 
 
