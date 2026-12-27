@@ -1305,6 +1305,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     _manual_timing_failsafe_unsub: CALLBACK_TYPE | None = None
     _manual_timing_owner: object | None = None
     _echo_stop_position: int | None = None
+    _echo_awaiting_run_level: bool = False
     _stop_pair_until: float | None = None
     _stop_pair_translation_seen: bool = False
     # True while this entity is removed/unloading; reset on re-add (unlike _has_been_removed,
@@ -2688,6 +2689,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._stop_translation_seen = False
         self._echo_stop_at = None
         self._echo_stop_position = None
+        self._echo_awaiting_run_level = False
 
     def _track_write(self, written) -> None:  # type: ignore
         """Anchor the echo window (and the clock) on the real write time."""
@@ -2798,6 +2800,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._stop_translation_seen = False
         self._echo_stop_at = None
         self._echo_stop_position = None
+        self._echo_awaiting_run_level = False
 
     def _tracks_own_live_refresh(self) -> bool:
         """Whether this entity runs its own 1 s position-refresh ticker during a timed run."""
@@ -7271,11 +7274,25 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Reconcile a panel cover's height with the level of a command that was not executed."""
         if getattr(message, "is_opening", False) or getattr(message, "is_closing", False):
             return  # The level an earlier run, still in progress, started from.
-        if self._keeps_model_position(level, time.monotonic(), closing=closing):
+        now = time.monotonic()
+        if self._keeps_model_position(level, now, closing=closing):
             self._note_dim10_level(level)
             self._settle_at_model_position()
         else:
-            self._adopt_missed_level(level, self._last_dim10_level)
+            before, pulse = self._last_dim10_level, self._pulse_levels
+            if before is None:
+                if pulse is not None:
+                    if not pulse[1] <= level <= pulse[2]:
+                        self._cancel_tilt_followup(invalidate=True)
+                        before = pulse[0]
+                elif level in (0, 100) and (position := self._motion.sample(now)) is not None:
+                    # Without a reference level, only a physical end is on the model's scale.
+                    height = round(position.height * 100)
+                    if abs(level - height) > DIM10_REST_TOLERANCE:
+                        self._cancel_tilt_followup(invalidate=True)
+                        before = height
+            self._adopt_missed_level(level, before)
+        self._clear_pulse_end()  # A pulse claims only one stopped level, even at an end.
 
     def _apply_unconfirmed_level(
         self, message: OWNMessage, *, pre_move: bool = False, closing: bool = False
@@ -7614,6 +7631,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         # ended the run that the command is to replace.
                         self._motion.stop(now)
                         self._motion.prepare(pending)
+                        # The level may follow the plain STOP. Keep it if the replacement fails.
+                        self._echo_awaiting_run_level = (
+                            self._follows_motion_model()
+                            and self._motion.position is not None
+                            and not self._run_had_gap
+                        )
                         self._attr_current_cover_position = self._start_position = (
                             self.current_cover_position
                         )
@@ -7631,6 +7654,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                             and getattr(message, "is_position_unknown", False) is not True
                         ):
                             self._echo_stop_position = raw_pos
+                            if self._echo_awaiting_run_level and self._is_own_point_message(message):
+                                self._echo_awaiting_run_level = False
+                                # An end can confirm the height on the next report.
+                                if 0 < raw_pos < 100 and self._pre_run_dim10_level is None:
+                                    self._pre_run_dim10_level = raw_pos
                         self._arm_echo_stop_timer(now)
                 LOGGER.debug("%s Ignoring stop echo for %s.", self._gateway_handler.log_id, self._full_where)
                 return True

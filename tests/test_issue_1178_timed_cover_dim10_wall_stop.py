@@ -30,6 +30,7 @@ from custom_components.myhome.cover_motion import (
     END_SETTLE_MARGIN,
     CoverMotionModel,
     MotionPosition,
+    resolve_tilt_geometry,
 )
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from tests.test_issue_1043_timed_cover_dim10_echo import (
@@ -1441,7 +1442,12 @@ _GATEWAYS = ["MH201", "MH202", "MyHomeServer1"]
 
 
 def _blind(
-    hass: HomeAssistant, covers: list[MyHOMECover], gateway: str, *, tilt: int, reference: int | None = 62
+    hass: HomeAssistant,
+    covers: list[MyHOMECover],
+    gateway: str,
+    *,
+    tilt: int | None,
+    reference: int | None = 62,
 ) -> MyHOMECover:
     """A Venetian blind at 49 %, 2 s of slats, whose actuator reported ``reference`` there."""
     cover = _calibrated(hass, covers, MotionPosition.at_height(0.49), slat_tilt=True)
@@ -1458,7 +1464,7 @@ def _blind(
 async def _turn_slats(
     cover: MyHOMECover,
     clock: _Clock,
-    target: int,
+    target: int | None,
     *,
     wait: float = 5.0,
     pre_move: int = 62,
@@ -1466,7 +1472,10 @@ async def _turn_slats(
 ) -> None:
     """Start a slat pulse and relay what the gateway relays up to the motor start."""
     clock.now += wait
-    await cover.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: target})
+    if target is None:
+        await cover.async_open_cover_tilt()
+    else:
+        await cover.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: target})
     opening = cover._tilt_direction == "open"
     await _write(cover, clock)
     if cover._gateway_emits_pre_move_stop():
@@ -1520,6 +1529,123 @@ async def test_level_jump_during_a_slat_pulse_is_another_movement(
     cover.handle_event(_level(level))
     _assert_at(cover, level)
     assert cover.current_cover_tilt_position == 0
+
+
+@pytest.mark.parametrize(
+    ("tilt", "reference", "level", "expected"),
+    [
+        (0, 62, 0, 0),
+        (100, 62, 100, 100),
+        (0, 96, 100, 25),
+        (100, 4, 0, 75),
+        (0, 1, 0, 25),
+        (100, 99, 100, 75),
+    ],
+)
+async def test_pre_move_pulse_claims_only_its_own_end_level(
+    hass: HomeAssistant,
+    clock: _Clock,
+    covers: list[MyHOMECover],
+    tilt: int,
+    reference: int,
+    level: int,
+    expected: int,
+) -> None:
+    """A second stopped level ends the pulse. Only an unexplained jump turns the slats."""
+    cover = _blind(hass, covers, "MyHomeServer1", tilt=tilt, reference=reference)
+    await _turn_slats(cover, clock, 50, pre_move=reference)
+    clock.now += 0.5
+    seq = cover._tilt_request_seq
+    cover.handle_event(_level(level))
+    _assert_at(cover, level)
+    assert cover.current_cover_tilt_position == expected
+    assert cover._last_dim10_level == level
+    assert cover._pulse_levels is None and cover._pulse_ended_at is None
+    assert (cover._tilt_request_seq != seq) is (expected == level)
+    assert cover._stop_pair_seen == {"dim10"}
+    clock.now += 0.013
+    cover.handle_event(_parse_event(STOP_PLAIN))
+    assert cover._stop_pair_until is None
+    clock.now += 0.1
+    cover.handle_event(_level(20 if level == 0 else 80))
+    assert cover.current_cover_tilt_position == 100 - level
+
+
+@pytest.mark.parametrize(
+    ("height", "tilt", "level", "expected"),
+    [(0.49, 0, 0, 0), (0.49, 100, 100, 100), (0.0, 0, 0, 25)],
+)
+async def test_pulse_with_unknown_pre_move_level_uses_height_only_at_an_end(
+    hass: HomeAssistant,
+    clock: _Clock,
+    covers: list[MyHOMECover],
+    height: float,
+    tilt: int,
+    level: int,
+    expected: int,
+) -> None:
+    """Without a reference, a distant end proves travel but the end we started at does not."""
+    cover = _blind(hass, covers, "MyHomeServer1", tilt=tilt, reference=None)
+    _rest_at(cover, MotionPosition.at_height(height))
+    await _turn_slats(cover, clock, 50, pre_move=255)
+    clock.now += 0.5
+    seq = cover._tilt_request_seq
+    assert cover._pre_run_dim10_level is None
+    cover.handle_event(_level(level))
+    _assert_at(cover, level)
+    assert cover.current_cover_tilt_position == expected
+    assert cover._last_dim10_level == level
+    assert cover._pulse_ended_at is None
+    assert (cover._tilt_request_seq != seq) is (height != 0)
+
+
+@pytest.mark.parametrize(("tilt", "level"), [(0, 100), (100, 0)])
+async def test_unconfirmed_pulse_yields_to_an_end_level(
+    hass: HomeAssistant, clock: _Clock, covers: list[MyHOMECover], tilt: int, level: int
+) -> None:
+    """A distinct end after the pre-move level can interrupt a pulse before its start echo."""
+    cover = _blind(hass, covers, "MyHomeServer1", tilt=tilt)
+    await _turn_slats(cover, clock, 50, start=False)
+    clock.now += 0.5
+    cover.handle_event(_level(level))
+    _assert_at(cover, level)
+    assert cover.current_cover_tilt_position == level
+    assert cover._last_dim10_level == level
+    assert cover._pulse_ended_at is None and cover._stop_task is None
+
+
+async def test_unfinished_homing_pulse_at_its_own_end_keeps_unknown_tilt(
+    hass: HomeAssistant, clock: _Clock, covers: list[MyHOMECover]
+) -> None:
+    """The actuator can count down to 0 before the slats finish homing."""
+    cover = _blind(hass, covers, "MyHomeServer1", tilt=None, reference=4)
+    _rest_at(cover, MotionPosition.at_height(0.05))
+    cover._tilt_geometry = resolve_tilt_geometry(tilt_start_angle=-90, tilt_end_angle=90)
+    await _turn_slats(cover, clock, None, pre_move=4)
+    assert cover._tilt_direction == "close" and cover._tilt_target_position == 0
+    clock.now += 0.8
+    seq = cover._tilt_request_seq
+    cover.handle_event(_level(0))
+    _assert_at(cover, 0)
+    assert cover.current_cover_tilt_position is None
+    assert cover._tilt_request_seq == seq
+    assert cover._pulse_ended_at is None
+
+
+async def test_pulse_at_unknown_height_adopts_its_level_without_turning_slats(
+    hass: HomeAssistant, clock: _Clock, covers: list[MyHOMECover]
+) -> None:
+    """The pre-move level is enough to recognize the pulse even without a modeled height."""
+    cover = _blind(hass, covers, "MyHomeServer1", tilt=0, reference=None)
+    _rest_at(cover, None)
+    await _turn_slats(cover, clock, 50, pre_move=62)
+    clock.now += 0.8
+    seq = cover._tilt_request_seq
+    cover.handle_event(_level(66))
+    _assert_at(cover, 66)
+    assert cover.current_cover_tilt_position == 40
+    assert cover._tilt_request_seq == seq
+    assert cover._pulse_ended_at is None
 
 
 @pytest.mark.parametrize("gateway", _GATEWAYS)
@@ -2323,6 +2449,77 @@ async def test_wall_stop_while_a_command_is_queued_ends_the_earlier_run(
     await cover.async_stop_cover()
     await _write(cover, clock)
     _assert_at(cover, 45)
+
+
+@pytest.mark.parametrize("failure", ["write", "lock", "probe", "expiry"])
+@pytest.mark.parametrize("plain_first", [False, True])
+async def test_queued_command_abort_keeps_the_wall_stops_level(
+    hass: HomeAssistant, clock: _Clock, covers: list[MyHOMECover], failure: str, plain_first: bool
+) -> None:
+    """An offline movement can precede the very first poll after the replacement failed."""
+    cover = _calibrated(hass, covers, MotionPosition(0, 0), lock_tracking=True)
+    start = _run_up(cover, clock)
+    clock.now = start + 5.0
+    await cover.async_set_cover_position(**{ATTR_POSITION: 45})
+    clock.now = start + 5.4
+    frames = [_level(26), _parse_event(STOP_PLAIN)]
+    for frame in reversed(frames) if plain_first else frames:
+        cover.handle_event(frame)
+        clock.now += 0.013
+    if failure == "write":
+        await _write(cover, clock, OSError("connection lost"))
+        await asyncio.sleep(0)
+    elif failure == "lock":
+        cover.handle_actuator_lock(True)
+    else:
+        # A second target opens a fresh window without the STOP. Only that one probes.
+        if failure == "probe":
+            await cover.async_set_cover_position(**{ATTR_POSITION: 55})
+        reply: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        reply.set_result(clock.now)
+        probe = AsyncMock(return_value=reply)
+        cover._gateway_handler.send_status_request = probe  # type: ignore[method-assign]
+        stop = cover._stop_task
+        assert stop is not None
+        cover._gateway_handler.deliveries[-1][1].set_result(clock.now)  # type: ignore[attr-defined]
+        clock.now += ECHO_WINDOW + 0.1
+        await asyncio.wait_for(stop, timeout=3.0)
+        assert probe.await_count == int(failure == "probe")
+    _assert_at(cover, 6)
+    assert cover._last_dim10_level == 26
+    clock.now += 60.0
+    cover.handle_event(_level(80))
+    _assert_at(cover, 80)
+
+
+@pytest.mark.parametrize(
+    ("run", "level", "expected"),
+    [("idle", 26, 49), ("gap", 26, 26), ("wall", 102, 100), ("wall", 252, 0)],
+)
+async def test_queued_command_does_not_seed_an_unreliable_level(
+    hass: HomeAssistant,
+    clock: _Clock,
+    covers: list[MyHOMECover],
+    run: str,
+    level: int,
+    expected: int,
+) -> None:
+    """Neither an idle echo, a session gap nor a physical end supplies an intermediate reference."""
+    cover = _calibrated(hass, covers, MotionPosition.at_height(0.49), lock_tracking=True)
+    if run != "idle":
+        _rest_at(cover, MotionPosition(0, 0))
+        clock.now = _run_up(cover, clock) + 5.0
+        if run == "gap":
+            cover._gateway_handler.event_connections = 2  # type: ignore[attr-defined]
+    await cover.async_open_cover()
+    clock.now += 0.4
+    cover.handle_event(_level(level))
+    await _write(cover, clock, OSError("connection lost"))
+    await asyncio.sleep(0)
+    assert cover._last_dim10_level is None
+    clock.now += 60.0
+    cover.handle_event(_level(level))
+    _assert_at(cover, expected)
 
 
 # ── An actuator clock that ends before the shutter does ─────────────────────
