@@ -34,28 +34,78 @@ From **Home Assistant 2026.11** on, HACS is integrated directly into Home Assist
 
 ---
 
+## Migrating Safely to Marketplace (Without Losing Configuration)
+
+> [!CAUTION]
+> **Never delete your MyHOME integration entry under *Settings → Devices & services*, and never click *Delete and uninstall* in Marketplace!**
+> Deleting the integration entry — or choosing **Delete and uninstall** in Marketplace's *"still set up"* dialog — wipes all configured gateways, devices, entities, cover calibrations, and entity history.
+
+### From a Manual ZIP Install (e.g. `2.0.0`, `2.1.x`) to Marketplace (`2026.11+`)
+
+You do **not** need to update manually first, delete `/config/custom_components/myhome/`, or restart Home Assistant with the integration folder missing:
+
+1. Create a full Home Assistant backup (**Settings → System → Backups**).
+2. Keep your existing **MyHOME** integration entry untouched under **Settings → Devices & services**.
+3. Open **Settings → Marketplace**, search for **MyHOME** (`OpenWebNet-HA/MyHOME`) — or click the one-click badge in **Option 1** above — and select **Install**.
+   - Because an untracked manual ZIP folder is not owned by another Marketplace repository, Marketplace automatically backs up `/config/custom_components/myhome/`, extracts the latest release cleanly in place, registers `OpenWebNet-HA/MyHOME`, and creates its `update` entity.
+4. Restart Home Assistant (**Settings → System → Restart**). All configured gateways, devices, entities, cover calibrations, and history stay intact.
+
+#### Verifying Automatic Future Marketplace Updates
+
+After restarting, confirm future updates will flow automatically:
+
+- **Marketplace status:** Open **Settings → Marketplace → MyHOME** (`OpenWebNet-HA/MyHOME`) and verify it shows as **Installed**.
+- **Update entity:** Open **Settings → Devices & services → Marketplace** and verify the **MyHOME** service has an active `update` entity (new releases appear automatically under **Settings → System → Updates**; turn on the **Pre-release** switch on that device if you also want beta releases).
+- **No leftover custom repository URLs:** Open **Settings → Marketplace → `⋮` → Custom repositories** and remove any old custom `MyHOME` or fork link if present.
+
+> [!TIP]
+> Once Marketplace manages **MyHOME**, install future updates through **Settings → System → Updates** or **Settings → Marketplace** (and switch versions via **MyHOME → `⋮` → Install another version**). Avoid manually overwriting `/config/custom_components/myhome/` on top of a Marketplace-managed install unless temporarily testing a specific build, because Marketplace only updates its tracked `installed_version` when installs run through Marketplace.
+
+### From a Personal Fork (e.g. `GreenGrassBlueOcean/MyHOME` or `anotherjulien/MyHOME`)
+
+- **Home Assistant `2026.11+` (Marketplace):**
+    - If the fork was only added as a custom link *(not installed)*, open **Settings → Marketplace → `⋮` → Custom repositories**, remove the fork link, and install **`OpenWebNet-HA/MyHOME`** from the default catalog.
+    - If the fork is already marked **Installed** in Marketplace, Marketplace locks `/config/custom_components/myhome/` to that fork and blocks uninstalling while gateway entries exist. **Do not** click **Delete and uninstall** — update `/config/custom_components/myhome/` in place using **Option 2** below instead.
+- **Home Assistant `2026.8 – 2026.10` (HACS):**
+    1. Open the fork in **HACS** → `⋮` → **Remove**, and select **Ignore** on the *"configured"* warning (removes files on disk only, leaving your integration entry untouched).
+    2. Open **HACS → `⋮` → Custom repositories** and delete the old fork URL.
+    3. Immediately download **`OpenWebNet-HA/MyHOME`** in HACS **before** restarting Home Assistant.
+    4. Restart Home Assistant (**Settings → System → Restart**).
+
+---
+
 ## Option 2: Terminal & SSH or Manual ZIP Archive
+
+For any published release tag `<VERSION>` listed on [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) (**without** a leading `v` — for example `2.1.1`, `2.0.4`, or `2.1.0b1`), the direct archive URL follows the general formula:
+
+```text
+https://github.com/OpenWebNet-HA/MyHOME/releases/download/<VERSION>/myhome.zip
+```
 
 ### ⚡ 1-Click Terminal Command (Home Assistant Terminal & SSH)
 
 If you have the **Terminal & SSH** add-on installed (or connect via SSH), paste this command directly into your terminal:
 
 ```bash
-# Set target release version (check https://github.com/OpenWebNet-HA/MyHOME/releases)
+# Replace with any release tag from https://github.com/OpenWebNet-HA/MyHOME/releases
+# (no leading "v", e.g. 2.1.1, 2.0.4, or 2.1.0b1)
 TAG="2.1.2"
 
-# Download, extract cleanly, verify, and restart Home Assistant
+# Download, verify archive, extract cleanly, verify version, and restart Home Assistant
 mkdir -p /config/custom_components && cd /config/custom_components && \
 wget -O myhome.zip "https://github.com/OpenWebNet-HA/MyHOME/releases/download/${TAG}/myhome.zip" && \
+unzip -tq myhome.zip && \
 rm -rf myhome && \
 unzip -q myhome.zip -d myhome && \
-rm myhome.zip && \
+rm -f myhome.zip && \
 grep '"version"' myhome/manifest.json && \
 ha core restart
 ```
 
 > [!NOTE]
-> Replace `TAG="2.1.2"` with any other published release tag from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) if you need a specific version.
+> - Replace `TAG="2.1.2"` with any other published release tag from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) **without** a leading `v` (for example `2.1.1`, `2.0.4`, or `2.1.0b1`) to install, pin, or roll back to a specific version.
+> - On **Home Assistant Container / Core** installations without the `ha` CLI, omit the final `&& ha core restart` and restart via **Settings → System → Restart**.
+> - If you want automatic updates via Marketplace after installing manually, follow [Migrating Safely to Marketplace (Without Losing Configuration)](#migrating-safely-to-marketplace-without-losing-configuration) above.
 
 ---
 
