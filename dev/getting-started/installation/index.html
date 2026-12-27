@@ -2738,15 +2738,17 @@ Deleting the integration entry — or choosing <strong>Delete and uninstall</str
 <ol>
 <li>Create a full Home Assistant backup (<strong>Settings → System → Backups</strong>).</li>
 <li>Keep your existing <strong>MyHOME</strong> integration entry untouched under <strong>Settings → Devices &amp; services</strong>.</li>
-<li>Open <strong>Settings → Marketplace</strong>, search for <strong>MyHOME</strong> (<code>OpenWebNet-HA/MyHOME</code>) — or click the one-click badge in <strong>Option 1</strong> above — and select <strong>Install</strong>.</li>
+<li>Open <strong>Settings → Marketplace</strong>, search for <strong>MyHOME</strong> (<code>OpenWebNet-HA/MyHOME</code>) — or click the one-click badge in <strong>Option 1</strong> above — and select <strong>Install</strong>.<ul>
 <li>Because an untracked manual ZIP folder is not owned by another Marketplace repository, Marketplace automatically backs up <code>/config/custom_components/myhome/</code>, extracts the latest release cleanly in place, registers <code>OpenWebNet-HA/MyHOME</code>, and creates its <code>update</code> entity.</li>
+</ul>
+</li>
 <li>Restart Home Assistant (<strong>Settings → System → Restart</strong>). All configured gateways, devices, entities, cover calibrations, and history stay intact.</li>
 </ol>
 <h4 id="verifying-automatic-future-marketplace-updates">Verifying Automatic Future Marketplace Updates<a class="headerlink" href="#verifying-automatic-future-marketplace-updates" title="Permanent link">&para;</a></h4>
 <p>After restarting, confirm future updates will flow automatically:</p>
 <ul>
 <li><strong>Marketplace status:</strong> Open <strong>Settings → Marketplace → MyHOME</strong> (<code>OpenWebNet-HA/MyHOME</code>) and verify it shows as <strong>Installed</strong>.</li>
-<li><strong>Update entity:</strong> Open <strong>Settings → Devices &amp; services → Marketplace</strong> and verify the <strong>MyHOME</strong> service has an active <code>update</code> entity (new releases appear automatically under <strong>Settings → System → Updates</strong>; turn on the <strong>Pre-release</strong> switch on that device if you also want beta releases).</li>
+<li><strong>Update entity:</strong> Open <strong>Settings → Devices &amp; services → Marketplace</strong> and verify the <strong>MyHOME</strong> service has an active <code>update</code> entity (new releases appear automatically under <strong>Settings → System → Updates</strong>; to also receive beta releases, select <strong>Settings → Marketplace → MyHOME → <code>⋮</code> → Include pre-releases</strong>, or enable and turn on the <strong>Pre-release</strong> switch entity on that Marketplace device, which starts disabled by default on stable installs).</li>
 <li><strong>No leftover custom repository URLs:</strong> Open <strong>Settings → Marketplace → <code>⋮</code> → Custom repositories</strong> and remove any old custom <code>MyHOME</code> or fork link if present.</li>
 </ul>
 <div class="admonition tip">
