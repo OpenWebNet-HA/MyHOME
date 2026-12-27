@@ -47,7 +47,7 @@ You do **not** need to update manually first, delete `/config/custom_components/
 1. Create a full Home Assistant backup (**Settings → System → Backups**).
 2. Keep your existing **MyHOME** integration entry untouched under **Settings → Devices & services**.
 3. Open **Settings → Marketplace**, search for **MyHOME** (`OpenWebNet-HA/MyHOME`) — or click the one-click badge in **Option 1** above — and select **Install**.
-   - Because an untracked manual ZIP folder is not owned by another Marketplace repository, Marketplace automatically backs up `/config/custom_components/myhome/`, extracts the latest release cleanly in place, registers `OpenWebNet-HA/MyHOME`, and creates its `update` entity.
+    - Because an untracked manual ZIP folder is not owned by another Marketplace repository, Marketplace automatically backs up `/config/custom_components/myhome/`, extracts the latest release cleanly in place, registers `OpenWebNet-HA/MyHOME`, and creates its `update` entity.
 4. Restart Home Assistant (**Settings → System → Restart**). All configured gateways, devices, entities, cover calibrations, and history stay intact.
 
 #### Verifying Automatic Future Marketplace Updates
@@ -55,7 +55,7 @@ You do **not** need to update manually first, delete `/config/custom_components/
 After restarting, confirm future updates will flow automatically:
 
 - **Marketplace status:** Open **Settings → Marketplace → MyHOME** (`OpenWebNet-HA/MyHOME`) and verify it shows as **Installed**.
-- **Update entity:** Open **Settings → Devices & services → Marketplace** and verify the **MyHOME** service has an active `update` entity (new releases appear automatically under **Settings → System → Updates**; turn on the **Pre-release** switch on that device if you also want beta releases).
+- **Update entity:** Open **Settings → Devices & services → Marketplace** and verify the **MyHOME** service has an active `update` entity (new releases appear automatically under **Settings → System → Updates**; to also receive beta releases, select **Settings → Marketplace → MyHOME → `⋮` → Include pre-releases**, or enable and turn on the **Pre-release** switch entity on that Marketplace device, which starts disabled by default on stable installs).
 - **No leftover custom repository URLs:** Open **Settings → Marketplace → `⋮` → Custom repositories** and remove any old custom `MyHOME` or fork link if present.
 
 > [!TIP]
