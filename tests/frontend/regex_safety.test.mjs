@@ -47,12 +47,120 @@ function walkJsFiles(dir) {
   return out.sort();
 }
 
+function isIdentChar(ch) {
+  return (
+    (ch >= "A" && ch <= "Z") ||
+    (ch >= "a" && ch <= "z") ||
+    (ch >= "0" && ch <= "9") ||
+    ch === "_"
+  );
+}
+
+function isExportIdentChar(ch) {
+  return (
+    (ch >= "A" && ch <= "Z") ||
+    (ch >= "0" && ch <= "9") ||
+    ch === "_"
+  );
+}
+
+function isAsciiLower(ch) {
+  return ch >= "a" && ch <= "z";
+}
+
+function isWhitespace(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+/**
+ * Extract `const EXPORT_*_RE = /pattern/flags` declarations using a linear O(n)
+ * character-by-character scanner (zero regexes, no catastrophic backtracking).
+ */
 function extractNamedExportRegexes(source) {
   const map = new Map();
-  const declRe = /const\s+(EXPORT_[A-Z0-9_]+_RE)\s*=\s*\n?\s*\/((?:\\.|\[(?:\\.|[^\]])*\]|[^/\\\n])+)\/([a-z]*)/g;
-  for (const m of source.matchAll(declRe)) {
-    map.set(m[1], new RegExp(m[2], m[3]));
+  const len = source.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const idx = source.indexOf("const", pos);
+    if (idx === -1) break;
+    if (idx > 0 && isIdentChar(source[idx - 1])) {
+      pos = idx + 5;
+      continue;
+    }
+
+    let i = idx + 5;
+    if (i >= len || (source[i] !== " " && source[i] !== "\t")) {
+      pos = i;
+      continue;
+    }
+    while (i < len && (source[i] === " " || source[i] === "\t")) i++;
+
+    if (!source.startsWith("EXPORT_", i)) {
+      pos = i;
+      continue;
+    }
+
+    const nameStart = i;
+    while (i < len && isExportIdentChar(source[i])) i++;
+    const name = source.slice(nameStart, i);
+    if (!name.endsWith("_RE")) {
+      pos = i;
+      continue;
+    }
+
+    while (i < len && isWhitespace(source[i])) i++;
+    if (source[i] !== "=") {
+      pos = i;
+      continue;
+    }
+    i++;
+
+    while (i < len && isWhitespace(source[i])) i++;
+    if (source[i] !== "/") {
+      pos = i;
+      continue;
+    }
+    i++; // consume opening "/"
+
+    const bodyStart = i;
+    let escaped = false;
+    let inClass = false;
+    let bodyEnd = -1;
+
+    while (i < len) {
+      const ch = source[i];
+      if (ch === "\n" || ch === "\r") break;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (inClass) {
+        if (ch === "]") inClass = false;
+      } else if (ch === "[") {
+        inClass = true;
+      } else if (ch === "/") {
+        bodyEnd = i;
+        i++; // consume closing "/"
+        break;
+      }
+      i++;
+    }
+
+    if (bodyEnd === -1 || bodyEnd === bodyStart) {
+      pos = i;
+      continue;
+    }
+
+    const flagsStart = i;
+    while (i < len && isAsciiLower(source[i])) i++;
+    const pattern = source.slice(bodyStart, bodyEnd);
+    const flags = source.slice(flagsStart, i);
+
+    map.set(name, new RegExp(pattern, flags));
+    pos = i;
   }
+
   return map;
 }
 
