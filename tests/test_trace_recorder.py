@@ -2788,3 +2788,54 @@ async def test_cross_session_trace_directory_quota_prunes_oldest_completed(
     await recorder.async_stop()
 
 
+@pytest.mark.asyncio
+async def test_signed_receive_only_frames_preserved_while_dashed_mac_redacted(
+    hass: HomeAssistant,
+) -> None:
+    """Signed receive-only frames (WHO 8 PE-underflow & WHO 2 DIM 10) survive redaction even when digits match PINs."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="01TESTSIGNED00000000000001",
+        title="MH200 Plant",
+        unique_id="00:03:50:11:22:33",
+        data={
+            CONF_HOST: "192.0.2.10",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "4000",
+            CONF_PIN_CODE: "4096",
+            CONF_MAC: "00:03:50:11:22:33",
+        },
+    )
+    entry.add_to_hass(hass)
+    handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    rec = handler.trace_recorder
+    await rec.async_start(duration_hours=1.0, max_megabytes=5, redact=True)
+
+    signed_frames = (
+        ("*8*9#1#2*2-4000##", "8", "2-4000", "9#1#2", None),
+        ("*8*9#1#2*2-4000#2##", "8", "2-4000#2", "9#1#2", None),
+        ("*8*9#1#2*2-4096##", "8", "2-4096", "9#1#2", None),
+        ("*8*1#1#2#2-4000*10##", "8", "10", "1#1#2#2-4000", None),
+        ("*8*1#1#2#2-4000*14000##", "8", "14000", "1#1#2#2-4000", None),
+        ("*#2*12*10*10*-4000*001*0##", "2", "12", None, "10"),
+    )
+    for raw, *_ in signed_frames:
+        assert rec._scrub_raw(raw) == raw
+        rec.record_frame(channel="event", direction="rx", raw=raw)
+
+    # Dashed all-digit MACs remain redacted even if wrapped inside *...## or mixed with signed frames
+    assert "[REDACTED]" in rec._scrub_raw("*00-03-50-11-22-33##")
+    assert "00-03-50-11-22-33" not in rec._scrub_raw("*00-03-50-11-22-33##")
+    mixed = rec._scrub_raw("pw=4000 *8*9#1#2*2-4000## *00-03-50-11-22-33##")
+    assert "pw=[REDACTED]" in mixed
+    assert "*8*9#1#2*2-4000##" in mixed
+    assert "00-03-50-11-22-33" not in mixed
+
+    st = await rec.async_stop()
+    gz_file = Path(hass.config.path(TRACE_SUBDIR)) / st["current_file"]
+    recorded = [r for r in _read_gzip_jsonl(gz_file) if r["type"] == "frame"]
+    assert [
+        (f["raw"], f["who"], f["where"], f["what"], f["dimension"]) for f in recorded
+    ] == list(signed_frames)
+
+

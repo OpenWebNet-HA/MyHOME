@@ -1,8 +1,8 @@
 # OpenWebNet Protocol Conformance & Capability Matrix
 
 > **Authoritative Specification & Verification Baseline**  
-> *Last Updated: December 16, 2026*  
-> *Corpus Version: 2.1.0 (520 Fixtures, 22 Subsystem Files incl. OpenZigBee `#9`, 1,200+ Automated Conformance Assertions)*
+> *Last Updated: December 28, 2026*  
+> *Corpus Version: 2.1.2 (525 Fixtures, 22 Subsystem Files incl. OpenZigBee `#9`, 1,200+ Automated Conformance Assertions)*
 
 This document serves as the **verifiable truth** for OpenWebNet protocol conformance across the Home Assistant (`OpenWebNet-HA/MyHOME`) and Python protocol driver (`OpenWebNet-HA/OWNd`) ecosystem.
 
@@ -79,7 +79,7 @@ Sources for the examples changed in [OWNd#77](https://github.com/OpenWebNet-HA/O
 Any contributor or user can independently verify the conformance suite:
 
 ```bash
-# Run automated assertions against the 520-fixture golden corpus
+# Run automated assertions against the 525-fixture golden corpus
 python -m pytest tests/test_golden_conformance.py tests/test_golden_privacy.py
 
 # Run non-mutating schema, privacy & corpus.json sync validation

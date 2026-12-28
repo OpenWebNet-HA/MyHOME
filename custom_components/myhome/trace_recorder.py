@@ -73,7 +73,7 @@ _CAP_TRAILER_RESERVE_BYTES: int = 256
 _fchmod: Callable[[int, int], None] | None = getattr(os, "fchmod", None)
 
 _FRAME_TOKEN_RE = re.compile(r"\*(?:(?!##).)*?##", re.DOTALL)
-_ASCII_BUS_FRAME_RE = re.compile(r"^\*(?:(?!##)[0-9*#])+##$", re.ASCII)
+_ASCII_BUS_FRAME_RE = re.compile(r"^\*(?:(?!##)[0-9*#-])+##$", re.ASCII)
 _BARE_WHO_CODE_RE = re.compile(r"^(?:[0-9]{1,2}|10[0-9]{2})$", re.ASCII)
 _BARE_WHO_FRAME_RE = re.compile(r"^\*#([0-9]{1,2}|10[0-9]{2})##$", re.ASCII)
 _CANDIDATE_OPEN_SECRET_RE = re.compile(r"^\*#([0-9a-fA-F]+)##$", re.ASCII)
@@ -1159,9 +1159,9 @@ class BusTraceRecorder:
         frame_scrubbed = scrub_bus_frame(
             cleaned, secrets=self._auth_secret_tokens()
         )
-        if (
-            frame_scrubbed == "*#REDACTED##"
-            or _ASCII_BUS_FRAME_RE.fullmatch(frame_scrubbed) is not None
+        if frame_scrubbed == "*#REDACTED##" or (
+            _ASCII_BUS_FRAME_RE.fullmatch(frame_scrubbed) is not None
+            and _MAC_RE.search(frame_scrubbed) is None
         ):
             return frame_scrubbed
 
@@ -1171,7 +1171,10 @@ class BusTraceRecorder:
             if match.start() > pos:
                 parts.append(self._scrub_non_frame_text(frame_scrubbed[pos : match.start()]))
             tok = match.group(0)
-            if tok == "*#REDACTED##" or _ASCII_BUS_FRAME_RE.fullmatch(tok) is not None:
+            if tok == "*#REDACTED##" or (
+                _ASCII_BUS_FRAME_RE.fullmatch(tok) is not None
+                and _MAC_RE.search(tok) is None
+            ):
                 parts.append(tok)
             else:
                 parts.append(self._scrub_non_frame_text(tok))

@@ -288,6 +288,10 @@ test("_scrubExportFrame() scrubs WHO=5 PINs, WHO=13 IP/MAC/hostname/EUI-64, WHO=
     "*#13**27##",
     "*#13**27*#*#*1##",
     "*5*8*0##",
+    "*8*9#1#2*2-4000##",
+    "*8*9#1#2*2-4000#2##",
+    "*8*1#1#2#2-4000*10##",
+    "*#2*12*10*10*-4*001*0##",
   ]) {
     assert.equal(card._scrubExportFrame(safe), safe);
   }

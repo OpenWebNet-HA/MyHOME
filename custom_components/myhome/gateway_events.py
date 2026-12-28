@@ -1023,8 +1023,15 @@ class GatewayEventDispatcher:
             # across SCS interfaces (kind 7), and pager broadcasts (kind 14) from
             # libqtdevices TS10_1_0_23 must not, and a kind that cannot be read fails
             # closed. Older OWNd releases flag every WHAT 1 as an incoming call, so WHO 8
-            # never trusts the library's is_call / is_incoming_call.
-            is_who8_call = who == 8 and what == 1 and self._intercom_call_kind(message) in ENTRANCE_PANEL_KINDS
+            # never trusts the library's is_call / is_incoming_call. Receive-only legacy
+            # bt_vct PE-underflow events (e.g. *8*1#1#2#2-4000*10##) report raw SCS
+            # addresses outside 4000..4095 and must fail closed too.
+            is_who8_call = (
+                who == 8
+                and what == 1
+                and self._intercom_call_kind(message) in ENTRANCE_PANEL_KINDS
+                and getattr(message, "is_pe_underflow", False) is not True
+            )
             is_broadcast = getattr(message, "is_broadcast_call", who == 6 and what == 6 and str(where_val) == "4100")
             # WHO 6 WHAT 20 is not in the published WHO 6 table (WHAT 0, 6, 9, 10, 11, 12,
             # 18, 22) and no bus capture of it exists in this repository: unverified.

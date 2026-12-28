@@ -1032,6 +1032,10 @@ async def test_closed_queue_gets_no_more_probes(hass, refused):
         ("*#4*1*14*0200*3##", "0200", None),
         ("*#4*1*0*0210##", "0210", None),
         ("*#13**15*2##", "15", None),
+        # Signed receive-only frames (WHO 8 PE-underflow & WHO 2 DIM 10) stay intact even when digits match a PIN.
+        ("*8*9#1#2*2-4000##", "4000", None),
+        ("*8*1#1#2#2-4000*10##", "4000", None),
+        ("*#2*12*10*10*-4000*001*0##", "4000", None),
         # Where a credential can stand, scrub_bus_frame removes it.
         ("*#4321##", "4321", REDACTED),
         ("*#DEADBEEF##", "deadbeef", REDACTED),
