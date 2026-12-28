@@ -126,7 +126,7 @@ Both repositories enforce automated zero-tolerance quality gates:
 | **Statement Coverage** | **Strict 100.0%** (0 missing lines across all integration modules) | `pytest --cov --cov-report=term-missing` |
 | **Linting & Formatting** | **0 Ruff Violations** | `ruff check .` |
 | **Home Assistant Standards** | **Gold / Platinum Scale** | `scripts/verify_ha_standards.py` |
-| **Canonical Golden Corpus & Staged-Superset Sync** | **`MyHOME >= OWNd`** (520 schema-validated fixtures across 22 subsystem files including `who99_openzigbee.yaml`; 0 missing `OWNd` IDs, 0 divergent shared IDs, 0 raw-frame collisions, non-mutating `--check`) | `tools/golden/validate_corpus.py --check` & `scripts/sync_golden_corpus.py --check` |
+| **Canonical Golden Corpus & Staged-Superset Sync** | **`MyHOME >= OWNd`** (525 schema-validated fixtures across 22 subsystem files including `who99_openzigbee.yaml`; 0 missing `OWNd` IDs, 0 divergent shared IDs, 0 raw-frame collisions, non-mutating `--check`) | `tools/golden/validate_corpus.py --check` & `scripts/sync_golden_corpus.py --check` |
 | **Trace-to-Golden Structural Shape Ratchet** | **0 New Uncovered Trace Shapes** (every frame shape in the JSON traces under `tests/fixtures/` is covered by `tests/golden/corpus.json` or listed in a monotonically shrinking legacy baseline capped at 258 entries; Encyclopedia evidence is checked only with `--encyclopedia-evidence`) | `tools/golden/check_trace_shape_coverage.py` |
 | **Upstream Compatibility** | `dev`, `beta`, `stable` | `.github/workflows/ha-upstream-compat.yml` |
 

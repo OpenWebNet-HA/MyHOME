@@ -2826,10 +2826,32 @@ async def test_signed_receive_only_frames_preserved_while_dashed_mac_redacted(
     # Dashed all-digit MACs remain redacted even if wrapped inside *...## or mixed with signed frames
     assert "[REDACTED]" in rec._scrub_raw("*00-03-50-11-22-33##")
     assert "00-03-50-11-22-33" not in rec._scrub_raw("*00-03-50-11-22-33##")
+    assert "00-03-50-11-22-33" not in rec._scrub_raw("*1*00-03-50-11-22-33*11##")
     mixed = rec._scrub_raw("pw=4000 *8*9#1#2*2-4000## *00-03-50-11-22-33##")
     assert "pw=[REDACTED]" in mixed
     assert "*8*9#1#2*2-4000##" in mixed
     assert "00-03-50-11-22-33" not in mixed
+
+    # Single-field dashed tokens matching a configured secret remain redacted (never treated as signed frames)
+    entry_dashed_pw = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="01TESTSIGNED00000000000002",
+        title="MH200 Dashed Secret",
+        unique_id="00:03:50:11:22:34",
+        data={
+            CONF_HOST: "192.0.2.11",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "1234-5678",
+            CONF_PIN_CODE: "4000",
+            CONF_MAC: "00:03:50:11:22:34",
+        },
+    )
+    entry_dashed_pw.add_to_hass(hass)
+    rec_dashed = MyHOMEGatewayHandler(hass=hass, config_entry=entry_dashed_pw).trace_recorder
+    rec_dashed._redact = True
+    assert "1234-5678" not in rec_dashed._scrub_raw("*#1234-5678##")
+    assert "1234-5678" not in rec_dashed._scrub_raw("*1234-5678##")
+    assert rec_dashed._scrub_raw("*8*9#1#2*2-4000##") == "*8*9#1#2*2-4000##"
 
     st = await rec.async_stop()
     gz_file = Path(hass.config.path(TRACE_SUBDIR)) / st["current_file"]

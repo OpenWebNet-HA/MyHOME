@@ -295,6 +295,10 @@ test("_scrubExportFrame() scrubs WHO=5 PINs, WHO=13 IP/MAC/hostname/EUI-64, WHO=
   ]) {
     assert.equal(card._scrubExportFrame(safe), safe);
   }
+  assert.equal(
+    card._scrubExportFrame("*98*1234 *8*9#1#2*2-4000##"),
+    "*#REDACTED## *8*9#1#2*2-4000##"
+  );
   assert.equal(card._scrubExportFrame("  "), "");
 
   // WHO=5 alarm PINs (including leading-zero WHO)

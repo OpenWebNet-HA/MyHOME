@@ -1034,8 +1034,16 @@ async def test_closed_queue_gets_no_more_probes(hass, refused):
         ("*#13**15*2##", "15", None),
         # Signed receive-only frames (WHO 8 PE-underflow & WHO 2 DIM 10) stay intact even when digits match a PIN.
         ("*8*9#1#2*2-4000##", "4000", None),
+        ("*8*9#1#2*2-4000#2##", "4000", None),
         ("*8*1#1#2#2-4000*10##", "4000", None),
         ("*#2*12*10*10*-4000*001*0##", "4000", None),
+        # Single-field dashed secrets and 6-octet dashed/colon MACs must still be redacted.
+        ("*#1234-5678##", "1234-5678", REDACTED),
+        ("*1234-5678##", "1234-5678", REDACTED),
+        ("*00-03-50-11-22-33##", "", REDACTED),
+        ("*00-03-50-11-22-33##", "00-03-50-11-22-33", REDACTED),
+        ("*1*00-03-50-11-22-33*11##", "4000", REDACTED),
+        ("00:03:50:11:22:33", "", REDACTED),
         # Where a credential can stand, scrub_bus_frame removes it.
         ("*#4321##", "4321", REDACTED),
         ("*#DEADBEEF##", "deadbeef", REDACTED),

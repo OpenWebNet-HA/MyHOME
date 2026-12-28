@@ -73,7 +73,10 @@ _CAP_TRAILER_RESERVE_BYTES: int = 256
 _fchmod: Callable[[int, int], None] | None = getattr(os, "fchmod", None)
 
 _FRAME_TOKEN_RE = re.compile(r"\*(?:(?!##).)*?##", re.DOTALL)
-_ASCII_BUS_FRAME_RE = re.compile(r"^\*(?:(?!##)[0-9*#-])+##$", re.ASCII)
+_ASCII_BUS_FRAME_RE = re.compile(
+    r"^\*(?:(?:(?!##)[0-9*#])+|#?[0-9]+(?:\*(?:[0-9]|#(?!#))*(?:-[0-9]+(?:[0-9]|#(?!#))*)?){2,})##$",
+    re.ASCII,
+)
 _BARE_WHO_CODE_RE = re.compile(r"^(?:[0-9]{1,2}|10[0-9]{2})$", re.ASCII)
 _BARE_WHO_FRAME_RE = re.compile(r"^\*#([0-9]{1,2}|10[0-9]{2})##$", re.ASCII)
 _CANDIDATE_OPEN_SECRET_RE = re.compile(r"^\*#([0-9a-fA-F]+)##$", re.ASCII)

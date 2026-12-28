@@ -33,7 +33,8 @@ const WHO_CATALOG = {
 };
 
 const EXPORT_FRAME_TOKEN_RE = /\*(?:(?!##).)*?##/gs;
-const EXPORT_ASCII_BUS_FRAME_RE = /^\*(?:(?!##)[0-9*#-])+##$/;
+const EXPORT_ASCII_BUS_FRAME_RE =
+  /^\*(?:(?:(?!##)[0-9*#])+|#?[0-9]+(?:\*(?:[0-9]|#(?!#))*(?:-[0-9]+(?:[0-9]|#(?!#))*)?){2,})##$/;
 const EXPORT_AUTH_NEGOTIATION_RE = /^\*0*98\*[0-9*#]*##$/;
 const EXPORT_OPEN_AUTH_RE = /^\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{4,}|[0-9]{5,})##$/;
 const EXPORT_HMAC_PROOF_RE = /^\*#[0-9a-fA-F]{16,}(?:\*[0-9a-fA-F]{16,})+##$/;

@@ -35,7 +35,7 @@ from .discovery import Address
 from .frame_safety import ALL_EMULATED_GATEWAYS, _handler_model_key, resolve_effective_target
 from .gateway import MyHOMEGatewayHandler, _resolve_model_key
 from .gateway_sessions import _is_handler_stopping as _is_handler_stopping
-from .trace_recorder import _ASCII_BUS_FRAME_RE, scrub_bus_frame
+from .trace_recorder import _ASCII_BUS_FRAME_RE, _MAC_RE, scrub_bus_frame
 from .where_grammar import validate_standalone_zones
 
 # F455 firmware holds an unanswered WHO 18 read for 10 s, and a read that timed out pauses
@@ -187,7 +187,7 @@ def scrub_probe_reply(reply: object, secrets: tuple[str, ...]) -> str:
     Only other text is searched for the secrets themselves, if long enough to identify them.
     """
     raw = scrub_bus_frame(str(reply), secrets=secrets)
-    if _EUI64.search(raw):
+    if _EUI64.search(raw) or _MAC_RE.search(raw):
         return "*#REDACTED##"
     if raw == "*#REDACTED##" or _ASCII_BUS_FRAME_RE.fullmatch(raw) is not None:
         return raw
