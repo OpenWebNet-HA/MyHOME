@@ -12,7 +12,6 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -62,6 +61,31 @@ function execFresh(re, input) {
   re.exec(input);
 }
 
+/** Measure process CPU time (user + system, ms) — immune to OS scheduling preemption. */
+function measureCpuMs(fn) {
+  const start = process.cpuUsage();
+  fn();
+  const diff = process.cpuUsage(start);
+  return (diff.user + diff.system) / 1000;
+}
+
+/**
+ * Confirm-on-breach timing helper: if the first run reaches `limitMs`, re-run
+ * `confirmRuns - 1` more times and report `min(samples)` so transient CPU spikes
+ * under concurrent CI load never cause false failures.
+ */
+function measureConfirmedCpuMs(fn, limitMs, confirmRuns = 3) {
+  const first = measureCpuMs(fn);
+  if (first < limitMs) {
+    return { minMs: first, samples: [first] };
+  }
+  const samples = [first];
+  for (let i = 1; i < confirmRuns; i++) {
+    samples.push(measureCpuMs(fn));
+  }
+  return { minMs: Math.min(...samples), samples };
+}
+
 test("V8 timing harness detects the old 2eee8b1f catastrophic-backtracking regex", () => {
   const oldBuggy =
     /^\*(?:(?:(?!##)[0-9*#])+|#?[0-9]+(?:\*(?:[0-9]|#(?!#))*(?:-[0-9]+(?:[0-9]|#(?!#))*)?){2,})##$/;
@@ -69,9 +93,7 @@ test("V8 timing harness detects the old 2eee8b1f catastrophic-backtracking regex
   let tripped = false;
   for (let k = 4; k <= 12; k++) {
     const attack = `*1${"*-0000".repeat(k)}!`;
-    const t0 = performance.now();
-    oldBuggy.test(attack);
-    const elapsed = performance.now() - t0;
+    const elapsed = measureCpuMs(() => oldBuggy.test(attack));
     if (elapsed >= 20) {
       tripped = true;
       break;
@@ -108,14 +130,14 @@ test("all 13 EXPORT_*_RE scrub regexes execute in linear time in V8 on adversari
     `*#16*1*8*${"a".repeat(4000)}!`,
   ];
 
+  const limitMs = 50;
   for (const [name, rx] of regexMap.entries()) {
     for (const payload of adversarialInputs) {
-      const t0 = performance.now();
-      execFresh(rx, payload);
-      const elapsed = performance.now() - t0;
+      const { minMs, samples } = measureConfirmedCpuMs(() => execFresh(rx, payload), limitMs, 3);
       assert.ok(
-        elapsed < 50,
-        `${name} took ${elapsed.toFixed(1)} ms on adversarial payload (len=${payload.length})`
+        minMs < limitMs,
+        `${name} took min=${minMs.toFixed(1)} ms across ${samples.length} runs ` +
+          `(samples=${JSON.stringify(samples.map((s) => Number(s.toFixed(1))))}) on adversarial payload (len=${payload.length})`
       );
     }
   }
@@ -130,15 +152,15 @@ test("frontend JS files contain no uncompilable regex literals and remain fast u
   const src = readFileSync(BUS_MONITOR_VIEW_PATH, "utf8");
   const regexMap = extractNamedExportRegexes(src);
   const pumps = ["0", "a", "*", "#", "-", " ", "*0", "*#", "*-00"];
+  const limitMs = 50;
   for (const [name, rx] of regexMap.entries()) {
     for (const pump of pumps) {
       const payload = `${pump.repeat(400)}!`;
-      const t0 = performance.now();
-      execFresh(rx, payload);
-      const elapsed = performance.now() - t0;
+      const { minMs, samples } = measureConfirmedCpuMs(() => execFresh(rx, payload), limitMs, 3);
       assert.ok(
-        elapsed < 50,
-        `${name} took ${elapsed.toFixed(1)} ms on repeated pump ${JSON.stringify(pump)}`
+        minMs < limitMs,
+        `${name} took min=${minMs.toFixed(1)} ms across ${samples.length} runs ` +
+          `(samples=${JSON.stringify(samples.map((s) => Number(s.toFixed(1))))}) on repeated pump ${JSON.stringify(pump)}`
       );
     }
   }

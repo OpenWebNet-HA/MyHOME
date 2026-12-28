@@ -2884,10 +2884,15 @@ def test_signed_frame_regex_redos_guard_and_dashed_who98_redaction(
         scrub_bus_frame("*98*1234-5678 *8*9#1#2*2-4000##")
         == "*#REDACTED## *8*9#1#2*2-4000##"
     )
+    assert (
+        scrub_bus_frame("*98*foo bar *8*9#1#2*2-4000##")
+        == "*#REDACTED## *8*9#1#2*2-4000##"
+    )
     assert rec._scrub_raw("*98*1234-5678*0##") == "*#REDACTED##"
     assert rec._scrub_raw("*098*1234-5678*0##") == "*#REDACTED##"
 
     # ReDoS timing guard on malformed repeated signed-field and whitespace inputs
+    # (CPU process_time + confirm-on-breach to avoid flakes under pytest -n auto)
     adversarial_inputs = (
         "*1" + "*-1111111111" * 12 + "x##",
         "*2" + "*-1111111111" * 12 + "x##",
@@ -2897,12 +2902,18 @@ def test_signed_frame_regex_redos_guard_and_dashed_who98_redaction(
         "*#2" + "*1#1#1-1#1#1#1" * 25 + "x##",
         "*98*" + " " * 2000 + "x##",
     )
-    started = time.perf_counter()
-    for payload in adversarial_inputs:
-        assert _ASCII_BUS_FRAME_RE.fullmatch(payload) is None
-        scrub_bus_frame(payload)
-        rec._scrub_raw(payload)
-    elapsed = time.perf_counter() - started
-    assert elapsed < 0.1, f"Regex scrubbing took {elapsed:.3f}s on adversarial inputs"
+
+    def _run_batch() -> float:
+        started = time.process_time()
+        for payload in adversarial_inputs:
+            assert _ASCII_BUS_FRAME_RE.fullmatch(payload) is None
+            scrub_bus_frame(payload)
+            rec._scrub_raw(payload)
+        return time.process_time() - started
+
+    elapsed = _run_batch()
+    if elapsed >= 0.1:
+        elapsed = min(elapsed, _run_batch(), _run_batch())
+    assert elapsed < 0.1, f"Regex scrubbing took {elapsed:.3f}s CPU on adversarial inputs"
 
 

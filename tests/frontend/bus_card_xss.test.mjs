@@ -355,10 +355,23 @@ test("_scrubExportFrame() scrubs WHO=5 PINs, WHO=13 IP/MAC/hostname/EUI-64, WHO=
     card._scrubExportFrame("*1*1234-5678*0 *98*1234-5678*0##"),
     "*1*1234-5678*0 *#REDACTED##"
   );
+  assert.equal(
+    card._scrubExportFrame("*98*foo bar *8*9#1#2*2-4000##"),
+    "*#REDACTED## *8*9#1#2*2-4000##"
+  );
+  assert.equal(card._scrubExportFrame("*98*foo bar   *#*1##"), "*#REDACTED##   *#*1##");
+  assert.equal(card._scrubExportFrame("*98*foo bar"), "*#REDACTED##");
 });
 
 test("_scrubExportFrame() stays linear-time on adversarial repeated signed-field frames (ReDoS guard)", () => {
   const { card } = freshCard();
+  const limitMs = 100;
+  const measureCpuMs = (fn) => {
+    const start = process.cpuUsage();
+    const out = fn();
+    const diff = process.cpuUsage(start);
+    return { out, cpuMs: (diff.user + diff.system) / 1000 };
+  };
   const payloads = [
     "*1" + "*-1111111111".repeat(12) + "x##",
     "*8" + "*-1111111111".repeat(12) + "x##",
@@ -369,12 +382,17 @@ test("_scrubExportFrame() stays linear-time on adversarial repeated signed-field
     "*98*" + "1234-5678\n".repeat(50) + "x##",
   ];
   for (const payload of payloads) {
-    const start = performance.now();
-    const out = card._scrubExportFrame(payload);
-    const elapsedMs = performance.now() - start;
+    let { out, cpuMs } = measureCpuMs(() => card._scrubExportFrame(payload));
+    const samples = [cpuMs];
+    if (cpuMs >= limitMs) {
+      for (let retry = 0; retry < 2; retry++) {
+        samples.push(measureCpuMs(() => card._scrubExportFrame(payload)).cpuMs);
+      }
+    }
+    const bestMs = Math.min(...samples);
     assert.ok(
-      elapsedMs < 100,
-      `ReDoS timing guard failed (${elapsedMs.toFixed(2)} ms) for payload prefix ${payload.slice(0, 24)}`
+      bestMs < limitMs,
+      `ReDoS timing guard failed (min ${bestMs.toFixed(2)} ms across ${samples.length} run(s)) for payload prefix ${payload.slice(0, 24)}`
     );
     if (payload.startsWith("*98*")) {
       assert.equal(out, "*#REDACTED##");

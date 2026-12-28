@@ -37,7 +37,7 @@ FIXED_1183_ASCII_BUS_FRAME_RE = (
 )
 FIXED_1183_AUTH_NEGOTIATION_RE = r"^\*0*98\*(?:(?!##|\s\*).)*##$"
 FIXED_1183_TRUNCATED_SENSITIVE_RE = (
-    r"(?:\*0*98\*(?:(?!##)\S)*"
+    r"(?:\*0*98\*(?:(?!##|\s\*).)*"
     r"|\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}|[0-9]{6,})(?:\*[0-9a-fA-F]*)*"
     r"|\*#?0*5\*[^*#]+#[^*#]+.*"
     r"|\*#0*(?:13|10[0-9]{2})\*[^*]*\*#?0*(?:10|11|12|13|27|50|51|52)\*.*"
@@ -195,6 +195,65 @@ if (cond) /ok/.test(x);
         ("DYNAMIC_RE", r"^[a-z]+$", "m"),
         (None, "ok", ""),
     ]
+
+
+def test_atomic_and_possessive_wrappers_static_and_dynamic() -> None:
+    """Atomic/possessive outer wrappers around catastrophic subpatterns are rejected; inner possessive/atomic stay safe."""
+    # Catastrophic subpatterns hidden inside outer POSSESSIVE_REPEAT or ATOMIC_GROUP must be rejected statically.
+    for bad_pat, expected_rule in (
+        (r"((a+)+)++", "nested-quantifier"),
+        (r"(?>(a+)+)", "nested-quantifier"),
+        (r"((?>a)+)+", "nested-quantifier"),
+        (r"(?>(?:[0-9]|\d)+)", "overlapping-alternation-in-loop"),
+    ):
+        rules = {rule for rule, _ in vrs.analyze_regex_static(bad_pat)}
+        assert expected_rule in rules, f"Expected {expected_rule!r} for {bad_pat!r}, got {rules}"
+
+    # When backtracking happens inside the atomic/possessive wrapper before it succeeds, dynamic probe catches it too.
+    for bad_dyn in (r"^((a+)+b)++$", r"^(?>(a+)+b)$"):
+        assert "nested-quantifier" in {r for r, _ in vrs.analyze_regex_static(bad_dyn)}
+        assert "dynamic-redos-timeout" in {r for r, _ in vrs.probe_regex_dynamic(bad_dyn)}
+
+    # Inner possessive/atomic quantifiers eliminate backtracking and must be accepted with zero false positives.
+    for safe_pat in (r"^(a++)+$", r"^(?>a+)+$", r"^(a*+)*+$", r"^(?:a|aa)++$"):
+        assert vrs.analyze_regex_static(safe_pat) == [], f"Unexpected static finding for {safe_pat!r}"
+        assert vrs.probe_regex_dynamic(safe_pat) == [], f"Unexpected dynamic finding for {safe_pat!r}"
+
+
+def test_dynamic_probe_confirm_on_breach_ignores_transient_spike(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single transient CPU spike on a safe regex must re-run 2 confirmation samples and pass."""
+    calls: list[str] = []
+    # First call spikes above 25 ms; the 2 confirmation retries return 0.1 ms -> min < 25 ms -> PASS.
+    scripted_ms = iter([35.0, 0.1, 0.1])
+
+    def fake_measure(fn: object, text: str) -> float:
+        calls.append(text)
+        return next(scripted_ms, 0.1)
+
+    monkeypatch.setattr(vrs, "_measure_cpu_ms", fake_measure)
+    assert vrs.probe_regex_dynamic(r"^[0-9]+$", time_limit_ms=25.0, confirm_runs=3) == []
+    # Confirm the exact same attack string was re-run 3 times on the initial spike.
+    assert len(calls) >= 3
+    assert calls[0] == calls[1] == calls[2]
+
+
+def test_dynamic_probe_confirm_on_breach_fails_on_sustained_slowdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When all 3 confirmation samples exceed time_limit_ms, probe_regex_dynamic must report a failure."""
+    scripted_ms = iter([35.0, 32.0, 30.0])
+
+    def fake_measure(fn: object, text: str) -> float:
+        return next(scripted_ms, 30.0)
+
+    monkeypatch.setattr(vrs, "_measure_cpu_ms", fake_measure)
+    findings = vrs.probe_regex_dynamic(r"^[0-9]+$", time_limit_ms=25.0, confirm_runs=3)
+    assert len(findings) == 1
+    rule, detail = findings[0]
+    assert rule == "dynamic-redos-timeout"
+    assert "min=30.0 ms across 3 runs" in detail
 
 
 def test_entire_repository_passes_regex_safety_and_parity(capsys: pytest.CaptureFixture[str]) -> None:

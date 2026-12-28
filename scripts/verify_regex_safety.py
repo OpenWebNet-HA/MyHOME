@@ -39,7 +39,7 @@ import re
 import re._parser as rp
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -129,8 +129,9 @@ _LOWER_A_Z = _mask_from_range(ord("a"), ord("z"))
 # Threshold above which an outer quantifier can exhibit exponential blowup.
 _EXP_REPEAT_THRESHOLD = 10
 
-# Default per-probe timing ceiling in milliseconds for progressive dynamic attacks.
+# Default per-probe CPU-time ceiling (ms) and confirm-on-breach sample count.
 DEFAULT_DYNAMIC_TIMEOUT_MS = 25.0
+DEFAULT_DYNAMIC_CONFIRM_RUNS = 3
 
 _JS_EXPR_KEYWORDS = frozenset(
     {
@@ -803,9 +804,11 @@ def _is_nullable_node(op: object, av: object) -> bool:
         return True
     if op in (rp.LITERAL, rp.NOT_LITERAL, rp.ANY, rp.IN):
         return False
-    if op in (rp.MAX_REPEAT, rp.MIN_REPEAT):
+    if op in (rp.MAX_REPEAT, rp.MIN_REPEAT, rp.POSSESSIVE_REPEAT):
         mn, _mx, sub = av  # type: ignore[misc]
         return mn == 0 or _is_nullable_seq(sub)
+    if op == rp.ATOMIC_GROUP:
+        return _is_nullable_seq(av)  # type: ignore[arg-type]
     if op == rp.SUBPATTERN:
         return _is_nullable_seq(av[3])  # type: ignore[index]
     if op == rp.BRANCH:
@@ -828,9 +831,11 @@ def _first_chars_node(op: object, av: object, flags: int) -> int:
         return atom
     if _is_zero_width(op):
         return 0
-    if op in (rp.MAX_REPEAT, rp.MIN_REPEAT):
+    if op in (rp.MAX_REPEAT, rp.MIN_REPEAT, rp.POSSESSIVE_REPEAT):
         _mn, mx, sub = av  # type: ignore[misc]
         return _first_chars_seq(sub, flags) if mx > 0 else 0
+    if op == rp.ATOMIC_GROUP:
+        return _first_chars_seq(av, flags)  # type: ignore[arg-type]
     if op == rp.SUBPATTERN:
         _, add_f, del_f, sub = av  # type: ignore[misc]
         return _first_chars_seq(sub, _effective_flags(flags, add_f, del_f))
@@ -880,9 +885,11 @@ def _last_chars_node(op: object, av: object, flags: int) -> int:
         return atom
     if _is_zero_width(op):
         return 0
-    if op in (rp.MAX_REPEAT, rp.MIN_REPEAT):
+    if op in (rp.MAX_REPEAT, rp.MIN_REPEAT, rp.POSSESSIVE_REPEAT):
         _mn, mx, sub = av  # type: ignore[misc]
         return _last_chars_seq(sub, flags) if mx > 0 else 0
+    if op == rp.ATOMIC_GROUP:
+        return _last_chars_seq(av, flags)  # type: ignore[arg-type]
     if op == rp.SUBPATTERN:
         _, add_f, del_f, sub = av  # type: ignore[misc]
         return _last_chars_seq(sub, _effective_flags(flags, add_f, del_f))
@@ -916,9 +923,11 @@ def _all_chars_node(op: object, av: object, flags: int) -> int:
         return atom
     if _is_zero_width(op):
         return 0
-    if op in (rp.MAX_REPEAT, rp.MIN_REPEAT):
+    if op in (rp.MAX_REPEAT, rp.MIN_REPEAT, rp.POSSESSIVE_REPEAT):
         _mn, mx, sub = av  # type: ignore[misc]
         return _all_chars_seq(sub, flags) if mx > 0 else 0
+    if op == rp.ATOMIC_GROUP:
+        return _all_chars_seq(av, flags)  # type: ignore[arg-type]
     if op == rp.SUBPATTERN:
         _, add_f, del_f, sub = av  # type: ignore[misc]
         return _all_chars_seq(sub, _effective_flags(flags, add_f, del_f))
@@ -1223,6 +1232,15 @@ def _walk_static(
                 in_outer_loop=in_outer_loop or is_exp,
                 findings=findings,
             )
+        elif op == rp.POSSESSIVE_REPEAT:
+            _mn, _mx, sub = av  # type: ignore[misc]
+            # Possessive repeat never backtracks its own iteration count, but still
+            # backtracks internally while matching an iteration (e.g. `((a+)+)++`).
+            _walk_static(sub, flags, in_outer_loop=False, findings=findings)
+        elif op == rp.ATOMIC_GROUP:
+            # Atomic group discards backtracking after succeeding, but internal
+            # catastrophic subpatterns (e.g. `(?>(a+)+)`) still blow up inside it.
+            _walk_static(av, flags, in_outer_loop=False, findings=findings)  # type: ignore[arg-type]
         elif op == rp.SUBPATTERN:
             _, add_f, del_f, sub = av  # type: ignore[misc]
             _walk_static(
@@ -1279,18 +1297,24 @@ def _split_top_level_alternations(body: str) -> list[str]:
 
 
 def _parse_trailing_quantifier(pattern: str, pos: int) -> tuple[int, int] | None:
-    """If ``pattern[pos:]`` starts with an exponential quantifier, return ``(min, max)``."""
+    """If ``pattern[pos:]`` starts with a backtracking exponential quantifier, return ``(min, max)``."""
     n = len(pattern)
     if pos >= n:
         return None
     ch = pattern[pos]
     if ch == "*":
+        if pos + 1 < n and pattern[pos + 1] == "+":
+            return None  # Possessive `*+` does not backtrack
         return (0, int(rp.MAXREPEAT))
     if ch == "+":
+        if pos + 1 < n and pattern[pos + 1] == "+":
+            return None  # Possessive `++` does not backtrack
         return (1, int(rp.MAXREPEAT))
     if ch == "{":
         end = pattern.find("}", pos + 1)
         if end != -1:
+            if end + 1 < n and pattern[end + 1] == "+":
+                return None  # Possessive `{m,n}+` does not backtrack
             inner = pattern[pos + 1 : end]
             if "," in inner:
                 lo_s, _, hi_s = inner.partition(",")
@@ -1430,7 +1454,7 @@ def _sample_node(
         return _pick_char_from_mask(atom) if atom else ""
     if _is_zero_width(op):
         return ""
-    if op in (rp.MAX_REPEAT, rp.MIN_REPEAT):
+    if op in (rp.MAX_REPEAT, rp.MIN_REPEAT, rp.POSSESSIVE_REPEAT):
         mn, mx, sub = av  # type: ignore[misc]
         if mn == 0 and mx == 1 and skip_single_opt:
             return ""
@@ -1452,6 +1476,14 @@ def _sample_node(
             inner_repeat_count=inner_repeat_count,
         )
         return unit * min(count, 4)
+    if op == rp.ATOMIC_GROUP:
+        return _sample_seq(
+            av,  # type: ignore[arg-type]
+            flags,
+            take_optional=take_optional,
+            skip_single_opt=skip_single_opt,
+            inner_repeat_count=inner_repeat_count,
+        )
     if op == rp.SUBPATTERN:
         _, add_f, del_f, sub = av  # type: ignore[misc]
         return _sample_seq(
@@ -1545,6 +1577,15 @@ def _collect_pump_candidates(
                                 out.append((running_prefix, _pick_char_from_mask(ov)))
                 _collect_pump_candidates(sub, flags, running_prefix, out)
             running_prefix += _sample_node(op, av, flags, take_optional=False, inner_repeat_count=1)
+        elif op == rp.POSSESSIVE_REPEAT:
+            _mn, _mx, sub = av  # type: ignore[misc]
+            _collect_pump_candidates(sub, flags, running_prefix, out)
+            running_prefix += _sample_node(op, av, flags, take_optional=False, inner_repeat_count=1)
+        elif op == rp.ATOMIC_GROUP:
+            _collect_pump_candidates(av, flags, running_prefix, out)  # type: ignore[arg-type]
+            running_prefix += _sample_seq(
+                av, flags, take_optional=False, inner_repeat_count=1  # type: ignore[arg-type]
+            )
         elif op == rp.SUBPATTERN:
             _, add_f, del_f, sub = av  # type: ignore[misc]
             sub_flags = _effective_flags(flags, add_f, del_f)
@@ -1567,14 +1608,27 @@ def _pick_non_matching_suffix(all_mask: int) -> str:
     return "!\x00"
 
 
+def _measure_cpu_ms(fn: Callable[[str], object], text: str) -> float:
+    """Measure process CPU time in milliseconds for a single regex call (immune to OS preemption)."""
+    t0 = time.process_time()
+    fn(text)
+    return (time.process_time() - t0) * 1000.0
+
+
 def probe_regex_dynamic(
     pattern: str,
     flags: int = 0,
     *,
     language: Literal["python", "javascript"] = "python",
     time_limit_ms: float = DEFAULT_DYNAMIC_TIMEOUT_MS,
+    confirm_runs: int = DEFAULT_DYNAMIC_CONFIRM_RUNS,
 ) -> list[tuple[str, str]]:
-    """Run a fast progressive AST-guided adversarial timing probe in Python ``re``."""
+    """Run a fast progressive AST-guided adversarial CPU-time probe in Python ``re``.
+
+    Uses ``time.process_time()`` (immune to OS scheduling preemption / VM steal)
+    and confirms any breach across ``confirm_runs`` runs (failing only when
+    ``min(samples) >= time_limit_ms``) so concurrent CPU load never flakes CI.
+    """
     parse_pattern = normalize_js_pattern_for_python(pattern) if language == "javascript" else pattern
     try:
         parsed = rp.parse(parse_pattern, flags)
@@ -1599,6 +1653,7 @@ def probe_regex_dynamic(
         )
 
     candidates = list(dict.fromkeys(raw_candidates))
+    runs = max(1, confirm_runs)
 
     for prefix, pump in candidates:
         if not pump:
@@ -1609,18 +1664,23 @@ def probe_regex_dynamic(
         for k in range(4, max_k + 1):
             attack = f"{prefix}{pump * k}{suffix}"
             for mode, fn in (("search", compiled.search), ("fullmatch", compiled.fullmatch)):
-                t0 = time.perf_counter()
-                fn(attack)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                elapsed_ms = _measure_cpu_ms(fn, attack)
                 if elapsed_ms >= time_limit_ms:
-                    return [
-                        (
-                            "dynamic-redos-timeout",
-                            f"{mode}() took {elapsed_ms:.1f} ms (>= {time_limit_ms:.0f} ms) on "
-                            f"adversarial input len={len(attack)} "
-                            f"(prefix={prefix!r}, pump={pump!r}*{k}, suffix={suffix!r})",
-                        )
-                    ]
+                    samples = [elapsed_ms]
+                    for _ in range(runs - 1):
+                        samples.append(_measure_cpu_ms(fn, attack))
+                    min_ms = min(samples)
+                    if min_ms >= time_limit_ms:
+                        rounded = [round(s, 1) for s in samples]
+                        return [
+                            (
+                                "dynamic-redos-timeout",
+                                f"{mode}() took min={min_ms:.1f} ms across {len(samples)} runs "
+                                f"(samples={rounded}, limit={time_limit_ms:.0f} ms) on "
+                                f"adversarial input len={len(attack)} "
+                                f"(prefix={prefix!r}, pump={pump!r}*{k}, suffix={suffix!r})",
+                            )
+                        ]
     return []
 
 
