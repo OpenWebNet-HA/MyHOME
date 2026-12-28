@@ -1032,6 +1032,24 @@ async def test_closed_queue_gets_no_more_probes(hass, refused):
         ("*#4*1*14*0200*3##", "0200", None),
         ("*#4*1*0*0210##", "0210", None),
         ("*#13**15*2##", "15", None),
+        # Signed receive-only frames (WHO 8 PE-underflow & WHO 2 DIM 10) stay intact even when digits match a PIN.
+        ("*8*9#1#2*2-4000##", "4000", None),
+        ("*8*9#1#2*2-4000#2##", "4000", None),
+        ("*8*1#1#2#2-4000*10##", "4000", None),
+        ("*#2*12*10*10*-4000*001*0##", "4000", None),
+        # Single-field, unrelated-WHO, and WHO 98 dashed secrets and 6-octet MACs must still be redacted.
+        ("*#1234-5678##", "1234-5678", REDACTED),
+        ("*1234-5678##", "1234-5678", REDACTED),
+        ("*1*1234-5678*0##", "1234-5678", REDACTED),
+        ("*2*1234-5678*0##", "1234-5678", REDACTED),
+        ("*98*1234-5678*0##", "1234-5678", REDACTED),
+        ("*98*1234-5678*0##", "", REDACTED),
+        ("*098*1234-5678*0##", "", REDACTED),
+        ("*00-03-50-11-22-33##", "", REDACTED),
+        ("*00-03-50-11-22-33##", "00-03-50-11-22-33", REDACTED),
+        ("*1*00-03-50-11-22-33*11##", "4000", REDACTED),
+        ("*8*00-03-50-11-22-33*11##", "4000", REDACTED),
+        ("00:03:50:11:22:33", "", REDACTED),
         # Where a credential can stand, scrub_bus_frame removes it.
         ("*#4321##", "4321", REDACTED),
         ("*#DEADBEEF##", "deadbeef", REDACTED),
@@ -1051,3 +1069,23 @@ def test_scrub_keeps_telemetry_and_drops_credentials(reply, secret, expected):
     """The trace recorder's contract: trust the frame grammar, search everything else."""
     secrets = (secret,) if secret else ()
     assert probe.scrub_probe_reply(reply, secrets) == (reply if expected is None else expected)
+
+
+def test_scrub_probe_reply_redos_guard():
+    """Malformed repeated signed-field replies stay linear-time and still redact embedded secrets."""
+    adversarial = (
+        "*1" + "*-1111111111" * 12 + "x##",
+        "*8" + "*-1111111111" * 12 + "x##",
+        "*#2" + "*-1111111111" * 12 + "x##",
+    )
+
+    def _run_batch() -> float:
+        started = time.process_time()
+        for payload in adversarial:
+            assert probe.scrub_probe_reply(payload, ("1111111111",)) == REDACTED
+        return time.process_time() - started
+
+    elapsed = _run_batch()
+    if elapsed >= 0.1:
+        elapsed = min(elapsed, _run_batch(), _run_batch())
+    assert elapsed < 0.1, f"scrub_probe_reply took {elapsed:.3f}s CPU on adversarial inputs"

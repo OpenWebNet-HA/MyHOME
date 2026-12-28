@@ -347,3 +347,85 @@ async def test_forbidden_platforms_and_mass_player_type_exclusion(hass: HomeAssi
     assert "media_player.wrapped_ma" in excluded
     assert "media_player.real_sq" not in excluded
     assert "sensor.ma_helper" not in excluded
+
+
+@pytest.mark.asyncio
+async def test_find_streaming_companion_by_dlna_url_host_and_skip_disabled(
+    hass: HomeAssistant,
+) -> None:
+    """Step 3 matches HA Core dlna_dmr URL endpoints against host/IP and ignores disabled entities."""
+    from custom_components.myhome.decoder_companion import _entry_host
+
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+
+    cam_entry = MockConfigEntry(
+        domain="cambridge_audio", data={"host": "192.0.2.50"}
+    )
+    cam_entry.add_to_hass(hass)
+    dlna_entry = MockConfigEntry(
+        domain="dlna_dmr",
+        data={"url": "http://192.0.2.50:8080/description.xml"},
+    )
+    dlna_entry.add_to_hass(hass)
+
+    dev_cam = dev_reg.async_get_or_create(
+        config_entry_id=cam_entry.entry_id,
+        identifiers={("cambridge_audio", "unit_50")},
+        name="Cambridge Streamer",
+    )
+    dev_dlna = dev_reg.async_get_or_create(
+        config_entry_id=dlna_entry.entry_id,
+        connections={(dr.CONNECTION_UPNP, "uuid:mxn10-50")},
+        name="MXN10 [UPnP]",
+    )
+
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cambridge_audio",
+        "cam_50_uid",
+        config_entry=cam_entry,
+        device_id=dev_cam.id,
+        suggested_object_id="cam_50",
+    )
+    dlna_reg = ent_reg.async_get_or_create(
+        "media_player",
+        "dlna_dmr",
+        "dlna_50_uid",
+        config_entry=dlna_entry,
+        device_id=dev_dlna.id,
+        suggested_object_id="mxn10_dlna_50",
+    )
+
+    assert async_find_streaming_companion(hass, "media_player.cam_50") == "media_player.mxn10_dlna_50"
+
+    # If the higher-priority dlna_dmr entity on the same device is disabled, an enabled cast wins
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cast",
+        "cast_50_uid",
+        device_id=dev_cam.id,
+        suggested_object_id="cam_50_cast",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "dlna_dmr",
+        "same_dev_dlna_uid",
+        device_id=dev_cam.id,
+        suggested_object_id="cam_50_same_dlna",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    ent_reg.async_update_entity(
+        dlna_reg.entity_id, disabled_by=er.RegistryEntryDisabler.USER
+    )
+    assert async_find_streaming_companion(hass, "media_player.cam_50") == "media_player.cam_50_cast"
+
+    # Verify _entry_host normalization & defensive parsing branches
+    assert _entry_host(MockConfigEntry(domain="x", data={"host": "http://192.0.2.50:8080/"})) == "192.0.2.50"
+    assert _entry_host(MockConfigEntry(domain="x", data={"ip_address": "[2001:DB8::1]"})) == "2001:db8::1"
+    assert _entry_host(MockConfigEntry(domain="x", data={"location": "https://[2001:db8::2]:8443/d.xml"})) == "2001:db8::2"
+    assert _entry_host(MockConfigEntry(domain="x", data={"url": "http://[::1"})) is None
+    assert _entry_host(MockConfigEntry(domain="x", data={"url": "ftp://192.0.2.50/d.xml"})) is None
+    assert _entry_host(MockConfigEntry(domain="x", data={"host": " . "})) is None
+    assert _entry_host(MockConfigEntry(domain="x", data={})) is None
+

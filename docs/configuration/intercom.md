@@ -373,8 +373,9 @@ For `WHO = 16` and `WHO = 22` amplifier power, volume (`Dimension 1` ducking), a
   - Verify `myhome.yaml` formatting (nested under the gateway MAC address on multi-gateway installs), confirm `who: "6"` and a single-endpoint `where` (never `"0"` or `"4100"`), reload the integration, and check **Settings → System → Logs** for validation messages.
 - **Doorbell fires two notifications on a multi-gateway installation**:
   - Two gateways wired to the same bus are still configured as `standalone`. Switch them to [Shared Bus topology](gateways.md#multi-gateway-shared-bus-support) so only the active subsystem owner emits `myhome_doorbell_event`.
-- **`myhome.announce` fails with `announce_no_decoders` or clips the start of the chime**:
+- **`myhome.announce` fails with `announce_no_decoders`, plays no audio after a power outage, or clips the start of the chime**:
   - Ensure at least one streaming backend decoder is mapped in **Configure → Decoders**.
+  - Check **Settings → System → Logs** for `MyHOME announce (...): decoder ... did not start playback within ...`: MyHOME automatically self-heals cold-boot container/loopback Home Assistant URLs onto the live LAN interface when `internal_url` is *Automatic*, so a remaining timeout warning indicates a VLAN/firewall block or an explicit `internal_url` / reverse-proxy mismatch (see [Troubleshooting — Announcements succeed without error, but no audio plays](troubleshooting.md#announcements-succeed-without-error-but-no-audio-plays-from-the-speaker-or-fails-after-a-power-outage)).
   - Increase `lead_in_ms` (or omit it to use the automatic `500 ms` warm / `1800 ms` cold padding).
   - On **Cambridge Audio / StreamMagic** players that drop short DLNA DMR clips, select the player's **Google Cast (`cast`)** entity in **Streaming companion** (see [Native Announcements & Intercom](media_player.md#native-announcements-intercom)).
 - **Further help**: See [Troubleshooting](troubleshooting.md), [Known Limitations — Door Entry & Intercom](known_limitations.md#door-entry-and-intercom-who-6-who-8), and [Hardware Compatibility Matrix](../getting-started/hardware-compatibility.md#supported-bus-subsystems-who).

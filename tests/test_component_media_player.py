@@ -9170,3 +9170,794 @@ async def test_decoders_refusing_skips_companionless_incompatible_for_media_sour
         )
     assert exc_info.value.translation_key == "decoder_incompatible_platform"
 
+
+@pytest.mark.asyncio
+async def test_case_a_power_outage_unavailable_primary_full_companion_lifecycle(
+    hass, mock_gateway
+):
+    """Case A end-to-end: unavailable primary + online Cast companion plays, mirrors, stops, and auto-offs."""
+    from homeassistant.const import ATTR_SUPPORTED_FEATURES
+    from homeassistant.core import State
+    from homeassistant.helpers import entity_registry as er
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "media_player", "cambridge_audio", "cxn_po_uid", suggested_object_id="cxn_po"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "cast", "cast_po_uid", suggested_object_id="cast_po"
+    )
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    opts = {CONF_SOURCE_NAME.format(2): "Cambridge"}
+    mock_gateway.config_entry = MagicMock(options=dict(opts))
+    pool = DecoderPool(
+        hass,
+        {"media_player.cxn_po": 2},
+        pre_gain_map={"media_player.cxn_po": 25},
+        companion_map={"media_player.cxn_po": "media_player.cast_po"},
+    )
+    runtime.decoder_pool = pool
+
+    z21 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.zone_21_po")
+    z21._options = lambda: dict(opts)
+    runtime.media_players[z21.entity_id] = z21
+
+    # Primary Cambridge is unavailable on old DHCP IP (with stale attributes);
+    # Cast companion is OFF, supports TURN_ON | PLAY_MEDIA | STOP, fixed line-out (no VOLUME_SET).
+    hass.states.async_set(
+        "media_player.cxn_po",
+        "unavailable",
+        {"media_title": "Stale Pre-Outage Title", "media_artist": "Stale Artist"},
+    )
+    cast_features = int(
+        MediaPlayerEntityFeature.TURN_ON
+        | MediaPlayerEntityFeature.PLAY_MEDIA
+        | MediaPlayerEntityFeature.STOP
+    )
+    hass.states.async_set(
+        "media_player.cast_po",
+        MediaPlayerState.OFF,
+        {ATTR_SUPPORTED_FEATURES: cast_features},
+    )
+
+    assert z21.supported_features & MediaPlayerEntityFeature.PLAY_MEDIA
+    assert z21.supported_features & MediaPlayerEntityFeature.MEDIA_ANNOUNCE
+
+    service_calls: list[tuple[str, dict]] = []
+
+    async def _fake_service_call(domain, service, data=None, **kwargs):
+        payload = dict(data or {})
+        service_calls.append((service, payload))
+        if service == "turn_on" and payload.get("entity_id") == "media_player.cast_po":
+            hass.states.async_set(
+                "media_player.cast_po",
+                MediaPlayerState.IDLE,
+                {ATTR_SUPPORTED_FEATURES: cast_features},
+            )
+        elif service == "play_media" and payload.get("entity_id") == "media_player.cast_po":
+            hass.states.async_set(
+                "media_player.cast_po",
+                MediaPlayerState.PLAYING,
+                {
+                    ATTR_SUPPORTED_FEATURES: cast_features,
+                    "media_title": "Post-Outage Stream",
+                    "media_content_id": payload["media_content_id"],
+                },
+            )
+
+    with (
+        patch("asyncio.sleep", return_value=None),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fake_service_call),
+    ):
+        await z21.async_play_media("music", "http://192.0.2.10:8097/flow.flac")
+        # Room volume change must NOT call volume_set on unavailable primary or fixed-volume Cast
+        await z21.async_set_volume_level(0.5)
+
+    assert z21._active_decoder == "media_player.cxn_po"
+    assert ("turn_on", {"entity_id": "media_player.cast_po"}) in service_calls
+    assert ("turn_on", {"entity_id": "media_player.cxn_po"}) not in service_calls
+    assert not [c for c in service_calls if c[0] == "volume_set"]
+
+    # State and metadata mirror Cast companion; missing attr does NOT leak stale unavailable primary attr
+    assert z21.state == MediaPlayerState.PLAYING
+    assert z21.media_title == "Post-Outage Stream"
+    assert z21.media_artist is None
+
+    # Between tracks: Cast goes IDLE while primary is unavailable -> zone mirrors IDLE (allow_idle=True)
+    hass.states.async_set(
+        "media_player.cast_po",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: cast_features},
+    )
+    assert z21.state == MediaPlayerState.IDLE
+    assert z21.media_title is None
+
+    # If companion also drops unavailable while primary is unavailable -> _get_decoder_attr returns None
+    hass.states.async_set("media_player.cast_po", "unavailable")
+    assert z21._get_decoder_attr("media_title") is None
+
+    # Anti-hiss: Cast playing + primary recovers unavailable -> idle mid-stream cancels auto-off
+    hass.states.async_set(
+        "media_player.cast_po",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: cast_features},
+    )
+    z21._async_decoder_state_changed(
+        MagicMock(
+            data={
+                "entity_id": "media_player.cxn_po",
+                "old_state": State("media_player.cxn_po", "unavailable"),
+                "new_state": State("media_player.cxn_po", MediaPlayerState.IDLE),
+            }
+        )
+    )
+    assert z21._auto_off_unsub is None
+
+    # Primary drops unavailable again; Cast pauses -> arms 60 s anti-hiss timer
+    hass.states.async_set("media_player.cxn_po", "unavailable")
+    hass.states.async_set("media_player.cast_po", MediaPlayerState.PAUSED)
+    z21._async_decoder_state_changed(
+        MagicMock(
+            data={
+                "entity_id": "media_player.cast_po",
+                "old_state": State("media_player.cast_po", MediaPlayerState.PLAYING),
+                "new_state": State("media_player.cast_po", MediaPlayerState.PAUSED),
+            }
+        )
+    )
+    assert z21._auto_off_key == (60.0, "media_player.cxn_po")
+    z21._cancel_auto_off()
+
+    # Startup stray check when primary is unavailable and Cast is idle -> arms 3 s auto-off
+    hass.states.async_set(
+        "media_player.cast_po",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: cast_features},
+    )
+    z21._check_stray_at_startup()
+    assert z21._auto_off_key == (3.0, "media_player.cxn_po")
+    z21._cancel_auto_off()
+
+    # Turn off stops online Cast companion only and skips unavailable primary
+    service_calls.clear()
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fake_service_call):
+        await z21.async_turn_off()
+    stop_targets = [c[1]["entity_id"] for c in service_calls if c[0] == "media_stop"]
+    assert stop_targets == ["media_player.cast_po"]
+
+
+@pytest.mark.asyncio
+async def test_play_media_primary_only_preset_vs_http_radio_fallback_and_hw_wake(
+    hass, mock_gateway
+):
+    """Offline primary falls back to companion for HTTP internet_radio, skips offline preset, and wakes standby hw."""
+    from homeassistant.const import ATTR_SUPPORTED_FEATURES
+    from homeassistant.helpers import entity_registry as er
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "media_player", "cambridge_audio", "cxn_p1_uid", suggested_object_id="cxn_p1"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "cast", "cast_p1_uid", suggested_object_id="cast_p1"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "squeezelite", "sq_solo_uid", suggested_object_id="sq_solo"
+    )
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.cxn_p1": 1, "media_player.sq_solo": 2},
+        companion_map={"media_player.cxn_p1": "media_player.cast_p1"},
+    )
+    runtime.decoder_pool = pool
+    z21 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.zone_21_p1")
+
+    # Guard when hass is None
+    with patch.object(z21, "hass", None):
+        assert z21._decoders_requiring_offline_primary(pool, "preset", "1") == set()
+
+    # 1. Offline primary + online Cast: HTTP internet_radio falls back to Cast companion!
+    hass.states.async_set("media_player.cxn_p1", "unavailable")
+    hass.states.async_set("media_player.cast_p1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.sq_solo", "unavailable")
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_call:
+        await z21.async_play_media("internet_radio", "http://radio.example/live.mp3")
+    assert mock_call.call_args.args[2]["entity_id"] == "media_player.cast_p1"
+    await pool.release(z21.entity_id)
+    z21._active_decoder = None
+
+    # 2. Offline primary + online Cast: non-URL proprietary preset ("1") skips offline primary -> decoders_busy
+    with pytest.raises(HomeAssistantError) as exc_preset:
+        await z21.async_play_media("preset", "1")
+    assert exc_preset.value.translation_key == "decoders_busy"
+
+    # 3. Online standby primary (with TURN_ON) + OFF companion lacking TURN_ON:
+    #    wakes primary best-effort (tolerating error) and skips turn_on on companion without TURN_ON.
+    hass.states.async_set(
+        "media_player.cxn_p1",
+        "standby",
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.TURN_ON)},
+    )
+    hass.states.async_set(
+        "media_player.cast_p1",
+        MediaPlayerState.OFF,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PLAY_MEDIA)},
+    )
+
+    calls: list[tuple[str, str]] = []
+
+    async def _call_hw_wake(domain, service, data=None, **kwargs):
+        eid = (data or {}).get("entity_id", "")
+        calls.append((service, eid))
+        if service == "turn_on" and eid == "media_player.cxn_p1":
+            raise RuntimeError("transient StreamMagic wake error")
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_call_hw_wake):
+        await z21.async_play_media("music", "http://stream.example/track.flac")
+
+    assert calls == [
+        ("turn_on", "media_player.cxn_p1"),
+        ("play_media", "media_player.cast_p1"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_case_d_late_companion_convergence_and_dhcp_split_retention(
+    hass, mock_gateway
+):
+    """Case D: late companion discovery, DHCP IP convergence, and DHCP-split retention across events."""
+    from homeassistant.const import (
+        CONF_HOST,
+        CONF_MAC,
+        CONF_NAME,
+        CONF_PASSWORD,
+        CONF_PORT,
+        EVENT_HOMEASSISTANT_STARTED,
+    )
+    from homeassistant.core import CoreState
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers import issue_registry as ir
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import (
+        CONF_DECODER_ENTITY,
+        CONF_DECODER_SOURCE,
+        CONF_FIRMWARE,
+    )
+    from custom_components.myhome.media_player_pool import (
+        install_pool_companion_watcher,
+        refresh_pool_companions,
+    )
+    from custom_components.myhome.repairs import (
+        ISSUE_AMBIGUOUS_COMPANION,
+        ISSUE_INCOMPATIBLE_DECODER,
+    )
+
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    issue_reg = ir.async_get(hass)
+
+    # Guard: install_pool_companion_watcher no-op when runtime/pool unconfigured
+    empty_entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: "00:03:50:00:99:00"}, options={})
+    empty_entry.add_to_hass(hass)
+    empty_entry.runtime_data = MyHOMERuntimeData(
+        gateway=mock_gateway, decoder_pool=DecoderPool(hass, {})
+    )
+    install_pool_companion_watcher(hass, empty_entry)
+
+    # 1. Cold boot (CoreState.starting): cambridge_audio at old IP 192.0.2.203, no companion yet!
+    cam_entry = MockConfigEntry(domain="cambridge_audio", data={"host": "192.0.2.203"})
+    cam_entry.add_to_hass(hass)
+    cam_dev = dev_reg.async_get_or_create(
+        config_entry_id=cam_entry.entry_id,
+        identifiers={("cambridge_audio", "cxn_cold_1")},
+        name="Audio Streamer",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cambridge_audio",
+        "cxn_cold_uid",
+        config_entry=cam_entry,
+        device_id=cam_dev.id,
+        suggested_object_id="cxn_cold",
+    )
+    hass.states.async_set("media_player.cxn_cold", "unavailable")
+
+    mac_cold = "00:03:50:00:99:01"
+    myhome_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="gw_cold",
+        unique_id=mac_cold,
+        title="MH200 Cold",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: None,
+            CONF_MAC: mac_cold,
+            CONF_NAME: "MH200 Cold",
+            CONF_FIRMWARE: "2.0",
+        },
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cxn_cold",
+            CONF_DECODER_SOURCE.format(1): 1,
+            CONF_DECODER_ENTITY.format(2): "media_player.plain_sq",
+            CONF_DECODER_SOURCE.format(2): 2,
+        },
+    )
+    myhome_entry.add_to_hass(hass)
+    ent_reg.async_get_or_create(
+        "media_player", "squeezelite", "plain_sq_uid", suggested_object_id="plain_sq"
+    )
+
+    prev_state = hass.state
+    hass.set_state(CoreState.starting)
+    try:
+        with (
+            patch(
+                "custom_components.myhome.gateway.OWNSession.test_connection",
+                return_value={"Success": True, "Message": None},
+            ),
+            patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+            patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.sending_loop"),
+        ):
+            assert await hass.config_entries.async_setup(myhome_entry.entry_id)
+            await hass.async_block_till_done()
+        runtime = myhome_entry.runtime_data
+        pool = runtime.decoder_pool
+        assert pool is not None
+        assert "media_player.cxn_cold" in pool.stream_incompatible
+        assert pool.companion_map == {}
+        incompat_issue = f"{ISSUE_INCOMPATIBLE_DECODER}_gw_cold_media_player_cxn_cold"
+        assert (DOMAIN, incompat_issue) in issue_reg.issues
+
+        # Add a live zone; seed a stale _companion_cache entry to prove pool.companion_map wins
+        z21 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.z21_cold")
+        z21.hass = hass
+        z21.async_write_ha_state = MagicMock()
+        z21._track_decoders()
+        z21._companion_cache = {"media_player.plain_sq": "media_player.plain_sq"}
+        runtime.media_players[z21.entity_id] = z21
+
+        # Unrelated non-media_player registry update and MyHOME config update do not adopt anything
+        ent_reg.async_get_or_create("sensor", "demo", "s1", suggested_object_id="temp_1")
+        hass.config_entries.async_update_entry(myhome_entry, title="Renamed GW")
+        await hass.async_block_till_done()
+        assert pool.companion_map == {}
+
+        # EVENT_HOMEASSISTANT_STARTED fires while still no companion -> stays stream_incompatible
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+        await hass.async_block_till_done()
+        assert pool.companion_map == {}
+    finally:
+        hass.set_state(prev_state)
+
+    # 2. DLNA DMR arrives on new DHCP IP 192.0.2.17 (mismatch with 192.0.2.203), then Zeroconf
+    #    updates cambridge_audio to 192.0.2.17 -> SIGNAL_CONFIG_ENTRY_CHANGED auto-converges!
+    dlna_entry = MockConfigEntry(
+        domain="dlna_dmr",
+        data={"url": "http://192.0.2.17:8080/description.xml"},
+    )
+    dlna_entry.add_to_hass(hass)
+    dlna_dev = dev_reg.async_get_or_create(
+        config_entry_id=dlna_entry.entry_id,
+        connections={(dr.CONNECTION_UPNP, "uuid:cxn-cold-17")},
+        name="MXN10 Renderer",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "dlna_dmr",
+        "dlna_cold_uid",
+        config_entry=dlna_entry,
+        device_id=dlna_dev.id,
+        suggested_object_id="cxn_cold_dlna",
+    )
+    await hass.async_block_till_done()
+    assert pool.companion_map == {}
+
+    with patch.object(
+        pool._store, "async_delay_save", wraps=pool._store.async_delay_save
+    ) as spy_delay_save:
+        hass.config_entries.async_update_entry(
+            cam_entry, data={"host": "192.0.2.17"}
+        )
+        await hass.async_block_till_done()
+        spy_delay_save.assert_called_once()
+        assert spy_delay_save.call_args.args[0]()["companions"] == {
+            "media_player.cxn_cold": "media_player.cxn_cold_dlna"
+        }
+
+    assert pool.companion_map == {"media_player.cxn_cold": "media_player.cxn_cold_dlna"}
+    assert "media_player.cxn_cold" not in pool.stream_incompatible
+    assert (DOMAIN, incompat_issue) not in issue_reg.issues
+    assert z21._streaming_target("media_player.cxn_cold") == "media_player.cxn_cold_dlna"
+    z21.async_write_ha_state.assert_called()
+
+    # 3. Second power outage / DHCP split: dlna_dmr moves to 192.0.2.88 while cxn_cold is unavailable
+    #    on 192.0.2.17 -> DHCP-split protection RETAINS cxn_cold_dlna!
+    hass.states.async_set("media_player.cxn_cold", "unavailable")
+    hass.config_entries.async_update_entry(
+        dlna_entry, data={"url": "http://192.0.2.88:8080/description.xml"}
+    )
+    await hass.async_block_till_done()
+    assert pool.companion_map == {"media_player.cxn_cold": "media_player.cxn_cold_dlna"}
+    assert "media_player.cxn_cold" not in pool.stream_incompatible
+
+    # 4. Cold-boot .storage restoration test (and unload before EVENT_HOMEASSISTANT_STARTED fires):
+    #    Simulate a fresh MyHOME setup while hosts STILL differ (.17 vs .88) and cxn_cold is unavailable,
+    #    with saved books containing {"companions": {"media_player.cxn_cold": "media_player.cxn_cold_dlna"}}!
+    saved_books = pool.books()
+    assert saved_books["companions"] == {"media_player.cxn_cold": "media_player.cxn_cold_dlna"}
+    z21._untrack_decoders()
+    runtime.media_players.pop(z21.entity_id, None)
+    assert await hass.config_entries.async_unload(myhome_entry.entry_id)
+    await hass.async_block_till_done()
+
+    mac_reboot = "00:03:50:00:99:02"
+    myhome_reboot = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="gw_reboot",
+        unique_id=mac_reboot,
+        title="MH200 Reboot",
+        data={
+            CONF_HOST: "192.0.2.41",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: None,
+            CONF_MAC: mac_reboot,
+            CONF_NAME: "MH200 Reboot",
+            CONF_FIRMWARE: "2.0",
+        },
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cxn_cold",
+            CONF_DECODER_SOURCE.format(1): 1,
+        },
+    )
+    myhome_reboot.add_to_hass(hass)
+
+    mock_store = MagicMock()
+    mock_store.async_load = AsyncMock(return_value=saved_books)
+    mock_store.async_save = AsyncMock()
+    mock_store.async_delay_save = MagicMock()
+
+    prev_state = hass.state
+    hass.set_state(CoreState.starting)
+    try:
+        with (
+            patch(
+                "custom_components.myhome.media_player_pool.decoder_pool_store",
+                return_value=mock_store,
+            ),
+            patch(
+                "custom_components.myhome.gateway.OWNSession.test_connection",
+                return_value={"Success": True, "Message": None},
+            ),
+            patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+            patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.sending_loop"),
+        ):
+            assert await hass.config_entries.async_setup(myhome_reboot.entry_id)
+            await hass.async_block_till_done()
+        reboot_runtime = myhome_reboot.runtime_data
+        reboot_pool = reboot_runtime.decoder_pool
+        assert reboot_pool is not None
+        assert reboot_pool.companion_map == {
+            "media_player.cxn_cold": "media_player.cxn_cold_dlna"
+        }
+        assert "media_player.cxn_cold" not in reboot_pool.stream_incompatible
+        reboot_incompat = f"{ISSUE_INCOMPATIBLE_DECODER}_gw_reboot_media_player_cxn_cold"
+        assert (DOMAIN, reboot_incompat) not in issue_reg.issues
+        # Matching saved_books["companions"] on disk scheduled zero spurious writes at setup
+        mock_store.async_delay_save.assert_not_called()
+
+        # 5. Once cxn_cold comes back ONLINE ("unavailable" -> "idle") still on .17 (while dlna is on .88),
+        #    live state recovery watcher re-evaluates, drops the mismatched companion, and persists!
+        hass.states.async_set("media_player.cxn_cold", MediaPlayerState.IDLE)
+        await hass.async_block_till_done()
+        assert reboot_pool.companion_map == {}
+        assert "media_player.cxn_cold" in reboot_pool.stream_incompatible
+        assert (DOMAIN, reboot_incompat) in issue_reg.issues
+        mock_store.async_delay_save.assert_called_once()
+        assert "companions" not in mock_store.async_delay_save.call_args.args[0]()
+
+        # 6. Ambiguous companion via device rename (EVENT_DEVICE_REGISTRY_UPDATED) and deduplicated refresh
+        cast_e1 = MockConfigEntry(domain="cast")
+        cast_e1.add_to_hass(hass)
+        cast_d1 = dev_reg.async_get_or_create(
+            config_entry_id=cast_e1.entry_id, identifiers={("cast", "c1")}, name="Other 1"
+        )
+        ent_reg.async_get_or_create(
+            "media_player", "cast", "c1_uid", device_id=cast_d1.id, suggested_object_id="c1"
+        )
+        cast_e2 = MockConfigEntry(domain="cast")
+        cast_e2.add_to_hass(hass)
+        cast_d2 = dev_reg.async_get_or_create(
+            config_entry_id=cast_e2.entry_id, identifiers={("cast", "c2")}, name="Other 2"
+        )
+        ent_reg.async_get_or_create(
+            "media_player", "cast", "c2_uid", device_id=cast_d2.id, suggested_object_id="c2"
+        )
+        dev_reg.async_update_device(cast_d1.id, name_by_user="Audio Streamer")
+        await hass.async_block_till_done()
+        assert reboot_pool.companion_map == {"media_player.cxn_cold": "media_player.c1"}
+
+        dev_reg.async_update_device(cast_d2.id, name_by_user="Audio Streamer")
+        await hass.async_block_till_done()
+        ambig_issue = f"{ISSUE_AMBIGUOUS_COMPANION}_gw_reboot_media_player_cxn_cold"
+        assert (DOMAIN, ambig_issue) in issue_reg.issues
+        # Second refresh while already ambiguous returns False without re-warning
+        assert refresh_pool_companions(hass, myhome_reboot, reboot_pool) is False
+
+        # Unload while still in CoreState.starting covers _unsub_started cancellation branch
+        assert await hass.config_entries.async_unload(myhome_reboot.entry_id)
+        await hass.async_block_till_done()
+    finally:
+        hass.set_state(prev_state)
+
+
+@pytest.mark.asyncio
+async def test_companion_refresh_review_hardening_stale_ip_override_prune_and_two_pass(hass):
+    """Cover PR #1176 review blockers: stale-IP hijack protection, drop/override pruning, 2-pass slots, zero startup churn."""
+    from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PASSWORD, CONF_PORT
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers import issue_registry as ir
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import (
+        CONF_DECODER_COMPANION,
+        CONF_FIRMWARE,
+    )
+    from custom_components.myhome.media_player_pool import (
+        build_pool,
+        refresh_pool_companions,
+    )
+    from custom_components.myhome.repairs import (
+        ISSUE_AMBIGUOUS_COMPANION,
+        ISSUE_INCOMPATIBLE_DECODER,
+    )
+
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    issue_reg = ir.async_get(hass)
+
+    # --- 1. Offline primary stale-IP host match must NOT hijack valid prior Cast companion ---
+    cam_entry = MockConfigEntry(domain="cambridge_audio", data={"host": "192.0.2.203"})
+    cam_entry.add_to_hass(hass)
+    cam_dev = dev_reg.async_get_or_create(
+        config_entry_id=cam_entry.entry_id,
+        identifiers={("cambridge_audio", "cxn-hijack")},
+        name="Living Streamer",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cambridge_audio",
+        "cxn_hijack_uid",
+        config_entry=cam_entry,
+        device_id=cam_dev.id,
+        suggested_object_id="cxn_hijack",
+    )
+    cast_entry = MockConfigEntry(domain="cast", data={"host": "192.0.2.17"})
+    cast_entry.add_to_hass(hass)
+    cast_dev = dev_reg.async_get_or_create(
+        config_entry_id=cast_entry.entry_id,
+        identifiers={("cast", "cxn-hijack-cast")},
+        name="Living Streamer",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cast",
+        "cxn_hijack_cast_uid",
+        config_entry=cast_entry,
+        device_id=cast_dev.id,
+        suggested_object_id="cxn_hijack_cast",
+    )
+    hass.states.async_set("media_player.cxn_hijack", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.cxn_hijack_cast", MediaPlayerState.IDLE)
+
+    myhome_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="gw_review_1",
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cxn_hijack",
+            CONF_DECODER_SOURCE.format(1): 1,
+        },
+    )
+    myhome_entry.add_to_hass(hass)
+    pool = build_pool(hass, myhome_entry)
+    assert pool.companion_map == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+    assert pool.restored_companions == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+
+    # Primary goes offline on stale .203 while an unrelated bedroom TV takes DHCP lease .203!
+    hass.states.async_set("media_player.cxn_hijack", "unavailable")
+    tv_entry = MockConfigEntry(
+        domain="dlna_dmr",
+        data={"url": "http://192.0.2.203:8080/description.xml"},
+    )
+    tv_entry.add_to_hass(hass)
+    tv_dev = dev_reg.async_get_or_create(
+        config_entry_id=tv_entry.entry_id,
+        identifiers={("dlna_dmr", "bedroom-tv")},
+        name="Bedroom TV",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "dlna_dmr",
+        "bedroom_tv_uid",
+        config_entry=tv_entry,
+        device_id=tv_dev.id,
+        suggested_object_id="bedroom_tv",
+    )
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is False
+    # Valid prior Cast companion is retained; bedroom TV does NOT hijack it!
+    assert pool.companion_map == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+
+    # Once primary returns online on .17 (still no matching DLNA at .17, matches Cast by name),
+    # or on .203, authoritative host matching resumes cleanly.
+    hass.config_entries.async_update_entry(cam_entry, data={"host": "192.0.2.17"})
+    hass.states.async_set("media_player.cxn_hijack", MediaPlayerState.IDLE)
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is False
+    assert pool.companion_map == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+
+    # --- 2a. Rejected / ambiguous online pairing is pruned from _restored_companions & never resurrects ---
+    cast2_entry = MockConfigEntry(domain="cast", data={"host": "192.0.2.99"})
+    cast2_entry.add_to_hass(hass)
+    cast2_dev = dev_reg.async_get_or_create(
+        config_entry_id=cast2_entry.entry_id,
+        identifiers={("cast", "cxn-hijack-cast2")},
+        name="Living Streamer",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cast",
+        "cxn_hijack_cast2_uid",
+        config_entry=cast2_entry,
+        device_id=cast2_dev.id,
+        suggested_object_id="cxn_hijack_cast2",
+    )
+    # Remove host match so name match becomes ambiguous while online
+    hass.config_entries.async_update_entry(cam_entry, data={"host": "192.0.2.250"})
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is True
+    assert pool.companion_map == {}
+    assert pool.restored_companions == {}
+    assert "media_player.cxn_hijack" in pool.stream_incompatible
+    ambig_id = f"{ISSUE_AMBIGUOUS_COMPANION}_gw_review_1_media_player_cxn_hijack"
+    assert (DOMAIN, ambig_id) in issue_reg.issues
+
+    # Subsequent brief offline flap must NOT resurrect the dropped companion (also covers offline ambiguous Pass 2!)
+    hass.states.async_set("media_player.cxn_hijack", "unavailable")
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is False
+    assert pool.companion_map == {}
+    assert pool.restored_companions == {}
+    assert (DOMAIN, ambig_id) in issue_reg.issues
+
+    # --- 2b. Explicit override is never persisted to restored_companions and clearing it while offline sticks ---
+    hass.config_entries.async_update_entry(
+        myhome_entry,
+        options={
+            **myhome_entry.options,
+            CONF_DECODER_COMPANION.format(1): "media_player.bedroom_tv",
+        },
+    )
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is True
+    assert pool.companion_map == {"media_player.cxn_hijack": "media_player.bedroom_tv"}
+    assert pool.restored_companions == {}
+    assert "companions" not in pool.books()
+
+    # Clear override while primary is still offline -> bedroom_tv does NOT resurrect!
+    hass.config_entries.async_update_entry(
+        myhome_entry,
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cxn_hijack",
+            CONF_DECODER_SOURCE.format(1): 1,
+        },
+    )
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is True
+    assert pool.companion_map == {}
+    assert pool.restored_companions == {}
+
+    # Offline primary with NO prior_comp still accepts an unclaimed host/name match in Pass 2
+    dev_reg.async_update_device(cast2_dev.id, name_by_user="Unrelated Speaker")
+    assert refresh_pool_companions(hass, myhome_entry, pool, persist=False) is True
+    assert pool.companion_map == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+    assert pool.restored_companions == {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}
+
+    # --- 3. Two-pass slot resolution: offline Slot 1 cannot steal a companion claimed by online Slot 2 ---
+    slot2_entry = MockConfigEntry(domain="cambridge_audio", data={"host": "192.0.2.17"})
+    slot2_entry.add_to_hass(hass)
+    slot2_dev = dev_reg.async_get_or_create(
+        config_entry_id=slot2_entry.entry_id,
+        identifiers={("cambridge_audio", "cxn-slot2")},
+        name="Dining Streamer",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cambridge_audio",
+        "cxn_slot2_uid",
+        config_entry=slot2_entry,
+        device_id=slot2_dev.id,
+        suggested_object_id="cxn_slot2",
+    )
+    hass.states.async_set("media_player.cxn_hijack", "unavailable")
+    hass.states.async_set("media_player.cxn_slot2", MediaPlayerState.IDLE)
+    # Remove name match on slot1 so slot1 only has prior_comp=cxn_hijack_cast, while slot2 matches it by host .17!
+    dev_reg.async_update_device(cast_dev.id, name_by_user="Shared Cast")
+    two_slot_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="gw_review_2slot",
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cxn_hijack",
+            CONF_DECODER_SOURCE.format(1): 1,
+            CONF_DECODER_ENTITY.format(2): "media_player.cxn_slot2",
+            CONF_DECODER_SOURCE.format(2): 2,
+        },
+    )
+    two_slot_entry.add_to_hass(hass)
+    two_pool = build_pool(hass, two_slot_entry, resolve_companions=False)
+    two_pool.restore({"companions": {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}})
+    assert refresh_pool_companions(hass, two_slot_entry, two_pool, persist=False) is True
+    # Slot 2 claimed cxn_hijack_cast in Pass 1; offline Slot 1 does NOT duplicate-bind it in Pass 2!
+    assert two_pool.companion_map == {"media_player.cxn_slot2": "media_player.cxn_hijack_cast"}
+    assert "media_player.cxn_hijack" in two_pool.stream_incompatible
+    assert "media_player.cxn_slot2" not in two_pool.stream_incompatible
+
+    # --- 4. Zero startup repair-issue churn when saved .storage["companions"] covers an offline primary ---
+    mac_nochurn = "00:03:50:00:99:03"
+    nochurn_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="gw_nochurn",
+        unique_id=mac_nochurn,
+        title="MH200 NoChurn",
+        data={
+            CONF_HOST: "192.0.2.42",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: None,
+            CONF_MAC: mac_nochurn,
+            CONF_NAME: "MH200 NoChurn",
+            CONF_FIRMWARE: "2.0",
+        },
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cxn_hijack",
+            CONF_DECODER_SOURCE.format(1): 1,
+        },
+    )
+    nochurn_entry.add_to_hass(hass)
+    nochurn_store = MagicMock()
+    nochurn_store.async_load = AsyncMock(
+        return_value={"companions": {"media_player.cxn_hijack": "media_player.cxn_hijack_cast"}}
+    )
+    nochurn_store.async_save = AsyncMock()
+    nochurn_store.async_delay_save = MagicMock()
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_pool.decoder_pool_store",
+            return_value=nochurn_store,
+        ),
+        patch(
+            "custom_components.myhome.media_player_pool.async_create_incompatible_decoder_issue"
+        ) as spy_create_incompat,
+        patch(
+            "custom_components.myhome.gateway.OWNSession.test_connection",
+            return_value={"Success": True, "Message": None},
+        ),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.sending_loop"),
+    ):
+        assert await hass.config_entries.async_setup(nochurn_entry.entry_id)
+        await hass.async_block_till_done()
+        spy_create_incompat.assert_not_called()
+        assert nochurn_entry.runtime_data.decoder_pool.companion_map == {
+            "media_player.cxn_hijack": "media_player.cxn_hijack_cast"
+        }
+        assert (
+            DOMAIN,
+            f"{ISSUE_INCOMPATIBLE_DECODER}_gw_nochurn_media_player_cxn_hijack",
+        ) not in issue_reg.issues
+        assert await hass.config_entries.async_unload(nochurn_entry.entry_id)
+        await hass.async_block_till_done()
+
+
+

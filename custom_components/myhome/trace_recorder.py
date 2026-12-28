@@ -73,11 +73,16 @@ _CAP_TRAILER_RESERVE_BYTES: int = 256
 _fchmod: Callable[[int, int], None] | None = getattr(os, "fchmod", None)
 
 _FRAME_TOKEN_RE = re.compile(r"\*(?:(?!##).)*?##", re.DOTALL)
-_ASCII_BUS_FRAME_RE = re.compile(r"^\*(?:(?!##)[0-9*#])+##$", re.ASCII)
+_ASCII_BUS_FRAME_RE = re.compile(
+    r"^\*(?:(?:(?!##)[0-9*#])+|(?:#2|8)(?:\*(?:[0-9]|#(?!#))*(?:-(?=[0-9])(?:[0-9]|#(?!#))+)?){2,})##$",
+    re.ASCII,
+)
 _BARE_WHO_CODE_RE = re.compile(r"^(?:[0-9]{1,2}|10[0-9]{2})$", re.ASCII)
 _BARE_WHO_FRAME_RE = re.compile(r"^\*#([0-9]{1,2}|10[0-9]{2})##$", re.ASCII)
 _CANDIDATE_OPEN_SECRET_RE = re.compile(r"^\*#([0-9a-fA-F]+)##$", re.ASCII)
-_AUTH_NEGOTIATION_FRAME_RE = re.compile(r"^\*0*98\*[0-9*#]*##$", re.ASCII)
+_AUTH_NEGOTIATION_FRAME_RE = re.compile(
+    r"^\*0*98\*(?:(?!##|\s\*).)*##$", re.DOTALL
+)
 _OPEN_AUTH_FRAME_RE = re.compile(
     r"^\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{4,}|[0-9]{5,})##$",
     re.ASCII,
@@ -108,7 +113,7 @@ _RDS_TEXT_RE = re.compile(
 )
 _TRUNCATED_SENSITIVE_RE = re.compile(
     r"(?:"
-    r"\*0*98\*[0-9*#]*"
+    r"\*0*98\*(?:(?!##|\s\*).)*"
     r"|\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}|[0-9]{6,})(?:\*[0-9a-fA-F]*)*"
     r"|\*#?0*5\*[^*#]+#[^*#]+.*"
     r"|\*#0*(?:13|10[0-9]{2})\*[^*]*\*#?0*(?:10|11|12|13|27|50|51|52)\*.*"
@@ -229,9 +234,12 @@ def _scrub_single_bus_frame(
     if _ASCII_BUS_FRAME_RE.fullmatch(token) is None and (
         m_inner := re.search(r"\s+(\*.+##)$", token, re.DOTALL)
     ) is not None:
-        prefix_part = token[: m_inner.start(1)]
-        return _TRUNCATED_SENSITIVE_RE.sub("*#REDACTED##", prefix_part) + scrub_bus_frame(
-            m_inner.group(1), secrets=secret_set
+        prefix_part = token[: m_inner.start(0)]
+        sep_part = token[m_inner.start(0) : m_inner.start(1)]
+        return (
+            _TRUNCATED_SENSITIVE_RE.sub("*#REDACTED##", prefix_part)
+            + sep_part
+            + scrub_bus_frame(m_inner.group(1), secrets=secret_set)
         )
 
     return token
@@ -1159,9 +1167,9 @@ class BusTraceRecorder:
         frame_scrubbed = scrub_bus_frame(
             cleaned, secrets=self._auth_secret_tokens()
         )
-        if (
-            frame_scrubbed == "*#REDACTED##"
-            or _ASCII_BUS_FRAME_RE.fullmatch(frame_scrubbed) is not None
+        if frame_scrubbed == "*#REDACTED##" or (
+            _ASCII_BUS_FRAME_RE.fullmatch(frame_scrubbed) is not None
+            and _MAC_RE.search(frame_scrubbed) is None
         ):
             return frame_scrubbed
 
@@ -1171,7 +1179,10 @@ class BusTraceRecorder:
             if match.start() > pos:
                 parts.append(self._scrub_non_frame_text(frame_scrubbed[pos : match.start()]))
             tok = match.group(0)
-            if tok == "*#REDACTED##" or _ASCII_BUS_FRAME_RE.fullmatch(tok) is not None:
+            if tok == "*#REDACTED##" or (
+                _ASCII_BUS_FRAME_RE.fullmatch(tok) is not None
+                and _MAC_RE.search(tok) is None
+            ):
                 parts.append(tok)
             else:
                 parts.append(self._scrub_non_frame_text(tok))

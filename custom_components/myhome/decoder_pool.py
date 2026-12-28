@@ -32,6 +32,7 @@ from datetime import datetime
 from typing import Any
 
 from homeassistant.components.media_player.const import MediaPlayerState
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -84,6 +85,7 @@ class DecoderPool(DecoderAllocationMixin):
         "standby",
         None,  # entity not yet registered / state unknown
     })
+    _OFFLINE_STATES: frozenset[str] = frozenset({STATE_UNAVAILABLE, STATE_UNKNOWN})
 
     def __init__(
         self,
@@ -105,6 +107,8 @@ class DecoderPool(DecoderAllocationMixin):
         self._environments: dict[str, str] = {}
         self._stream_incompatible: frozenset[str] = frozenset(stream_incompatible)
         self._companion_map: dict[str, str] = dict(companion_map or {})
+        self._restored_companions: dict[str, str] = dict(companion_map or {})
+        self._active_targets: dict[str, str] = {}
         self._former_leaders: dict[str, tuple[str, float]] = {}
         self._lock = asyncio.Lock()
         self._store = store
@@ -136,6 +140,24 @@ class DecoderPool(DecoderAllocationMixin):
         if snapshot != self._saved:
             self._saved = snapshot
             self._store.async_delay_save(self._snapshot, _SAVE_DELAY)
+
+    def update_companions(
+        self,
+        companion_map: Mapping[str, str],
+        stream_incompatible: Collection[str],
+        *,
+        persistable_companions: Mapping[str, str] | None = None,
+        persist: bool = True,
+    ) -> bool:
+        """Update live companion bindings and persist snapshot changes when requested."""
+        changed = super().update_companions(
+            companion_map,
+            stream_incompatible,
+            persistable_companions=persistable_companions,
+        )
+        if persist and changed:
+            self._persist()
+        return changed
 
     async def async_load(self) -> None:
         """Restore the books saved before the last restart, if there are any."""
@@ -179,17 +201,32 @@ class DecoderPool(DecoderAllocationMixin):
 
     # ── Public API & Bus / HA State Orchestration ─────────────────────────────
 
+    def _is_streaming_target_online(self, dec_id: str) -> bool:
+        """Return True if the entity receiving streams for ``dec_id`` is not offline."""
+        target_dec_id = self.get_streaming_decoder(dec_id)
+        target_state = self._hass.states.get(target_dec_id)
+        target_state_val = target_state.state if target_state else None
+        if target_state_val in self._OFFLINE_STATES:
+            return False
+        if target_dec_id != dec_id and target_state_val is None:
+            state = self._hass.states.get(dec_id)
+            if state is not None and state.state in self._OFFLINE_STATES:
+                return False
+        return True
+
     def _is_decoder_hw_idle(self, dec_id: str) -> bool:
-        """Return True if decoder entity (and any companion) is in an idle state."""
+        """Return True if decoder slot has an online streaming target and neither entity is playing."""
+        if not self._is_streaming_target_online(dec_id):
+            return False
         state = self._hass.states.get(dec_id)
         state_val = state.state if state else None
         target_dec_id = self.get_streaming_decoder(dec_id)
-        target_state = (
-            self._hass.states.get(target_dec_id) if target_dec_id != dec_id else None
-        )
+        if target_dec_id == dec_id:
+            return state_val in self._IDLE_STATES
+        target_state = self._hass.states.get(target_dec_id)
         target_state_val = target_state.state if target_state else None
-        return state_val in self._IDLE_STATES and (
-            target_dec_id == dec_id or target_state_val in self._IDLE_STATES
+        return target_state_val in self._IDLE_STATES and (
+            state_val in self._IDLE_STATES or state_val in self._OFFLINE_STATES
         )
 
     def _paused_while_ours(self, dec_id: str, paused_at: datetime) -> bool:
@@ -350,7 +387,12 @@ class DecoderPool(DecoderAllocationMixin):
                     chosen = dec_id
                     break
             if chosen is None:
-                chosen = candidates[0]
+                for dec_id in candidates:
+                    if self._is_streaming_target_online(dec_id):
+                        chosen = dec_id
+                        break
+            if chosen is None:
+                return None
             self._borrowed_decoders.add(chosen)
             return (chosen, self._decoder_map[chosen])
 
@@ -369,6 +411,9 @@ class DecoderPool(DecoderAllocationMixin):
                 return None
             for dec_id, owner in self._assignments.items():
                 if owner == zone_entity_id and dec_id not in self._borrowed_decoders:
+                    if dec_id in exclude or not self._is_streaming_target_online(dec_id):
+                        self._unassign_locked(dec_id)
+                        break
                     LOGGER.debug(
                         "Decoder %s already claimed by %s", dec_id, zone_entity_id
                     )
@@ -380,6 +425,9 @@ class DecoderPool(DecoderAllocationMixin):
                         and self.owned_decoder(prev_leader) is None
                     ):
                         self._displaced_zones.add(prev_leader)
+                    self._active_targets.setdefault(
+                        dec_id, self._companion_map.get(dec_id, dec_id)
+                    )
                     self.mark_claim_epoch(dec_id)
                     return (dec_id, self._decoder_map[dec_id])
 
@@ -472,6 +520,9 @@ class DecoderPool(DecoderAllocationMixin):
                     ):
                         self._displaced_zones.add(prev_leader)
                     self._assignments[dec_id] = zone_entity_id
+                    self._active_targets[dec_id] = self._companion_map.get(
+                        dec_id, dec_id
+                    )
                     if environment is not None:
                         self._environments[zone_entity_id] = environment
                     self.mark_claim_epoch(dec_id)

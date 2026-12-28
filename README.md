@@ -36,7 +36,7 @@ Local-push, async-native Home Assistant integration for **BTicino / Legrand MyHO
 <!-- ha-marketplace:exclude-end -->
 
 > [!WARNING]
-> Keep backups outside `/config/custom_components/` (e.g. `/config/myhome_backup/`). Migrating from a personal fork? Overwrite `/config/custom_components/myhome/` in place — deleting the integration entry removes all configured gateways, devices, and entities.
+> Keep backups outside `/config/custom_components/` (e.g. `/config/myhome_backup/`). Migrating from a manual ZIP install or personal fork to Marketplace? Follow the [safe in-place migration guide](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/installation/#migrating-safely-to-marketplace-without-losing-configuration) — never delete the integration entry or click **Delete and uninstall** (which removes all configured gateways, devices, and entities).
 
 [Install Guide](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/installation/) • [Upgrade Guide](https://openwebnet-ha.github.io/MyHOME/latest/migration/upgrade-from-094/) • [Release Notes](https://github.com/OpenWebNet-HA/MyHOME/releases) • [Clean Uninstall](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/removal/)
 

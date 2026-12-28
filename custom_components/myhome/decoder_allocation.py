@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -58,6 +58,8 @@ class DecoderAllocationMixin:
     _environments: dict[str, str]
     _stream_incompatible: frozenset[str]
     _companion_map: dict[str, str]
+    _restored_companions: dict[str, str]
+    _active_targets: dict[str, str]
     _former_leaders: dict[str, tuple[str, float]]
     _saved: dict[str, Any] | None
     _released_at: dict[str, datetime]
@@ -70,12 +72,15 @@ class DecoderAllocationMixin:
 
     def _snapshot(self) -> dict[str, Any]:
         """Return the books in the form that is saved."""
-        return {
+        snap: dict[str, Any] = {
             "assignments": {dec: zone for dec, zone in self._assignments.items() if zone},
             "sources": {dec: self._decoder_map[dec] for dec, zone in self._assignments.items() if zone},
             "groups": {leader: sorted(members) for leader, members in self._groups.items() if members},
             "environments": dict(self._environments),
         }
+        if self._restored_companions:
+            snap["companions"] = dict(self._restored_companions)
+        return snap
 
     def restore(self, data: object) -> None:
         """Take over saved books, ignoring whatever no longer fits the configuration."""
@@ -103,6 +108,17 @@ class DecoderAllocationMixin:
         for zone, environment in (environments.items() if isinstance(environments, dict) else ()):
             if isinstance(zone, str) and isinstance(environment, str):
                 self._environments[zone] = environment
+        loaded_companions: dict[str, str] = {}
+        companions = data.get("companions")
+        for dec_id, comp_id in (companions.items() if isinstance(companions, dict) else ()):
+            if (
+                dec_id in self._decoder_map
+                and isinstance(comp_id, str)
+                and comp_id
+                and comp_id != dec_id
+            ):
+                loaded_companions[dec_id] = comp_id
+                self._restored_companions[dec_id] = comp_id
         for zone in rewired:
             LOGGER.info(
                 "DecoderPool: decoder for %s was rewired while Home Assistant was down, dropping its claim",
@@ -117,7 +133,12 @@ class DecoderAllocationMixin:
             *self._groups,
             *(member for members in self._groups.values() for member in members),
         }
-        self._saved = self._snapshot()
+        saved = self._snapshot()
+        if loaded_companions:
+            saved["companions"] = loaded_companions
+        else:
+            saved.pop("companions", None)
+        self._saved = saved
         if self._unconfirmed:
             LOGGER.info(
                 "DecoderPool: restored books for %d zone(s), waiting for the bus to confirm them",
@@ -151,6 +172,7 @@ class DecoderAllocationMixin:
     def _unassign_locked(self, dec_id: str) -> None:
         """Leave a decoder without an owner, noting when: a pause that began before then was ours."""
         self._assignments[dec_id] = None
+        self._active_targets.pop(dec_id, None)
         self._released_at[dec_id] = dt_util.utcnow()
 
     def _forget_zone_locked(self, zone_entity_id: str) -> None:
@@ -194,8 +216,67 @@ class DecoderAllocationMixin:
         """Return mapping of decoder_id -> streaming companion entity_id."""
         return dict(self._companion_map)
 
+    @property
+    def configured_decoder_ids(self) -> frozenset[str]:
+        """Return all configured primary decoder entity IDs."""
+        return frozenset(self._decoder_map)
+
+    @property
+    def restored_companions(self) -> dict[str, str]:
+        """Return last known decoder_id -> streaming companion pairings."""
+        return dict(self._restored_companions)
+
+    def update_companions(
+        self,
+        companion_map: Mapping[str, str],
+        stream_incompatible: Collection[str],
+        *,
+        persistable_companions: Mapping[str, str] | None = None,
+    ) -> bool:
+        """Update live companion bindings and incompatible decoder set.
+
+        ``persistable_companions`` (defaulting to ``companion_map``) replaces
+        the auto-discovered companion cache stored in ``.storage`` and used for
+        offline retention so dropped, ambiguous, or cleared override pairings
+        are pruned and cannot resurrect.
+
+        Returns ``True`` when ``companion_map``, ``stream_incompatible``, or
+        persisted auto-discovered companions changed from the current pool state.
+        """
+        new_companions = {
+            dec: comp
+            for dec, comp in companion_map.items()
+            if dec in self._decoder_map and comp and comp != dec
+        }
+        new_incompatible = frozenset(
+            dec for dec in stream_incompatible if dec in self._decoder_map
+        )
+        raw_persistable = (
+            new_companions if persistable_companions is None else persistable_companions
+        )
+        new_restored = {
+            dec: comp
+            for dec, comp in raw_persistable.items()
+            if dec in self._decoder_map and comp and comp != dec
+        }
+        if (
+            new_companions == self._companion_map
+            and new_incompatible == self._stream_incompatible
+            and new_restored == self._restored_companions
+        ):
+            return False
+        self._companion_map = new_companions
+        self._stream_incompatible = new_incompatible
+        self._restored_companions = new_restored
+        return True
+
     def get_streaming_decoder(self, decoder_id: str) -> str:
-        """Return the streaming companion entity for decoder_id if one exists, else decoder_id."""
+        """Return the active streaming companion for decoder_id if one exists, else decoder_id."""
+        if (
+            self._assignments.get(decoder_id) is not None
+            and decoder_id in self._active_targets
+        ):
+            return self._active_targets[decoder_id]
         return self._companion_map.get(decoder_id, decoder_id)
 
     def pop_displaced_zones(self) -> set[str]:
@@ -400,9 +481,9 @@ class DecoderAllocationMixin:
 
     @property
     def decoder_entity_ids(self) -> list[str]:
-        """Return all configured decoder entity IDs, including any companions."""
+        """Return all configured decoder entity IDs, including live and active companions."""
         ids = list(self._decoder_map.keys())
-        for comp in self._companion_map.values():
+        for comp in (*self._companion_map.values(), *self._active_targets.values()):
             if comp not in ids:
                 ids.append(comp)
         return ids

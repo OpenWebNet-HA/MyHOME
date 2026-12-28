@@ -299,7 +299,8 @@ class GeometryCalibrationSession(guided.CalibrationSession):
         cover._move_start_time = None
         cover._motion.configure(cover._motion.model)
         cover._motion.position = None
-        cover._attr_current_cover_position = None
+        cover._attr_current_cover_position = cover._start_position = None
+        cover._forget_dim10_level()
         cover._attr_is_opening = cover._attr_is_closing = False
         cover._attr_is_closed = False
         cover.async_write_ha_state()

@@ -4,9 +4,11 @@
  * Covers Frenck's hacs/default#15020 review findings (unescaped config title and dynamic
  * frame WHO options in _render()) as well as every other DOM/innerHTML sink across the card.
  */
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadCard, frame } from "./harness.mjs";
+import { CARD_PATH, loadCard, frame } from "./harness.mjs";
 
 const XSS_PAYLOADS = [
   '<img src=x onerror=alert(1)>',
@@ -288,9 +290,17 @@ test("_scrubExportFrame() scrubs WHO=5 PINs, WHO=13 IP/MAC/hostname/EUI-64, WHO=
     "*#13**27##",
     "*#13**27*#*#*1##",
     "*5*8*0##",
+    "*8*9#1#2*2-4000##",
+    "*8*9#1#2*2-4000#2##",
+    "*8*1#1#2#2-4000*10##",
+    "*#2*12*10*10*-4*001*0##",
   ]) {
     assert.equal(card._scrubExportFrame(safe), safe);
   }
+  assert.equal(
+    card._scrubExportFrame("*98*1234 *8*9#1#2*2-4000##"),
+    "*#REDACTED## *8*9#1#2*2-4000##"
+  );
   assert.equal(card._scrubExportFrame("  "), "");
 
   // WHO=5 alarm PINs (including leading-zero WHO)
@@ -332,6 +342,99 @@ test("_scrubExportFrame() scrubs WHO=5 PINs, WHO=13 IP/MAC/hostname/EUI-64, WHO=
   assert.equal(card._scrubExportFrame("*#13**10*192*168"), "*#REDACTED##");
   assert.equal(card._scrubExportFrame("*5*36#123456"), "*#REDACTED##");
   assert.equal(card._scrubExportFrame("*98*2 *#*1##"), "*#REDACTED## *#*1##");
+  assert.equal(card._scrubExportFrame("*98*1234-5678*0##"), "*#REDACTED##");
+  assert.equal(card._scrubExportFrame("*098*1234-5678*0##"), "*#REDACTED##");
+  assert.equal(card._scrubExportFrame("*98*1234\n5678##"), "*#REDACTED##");
+  assert.equal(card._scrubExportFrame("*98*1234-5678"), "*#REDACTED##");
+  assert.equal(
+    card._scrubExportFrame("*98*1234-5678 *8*9#1#2*2-4000##"),
+    "*#REDACTED## *8*9#1#2*2-4000##"
+  );
+  assert.equal(card._scrubExportFrame("*98*1234-5678 *#*1##"), "*#REDACTED## *#*1##");
+  assert.equal(
+    card._scrubExportFrame("*1*1234-5678*0 *98*1234-5678*0##"),
+    "*1*1234-5678*0 *#REDACTED##"
+  );
+  assert.equal(
+    card._scrubExportFrame("*98*foo bar *8*9#1#2*2-4000##"),
+    "*#REDACTED## *8*9#1#2*2-4000##"
+  );
+  assert.equal(card._scrubExportFrame("*98*foo bar   *#*1##"), "*#REDACTED##   *#*1##");
+  assert.equal(card._scrubExportFrame("*98*foo bar"), "*#REDACTED##");
+});
+
+test("_scrubExportFrame() stays linear-time on adversarial repeated signed-field frames (ReDoS guard)", () => {
+  const { card } = freshCard();
+  const limitMs = 100;
+  const measureCpuMs = (fn) => {
+    const start = process.cpuUsage();
+    const out = fn();
+    const diff = process.cpuUsage(start);
+    return { out, cpuMs: (diff.user + diff.system) / 1000 };
+  };
+  const payloads = [
+    "*1" + "*-1111111111".repeat(12) + "x##",
+    "*8" + "*-1111111111".repeat(12) + "x##",
+    "*#2" + "*-1111111111".repeat(12) + "x##",
+    "*8" + "*-1#1#1#1#1".repeat(12) + "x##",
+    "*#2" + "*-1#1#1#1#1".repeat(12) + "x##",
+    "*98*" + "1234-5678 ".repeat(50) + "x##",
+    "*98*" + "1234-5678\n".repeat(50) + "x##",
+  ];
+  for (const payload of payloads) {
+    let { out, cpuMs } = measureCpuMs(() => card._scrubExportFrame(payload));
+    const samples = [cpuMs];
+    if (cpuMs >= limitMs) {
+      for (let retry = 0; retry < 2; retry++) {
+        samples.push(measureCpuMs(() => card._scrubExportFrame(payload)).cpuMs);
+      }
+    }
+    const bestMs = Math.min(...samples);
+    assert.ok(
+      bestMs < limitMs,
+      `ReDoS timing guard failed (min ${bestMs.toFixed(2)} ms across ${samples.length} run(s)) for payload prefix ${payload.slice(0, 24)}`
+    );
+    if (payload.startsWith("*98*")) {
+      assert.equal(out, "*#REDACTED##");
+    }
+  }
+});
+
+test("EXPORT_ASCII_BUS_FRAME_RE scopes signed fields strictly to WHO=2 DIMENSION and WHO=8", () => {
+  const viewSrc = readFileSync(
+    path.join(path.dirname(CARD_PATH), "panel/panel-bus-monitor-view.js"),
+    "utf8"
+  );
+  const asciiReMatch = viewSrc.match(/const EXPORT_ASCII_BUS_FRAME_RE =\s*(\/[^\n]+\/[a-z]*);/);
+  assert.ok(asciiReMatch, "EXPORT_ASCII_BUS_FRAME_RE declaration not found");
+  const EXPORT_ASCII_BUS_FRAME_RE = new Function(`return ${asciiReMatch[1]};`)();
+
+  for (const valid of [
+    "*1*1*12##",
+    "*#*1##",
+    "*8*9#1#2*2-4000##",
+    "*8*9#1#2*2-4000#2##",
+    "*8*1#1#2#2-4000*10##",
+    "*#2*12*10*10*-4*001*0##",
+  ]) {
+    assert.ok(EXPORT_ASCII_BUS_FRAME_RE.test(valid), `expected valid bus frame match: ${valid}`);
+  }
+
+  for (const rejected of [
+    "*1*1234-5678*0##",
+    "*2*1234-5678*0##",
+    "*#1234-5678##",
+    "*1234-5678##",
+    "*98*1234-5678*0##",
+    "*098*1234-5678*0##",
+    "*00-03-50-11-22-33##",
+    "*1*00-03-50-11-22-33*11##",
+    "*8*00-03-50-11-22-33*11##",
+    "*8*9#1#2*2-##",
+    "*#2*12*-#1##",
+  ]) {
+    assert.ok(!EXPORT_ASCII_BUS_FRAME_RE.test(rejected), `expected dashed secret/malformed frame rejected: ${rejected}`);
+  }
 });
 
 test("Export Trace and Copy Trace scrub sensitive bus frames and preserve bare *#<WHO>## queries", async () => {

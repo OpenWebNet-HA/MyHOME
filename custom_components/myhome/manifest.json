@@ -5,6 +5,7 @@
     "frontend",
     "http",
     "lovelace",
+    "network",
     "usb"
   ],
   "categories": [
@@ -24,7 +25,7 @@
     "OWNd"
   ],
   "requirements": [
-    "OWNd==2.1.1"
+    "OWNd==2.1.2"
   ],
   "ssdp": [
     {
@@ -108,5 +109,5 @@
       "modelName": "MH201"
     }
   ],
-  "version": "2.1.1"
+  "version": "2.1.2"
 }

@@ -257,3 +257,64 @@ async def test_doorbell_fires_once_on_a_shared_bus(hass: HomeAssistant):
     finally:
         unsub()
 
+
+async def test_doorbell_ignores_who8_pe_underflow_events(hass: HomeAssistant):
+    """Receive-only WHO 8 bt_vct PE-underflow/overflow events must never fire myhome_doorbell_event."""
+    gateway = _doorbell_gateway(hass)
+    captured = async_capture_events(hass, "myhome_doorbell_event")
+    dispatched: list[dict] = []
+
+    @callback
+    def record(payload):
+        dispatched.append(payload)
+
+    unsub = async_dispatcher_connect(hass, f"myhome_doorbell_event_{gateway.mac}", record)
+
+    try:
+        underflow_frames = (
+            "*8*1#1#2#2-4000*10##",
+            "*8*1#1#2#2-4000*14000##",
+            "*8*1#1#2#2-4000#2*10##",
+            "*8*1#1#2*2-4000##",
+            "*8*1#1#2*2-4000#2##",
+            "*8*9#1#2*2-4000##",
+            "*8*9#1#2*2-4000#2##",
+            "*8*9#1#2*2-4096##",
+        )
+        for raw in underflow_frames:
+            parsed = OWNEvent.parse(raw)
+            assert parsed is not None, f"OWNd 2.1.2 must parse receive-only frame {raw}"
+            assert getattr(parsed, "is_pe_underflow", False) is True
+            assert getattr(parsed, "is_incoming_call", False) is False
+            with patch("custom_components.myhome.gateway.LOGGER.debug") as mock_debug:
+                await gateway._process_message(parsed)
+                mock_debug.assert_any_call(
+                    "%s %s",
+                    gateway.log_id,
+                    parsed.human_readable_log,
+                )
+
+        # Even a synthetic stub flagged is_pe_underflow=True with entrance-panel call_kind=1 fails closed
+        stub = MagicMock(
+            who=8,
+            what=1,
+            where="10",
+            call_kind=1,
+            is_translation=False,
+            is_pe_underflow=True,
+            is_incoming_call=True,
+            human_readable_log="Synthetic PE underflow.",
+        )
+        await gateway._process_message(stub)
+        assert captured == []
+        assert dispatched == []
+
+        # Normal entrance-panel call still fires doorbell notification
+        await gateway._process_message(OWNEvent.parse("*8*1#1#4*74##"))
+        assert len(captured) == 1
+        assert captured[0].data["where"] == "74"
+        assert captured[0].data["event"] == "call"
+        assert len(dispatched) == 1
+    finally:
+        unsub()
+

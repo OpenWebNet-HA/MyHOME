@@ -38,6 +38,7 @@ This guide provides a step-by-step roadmap for migrating an existing **MyHOME v0
 
 - **Home Assistant 2026.11+ (Marketplace)**: Open **Settings → Marketplace**, search for and open **MyHOME**, install or update to **v2.1+**, and restart Home Assistant.
 - **Home Assistant 2026.8 – 2026.10 (HACS)**: Open **HACS → Integrations → MyHOME**, update/download **v2.1+**, and restart Home Assistant.
+- **Moving from a manual ZIP install or personal fork to Marketplace?** Follow [Migrating Safely to Marketplace (Without Losing Configuration)](../getting-started/installation.md#migrating-safely-to-marketplace-without-losing-configuration) — never delete your MyHOME integration entry or click **Delete and uninstall**.
 
 ### Option B: Terminal & SSH or Manual ZIP Archive
 
@@ -45,15 +46,17 @@ This guide provides a step-by-step roadmap for migrating an existing **MyHOME v0
 If you have the **Terminal & SSH** add-on installed (or connect via SSH), paste this command directly into your terminal:
 
 ```bash
-# Set target release version (check https://github.com/OpenWebNet-HA/MyHOME/releases)
-TAG="2.1.1"
+# Replace with any release tag from https://github.com/OpenWebNet-HA/MyHOME/releases
+# (no leading "v", e.g. 2.1.1, 2.0.4, or 2.1.0b1)
+TAG="2.1.2"
 
-# Download, extract cleanly, verify, and restart Home Assistant
+# Download, verify archive, extract cleanly, verify version, and restart Home Assistant
 mkdir -p /config/custom_components && cd /config/custom_components && \
 wget -O myhome.zip "https://github.com/OpenWebNet-HA/MyHOME/releases/download/${TAG}/myhome.zip" && \
+unzip -tq myhome.zip && \
 rm -rf myhome && \
 unzip -q myhome.zip -d myhome && \
-rm myhome.zip && \
+rm -f myhome.zip && \
 grep '"version"' myhome/manifest.json && \
 ha core restart
 ```
@@ -62,12 +65,15 @@ ha core restart
 > **What this command does step-by-step**:
 >
 > 1. `mkdir -p /config/custom_components && cd /config/custom_components`: Ensures the directory exists and enters your custom components folder.
-> 2. `wget -O myhome.zip ...`: Downloads the official pre-packaged release zip directly from GitHub.
-> 3. `rm -rf myhome`: Removes previous files to prevent orphaned legacy modules from colliding with v2.
-> 4. `unzip -q myhome.zip -d myhome`: Extracts the integration files directly into `/config/custom_components/myhome/` (avoiding the common nested folder pitfall).
-> 5. `rm myhome.zip`: Cleans up the temporary archive.
-> 6. `grep '"version"' myhome/manifest.json`: Prints the installed version to the terminal for immediate confirmation.
-> 7. `ha core restart`: Issues a core restart command via the Home Assistant supervisor CLI.
+> 2. `wget -O myhome.zip ...`: Downloads the official pre-packaged release zip directly from GitHub (`https://github.com/OpenWebNet-HA/MyHOME/releases/download/<VERSION>/myhome.zip`).
+> 3. `unzip -tq myhome.zip`: Verifies the downloaded archive is valid before removing the existing directory.
+> 4. `rm -rf myhome`: Removes previous files to prevent orphaned legacy modules from colliding with v2.
+> 5. `unzip -q myhome.zip -d myhome`: Extracts the integration files directly into `/config/custom_components/myhome/` (avoiding the common nested folder pitfall).
+> 6. `rm -f myhome.zip`: Cleans up the temporary archive.
+> 7. `grep '"version"' myhome/manifest.json`: Prints the installed version to the terminal for immediate confirmation.
+> 8. `ha core restart`: Issues a core restart command via the Home Assistant supervisor CLI *(on Home Assistant Container / Core, omit `&& ha core restart` and restart via **Settings → System → Restart**)*.
+>
+> Replace `TAG="2.1.2"` with any published release tag (**without** a leading `v`) if you need another version.
 
 #### 📁 Manual Download via Samba / Studio Code Server
 If you prefer not using the command line:

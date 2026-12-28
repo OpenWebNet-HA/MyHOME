@@ -56,6 +56,7 @@ from custom_components.myhome.diagnostics import async_get_config_entry_diagnost
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.services import async_setup_services
 from custom_components.myhome.trace_recorder import (
+    _ASCII_BUS_FRAME_RE,
     _CAP_TRAILER_RESERVE_BYTES,
     MAX_TRACE_DIR_BYTES,
     TRACE_SCHEMA_VERSION,
@@ -2786,5 +2787,133 @@ async def test_cross_session_trace_directory_quota_prunes_oldest_completed(
     assert outside_target.is_file()
 
     await recorder.async_stop()
+
+
+@pytest.mark.asyncio
+async def test_signed_receive_only_frames_preserved_while_dashed_mac_redacted(
+    hass: HomeAssistant,
+) -> None:
+    """Signed receive-only frames (WHO 8 PE-underflow & WHO 2 DIM 10) survive redaction even when digits match PINs."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="01TESTSIGNED00000000000001",
+        title="MH200 Plant",
+        unique_id="00:03:50:11:22:33",
+        data={
+            CONF_HOST: "192.0.2.10",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "4000",
+            CONF_PIN_CODE: "4096",
+            CONF_MAC: "00:03:50:11:22:33",
+        },
+    )
+    entry.add_to_hass(hass)
+    handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    rec = handler.trace_recorder
+    await rec.async_start(duration_hours=1.0, max_megabytes=5, redact=True)
+
+    signed_frames = (
+        ("*8*9#1#2*2-4000##", "8", "2-4000", "9#1#2", None),
+        ("*8*9#1#2*2-4000#2##", "8", "2-4000#2", "9#1#2", None),
+        ("*8*9#1#2*2-4096##", "8", "2-4096", "9#1#2", None),
+        ("*8*1#1#2#2-4000*10##", "8", "10", "1#1#2#2-4000", None),
+        ("*8*1#1#2#2-4000*14000##", "8", "14000", "1#1#2#2-4000", None),
+        ("*#2*12*10*10*-4000*001*0##", "2", "12", None, "10"),
+    )
+    for raw, *_ in signed_frames:
+        assert rec._scrub_raw(raw) == raw
+        rec.record_frame(channel="event", direction="rx", raw=raw)
+
+    # Dashed all-digit MACs remain redacted even if wrapped inside *...## or mixed with signed frames
+    assert "[REDACTED]" in rec._scrub_raw("*00-03-50-11-22-33##")
+    assert "00-03-50-11-22-33" not in rec._scrub_raw("*00-03-50-11-22-33##")
+    assert "00-03-50-11-22-33" not in rec._scrub_raw("*1*00-03-50-11-22-33*11##")
+    assert "00-03-50-11-22-33" not in rec._scrub_raw("*8*00-03-50-11-22-33*11##")
+    mixed = rec._scrub_raw("pw=4000 *8*9#1#2*2-4000## *00-03-50-11-22-33##")
+    assert "pw=[REDACTED]" in mixed
+    assert "*8*9#1#2*2-4000##" in mixed
+    assert "00-03-50-11-22-33" not in mixed
+
+    # Single-field and unrelated-WHO dashed secrets remain redacted (signed branch is scoped to *#2* and *8*)
+    entry_dashed_pw = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="01TESTSIGNED00000000000002",
+        title="MH200 Dashed Secret",
+        unique_id="00:03:50:11:22:34",
+        data={
+            CONF_HOST: "192.0.2.11",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "1234-5678",
+            CONF_PIN_CODE: "4000",
+            CONF_MAC: "00:03:50:11:22:34",
+        },
+    )
+    entry_dashed_pw.add_to_hass(hass)
+    rec_dashed = MyHOMEGatewayHandler(hass=hass, config_entry=entry_dashed_pw).trace_recorder
+    rec_dashed._redact = True
+    assert "1234-5678" not in rec_dashed._scrub_raw("*#1234-5678##")
+    assert "1234-5678" not in rec_dashed._scrub_raw("*1234-5678##")
+    assert "1234-5678" not in rec_dashed._scrub_raw("*1*1234-5678*0##")
+    assert "1234-5678" not in rec_dashed._scrub_raw("*2*1234-5678*0##")
+    assert rec_dashed._scrub_raw("*98*1234-5678*0##") == "*#REDACTED##"
+    assert rec_dashed._scrub_raw("*098*1234-5678*0##") == "*#REDACTED##"
+    assert rec_dashed._scrub_raw("*8*9#1#2*2-4000##") == "*8*9#1#2*2-4000##"
+
+    st = await rec.async_stop()
+    gz_file = Path(hass.config.path(TRACE_SUBDIR)) / st["current_file"]
+    recorded = [r for r in _read_gzip_jsonl(gz_file) if r["type"] == "frame"]
+    assert [
+        (f["raw"], f["who"], f["where"], f["what"], f["dimension"]) for f in recorded
+    ] == list(signed_frames)
+
+
+def test_signed_frame_regex_redos_guard_and_dashed_who98_redaction(
+    hass: HomeAssistant,
+) -> None:
+    """Malformed repeated signed-field frames stay linear-time and dashed WHO=98 frames redact."""
+    entry = _build_entry(hass, password="1234-5678")
+    rec = MyHOMEGatewayHandler(hass=hass, config_entry=entry).trace_recorder
+    rec._redact = True
+
+    # Dashed and multiline WHO=98 auth frames redact while preserving whitespace-separated follow-up frames
+    assert scrub_bus_frame("*98*1234-5678*0##") == "*#REDACTED##"
+    assert scrub_bus_frame("*098*1234-5678*0##") == "*#REDACTED##"
+    assert scrub_bus_frame("*98*1234-5678\n5678##") == "*#REDACTED##"
+    assert scrub_bus_frame("*98*1234-5678") == "*#REDACTED##"
+    assert (
+        scrub_bus_frame("*98*1234-5678 *8*9#1#2*2-4000##")
+        == "*#REDACTED## *8*9#1#2*2-4000##"
+    )
+    assert (
+        scrub_bus_frame("*98*foo bar *8*9#1#2*2-4000##")
+        == "*#REDACTED## *8*9#1#2*2-4000##"
+    )
+    assert rec._scrub_raw("*98*1234-5678*0##") == "*#REDACTED##"
+    assert rec._scrub_raw("*098*1234-5678*0##") == "*#REDACTED##"
+
+    # ReDoS timing guard on malformed repeated signed-field and whitespace inputs
+    # (CPU process_time + confirm-on-breach to avoid flakes under pytest -n auto)
+    adversarial_inputs = (
+        "*1" + "*-1111111111" * 12 + "x##",
+        "*2" + "*-1111111111" * 12 + "x##",
+        "*8" + "*-1111111111" * 12 + "x##",
+        "*#2" + "*-1111111111" * 12 + "x##",
+        "*8" + "*1#1#1-1#1#1#1" * 25 + "x##",
+        "*#2" + "*1#1#1-1#1#1#1" * 25 + "x##",
+        "*98*" + " " * 2000 + "x##",
+    )
+
+    def _run_batch() -> float:
+        started = time.process_time()
+        for payload in adversarial_inputs:
+            assert _ASCII_BUS_FRAME_RE.fullmatch(payload) is None
+            scrub_bus_frame(payload)
+            rec._scrub_raw(payload)
+        return time.process_time() - started
+
+    elapsed = _run_batch()
+    if elapsed >= 0.1:
+        elapsed = min(elapsed, _run_batch(), _run_batch())
+    assert elapsed < 0.1, f"Regex scrubbing took {elapsed:.3f}s CPU on adversarial inputs"
 
 
