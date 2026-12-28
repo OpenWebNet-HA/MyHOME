@@ -33,8 +33,9 @@ const WHO_CATALOG = {
 };
 
 const EXPORT_FRAME_TOKEN_RE = /\*(?:(?!##).)*?##/gs;
-const EXPORT_ASCII_BUS_FRAME_RE = /^\*(?:(?!##)[0-9*#])+##$/;
-const EXPORT_AUTH_NEGOTIATION_RE = /^\*0*98\*[0-9*#]*##$/;
+const EXPORT_ASCII_BUS_FRAME_RE =
+  /^\*(?:(?:(?!##)[0-9*#])+|(?:#2|8)(?:\*(?:[0-9]|#(?!#))*(?:-(?=[0-9])(?:[0-9]|#(?!#))+)?){2,})##$/;
+const EXPORT_AUTH_NEGOTIATION_RE = /^\*0*98\*(?:(?!##|\s\*).)*##$/s;
 const EXPORT_OPEN_AUTH_RE = /^\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{4,}|[0-9]{5,})##$/;
 const EXPORT_HMAC_PROOF_RE = /^\*#[0-9a-fA-F]{16,}(?:\*[0-9a-fA-F]{16,})+##$/;
 const EXPORT_WHO5_CODE_PARAM_RE = /^\*(#?0*5\*[^*#]+)#[^*#]+((?:#[^*]*)?(?:\*.*)?##)$/;
@@ -45,7 +46,7 @@ const EXPORT_WHO10XX_DEVID_PARAM_RE = /^\*(#?0*10[0-9]{2}(?:\*[^*]*)?)#[0-9]{4,}
 const EXPORT_WHO10XX_DEVID_DIM_RE = /^\*#0*(10[0-9]{2})\*([^*]*)\*(#?)0*13((?:\*[^*#]+)+)\**##$/;
 const EXPORT_RDS_TEXT_RE = /^\*#(0*16\*[^*]*\*#?0*8|0*22\*[^*]*\*#?0*10)\*(?=[^*#])(?:(?!##).)+##$/;
 const EXPORT_TRUNCATED_SENSITIVE_RE =
-  /(?:\*0*98\*[0-9*#]*|\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}|[0-9]{6,})(?:\*[0-9a-fA-F]*)*|\*#?0*5\*[^*#]+#[^*#]+.*|\*#0*(?:13|10[0-9]{2})\*[^*]*\*#?0*(?:10|11|12|13|27|50|51|52)\*.*|\*#?0*10[0-9]{2}\*[^*#]*#[0-9]{4,}\*.*|\*#0*(?:16\*[^*]*\*#?0*8|22\*[^*]*\*#?0*10)\*.*)/gs;
+  /(?:\*0*98\*(?:(?!##|\s\*).)*|\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}|[0-9]{6,})(?:\*[0-9a-fA-F]*)*|\*#?0*5\*[^*#]+#[^*#]+.*|\*#0*(?:13|10[0-9]{2})\*[^*]*\*#?0*(?:10|11|12|13|27|50|51|52)\*.*|\*#?0*10[0-9]{2}\*[^*#]*#[0-9]{4,}\*.*|\*#0*(?:16\*[^*]*\*#?0*8|22\*[^*]*\*#?0*10)\*.*)/gs;
 
 const DEFAULT_MAX_FRAMES = 500;
 const KNOWN_GATEWAY_MODELS = new Set([
@@ -1805,9 +1806,12 @@ export class BusMonitorView extends HTMLElement {
     if (!EXPORT_ASCII_BUS_FRAME_RE.test(token)) {
       const mInner = /\s+(\*.+##)$/s.exec(token);
       if (mInner) {
-        const prefixPart = token.slice(0, mInner.index + mInner[0].length - mInner[1].length);
+        const sepEnd = mInner.index + mInner[0].length - mInner[1].length;
+        const prefixPart = token.slice(0, mInner.index);
+        const sepPart = token.slice(mInner.index, sepEnd);
         return (
           prefixPart.replace(EXPORT_TRUNCATED_SENSITIVE_RE, "*#REDACTED##") +
+          sepPart +
           this._scrubExportFrame(mInner[1])
         );
       }
