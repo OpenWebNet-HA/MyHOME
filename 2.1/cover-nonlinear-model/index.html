@@ -2630,8 +2630,7 @@ both are provided, it follows the contract:</p>
 </span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>opening = slat + (opening_reference - slat_reference) * curtain_scale
 </span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>closing = slat + (closing_reference - slat_reference) * curtain_scale
 </span></code></pre></div>
-<p>The curtain-scale expression is equivalent to <code>(k_effective - 1) /
-(k_reference - 1)</code> and is also defined at exactly <code>k_reference = 1</code>, where it
+<p>The curtain-scale expression is equivalent to <code>(k_effective - 1) / (k_reference - 1)</code> and is also defined at exactly <code>k_reference = 1</code>, where it
 returns <code>ratio</code>. Each roll transforms independently; both curtain durations use
 the closing roll's geometry. Start delay and stop latency remain unchanged.</p>
 <p>Personal overrides replace the requested keys <strong>after</strong> scaling, without being

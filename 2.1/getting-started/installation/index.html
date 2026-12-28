@@ -632,6 +632,62 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#migrating-safely-to-marketplace-without-losing-configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Migrating Safely to Marketplace (Without Losing Configuration)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Migrating Safely to Marketplace (Without Losing Configuration)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#from-a-manual-zip-install-eg-200-21x-to-marketplace-202611" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        From a Manual ZIP Install (e.g. 2.0.0, 2.1.x) to Marketplace (2026.11+)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="From a Manual ZIP Install (e.g. 2.0.0, 2.1.x) to Marketplace (2026.11+)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#verifying-automatic-future-marketplace-updates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Verifying Automatic Future Marketplace Updates
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#from-a-personal-fork-eg-greengrassblueoceanmyhome-or-anotherjulienmyhome" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        From a Personal Fork (e.g. GreenGrassBlueOcean/MyHOME or anotherjulien/MyHOME)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#option-2-terminal-ssh-or-manual-zip-archive" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2512,6 +2568,62 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#migrating-safely-to-marketplace-without-losing-configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Migrating Safely to Marketplace (Without Losing Configuration)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Migrating Safely to Marketplace (Without Losing Configuration)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#from-a-manual-zip-install-eg-200-21x-to-marketplace-202611" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        From a Manual ZIP Install (e.g. 2.0.0, 2.1.x) to Marketplace (2026.11+)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="From a Manual ZIP Install (e.g. 2.0.0, 2.1.x) to Marketplace (2026.11+)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#verifying-automatic-future-marketplace-updates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Verifying Automatic Future Marketplace Updates
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#from-a-personal-fork-eg-greengrassblueoceanmyhome-or-anotherjulienmyhome" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        From a Personal Fork (e.g. GreenGrassBlueOcean/MyHOME or anotherjulien/MyHOME)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#option-2-terminal-ssh-or-manual-zip-archive" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2615,24 +2727,77 @@
 </li>
 </ul>
 <hr />
+<h2 id="migrating-safely-to-marketplace-without-losing-configuration">Migrating Safely to Marketplace (Without Losing Configuration)<a class="headerlink" href="#migrating-safely-to-marketplace-without-losing-configuration" title="Permanent link">&para;</a></h2>
+<div class="admonition danger">
+<p class="admonition-title">Caution</p>
+<p><strong>Never delete your MyHOME integration entry under <em>Settings → Devices &amp; services</em>, and never click <em>Delete and uninstall</em> in Marketplace!</strong>
+Deleting the integration entry — or choosing <strong>Delete and uninstall</strong> in Marketplace's <em>"still set up"</em> dialog — wipes all configured gateways, devices, entities, cover calibrations, and entity history.</p>
+</div>
+<h3 id="from-a-manual-zip-install-eg-200-21x-to-marketplace-202611">From a Manual ZIP Install (e.g. <code>2.0.0</code>, <code>2.1.x</code>) to Marketplace (<code>2026.11+</code>)<a class="headerlink" href="#from-a-manual-zip-install-eg-200-21x-to-marketplace-202611" title="Permanent link">&para;</a></h3>
+<p>You do <strong>not</strong> need to update manually first, delete <code>/config/custom_components/myhome/</code>, or restart Home Assistant with the integration folder missing:</p>
+<ol>
+<li>Create a full Home Assistant backup (<strong>Settings → System → Backups</strong>).</li>
+<li>Keep your existing <strong>MyHOME</strong> integration entry untouched under <strong>Settings → Devices &amp; services</strong>.</li>
+<li>Open <strong>Settings → Marketplace</strong>, search for <strong>MyHOME</strong> (<code>OpenWebNet-HA/MyHOME</code>) — or click the one-click badge in <strong>Option 1</strong> above — and select <strong>Install</strong>.<ul>
+<li>Because an untracked manual ZIP folder is not owned by another Marketplace repository, Marketplace automatically backs up <code>/config/custom_components/myhome/</code>, extracts the latest release cleanly in place, registers <code>OpenWebNet-HA/MyHOME</code>, and creates its <code>update</code> entity.</li>
+</ul>
+</li>
+<li>Restart Home Assistant (<strong>Settings → System → Restart</strong>). All configured gateways, devices, entities, cover calibrations, and history stay intact.</li>
+</ol>
+<h4 id="verifying-automatic-future-marketplace-updates">Verifying Automatic Future Marketplace Updates<a class="headerlink" href="#verifying-automatic-future-marketplace-updates" title="Permanent link">&para;</a></h4>
+<p>After restarting, confirm future updates will flow automatically:</p>
+<ul>
+<li><strong>Marketplace status:</strong> Open <strong>Settings → Marketplace → MyHOME</strong> (<code>OpenWebNet-HA/MyHOME</code>) and verify it shows as <strong>Installed</strong>.</li>
+<li><strong>Update entity:</strong> Open <strong>Settings → Devices &amp; services → Marketplace</strong> and verify the <strong>MyHOME</strong> service has an active <code>update</code> entity (new releases appear automatically under <strong>Settings → System → Updates</strong>; to also receive beta releases, select <strong>Settings → Marketplace → MyHOME → <code>⋮</code> → Include pre-releases</strong>, or enable and turn on the <strong>Pre-release</strong> switch entity on that Marketplace device, which starts disabled by default on stable installs).</li>
+<li><strong>No leftover custom repository URLs:</strong> Open <strong>Settings → Marketplace → <code>⋮</code> → Custom repositories</strong> and remove any old custom <code>MyHOME</code> or fork link if present.</li>
+</ul>
+<div class="admonition tip">
+<p class="admonition-title">Tip</p>
+<p>Once Marketplace manages <strong>MyHOME</strong>, install future updates through <strong>Settings → System → Updates</strong> or <strong>Settings → Marketplace</strong> (and switch versions via <strong>MyHOME → <code>⋮</code> → Install another version</strong>). Avoid manually overwriting <code>/config/custom_components/myhome/</code> on top of a Marketplace-managed install unless temporarily testing a specific build, because Marketplace only updates its tracked <code>installed_version</code> when installs run through Marketplace.</p>
+</div>
+<h3 id="from-a-personal-fork-eg-greengrassblueoceanmyhome-or-anotherjulienmyhome">From a Personal Fork (e.g. <code>GreenGrassBlueOcean/MyHOME</code> or <code>anotherjulien/MyHOME</code>)<a class="headerlink" href="#from-a-personal-fork-eg-greengrassblueoceanmyhome-or-anotherjulienmyhome" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Home Assistant <code>2026.11+</code> (Marketplace):</strong><ul>
+<li>If the fork was only added as a custom link <em>(not installed)</em>, open <strong>Settings → Marketplace → <code>⋮</code> → Custom repositories</strong>, remove the fork link, and install <strong><code>OpenWebNet-HA/MyHOME</code></strong> from the default catalog.</li>
+<li>If the fork is already marked <strong>Installed</strong> in Marketplace, Marketplace locks <code>/config/custom_components/myhome/</code> to that fork and blocks uninstalling while gateway entries exist. <strong>Do not</strong> click <strong>Delete and uninstall</strong> — update <code>/config/custom_components/myhome/</code> in place using <strong>Option 2</strong> below instead.</li>
+</ul>
+</li>
+<li><strong>Home Assistant <code>2026.8 – 2026.10</code> (HACS):</strong><ol>
+<li>Open the fork in <strong>HACS</strong> → <code>⋮</code> → <strong>Remove</strong>, and select <strong>Ignore</strong> on the <em>"configured"</em> warning (removes files on disk only, leaving your integration entry untouched).</li>
+<li>Open <strong>HACS → <code>⋮</code> → Custom repositories</strong> and delete the old fork URL.</li>
+<li>Immediately download <strong><code>OpenWebNet-HA/MyHOME</code></strong> in HACS <strong>before</strong> restarting Home Assistant.</li>
+<li>Restart Home Assistant (<strong>Settings → System → Restart</strong>).</li>
+</ol>
+</li>
+</ul>
+<hr />
 <h2 id="option-2-terminal-ssh-or-manual-zip-archive">Option 2: Terminal &amp; SSH or Manual ZIP Archive<a class="headerlink" href="#option-2-terminal-ssh-or-manual-zip-archive" title="Permanent link">&para;</a></h2>
+<p>For any published release tag <code>&lt;VERSION&gt;</code> listed on <a href="https://github.com/OpenWebNet-HA/MyHOME/releases">GitHub Releases</a> (<strong>without</strong> a leading <code>v</code> — for example <code>2.1.1</code>, <code>2.0.4</code>, or <code>2.1.0b1</code>), the direct archive URL follows the general formula:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>https://github.com/OpenWebNet-HA/MyHOME/releases/download/&lt;VERSION&gt;/myhome.zip
+</span></code></pre></div>
 <h3 id="1-click-terminal-command-home-assistant-terminal-ssh">⚡ 1-Click Terminal Command (Home Assistant Terminal &amp; SSH)<a class="headerlink" href="#1-click-terminal-command-home-assistant-terminal-ssh" title="Permanent link">&para;</a></h3>
 <p>If you have the <strong>Terminal &amp; SSH</strong> add-on installed (or connect via SSH), paste this command directly into your terminal:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1"># Set target release version (check https://github.com/OpenWebNet-HA/MyHOME/releases)</span>
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nv">TAG</span><span class="o">=</span><span class="s2">"2.1.1"</span>
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="c1"># Download, extract cleanly, verify, and restart Home Assistant</span>
-</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>mkdir<span class="w"> </span>-p<span class="w"> </span>/config/custom_components<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nb">cd</span><span class="w"> </span>/config/custom_components<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>wget<span class="w"> </span>-O<span class="w"> </span>myhome.zip<span class="w"> </span><span class="s2">"https://github.com/OpenWebNet-HA/MyHOME/releases/download/</span><span class="si">${</span><span class="nv">TAG</span><span class="si">}</span><span class="s2">/myhome.zip"</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>rm<span class="w"> </span>-rf<span class="w"> </span>myhome<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>unzip<span class="w"> </span>-q<span class="w"> </span>myhome.zip<span class="w"> </span>-d<span class="w"> </span>myhome<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>rm<span class="w"> </span>myhome.zip<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>grep<span class="w"> </span><span class="s1">'"version"'</span><span class="w"> </span>myhome/manifest.json<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>ha<span class="w"> </span>core<span class="w"> </span>restart
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="c1"># Replace with any release tag from https://github.com/OpenWebNet-HA/MyHOME/releases</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="c1"># (no leading "v", e.g. 2.1.1, 2.0.4, or 2.1.0b1)</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="nv">TAG</span><span class="o">=</span><span class="s2">"2.1.2"</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="c1"># Download, verify archive, extract cleanly, verify version, and restart Home Assistant</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>mkdir<span class="w"> </span>-p<span class="w"> </span>/config/custom_components<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nb">cd</span><span class="w"> </span>/config/custom_components<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>wget<span class="w"> </span>-O<span class="w"> </span>myhome.zip<span class="w"> </span><span class="s2">"https://github.com/OpenWebNet-HA/MyHOME/releases/download/</span><span class="si">${</span><span class="nv">TAG</span><span class="si">}</span><span class="s2">/myhome.zip"</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>unzip<span class="w"> </span>-tq<span class="w"> </span>myhome.zip<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>rm<span class="w"> </span>-rf<span class="w"> </span>myhome<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>unzip<span class="w"> </span>-q<span class="w"> </span>myhome.zip<span class="w"> </span>-d<span class="w"> </span>myhome<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>rm<span class="w"> </span>-f<span class="w"> </span>myhome.zip<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>grep<span class="w"> </span><span class="s1">'"version"'</span><span class="w"> </span>myhome/manifest.json<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>ha<span class="w"> </span>core<span class="w"> </span>restart
 </span></code></pre></div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>Replace <code>TAG="2.1.1"</code> with any other published release tag from <a href="https://github.com/OpenWebNet-HA/MyHOME/releases">GitHub Releases</a> if you need a specific version.</p>
+<ul>
+<li>Replace <code>TAG="2.1.2"</code> with any other published release tag from <a href="https://github.com/OpenWebNet-HA/MyHOME/releases">GitHub Releases</a> <strong>without</strong> a leading <code>v</code> (for example <code>2.1.1</code>, <code>2.0.4</code>, or <code>2.1.0b1</code>) to install, pin, or roll back to a specific version.</li>
+<li>On <strong>Home Assistant Container / Core</strong> installations without the <code>ha</code> CLI, omit the final <code>&amp;&amp; ha core restart</code> and restart via <strong>Settings → System → Restart</strong>.</li>
+<li>If you want automatic updates via Marketplace after installing manually, follow <a href="#migrating-safely-to-marketplace-without-losing-configuration">Migrating Safely to Marketplace (Without Losing Configuration)</a> above.</li>
+</ul>
 </div>
 <hr />
 <h3 id="manual-download-via-samba-studio-code-server">📁 Manual Download via Samba / Studio Code Server<a class="headerlink" href="#manual-download-via-samba-studio-code-server" title="Permanent link">&para;</a></h3>
@@ -2641,10 +2806,10 @@
 <li>Connect to your Home Assistant host using <strong>SSH</strong>, <strong>Samba share</strong>, or the <strong>Studio Code Server</strong> add-on.</li>
 <li>Open the Home Assistant configuration folder (the directory containing <code>configuration.yaml</code>).</li>
 <li>Ensure the <code>custom_components/</code> folder exists, and extract the archive so that files are placed at:
-   <div class="language-text highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>/config/custom_components/myhome/__init__.py
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>/config/custom_components/myhome/manifest.json
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>/config/custom_components/myhome/config_flow.py
-</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>...
+   <div class="language-text highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>/config/custom_components/myhome/__init__.py
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>/config/custom_components/myhome/manifest.json
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>/config/custom_components/myhome/config_flow.py
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>...
 </span></code></pre></div></li>
 </ol>
 <div class="admonition danger">

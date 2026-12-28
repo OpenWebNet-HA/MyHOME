@@ -2916,34 +2916,39 @@
 <ul>
 <li><strong>Home Assistant 2026.11+ (Marketplace)</strong>: Open <strong>Settings → Marketplace</strong>, search for and open <strong>MyHOME</strong>, install or update to <strong>v2.1+</strong>, and restart Home Assistant.</li>
 <li><strong>Home Assistant 2026.8 – 2026.10 (HACS)</strong>: Open <strong>HACS → Integrations → MyHOME</strong>, update/download <strong>v2.1+</strong>, and restart Home Assistant.</li>
+<li><strong>Moving from a manual ZIP install or personal fork to Marketplace?</strong> Follow <a href="../../getting-started/installation/#migrating-safely-to-marketplace-without-losing-configuration">Migrating Safely to Marketplace (Without Losing Configuration)</a> — never delete your MyHOME integration entry or click <strong>Delete and uninstall</strong>.</li>
 </ul>
 <h3 id="option-b-terminal-ssh-or-manual-zip-archive">Option B: Terminal &amp; SSH or Manual ZIP Archive<a class="headerlink" href="#option-b-terminal-ssh-or-manual-zip-archive" title="Permanent link">&para;</a></h3>
 <h4 id="1-click-terminal-command-home-assistant-terminal-ssh">⚡ 1-Click Terminal Command (Home Assistant Terminal &amp; SSH)<a class="headerlink" href="#1-click-terminal-command-home-assistant-terminal-ssh" title="Permanent link">&para;</a></h4>
 <p>If you have the <strong>Terminal &amp; SSH</strong> add-on installed (or connect via SSH), paste this command directly into your terminal:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1"># Set target release version (check https://github.com/OpenWebNet-HA/MyHOME/releases)</span>
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nv">TAG</span><span class="o">=</span><span class="s2">"2.1.1"</span>
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="c1"># Download, extract cleanly, verify, and restart Home Assistant</span>
-</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>mkdir<span class="w"> </span>-p<span class="w"> </span>/config/custom_components<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nb">cd</span><span class="w"> </span>/config/custom_components<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>wget<span class="w"> </span>-O<span class="w"> </span>myhome.zip<span class="w"> </span><span class="s2">"https://github.com/OpenWebNet-HA/MyHOME/releases/download/</span><span class="si">${</span><span class="nv">TAG</span><span class="si">}</span><span class="s2">/myhome.zip"</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>rm<span class="w"> </span>-rf<span class="w"> </span>myhome<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>unzip<span class="w"> </span>-q<span class="w"> </span>myhome.zip<span class="w"> </span>-d<span class="w"> </span>myhome<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>rm<span class="w"> </span>myhome.zip<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>grep<span class="w"> </span><span class="s1">'"version"'</span><span class="w"> </span>myhome/manifest.json<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>ha<span class="w"> </span>core<span class="w"> </span>restart
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1"># Replace with any release tag from https://github.com/OpenWebNet-HA/MyHOME/releases</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="c1"># (no leading "v", e.g. 2.1.1, 2.0.4, or 2.1.0b1)</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="nv">TAG</span><span class="o">=</span><span class="s2">"2.1.2"</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="c1"># Download, verify archive, extract cleanly, verify version, and restart Home Assistant</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>mkdir<span class="w"> </span>-p<span class="w"> </span>/config/custom_components<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nb">cd</span><span class="w"> </span>/config/custom_components<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>wget<span class="w"> </span>-O<span class="w"> </span>myhome.zip<span class="w"> </span><span class="s2">"https://github.com/OpenWebNet-HA/MyHOME/releases/download/</span><span class="si">${</span><span class="nv">TAG</span><span class="si">}</span><span class="s2">/myhome.zip"</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>unzip<span class="w"> </span>-tq<span class="w"> </span>myhome.zip<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>rm<span class="w"> </span>-rf<span class="w"> </span>myhome<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>unzip<span class="w"> </span>-q<span class="w"> </span>myhome.zip<span class="w"> </span>-d<span class="w"> </span>myhome<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>rm<span class="w"> </span>-f<span class="w"> </span>myhome.zip<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>grep<span class="w"> </span><span class="s1">'"version"'</span><span class="w"> </span>myhome/manifest.json<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>ha<span class="w"> </span>core<span class="w"> </span>restart
 </span></code></pre></div>
 <div class="admonition tip">
 <p class="admonition-title">Tip</p>
 <p><strong>What this command does step-by-step</strong>:</p>
 <ol>
 <li><code>mkdir -p /config/custom_components &amp;&amp; cd /config/custom_components</code>: Ensures the directory exists and enters your custom components folder.</li>
-<li><code>wget -O myhome.zip ...</code>: Downloads the official pre-packaged release zip directly from GitHub.</li>
+<li><code>wget -O myhome.zip ...</code>: Downloads the official pre-packaged release zip directly from GitHub (<code>https://github.com/OpenWebNet-HA/MyHOME/releases/download/&lt;VERSION&gt;/myhome.zip</code>).</li>
+<li><code>unzip -tq myhome.zip</code>: Verifies the downloaded archive is valid before removing the existing directory.</li>
 <li><code>rm -rf myhome</code>: Removes previous files to prevent orphaned legacy modules from colliding with v2.</li>
 <li><code>unzip -q myhome.zip -d myhome</code>: Extracts the integration files directly into <code>/config/custom_components/myhome/</code> (avoiding the common nested folder pitfall).</li>
-<li><code>rm myhome.zip</code>: Cleans up the temporary archive.</li>
+<li><code>rm -f myhome.zip</code>: Cleans up the temporary archive.</li>
 <li><code>grep '"version"' myhome/manifest.json</code>: Prints the installed version to the terminal for immediate confirmation.</li>
-<li><code>ha core restart</code>: Issues a core restart command via the Home Assistant supervisor CLI.</li>
+<li><code>ha core restart</code>: Issues a core restart command via the Home Assistant supervisor CLI <em>(on Home Assistant Container / Core, omit <code>&amp;&amp; ha core restart</code> and restart via <strong>Settings → System → Restart</strong>)</em>.</li>
 </ol>
+<p>Replace <code>TAG="2.1.2"</code> with any published release tag (<strong>without</strong> a leading <code>v</code>) if you need another version.</p>
 </div>
 <h4 id="manual-download-via-samba-studio-code-server">📁 Manual Download via Samba / Studio Code Server<a class="headerlink" href="#manual-download-via-samba-studio-code-server" title="Permanent link">&para;</a></h4>
 <p>If you prefer not using the command line:</p>

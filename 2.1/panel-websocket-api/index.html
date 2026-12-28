@@ -3504,8 +3504,7 @@ within it is accepted. The heights the model explains move to <code>reading_band
 heights the rolls 1–5 explain (the 0.41.0 range), <code>min_cm</code>/<code>max_cm</code> the same widened by 10 % of the travel, and
 <code>expected_cm</code> the middle of the model's heights; <code>null</code> outside an intermediate reading or when no roll explains
 the stop. A reading outside <code>reading_band</code> is accepted, fitted with the roll held at its limit, and reported in
-<code>reading_discrepancy</code>: an object keyed by step (<code>half_open</code>, <code>half_close</code>) with <code>{"reading_cm", "expected_cm",
-"min_cm", "max_cm"}</code>, kept until that step is measured again. The rest of this section describes 0.41.0.</p>
+<code>reading_discrepancy</code>: an object keyed by step (<code>half_open</code>, <code>half_close</code>) with <code>{"reading_cm", "expected_cm", "min_cm", "max_cm"}</code>, kept until that step is measured again. The rest of this section describes 0.41.0.</p>
 </blockquote>
 <p>While an intermediate reading is asked (<code>phase: "reading"</code>, <code>step</code> <code>half_open</code> or
 <code>half_close</code>), geometry views add <code>reading_range: {"min_cm": …, "max_cm": …}</code>: the
