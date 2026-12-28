@@ -54,6 +54,9 @@ jobs:
         # (action-setup, parallel-updates, reconfiguration-flow, diagnostics, manifest pin, ...).
         run: python scripts/verify_ha_standards.py --require-ruff
 
+      - name: Verify regex safety & Python/JS scrub parity (verify_regex_safety.py)
+        run: python scripts/verify_regex_safety.py
+
       - name: "@frenck Standards, Diff & Commit-History Audit"
         shell: bash
         env:

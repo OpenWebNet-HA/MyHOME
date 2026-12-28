@@ -74,13 +74,15 @@ _fchmod: Callable[[int, int], None] | None = getattr(os, "fchmod", None)
 
 _FRAME_TOKEN_RE = re.compile(r"\*(?:(?!##).)*?##", re.DOTALL)
 _ASCII_BUS_FRAME_RE = re.compile(
-    r"^\*(?:(?:(?!##)[0-9*#])+|#?[0-9]+(?:\*(?:[0-9]|#(?!#))*(?:-[0-9]+(?:[0-9]|#(?!#))*)?){2,})##$",
+    r"^\*(?:(?:(?!##)[0-9*#])+|(?:#2|8)(?:\*(?:[0-9]|#(?!#))*(?:-(?=[0-9])(?:[0-9]|#(?!#))+)?){2,})##$",
     re.ASCII,
 )
 _BARE_WHO_CODE_RE = re.compile(r"^(?:[0-9]{1,2}|10[0-9]{2})$", re.ASCII)
 _BARE_WHO_FRAME_RE = re.compile(r"^\*#([0-9]{1,2}|10[0-9]{2})##$", re.ASCII)
 _CANDIDATE_OPEN_SECRET_RE = re.compile(r"^\*#([0-9a-fA-F]+)##$", re.ASCII)
-_AUTH_NEGOTIATION_FRAME_RE = re.compile(r"^\*0*98\*[0-9*#]*##$", re.ASCII)
+_AUTH_NEGOTIATION_FRAME_RE = re.compile(
+    r"^\*0*98\*(?:(?!##|\s\*).)*##$", re.DOTALL
+)
 _OPEN_AUTH_FRAME_RE = re.compile(
     r"^\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{4,}|[0-9]{5,})##$",
     re.ASCII,
@@ -111,7 +113,7 @@ _RDS_TEXT_RE = re.compile(
 )
 _TRUNCATED_SENSITIVE_RE = re.compile(
     r"(?:"
-    r"\*0*98\*[0-9*#]*"
+    r"\*0*98\*(?:(?!##)\S)*"
     r"|\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}|[0-9]{6,})(?:\*[0-9a-fA-F]*)*"
     r"|\*#?0*5\*[^*#]+#[^*#]+.*"
     r"|\*#0*(?:13|10[0-9]{2})\*[^*]*\*#?0*(?:10|11|12|13|27|50|51|52)\*.*"

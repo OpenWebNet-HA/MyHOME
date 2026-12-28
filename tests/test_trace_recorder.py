@@ -56,6 +56,7 @@ from custom_components.myhome.diagnostics import async_get_config_entry_diagnost
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.services import async_setup_services
 from custom_components.myhome.trace_recorder import (
+    _ASCII_BUS_FRAME_RE,
     _CAP_TRAILER_RESERVE_BYTES,
     MAX_TRACE_DIR_BYTES,
     TRACE_SCHEMA_VERSION,
@@ -2827,12 +2828,13 @@ async def test_signed_receive_only_frames_preserved_while_dashed_mac_redacted(
     assert "[REDACTED]" in rec._scrub_raw("*00-03-50-11-22-33##")
     assert "00-03-50-11-22-33" not in rec._scrub_raw("*00-03-50-11-22-33##")
     assert "00-03-50-11-22-33" not in rec._scrub_raw("*1*00-03-50-11-22-33*11##")
+    assert "00-03-50-11-22-33" not in rec._scrub_raw("*8*00-03-50-11-22-33*11##")
     mixed = rec._scrub_raw("pw=4000 *8*9#1#2*2-4000## *00-03-50-11-22-33##")
     assert "pw=[REDACTED]" in mixed
     assert "*8*9#1#2*2-4000##" in mixed
     assert "00-03-50-11-22-33" not in mixed
 
-    # Single-field dashed tokens matching a configured secret remain redacted (never treated as signed frames)
+    # Single-field and unrelated-WHO dashed secrets remain redacted (signed branch is scoped to *#2* and *8*)
     entry_dashed_pw = MockConfigEntry(
         domain=DOMAIN,
         entry_id="01TESTSIGNED00000000000002",
@@ -2851,6 +2853,10 @@ async def test_signed_receive_only_frames_preserved_while_dashed_mac_redacted(
     rec_dashed._redact = True
     assert "1234-5678" not in rec_dashed._scrub_raw("*#1234-5678##")
     assert "1234-5678" not in rec_dashed._scrub_raw("*1234-5678##")
+    assert "1234-5678" not in rec_dashed._scrub_raw("*1*1234-5678*0##")
+    assert "1234-5678" not in rec_dashed._scrub_raw("*2*1234-5678*0##")
+    assert rec_dashed._scrub_raw("*98*1234-5678*0##") == "*#REDACTED##"
+    assert rec_dashed._scrub_raw("*098*1234-5678*0##") == "*#REDACTED##"
     assert rec_dashed._scrub_raw("*8*9#1#2*2-4000##") == "*8*9#1#2*2-4000##"
 
     st = await rec.async_stop()
@@ -2859,5 +2865,44 @@ async def test_signed_receive_only_frames_preserved_while_dashed_mac_redacted(
     assert [
         (f["raw"], f["who"], f["where"], f["what"], f["dimension"]) for f in recorded
     ] == list(signed_frames)
+
+
+def test_signed_frame_regex_redos_guard_and_dashed_who98_redaction(
+    hass: HomeAssistant,
+) -> None:
+    """Malformed repeated signed-field frames stay linear-time and dashed WHO=98 frames redact."""
+    entry = _build_entry(hass, password="1234-5678")
+    rec = MyHOMEGatewayHandler(hass=hass, config_entry=entry).trace_recorder
+    rec._redact = True
+
+    # Dashed and multiline WHO=98 auth frames redact while preserving whitespace-separated follow-up frames
+    assert scrub_bus_frame("*98*1234-5678*0##") == "*#REDACTED##"
+    assert scrub_bus_frame("*098*1234-5678*0##") == "*#REDACTED##"
+    assert scrub_bus_frame("*98*1234-5678\n5678##") == "*#REDACTED##"
+    assert scrub_bus_frame("*98*1234-5678") == "*#REDACTED##"
+    assert (
+        scrub_bus_frame("*98*1234-5678 *8*9#1#2*2-4000##")
+        == "*#REDACTED## *8*9#1#2*2-4000##"
+    )
+    assert rec._scrub_raw("*98*1234-5678*0##") == "*#REDACTED##"
+    assert rec._scrub_raw("*098*1234-5678*0##") == "*#REDACTED##"
+
+    # ReDoS timing guard on malformed repeated signed-field and whitespace inputs
+    adversarial_inputs = (
+        "*1" + "*-1111111111" * 12 + "x##",
+        "*2" + "*-1111111111" * 12 + "x##",
+        "*8" + "*-1111111111" * 12 + "x##",
+        "*#2" + "*-1111111111" * 12 + "x##",
+        "*8" + "*1#1#1-1#1#1#1" * 25 + "x##",
+        "*#2" + "*1#1#1-1#1#1#1" * 25 + "x##",
+        "*98*" + " " * 2000 + "x##",
+    )
+    started = time.perf_counter()
+    for payload in adversarial_inputs:
+        assert _ASCII_BUS_FRAME_RE.fullmatch(payload) is None
+        scrub_bus_frame(payload)
+        rec._scrub_raw(payload)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.1, f"Regex scrubbing took {elapsed:.3f}s on adversarial inputs"
 
 
