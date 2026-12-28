@@ -2617,8 +2617,7 @@ cannot submit measurement evidence.</p>
 <p><code>configured</code> and <code>effective</code> add the three geometry keys when applicable, each
 with <code>value</code>, <code>origin</code>, <code>provenance</code> and <code>scaled</code>. The runtime consumes those exact
 resolved values. Personal opening/closing times retain precedence and are never
-scaled. Geometry overrides per cover are not yet exposed (<code>geometry_overrides:
-false</code>); geometry currently follows the assigned profile.</p>
+scaled. Geometry overrides per cover are not yet exposed (<code>geometry_overrides: false</code>); geometry currently follows the assigned profile.</p>
 <p>With both travel distances present, the backend scales slats by the travel ratio,
 each roll by its own geometric formula, and both curtain durations by the closing
 roll's scale. Missing either dimension leaves the profile unscaled. A shared
@@ -2631,8 +2630,7 @@ Geometry and the opposite direction's evidence are preserved.</p>
 no active model/effective values. <code>myhome/cover_profiles/overview</code> declares
 <code>storage_version: 8</code>, <code>model: "per_cover"</code>, <code>models: ["linear_time", "slat_roll"]</code>,
 <code>scaling: "optional_height"</code>, <code>capabilities.nonlinear: true</code>, and
-<code>capabilities.nonlinear_calibration: true</code> (<code>nonlinear_calibration_modes:
-["basic_new_profile"]</code>), while each cover entry carries <code>precision</code> and any
+<code>capabilities.nonlinear_calibration: true</code> (<code>nonlinear_calibration_modes: ["basic_new_profile"]</code>), while each cover entry carries <code>precision</code> and any
 saved <code>check_cm</code> (<code>0.1</code> cm) / <code>check_measured_cm</code> / <code>check_expected_cm</code> /
 <code>check_at</code> fields (see <a href="../panel-websocket-api/">WebSocket API</a>). Profile rows
 identify their own <code>model</code> and <code>slats</code> boolean (<code>true</code> when <code>slat_time_s &gt; 0</code>,
