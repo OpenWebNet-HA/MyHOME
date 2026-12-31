@@ -358,7 +358,7 @@ async def test_direct_stop_that_joined_an_unconfirmed_stop_shares_its_error(hass
     results = await asyncio.gather(first, second, return_exceptions=True)
 
     assert bus.frames == [TIMED]
-    assert [getattr(r, "translation_key", None) for r in results] == ["impulse_pulse_unconfirmed"] * 2
+    assert [getattr(r, "translation_key", None) for r in results] == ["impulse_pulse_unconfirmed_rejected"] * 2
 
 
 async def test_unconfirmed_stop_of_a_supervised_door_keeps_the_watchdog(hass: HomeAssistant, bus: _Bus, make_gate):
@@ -489,8 +489,20 @@ async def test_unconfirmed_pulse_error_is_translated(hass: HomeAssistant, bus: _
     bus.reject(0)
     with pytest.raises(HomeAssistantError, match="pulse was not confirmed") as err:
         await opening
-    assert err.value.translation_key == "impulse_pulse_unconfirmed"
-    assert err.value.translation_domain == "myhome"
+    assert err.value.translation_key == "impulse_pulse_unconfirmed_rejected"
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_placeholders == {"name": "Garage"}
+
+    # Generic transport exception on delivery future falls back to impulse_pulse_unconfirmed
+    bus.hold = True
+    second = asyncio.create_task(gate.async_open_cover())
+    await bus.until(2)
+    bus.futures[1].set_exception(RuntimeError("socket reset"))
+    with pytest.raises(HomeAssistantError, match="pulse was not confirmed.*socket reset") as err2:
+        await second
+    assert err2.value.translation_key == "impulse_pulse_unconfirmed"
+    assert err2.value.translation_domain == DOMAIN
+    assert err2.value.translation_placeholders == {"name": "Garage", "error": "socket reset"}
 
 
 def test_impulse_error_keys_exist_in_every_language():
@@ -498,7 +510,11 @@ def test_impulse_error_keys_exist_in_every_language():
     keys = {
         "impulse_pulse_not_sent",
         "impulse_pulse_send_failed",
+        "impulse_pulse_session_unavailable",
         "impulse_pulse_unconfirmed",
+        "impulse_pulse_unconfirmed_rejected",
+        "impulse_pulse_unconfirmed_timeout",
+        "impulse_pulse_withdrawn_timeout",
         "impulse_relay_not_released",
         "impulse_stop_not_sent",
         "impulse_stop_unconfirmed",
@@ -522,8 +538,11 @@ async def test_awaitable_that_is_not_a_future_times_out_with_a_reason(hass: Home
 
     bus.gateway.send = AsyncMock(side_effect=lambda message: never())
     monkeypatch.setattr(cover_module, "IMPULSE_WRITE_TIMEOUT", 0.05)
-    with pytest.raises(HomeAssistantError, match=r"not confirmed by the gateway within"):
+    with pytest.raises(HomeAssistantError, match=r"not confirmed by the gateway within") as err:
         await gate.async_open_cover()
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "impulse_pulse_unconfirmed_timeout"
+    assert err.value.translation_placeholders == {"name": "Garage", "timeout": "0"}
     release.set()
 
 
@@ -822,7 +841,9 @@ async def test_prewire_connect_failure_is_not_sent_for_direct_and_access_covers(
         try:
             with pytest.raises(HomeAssistantError, match="pulse was not sent") as err:
                 await direct.async_open_cover()
-            assert err.value.translation_key == "impulse_pulse_send_failed"
+            assert err.value.translation_domain == DOMAIN
+            assert err.value.translation_key == "impulse_pulse_session_unavailable"
+            assert err.value.translation_placeholders == {"name": "Garage"}
             assert sent_frames == []
             assert direct._off_pending is False
             assert direct._off_task is None
@@ -885,7 +906,9 @@ async def test_prewire_connect_refused_and_connect_exception_are_not_sent(hass: 
             # Attempt 2: connect() raises RuntimeError before send() -> NOT_SENT, no OFF task.
             with pytest.raises(HomeAssistantError, match="pulse was not sent") as err1:
                 await gate.async_open_cover()
-            assert err1.value.translation_key == "impulse_pulse_send_failed"
+            assert err1.value.translation_domain == DOMAIN
+            assert err1.value.translation_key == "impulse_pulse_session_unavailable"
+            assert err1.value.translation_placeholders == {"name": "Garage"}
             assert gate._off_pending is False
             assert gate._off_task is None
             assert gate._unconfirmed_at == -1e9
@@ -893,7 +916,9 @@ async def test_prewire_connect_refused_and_connect_exception_are_not_sent(hass: 
             # Attempt 3: connect() returns password_error -> worker exits after pre-wire cancel -> NOT_SENT.
             with pytest.raises(HomeAssistantError, match="pulse was not sent") as err2:
                 await gate.async_open_cover()
-            assert err2.value.translation_key == "impulse_pulse_send_failed"
+            assert err2.value.translation_domain == DOMAIN
+            assert err2.value.translation_key == "impulse_pulse_session_unavailable"
+            assert err2.value.translation_placeholders == {"name": "Garage"}
             assert gate._off_pending is False
             assert gate._off_task is None
             assert gate._unconfirmed_at == -1e9
@@ -913,7 +938,9 @@ async def test_prewire_pool_close_timeout_and_caller_cancel_are_not_sent(hass: H
     gate1 = _make_pool_gate(hass, gateway1, pulse_duration=1.0)
     with pytest.raises(HomeAssistantError, match="pulse was not sent.*withdrawn") as err:
         await gate1.async_open_cover()
-    assert err.value.translation_key == "impulse_pulse_send_failed"
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "impulse_pulse_withdrawn_timeout"
+    assert err.value.translation_placeholders == {"name": "Garage", "timeout": "0"}
     assert gate1._off_pending is False
     assert gate1._off_task is None
     assert gate1._unconfirmed_at == -1e9
@@ -942,7 +969,9 @@ async def test_prewire_pool_close_timeout_and_caller_cancel_are_not_sent(hass: H
     gateway3._command_pool.close()
     with pytest.raises(HomeAssistantError, match="pulse was not sent") as err3:
         await opening
-    assert err3.value.translation_key == "impulse_pulse_send_failed"
+    assert err3.value.translation_domain == DOMAIN
+    assert err3.value.translation_key == "impulse_pulse_session_unavailable"
+    assert err3.value.translation_placeholders == {"name": "Garage"}
     assert gate3._off_pending is False
     assert gate3._off_task is None
     assert gate3._unconfirmed_at == -1e9
@@ -994,7 +1023,9 @@ async def test_postwire_timeout_and_drop_in_pool_remain_unconfirmed_and_owe_off(
             # 1. Timeout after _written_under is stamped -> UNCONFIRMED + immediate OFF task.
             with pytest.raises(HomeAssistantError, match="pulse was not confirmed") as err:
                 await gate.async_open_cover()
-            assert err.value.translation_key == "impulse_pulse_unconfirmed"
+            assert err.value.translation_domain == DOMAIN
+            assert err.value.translation_key == "impulse_pulse_unconfirmed_timeout"
+            assert err.value.translation_placeholders == {"name": "Garage", "timeout": "0"}
             assert in_send.is_set()
             assert gate._unconfirmed_at > 0
             assert gate._off_pending is True
@@ -1008,7 +1039,9 @@ async def test_postwire_timeout_and_drop_in_pool_remain_unconfirmed_and_owe_off(
             monkeypatch.setattr(cover_module, "IMPULSE_WRITE_TIMEOUT", 5.0)
             with pytest.raises(HomeAssistantError, match="pulse was not confirmed") as err2:
                 await gate.async_open_cover()
-            assert err2.value.translation_key == "impulse_pulse_unconfirmed"
+            assert err2.value.translation_domain == DOMAIN
+            assert err2.value.translation_key == "impulse_pulse_unconfirmed_rejected"
+            assert err2.value.translation_placeholders == {"name": "Garage"}
             assert gate._off_pending is True
             assert gate._off_task is not None
             await asyncio.wait_for(gate._off_task, 5)

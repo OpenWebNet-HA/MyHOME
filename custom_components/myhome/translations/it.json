@@ -1487,6 +1487,114 @@
     },
     "gateway_connection_test_failed": {
       "message": "Test di connessione al gateway non riuscito su {endpoint}: {reason}"
+    },
+    "access_approval_notify_failed": {
+      "message": "{name}: impossibile inviare la richiesta di approvazione: {error}"
+    },
+    "access_close_blocked": {
+      "message": "{name}: la chiusura è bloccata da {entity_id} ({state})"
+    },
+    "access_close_requires_camera": {
+      "message": "{name}: la chiusura da remoto richiede un'immagine della telecamera della porta"
+    },
+    "access_close_requires_home": {
+      "message": "{name}: un impulso che può chiudere la porta richiede la tua presenza a casa, a vista della porta"
+    },
+    "access_door_closed": {
+      "message": "La porta è chiusa; un impulso la aprirebbe"
+    },
+    "access_door_not_closed": {
+      "message": "La porta non è chiusa; un impulso potrebbe chiuderla"
+    },
+    "access_fault_acknowledge_on_site": {
+      "message": "{name}: un guasto può essere riconosciuto solo sul posto (la persona deve essere a casa)"
+    },
+    "access_fault_active": {
+      "message": "{name}: l'ultimo movimento è terminato con un guasto (chiusura non completata: possibile ostacolo o inversione); riconoscilo prima sul posto"
+    },
+    "access_no_fault": {
+      "message": "{name}: non c'è alcun guasto da riconoscere"
+    },
+    "access_not_attached": {
+      "message": "{name}: non collegato a Home Assistant"
+    },
+    "access_nothing_to_cancel": {
+      "message": "{name}: nulla da annullare"
+    },
+    "access_operation_monitoring": {
+      "message": "{name}: un'altra operazione è in corso (monitoraggio del movimento)"
+    },
+    "access_operation_pending_approval": {
+      "message": "{name}: un'altra operazione è in corso (in attesa di approvazione)"
+    },
+    "access_operation_prewarning": {
+      "message": "{name}: un'altra operazione è in corso (preavviso attivo)"
+    },
+    "access_person_required": {
+      "message": "{name}: automazioni, script e integrazioni non possono azionare questa porta; la richiesta deve provenire da una persona"
+    },
+    "access_pin_lockout": {
+      "message": "{name}: troppi codici PIN errati; riprova più tardi"
+    },
+    "access_remote_close_disabled": {
+      "message": "{name}: un impulso qui può chiudere la porta e la chiusura da Home Assistant è disabilitata"
+    },
+    "access_safety_devices_unconfirmed": {
+      "message": "{name}: i dispositivi di sicurezza della porta (fotocellule, limitatore di forza) non sono confermati"
+    },
+    "access_safety_test_overdue": {
+      "message": "{name}: il controllo di sicurezza periodico era previsto per il {due_date}"
+    },
+    "access_sensor_not_reporting": {
+      "message": "Il sensore di stato {sensor} non sta segnalando lo stato ({state}); invio dell'impulso rifiutato"
+    },
+    "access_user_not_allowed": {
+      "message": "{name}: questo utente non è autorizzato ad azionare questa porta"
+    },
+    "access_wait_operation_finish": {
+      "message": "{name}: attendi il termine dell'operazione in corso"
+    },
+    "calibration_actuator_locked": {
+      "message": "{name}: impossibile calibrare mentre l'attuatore è bloccato (WHO=14)"
+    },
+    "calibration_actuator_not_moving": {
+      "message": "{name}: l'attuatore non ha iniziato a muoversi (forse bloccato tramite WHO=14)"
+    },
+    "cover_acknowledge_fault_impulse_only": {
+      "message": "{name}: acknowledge_cover_fault è supportato solo sui cancelli o porte garage a impulso"
+    },
+    "cover_cancel_request_impulse_only": {
+      "message": "{name}: cancel_cover_request è supportato solo sui cancelli o porte garage a impulso"
+    },
+    "impulse_calibration_unsupported": {
+      "message": "{name}: la calibrazione è supportata solo sulle tapparelle WHO=2"
+    },
+    "impulse_no_access_policy_cancel": {
+      "message": "{name}: nessuna politica di accesso configurata, nulla da annullare"
+    },
+    "impulse_no_access_policy_fault": {
+      "message": "{name}: nessuna politica di accesso configurata, nessun guasto da cancellare"
+    },
+    "impulse_pulse_session_unavailable": {
+      "message": "{name}: l'impulso non è stato inviato (sessione di comando non disponibile o coda chiusa prima della scrittura del frame)"
+    },
+    "impulse_pulse_unconfirmed_rejected": {
+      "message": "{name}: l'impulso non è stato confermato dal gateway (rifiutato o scartato: NACK, timeout di conferma o sessione di comando persa); il relè potrebbe essere stato commutato oppure no: controlla la porta prima di riprovare"
+    },
+    "impulse_pulse_unconfirmed_timeout": {
+      "message": "{name}: l'impulso non è stato confermato dal gateway entro {timeout} s (ritirato se non era ancora stato scritto); il relè potrebbe essere stato commutato oppure no: controlla la porta prima di riprovare"
+    },
+    "impulse_pulse_withdrawn_timeout": {
+      "message": "{name}: l'impulso non è stato inviato (ritirato dopo {timeout} s prima che potesse essere scritto sul gateway)"
+    },
+    "impulse_reset_travel_time_unsupported": {
+      "message": "{name}: reset_cover_travel_time è supportato solo sulle tapparelle WHO=2"
+    },
+    "impulse_set_travel_time_unsupported": {
+      "message": "{name}: set_cover_travel_time è supportato solo sulle tapparelle WHO=2"
+    },
+    "lock_invalid_code": {
+      "message": "Codice non valido per {name}"
     }
   },
   "entity": {

@@ -41,7 +41,11 @@ def _not_confirmed(placeholders: dict[str, str]) -> HomeAssistantError:
         f"({placeholders['frame']}) in time; it may or may not have been executed",
         translation_domain=DOMAIN,
         translation_key="command_not_confirmed",
-        translation_placeholders=placeholders,
+        translation_placeholders={
+            "name": placeholders["name"],
+            "gateway": placeholders["gateway"],
+            "frame": placeholders["frame"],
+        },
     )
 
 
@@ -53,7 +57,11 @@ def _not_delivered(placeholders: dict[str, str]) -> HomeAssistantError:
         "it may or may not have been executed",
         translation_domain=DOMAIN,
         translation_key="command_not_delivered",
-        translation_placeholders=placeholders,
+        translation_placeholders={
+            "name": placeholders["name"],
+            "gateway": placeholders["gateway"],
+            "frame": placeholders["frame"],
+        },
     )
 
 

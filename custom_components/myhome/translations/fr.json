@@ -1487,6 +1487,114 @@
     },
     "gateway_connection_test_failed": {
       "message": "Échec du test de connexion à la passerelle sur {endpoint} : {reason}"
+    },
+    "access_approval_notify_failed": {
+      "message": "{name} : impossible d'envoyer la demande d'approbation : {error}"
+    },
+    "access_close_blocked": {
+      "message": "{name} : la fermeture est bloquée par {entity_id} ({state})"
+    },
+    "access_close_requires_camera": {
+      "message": "{name} : la fermeture à distance nécessite une image caméra de la porte"
+    },
+    "access_close_requires_home": {
+      "message": "{name} : une impulsion pouvant fermer la porte exige votre présence au domicile, en vue de la porte"
+    },
+    "access_door_closed": {
+      "message": "La porte est fermée ; une impulsion l'ouvrirait"
+    },
+    "access_door_not_closed": {
+      "message": "La porte n'est pas fermée ; une impulsion pourrait la fermer"
+    },
+    "access_fault_acknowledge_on_site": {
+      "message": "{name} : un défaut ne peut être acquitté que sur place (la personne doit être au domicile)"
+    },
+    "access_fault_active": {
+      "message": "{name} : le dernier mouvement s'est terminé par un défaut (fermeture non confirmée : obstacle ou inversion possible) ; acquittez-le d'abord sur place"
+    },
+    "access_no_fault": {
+      "message": "{name} : il n'y a aucun défaut à acquitter"
+    },
+    "access_not_attached": {
+      "message": "{name} : non rattaché à Home Assistant"
+    },
+    "access_nothing_to_cancel": {
+      "message": "{name} : rien à annuler"
+    },
+    "access_operation_monitoring": {
+      "message": "{name} : une autre opération est en cours (surveillance du mouvement)"
+    },
+    "access_operation_pending_approval": {
+      "message": "{name} : une autre opération est en cours (en attente d'approbation)"
+    },
+    "access_operation_prewarning": {
+      "message": "{name} : une autre opération est en cours (préavis en cours)"
+    },
+    "access_person_required": {
+      "message": "{name} : les automatisations, scripts et intégrations ne peuvent pas actionner cette porte ; une personne doit en faire la demande"
+    },
+    "access_pin_lockout": {
+      "message": "{name} : trop de codes PIN erronés ; réessayez plus tard"
+    },
+    "access_remote_close_disabled": {
+      "message": "{name} : une impulsion ici peut fermer la porte, et la fermeture depuis Home Assistant est désactivée"
+    },
+    "access_safety_devices_unconfirmed": {
+      "message": "{name} : les dispositifs de sécurité de la porte (photocellules, limiteur d'effort) ne sont pas confirmés"
+    },
+    "access_safety_test_overdue": {
+      "message": "{name} : le contrôle de sécurité périodique était dû le {due_date}"
+    },
+    "access_sensor_not_reporting": {
+      "message": "Le capteur d'état {sensor} ne répond pas ({state}) ; refus d'envoyer une impulsion"
+    },
+    "access_user_not_allowed": {
+      "message": "{name} : cet utilisateur n'est pas autorisé à actionner cette porte"
+    },
+    "access_wait_operation_finish": {
+      "message": "{name} : attendez la fin de l'opération en cours"
+    },
+    "calibration_actuator_locked": {
+      "message": "{name} : impossible de calibrer tant que l'actionneur est verrouillé (WHO=14)"
+    },
+    "calibration_actuator_not_moving": {
+      "message": "{name} : l'actionneur n'a pas commencé à bouger (peut-être verrouillé via WHO=14)"
+    },
+    "cover_acknowledge_fault_impulse_only": {
+      "message": "{name} : acknowledge_cover_fault n'est pris en charge que sur les ouvrants à impulsion"
+    },
+    "cover_cancel_request_impulse_only": {
+      "message": "{name} : cancel_cover_request n'est pris en charge que sur les ouvrants à impulsion"
+    },
+    "impulse_calibration_unsupported": {
+      "message": "{name} : la calibration n'est prise en charge que sur les ouvrants WHO=2"
+    },
+    "impulse_no_access_policy_cancel": {
+      "message": "{name} : aucune politique d'accès n'est configurée, rien à annuler"
+    },
+    "impulse_no_access_policy_fault": {
+      "message": "{name} : aucune politique d'accès n'est configurée, aucun défaut à effacer"
+    },
+    "impulse_pulse_session_unavailable": {
+      "message": "{name} : l'impulsion n'a pas été envoyée (session de commande indisponible ou file fermée avant l'écriture de la trame)"
+    },
+    "impulse_pulse_unconfirmed_rejected": {
+      "message": "{name} : l'impulsion n'a pas été confirmée par la passerelle (rejetée ou abandonnée : NACK, délai d'acquittement expiré ou session de commande perdue) ; le relais a pu commuter ou non : vérifiez la porte avant de réessayer"
+    },
+    "impulse_pulse_unconfirmed_timeout": {
+      "message": "{name} : l'impulsion n'a pas été confirmée par la passerelle dans un délai de {timeout} s (retirée si elle n'avait pas encore été écrite) ; le relais a pu commuter ou non : vérifiez la porte avant de réessayer"
+    },
+    "impulse_pulse_withdrawn_timeout": {
+      "message": "{name} : l'impulsion n'a pas été envoyée (retirée après {timeout} s avant de pouvoir être écrite sur la passerelle)"
+    },
+    "impulse_reset_travel_time_unsupported": {
+      "message": "{name} : reset_cover_travel_time n'est pris en charge que sur les ouvrants WHO=2"
+    },
+    "impulse_set_travel_time_unsupported": {
+      "message": "{name} : set_cover_travel_time n'est pris en charge que sur les ouvrants WHO=2"
+    },
+    "lock_invalid_code": {
+      "message": "Code invalide pour {name}"
     }
   },
   "entity": {

@@ -18,6 +18,7 @@ from custom_components.myhome.access_policy import (
     AccessConfig,
     AccessController,
     AccessDenied,
+    AccessExecutionAborted,
     Effect,
     Intent,
     PendingRequest,
@@ -26,7 +27,7 @@ from custom_components.myhome.access_policy import (
     RemoteClose,
     classify,
 )
-from custom_components.myhome.const import EVENT_ACCESS_PREWARNING
+from custom_components.myhome.const import DOMAIN, EVENT_ACCESS_PREWARNING
 from custom_components.myhome.validate import cover_schema
 
 SENSOR = "binary_sensor.garage_contact"
@@ -124,19 +125,34 @@ def test_classify_allowed(intent, sensor, state, expected):
 
 
 @pytest.mark.parametrize(
-    ("intent", "state", "match"),
+    ("intent", "state", "match", "expected_key", "expected_placeholders"),
     [
-        (Intent.CLOSE, STATE_OFF, "would open"),
-        (Intent.STOP, STATE_OFF, "would open"),
-        (Intent.OPEN, STATE_ON, "could close"),
-        (Intent.OPEN, STATE_UNAVAILABLE, "not reporting"),
-        (Intent.OPEN, None, "not reporting"),
+        (Intent.CLOSE, STATE_OFF, "would open", "access_door_closed", None),
+        (Intent.STOP, STATE_OFF, "would open", "access_door_closed", None),
+        (Intent.OPEN, STATE_ON, "could close", "access_door_not_closed", None),
+        (
+            Intent.OPEN,
+            STATE_UNAVAILABLE,
+            "not reporting",
+            "access_sensor_not_reporting",
+            {"sensor": SENSOR, "state": STATE_UNAVAILABLE},
+        ),
+        (
+            Intent.OPEN,
+            None,
+            "not reporting",
+            "access_sensor_not_reporting",
+            {"sensor": SENSOR, "state": "None"},
+        ),
     ],
 )
-def test_classify_refused(intent, state, match):
+def test_classify_refused(intent, state, match, expected_key, expected_placeholders):
     """A pulse in the wrong direction or on an unknown state is refused."""
-    with pytest.raises(AccessDenied, match=match):
+    with pytest.raises(AccessDenied, match=match) as err:
         classify(intent, SENSOR, state)
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == expected_key
+    assert err.value.translation_placeholders == expected_placeholders
 
 
 def test_config_from_config_defaults_and_due_date():
@@ -165,20 +181,30 @@ async def test_request_refuses_automations_and_strangers(hass: HomeAssistant):
     child = await _user(hass, "Child")
     h = Harness(hass, _config(parent.id))
     hass.states.async_set(SENSOR, STATE_OFF)
-    with pytest.raises(AccessDenied, match="a person must request it"):
+    with pytest.raises(AccessDenied, match="a person must request it") as err:
         await h.ctrl.async_request(Intent.OPEN, None)
-    with pytest.raises(AccessDenied, match="a person must request it"):
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_person_required"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
+    with pytest.raises(AccessDenied, match="a person must request it") as err:
         await h.ctrl.async_request(Intent.OPEN, Context())
-    with pytest.raises(AccessDenied, match="not allowed"):
+    assert err.value.translation_key == "access_person_required"
+    with pytest.raises(AccessDenied, match="not allowed") as err:
         await h.ctrl.async_request(Intent.OPEN, Context(user_id=child.id))
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_user_not_allowed"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
     assert h.ctrl.phase is Phase.IDLE
 
 
 async def test_request_without_hass_raises():
     """A controller that is not attached refuses with a clear error."""
     h = Harness(None, _config("u1"))  # type: ignore[arg-type]
-    with pytest.raises(HomeAssistantError, match="not attached"):
+    with pytest.raises(HomeAssistantError, match="not attached") as err:
         await h.ctrl.async_request(Intent.OPEN, Context(user_id="u1"))
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_not_attached"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
 
 
 # ── Open flow ───────────────────────────────────────────────────────────
@@ -283,8 +309,23 @@ async def test_busy_and_late_or_changed_approvals(hass: HomeAssistant):
     hass.states.async_set(SENSOR, STATE_OFF)
 
     await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
-    with pytest.raises(AccessDenied, match="in progress"):
+    with pytest.raises(AccessDenied, match="in progress") as err:
         await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_operation_pending_approval"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
+
+    for active_phase, expected_key in (
+        (Phase.PREWARNING, "access_operation_prewarning"),
+        (Phase.MONITORING, "access_operation_monitoring"),
+    ):
+        h.ctrl.phase = active_phase
+        with pytest.raises(AccessDenied, match="in progress") as phase_err:
+            await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
+        assert phase_err.value.translation_domain == DOMAIN
+        assert phase_err.value.translation_key == expected_key
+        assert phase_err.value.translation_placeholders == {"name": "Garage 1"}
+    h.ctrl.phase = Phase.PENDING
 
     hass.states.async_set(SENSOR, STATE_ON)  # someone opened it with the remote
     await _press(hass, _approve_action(calls)["action"], parent.id)
@@ -295,6 +336,8 @@ async def test_busy_and_late_or_changed_approvals(hass: HomeAssistant):
     hass.states.async_set(SENSOR, STATE_OFF)
     await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
     h.ctrl._pending.created = time.monotonic() - 120  # type: ignore[union-attr]
+    with pytest.raises(AccessExecutionAborted, match="too late"):
+        h.ctrl._revalidate(h.ctrl._pending)  # type: ignore[arg-type]
     await _press(hass, _approve_action(calls)["action"], parent.id)
     await hass.async_block_till_done()
     assert h.pulses == []
@@ -319,8 +362,13 @@ async def test_failed_notification_aborts_request(hass: HomeAssistant):
     parent = await _user(hass, "Parent")
     h = Harness(hass, _config(parent.id))
     hass.states.async_set(SENSOR, STATE_OFF)
-    with pytest.raises(HomeAssistantError, match="could not send the approval request"):
+    with pytest.raises(HomeAssistantError, match="could not send the approval request") as err:
         await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_approval_notify_failed"
+    assert err.value.translation_placeholders is not None
+    assert err.value.translation_placeholders["name"] == "Garage 1"
+    assert err.value.translation_placeholders["error"]
     assert h.ctrl.phase is Phase.IDLE
     assert h.ctrl._unsub_action is None
 
@@ -343,8 +391,11 @@ async def test_pin_reply_and_lockout(hass: HomeAssistant):
         await hass.async_block_till_done()
         assert "wrong PIN" in calls[-1].data["message"]
     assert h.pulses == []
-    with pytest.raises(AccessDenied, match="too many wrong PINs"):
+    with pytest.raises(AccessDenied, match="too many wrong PINs") as err:
         await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_pin_lockout"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
 
     h.ctrl._failed_pins.clear()
     await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
@@ -404,31 +455,64 @@ async def test_close_policy_refusals(hass: HomeAssistant):
     ctx = Context(user_id=parent.id)
 
     h = Harness(hass, _config(parent.id, remote_close=RemoteClose.NEVER))
-    with pytest.raises(AccessDenied, match="closing from Home Assistant is disabled"):
+    with pytest.raises(AccessDenied, match="closing from Home Assistant is disabled") as err:
         await h.ctrl.async_request(Intent.CLOSE, ctx)
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_remote_close_disabled"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
 
     h = Harness(hass, _config(parent.id, safety_devices_verified=None))
-    with pytest.raises(AccessDenied, match="safety devices"):
+    with pytest.raises(AccessDenied, match="safety devices") as err:
         await h.ctrl.async_request(Intent.CLOSE, ctx)
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_safety_devices_unconfirmed"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
 
-    h = Harness(hass, _config(parent.id, safety_devices_verified=dt_util.now().date() - timedelta(days=40)))
-    with pytest.raises(AccessDenied, match="periodic safety test was due"):
+    overdue_verified = dt_util.now().date() - timedelta(days=40)
+    h = Harness(hass, _config(parent.id, safety_devices_verified=overdue_verified))
+    with pytest.raises(AccessDenied, match="periodic safety test was due") as err:
         await h.ctrl.async_request(Intent.CLOSE, ctx)
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_safety_test_overdue"
+    assert err.value.translation_placeholders == {
+        "name": "Garage 1",
+        "due_date": (overdue_verified + timedelta(days=31)).isoformat(),
+    }
 
     h = Harness(hass, _config(parent.id, close_block_entity="input_boolean.kids_playing"))
-    with pytest.raises(AccessDenied, match="missing"):
+    with pytest.raises(AccessDenied, match="missing") as err:
         await h.ctrl.async_request(Intent.CLOSE, ctx)
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_close_blocked"
+    assert err.value.translation_placeholders == {
+        "name": "Garage 1",
+        "entity_id": "input_boolean.kids_playing",
+        "state": "missing",
+    }
     hass.states.async_set("input_boolean.kids_playing", STATE_ON)
-    with pytest.raises(AccessDenied, match="blocked by input_boolean.kids_playing"):
+    with pytest.raises(AccessDenied, match="blocked by input_boolean.kids_playing") as err:
         await h.ctrl.async_request(Intent.CLOSE, ctx)
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_close_blocked"
+    assert err.value.translation_placeholders == {
+        "name": "Garage 1",
+        "entity_id": "input_boolean.kids_playing",
+        "state": STATE_ON,
+    }
 
     for user in (away, nobody):
         h = Harness(hass, _config(user.id))
-        with pytest.raises(AccessDenied, match="needs you at home"):
+        with pytest.raises(AccessDenied, match="needs you at home") as err:
             await h.ctrl.async_request(Intent.CLOSE, Context(user_id=user.id))
+        assert err.value.translation_domain == DOMAIN
+        assert err.value.translation_key == "access_close_requires_home"
+        assert err.value.translation_placeholders == {"name": "Garage 1"}
         h = Harness(hass, _config(user.id, remote_close=RemoteClose.WITH_CAMERA))
-        with pytest.raises(AccessDenied, match="needs a camera image"):
+        with pytest.raises(AccessDenied, match="needs a camera image") as err:
             await h.ctrl.async_request(Intent.CLOSE, Context(user_id=user.id))
+        assert err.value.translation_domain == DOMAIN
+        assert err.value.translation_key == "access_close_requires_camera"
+        assert err.value.translation_placeholders == {"name": "Garage 1"}
 
 
 async def test_close_flow_prewarning_watchdog_fault_and_acknowledge(hass: HomeAssistant):
@@ -462,17 +546,26 @@ async def test_close_flow_prewarning_watchdog_fault_and_acknowledge(hass: HomeAs
     assert "did not close" in (h.ctrl.fault_reason or "")
     assert any(c.data["message"].startswith("ALARM Garage 1") for c in calls)
 
-    with pytest.raises(AccessDenied, match="ended in a fault"):
+    with pytest.raises(AccessDenied, match="ended in a fault") as err:
         await h.ctrl.async_request(Intent.CLOSE, ctx)
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_fault_active"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
 
     hass.states.async_set("person.parent", STATE_NOT_HOME, {"user_id": parent.id})
-    with pytest.raises(AccessDenied, match="on site"):
+    with pytest.raises(AccessDenied, match="on site") as err:
         await h.ctrl.async_acknowledge_fault(ctx)
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_fault_acknowledge_on_site"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
     hass.states.async_set("person.parent", STATE_HOME, {"user_id": parent.id})
     await h.ctrl.async_acknowledge_fault(ctx)
     assert h.ctrl.phase is Phase.IDLE
-    with pytest.raises(AccessDenied, match="no fault"):
+    with pytest.raises(AccessDenied, match="no fault") as err:
         await h.ctrl.async_acknowledge_fault(ctx)
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_no_fault"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
 
 
 async def test_open_during_fault_keeps_the_fault_latched(hass: HomeAssistant):
@@ -484,8 +577,11 @@ async def test_open_during_fault_keeps_the_fault_latched(hass: HomeAssistant):
     h.ctrl.phase = Phase.FAULT
     hass.states.async_set(SENSOR, STATE_OFF)
     await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
-    with pytest.raises(AccessDenied, match="wait until"):
+    with pytest.raises(AccessDenied, match="wait until") as err:
         await h.ctrl.async_acknowledge_fault(Context(user_id=parent.id))
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_wait_operation_finish"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
     await _press(hass, _approve_action(calls)["action"], parent.id)
     hass.states.async_set(SENSOR, STATE_ON)
     _fire(hass, 6)
@@ -534,8 +630,11 @@ async def test_cancel_pending_and_nothing_to_cancel(hass: HomeAssistant):
     parent = await _user(hass, "Parent")
     calls = async_mock_service(hass, "notify", "mobile_app_parent")
     h = Harness(hass, _config(parent.id))
-    with pytest.raises(AccessDenied, match="nothing to cancel"):
+    with pytest.raises(AccessDenied, match="nothing to cancel") as err:
         await h.ctrl.async_cancel(Context(user_id=parent.id))
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "access_nothing_to_cancel"
+    assert err.value.translation_placeholders == {"name": "Garage 1"}
     hass.states.async_set(SENSOR, STATE_OFF)
     await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
     assert h.ctrl.cancel("wall button pressed") is True
@@ -700,7 +799,7 @@ def test_revalidate_effect_mismatch_raises(hass: HomeAssistant):
     )
     from unittest.mock import patch
     with patch("custom_components.myhome.access_policy.classify", return_value=Effect.MAY_CLOSE):
-        with pytest.raises(AccessDenied, match="door state changed"):
+        with pytest.raises(AccessExecutionAborted, match="door state changed"):
             h.ctrl._revalidate(pending)
 
 
@@ -1103,3 +1202,76 @@ async def test_stop_during_the_pulse_write_of_an_unsupervised_door_is_an_ordinar
     assert h.ctrl.phase is Phase.PENDING  # the parent's stop now waits for approval, as when idle
     assert "direction unknown" in calls[-1].data["title"]
     await h.ctrl.async_shutdown()
+
+
+async def test_execute_internal_aborts_notify_requester(hass: HomeAssistant):
+    """Internal aborts inside _async_execute raise AccessExecutionAborted and notify the requester."""
+    from unittest.mock import patch
+
+    parent = await _user(hass, "Parent")
+    calls = async_mock_service(hass, "notify", "mobile_app_parent")
+    hass.states.async_set(SENSOR, STATE_OFF)
+
+    raised: list[str] = []
+
+    class _CapturingAbort(AccessExecutionAborted):
+        def __init__(self, msg: str):
+            super().__init__(msg)
+            raised.append(msg)
+
+    with patch("custom_components.myhome.access_policy.AccessExecutionAborted", _CapturingAbort):
+        # 1. Cancelled before execution
+        h1 = Harness(hass, _config(parent.id))
+        p1 = PendingRequest(
+            nonce="n1",
+            user_id=parent.id,
+            intent=Intent.OPEN,
+            effect=Effect.OPEN,
+            created=time.monotonic(),
+            notify_service=NOTIFY,
+            at_home=True,
+        )
+        ev1 = asyncio.Event()
+        ev1.set()
+        await h1.ctrl._async_execute(p1, ev1)
+
+        # 2. Cancelled during pre-warning
+        hass.states.async_set(SENSOR, STATE_ON)
+        h2 = Harness(hass, _config(parent.id, prewarn_seconds=0.5))
+        p2 = PendingRequest(
+            nonce="n2",
+            user_id=parent.id,
+            intent=Intent.CLOSE,
+            effect=Effect.MAY_CLOSE,
+            created=time.monotonic(),
+            notify_service=NOTIFY,
+            at_home=True,
+        )
+        ev2 = asyncio.Event()
+        exec_task = asyncio.create_task(h2.ctrl._async_execute(p2, ev2))
+        await _wait_phase(h2.ctrl, Phase.PREWARNING)
+        ev2.set()
+        await exec_task
+
+        # 3. Pulse not sent
+        hass.states.async_set(SENSOR, STATE_OFF)
+        h3 = Harness(hass, _config(parent.id), pulse_ok=False)
+        p3 = PendingRequest(
+            nonce="n3",
+            user_id=parent.id,
+            intent=Intent.OPEN,
+            effect=Effect.OPEN,
+            created=time.monotonic(),
+            notify_service=NOTIFY,
+            at_home=True,
+        )
+        await h3.ctrl._async_execute(p3, asyncio.Event())
+
+    assert len(raised) == 3
+    assert "cancelled before execution" in raised[0]
+    assert "cancelled during the warning" in raised[1]
+    assert "the pulse was not sent" in raised[2]
+    assert sum("Not executed:" in c.data.get("message", "") for c in calls) == 3
+    await h1.ctrl.async_shutdown()
+    await h2.ctrl.async_shutdown()
+    await h3.ctrl.async_shutdown()
