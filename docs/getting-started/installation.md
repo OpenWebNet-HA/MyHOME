@@ -89,7 +89,7 @@ If you have the **Terminal & SSH** add-on installed (or connect via SSH), paste 
 ```bash
 # Replace with any release tag from https://github.com/OpenWebNet-HA/MyHOME/releases
 # (no leading "v", e.g. 2.1.1, 2.0.4, or 2.1.0b1)
-TAG="2.1.2"
+TAG="2.1.3"
 
 # Download, verify archive, extract cleanly, verify version, and restart Home Assistant
 mkdir -p /config/custom_components && cd /config/custom_components && \
@@ -103,7 +103,7 @@ ha core restart
 ```
 
 > [!NOTE]
-> - Replace `TAG="2.1.2"` with any other published release tag from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) **without** a leading `v` (for example `2.1.1`, `2.0.4`, or `2.1.0b1`) to install, pin, or roll back to a specific version.
+> - Replace `TAG="2.1.3"` with any other published release tag from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) **without** a leading `v` (for example `2.1.1`, `2.0.4`, or `2.1.0b1`) to install, pin, or roll back to a specific version.
 > - On **Home Assistant Container / Core** installations without the `ha` CLI, omit the final `&& ha core restart` and restart via **Settings → System → Restart**.
 > - If you want automatic updates via Marketplace after installing manually, follow [Migrating Safely to Marketplace (Without Losing Configuration)](#migrating-safely-to-marketplace-without-losing-configuration) above.
 
