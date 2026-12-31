@@ -38,6 +38,11 @@ import os
 import re
 import secrets
 import shutil
+
+try:
+    from scripts import exception_translation_check as _exc_check
+except ImportError:
+    import exception_translation_check as _exc_check  # type: ignore[no-redef]
 import string
 import subprocess
 import sys
@@ -353,15 +358,7 @@ ENUM_ONLY_ENTITY_ATTRS: Final[frozenset[str]] = frozenset(
 )
 
 # Translated HA exceptions (FRENCK-EXC-01 / EXC-02 / LOG-03)
-HA_TRANSLATED_EXCEPTIONS: Final[frozenset[str]] = frozenset(
-    {
-        "HomeAssistantError",
-        "ServiceValidationError",
-        "ConfigEntryNotReady",
-        "ConfigEntryAuthFailed",
-        "ConfigEntryError",
-    }
-)
+HA_TRANSLATED_EXCEPTIONS: Final[frozenset[str]] = _exc_check.HA_BUILTIN_EXCEPTIONS
 
 # Known non-StrEnum Home Assistant Enum classes safe for identity checks (`is` / `is not`).
 # StrEnum subclasses (Platform, HVACMode, SensorDeviceClass, FlowResultType, etc.) are
@@ -476,7 +473,6 @@ BLOCKING_PATH_METHODS: Final[frozenset[str]] = frozenset(
         "replace",
     }
 )
-_VAR_PLACEHOLDERS_RE: Final = re.compile(r"translation_placeholders\s*=\s*[A-Za-z_]")
 _BLOCKING_IO_HINTS: Final[tuple[str, ...]] = (
     "open(",
     "time.sleep",
@@ -2920,10 +2916,11 @@ def _audit_commit_snapshot_blobs(
                     )
                 except SyntaxError:
                     continue
-                _index_module_into(py_tree, idx)
+                _index_module_into(py_tree, idx, py_rel)
                 continue
             oid = commit_py_oids[py_rel]
-            cached_entry = py_index_cache.get(oid) if py_index_cache is not None else None
+            cache_key = f"{py_rel}:{oid}"
+            cached_entry = py_index_cache.get(cache_key) if py_index_cache is not None else None
             if cached_entry is not None:
                 _merge_code_index(idx, cached_entry)
                 continue
@@ -2937,9 +2934,9 @@ def _audit_commit_snapshot_blobs(
                 except SyntaxError:
                     py_tree = None
                 if py_tree is not None:
-                    _index_module_into(py_tree, entry_idx)
+                    _index_module_into(py_tree, entry_idx, py_rel)
             if py_index_cache is not None:
-                py_index_cache[oid] = entry_idx
+                py_index_cache[cache_key] = entry_idx
             _merge_code_index(idx, entry_idx)
         commit_code_index_holder.append(idx)
         return idx
@@ -3309,19 +3306,6 @@ def _collect_module_str_constants(tree: ast.Module) -> dict[str, str]:
     return consts
 
 
-def _dict_literal_keys(node: ast.expr) -> set[str] | None:
-    """Return static string key set for a dict literal, or None if dynamic."""
-    if not isinstance(node, ast.Dict):
-        return None
-    keys: set[str] = set()
-    for k in node.keys:
-        if isinstance(k, ast.Constant) and isinstance(k.value, str):
-            keys.add(k.value)
-        else:
-            return None
-    return keys
-
-
 def _expr_mentions_name(node: ast.AST | None, target: str) -> bool:
     """Fast AST check whether ``node`` references identifier or attribute ``target``."""
     if node is None:
@@ -3344,9 +3328,6 @@ _PATH_NAME_SUFFIXES: Final[tuple[str, ...]] = (
     "_filepath",
     "_dirpath",
 )
-_MUTATING_DICT_METHODS: Final[frozenset[str]] = frozenset(
-    {"update", "setdefault", "pop", "popitem", "clear"}
-)
 
 
 def _is_path_identifier(name: str) -> bool:
@@ -3368,260 +3349,6 @@ def _is_path_receiver(node: ast.expr) -> bool:
     return False
 
 
-def _extract_target_var_names(target: ast.AST) -> list[str]:
-    if isinstance(target, ast.Name):
-        return [target.id]
-    if isinstance(target, (ast.Tuple, ast.List)):
-        out: list[str] = []
-        for el in target.elts:
-            out.extend(_extract_target_var_names(el))
-        return out
-    if isinstance(target, ast.Starred):
-        return _extract_target_var_names(target.value)
-    return []
-
-
-def _func_param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, ...]:
-    names = [
-        *(a.arg for a in fn.args.posonlyargs),
-        *(a.arg for a in fn.args.args),
-        *(a.arg for a in fn.args.kwonlyargs),
-    ]
-    if fn.args.vararg is not None:
-        names.append(fn.args.vararg.arg)
-    if fn.args.kwarg is not None:
-        names.append(fn.args.kwarg.arg)
-    return tuple(names)
-
-
-def _collect_conservative_dict_bindings(
-    stmts: Sequence[ast.stmt],
-    *,
-    param_names: Sequence[str] = (),
-) -> tuple[dict[str, set[str]], set[str]]:
-    """Collect single-assignment, unmutated dict literal bindings in a single function scope.
-
-    Returns ``(safe_bindings, tainted_names)`` without descending into nested
-    ``def`` / ``async def`` / ``class`` / ``lambda`` definitions. Pre-existing
-    parameter names start with ``assign_count == 1`` so an unmodified parameter
-    still resolves via caller-dict analysis while any conditional rebind
-    (e.g. ``if ph is None: ph = {}``) becomes tainted rather than claiming an
-    unconditional literal dict. Any variable with multiple assignments,
-    non-literal bindings, branch rebinds, subscript writes/deletes, ``|=``
-    aug-assigns, walrus/for/with/except/match bindings, or mutating dict calls
-    (``.update``, ``.setdefault``, ``.pop``, ``.popitem``, ``.clear``) is
-    conservatively tainted and excluded from ``safe_bindings``.
-    """
-    bindings: dict[str, set[str]] = {}
-    assign_count: dict[str, int] = defaultdict(int)
-    for pname in param_names:
-        assign_count[pname] = 1
-    tainted: set[str] = set()
-
-    def _record(name: str, value: ast.expr | None) -> None:
-        assign_count[name] += 1
-        if assign_count[name] > 1:
-            tainted.add(name)
-            return
-        keys = _dict_literal_keys(value) if value is not None else None
-        if keys is not None:
-            bindings[name] = keys
-        else:
-            tainted.add(name)
-
-    def _visit(node: ast.AST) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            return
-        if isinstance(node, ast.Assign):
-            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                _record(node.targets[0].id, node.value)
-            else:
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
-                        tainted.add(tgt.value.id)
-                    else:
-                        tainted.update(_extract_target_var_names(tgt))
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name):
-                if node.value is not None:
-                    _record(node.target.id, node.value)
-                else:
-                    tainted.add(node.target.id)
-            elif isinstance(node.target, ast.Subscript) and isinstance(node.target.value, ast.Name):
-                tainted.add(node.target.value.id)
-        elif isinstance(node, ast.AugAssign):
-            if isinstance(node.target, ast.Name):
-                tainted.add(node.target.id)
-            elif isinstance(node.target, ast.Subscript) and isinstance(node.target.value, ast.Name):
-                tainted.add(node.target.value.id)
-        elif isinstance(node, ast.Delete):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name):
-                    tainted.add(tgt.id)
-                elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
-                    tainted.add(tgt.value.id)
-        elif isinstance(node, ast.NamedExpr):
-            tainted.add(node.target.id)
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            tainted.update(_extract_target_var_names(node.target))
-        elif isinstance(node, (ast.With, ast.AsyncWith)):
-            for item in node.items:
-                if item.optional_vars is not None:
-                    tainted.update(_extract_target_var_names(item.optional_vars))
-        elif isinstance(node, ast.ExceptHandler):
-            if node.name:
-                tainted.add(node.name)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
-            if node.name:
-                tainted.add(node.name)
-        elif isinstance(node, ast.MatchMapping):
-            if node.rest:
-                tainted.add(node.rest)
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.attr in _MUTATING_DICT_METHODS
-        ):
-            tainted.add(node.func.value.id)
-
-        for child in ast.iter_child_nodes(node):
-            _visit(child)
-
-    for st in stmts:
-        _visit(st)
-
-    safe = {k: v for k, v in bindings.items() if k not in tainted}
-    return safe, tainted
-
-
-def _collect_helper_param_dict_keys(tree: ast.Module) -> dict[tuple[str, str], list[set[str]]]:
-    """For module-level private helpers ``_fn(placeholders)``, collect caller dict keys conservatively."""
-    func_params: dict[str, list[str]] = {}
-    func_posonly: dict[str, frozenset[str]] = {}
-    for stmt in tree.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            func_params[stmt.name] = [
-                a.arg for a in (*stmt.args.posonlyargs, *stmt.args.args)
-            ]
-            func_posonly[stmt.name] = frozenset(a.arg for a in stmt.args.posonlyargs)
-    if not func_params:
-        return {}
-
-    result: dict[tuple[str, str], list[set[str]]] = defaultdict(list)
-
-    def _scope_bound_names(stmts: Sequence[ast.stmt]) -> set[str]:
-        bound: set[str] = set()
-
-        def _scan(n: ast.AST) -> None:
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                bound.add(n.name)
-                return
-            if isinstance(n, ast.Lambda):
-                return
-            if isinstance(n, ast.Assign):
-                for tgt in n.targets:
-                    bound.update(_extract_target_var_names(tgt))
-            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
-                bound.add(n.target.id)
-            elif isinstance(n, ast.NamedExpr):
-                bound.add(n.target.id)
-            elif isinstance(n, (ast.For, ast.AsyncFor)):
-                bound.update(_extract_target_var_names(n.target))
-            elif isinstance(n, (ast.With, ast.AsyncWith)):
-                for item in n.items:
-                    if item.optional_vars is not None:
-                        bound.update(_extract_target_var_names(item.optional_vars))
-            elif isinstance(n, ast.ExceptHandler) and n.name:
-                bound.add(n.name)
-            elif isinstance(n, (ast.Import, ast.ImportFrom)):
-                for alias in n.names:
-                    bound.add(alias.asname or alias.name.split(".", 1)[0])
-            for ch in ast.iter_child_nodes(n):
-                _scan(ch)
-
-        for st in stmts:
-            _scan(st)
-        return bound
-
-    def _visit(
-        node: ast.AST,
-        local_dicts: dict[str, set[str]],
-        shadowed: frozenset[str],
-    ) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for dec in node.decorator_list:
-                _visit(dec, local_dicts, shadowed)
-            for d_expr in (*node.args.defaults, *(k for k in node.args.kw_defaults if k is not None)):
-                _visit(d_expr, local_dicts, shadowed)
-            pnames = _func_param_names(node)
-            fn_locals, _ = _collect_conservative_dict_bindings(
-                node.body, param_names=pnames
-            )
-            fn_shadowed = shadowed | set(pnames) | _scope_bound_names(node.body)
-            for child in node.body:
-                _visit(child, fn_locals, fn_shadowed)
-            return
-        if isinstance(node, ast.ClassDef):
-            for dec in node.decorator_list:
-                _visit(dec, local_dicts, shadowed)
-            for base in node.bases:
-                _visit(base, local_dicts, shadowed)
-            for kw in node.keywords:
-                _visit(kw.value, local_dicts, shadowed)
-            cls_shadowed = shadowed | _scope_bound_names(node.body)
-            for child in node.body:
-                # In Python LEGB, a method's decorators & parameter defaults execute in
-                # class scope (so they see class-body bindings), while the method body
-                # skips enclosing class scope.
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    for dec in child.decorator_list:
-                        _visit(dec, {}, cls_shadowed)
-                    for d_expr in (
-                        *child.args.defaults,
-                        *(k for k in child.args.kw_defaults if k is not None),
-                    ):
-                        _visit(d_expr, {}, cls_shadowed)
-                    pnames = _func_param_names(child)
-                    fn_locals, _ = _collect_conservative_dict_bindings(
-                        child.body, param_names=pnames
-                    )
-                    fn_shadowed = shadowed | set(pnames) | _scope_bound_names(child.body)
-                    for body_stmt in child.body:
-                        _visit(body_stmt, fn_locals, fn_shadowed)
-                else:
-                    _visit(child, {}, cls_shadowed)
-            return
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            callee = node.func.id
-            if callee in func_params and callee not in shadowed:
-                params = func_params[callee]
-                posonly = func_posonly[callee]
-                for idx, arg in enumerate(node.args):
-                    if idx >= len(params) or isinstance(arg, ast.Starred):
-                        break
-                    keys = _dict_literal_keys(arg)
-                    if keys is None and isinstance(arg, ast.Name):
-                        keys = local_dicts.get(arg.id)
-                    if keys is not None:
-                        result[(callee, params[idx])].append(keys)
-                for kw in node.keywords:
-                    if kw.arg is None or kw.arg in posonly:
-                        continue
-                    keys = _dict_literal_keys(kw.value)
-                    if keys is None and isinstance(kw.value, ast.Name):
-                        keys = local_dicts.get(kw.value.id)
-                    if keys is not None:
-                        result[(callee, kw.arg)].append(keys)
-        for child in ast.iter_child_nodes(node):
-            _visit(child, local_dicts, shadowed)
-
-    top_locals, _ = _collect_conservative_dict_bindings(tree.body)
-    for stmt in tree.body:
-        _visit(stmt, top_locals, frozenset())
-    return result
-
-
 # ---------------------------------------------------------------------------
 # Repo-Wide Class MRO & Constant Index (for FRENCK-ENT-01, CFG-06, TRN-01)
 # ---------------------------------------------------------------------------
@@ -3635,6 +3362,7 @@ class RepoCodeIndex:
     class_has_entity_name: dict[str, bool] = field(default_factory=dict)
     class_step_methods: dict[str, set[str]] = field(default_factory=dict)
     const_strings: dict[str, str] = field(default_factory=dict)
+    exc_index: _exc_check.ExcIndex = field(default_factory=_exc_check.ExcIndex)
 
     def is_entity_subclass(self, cls_name: str, seen: set[str] | None = None) -> bool:
         if cls_name in HA_ENTITY_BASES or cls_name == "MyHOMEEntity":
@@ -3703,10 +3431,16 @@ def _merge_code_index(dst: RepoCodeIndex, src: RepoCodeIndex) -> None:
     dst.class_has_entity_name.update(src.class_has_entity_name)
     dst.class_step_methods.update(src.class_step_methods)
     dst.const_strings.update(src.const_strings)
+    dst.exc_index.merge(src.exc_index)
 
 
-def _index_module_into(tree: ast.Module, idx: RepoCodeIndex) -> None:
+def _index_module_into(
+    tree: ast.Module,
+    idx: RepoCodeIndex,
+    rel_path: str = f"{COMPONENT_REL}/__single__.py",
+) -> None:
     idx.const_strings.update(_collect_module_str_constants(tree))
+    _exc_check.index_module(rel_path, tree, idx.exc_index)
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
             continue
@@ -3748,7 +3482,7 @@ def build_repo_code_index(comp_dir: Path) -> RepoCodeIndex:
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         except (OSError, UnicodeDecodeError, SyntaxError):
             continue
-        _index_module_into(tree, idx)
+        _index_module_into(tree, idx, py_file.relative_to(comp_dir.parent.parent).as_posix())
     return idx
 
 
@@ -4630,11 +4364,9 @@ def _audit_logging_and_exceptions(
     findings: list[Finding],
 ) -> None:
     """Run FRENCK-LOG-02, FRENCK-LOG-03, FRENCK-EXC-01, FRENCK-EXC-02 (+ EXTRA), and TRN-01 selector/issue checks."""
+    del source
     module_consts = {**code_index.const_strings, **_collect_module_str_constants(tree)}
-    has_var_placeholders = _VAR_PLACEHOLDERS_RE.search(source) is not None
-    helper_param_dicts = (
-        _collect_helper_param_dict_keys(tree) if has_var_placeholders else {}
-    )
+
     def _strings_section(key: str) -> Mapping[str, Any] | None:
         if not isinstance(strings_data, Mapping):
             return None
@@ -4644,6 +4376,26 @@ def _audit_logging_and_exceptions(
     st_exceptions = _strings_section("exceptions")
     st_selectors = _strings_section("selector")
     st_issues = _strings_section("issues")
+    if code_index.const_strings:
+        const_map = code_index.exc_index.file_str_consts.setdefault(_exc_check.CONST_REL, {})
+        for k, v in code_index.const_strings.items():
+            const_map.setdefault(k, v)
+    exc_res = _exc_check.audit_module_exceptions(
+        rel_path,
+        tree,
+        exc_index=code_index.exc_index,
+        strings_exceptions=st_exceptions,
+    )
+    for v in exc_res.violations:
+        findings.append(
+            Finding(
+                rule=v.frenck_rule,
+                path=v.path,
+                line=v.line,
+                message=v.message,
+                severity=v.severity,
+            )
+        )
 
     _LOG_METHODS = frozenset({"debug", "info", "warning", "error", "critical", "exception"})
     _LOG_RAISE_METHODS = frozenset({"warning", "error", "critical", "exception"})
@@ -4667,17 +4419,15 @@ def _audit_logging_and_exceptions(
             cur = stmts[i]
             nxt = stmts[i + 1]
             if isinstance(cur, ast.Expr) and _is_logger_call(cur.value, _LOG_RAISE_METHODS):
-                if isinstance(nxt, ast.Raise) and isinstance(nxt.exc, ast.Call):
-                    exc_name = _call_name(nxt.exc).rsplit(".", 1)[-1]
-                    if exc_name in HA_TRANSLATED_EXCEPTIONS:
-                        findings.append(
-                            Finding(
-                                rule="FRENCK-LOG-03",
-                                path=rel_path,
-                                line=cur.lineno,
-                                message=f"Avoid logging immediately before raising {exc_name} (log-and-raise)",
-                            )
+                if isinstance(nxt, ast.Raise) and (exc_name := exc_res.exc_raise_labels.get(id(nxt))):
+                    findings.append(
+                        Finding(
+                            rule="FRENCK-LOG-03",
+                            path=rel_path,
+                            line=cur.lineno,
+                            message=f"Avoid logging immediately before raising {exc_name} (log-and-raise)",
                         )
+                    )
         for st in stmts:
             for attr in ("body", "orelse", "finalbody"):
                 sub = getattr(st, attr, None)
@@ -4692,14 +4442,9 @@ def _audit_logging_and_exceptions(
 
     _check_stmt_list(tree.body)
 
-    # Single-pass call checks: use flat `all_nodes` when no local-var placeholder resolution is needed
-    def _check_call_node(
-        node: ast.Call,
-        cur_func_name: str | None,
-        cur_locals: dict[str, set[str]],
-        cur_tainted: set[str],
-    ) -> None:
-        # FRENCK-LOG-02: Log message hygiene (no trailing '.', uppercase start, no 'MyHOME: ' prefix)
+    for node in all_nodes:
+        if type(node) is not ast.Call:
+            continue
         log_call = _is_logger_call(node, _LOG_METHODS)
         if log_call is not None and log_call.args:
             first_arg = log_call.args[0]
@@ -4734,10 +4479,7 @@ def _audit_logging_and_exceptions(
                             )
                         )
 
-        cname = _call_name(node)
-        short_name = cname.rsplit(".", 1)[-1]
-
-        # FRENCK-TRN-01: SelectSelectorConfig(translation_key=...)
+        short_name = _call_name(node).rsplit(".", 1)[-1]
         if short_name == "SelectSelectorConfig" and isinstance(st_selectors, Mapping):
             tk_expr = _keyword_arg(node, "translation_key")
             if isinstance(tk_expr, ast.Constant) and isinstance(tk_expr.value, str):
@@ -4750,8 +4492,6 @@ def _audit_logging_and_exceptions(
                             message=f"SelectSelector translation_key '{tk_expr.value}' missing from strings.json['selector']",
                         )
                     )
-
-        # FRENCK-TRN-01: ir.async_create_issue(..., translation_key=...)
         if short_name == "async_create_issue" and isinstance(st_issues, Mapping):
             tk_expr = _keyword_arg(node, "translation_key")
             if tk_expr is not None:
@@ -4765,137 +4505,6 @@ def _audit_logging_and_exceptions(
                                 message=f"Repair issue translation_key '{key}' missing from strings.json['issues']",
                             )
                         )
-
-        # FRENCK-EXC-01 & FRENCK-EXC-02: Translated HA exceptions
-        if short_name in HA_TRANSLATED_EXCEPTIONS:
-            td_expr = _keyword_arg(node, "translation_domain")
-            tk_expr = _keyword_arg(node, "translation_key")
-            if td_expr is None or tk_expr is None:
-                findings.append(
-                    Finding(
-                        rule="FRENCK-EXC-01",
-                        path=rel_path,
-                        line=node.lineno,
-                        message=f"{short_name} must specify translation_domain=DOMAIN and translation_key=...",
-                    )
-                )
-            elif isinstance(st_exceptions, Mapping):
-                candidate_keys = _extract_string_constants(tk_expr, module_consts)
-                if candidate_keys:
-                    ph_expr = _keyword_arg(node, "translation_placeholders")
-                    provided_key_sets: list[set[str]] | None = None
-                    if ph_expr is None or (
-                        isinstance(ph_expr, ast.Constant) and ph_expr.value is None
-                    ):
-                        provided_key_sets = [set()]
-                    else:
-                        direct = _dict_literal_keys(ph_expr)
-                        if direct is not None:
-                            provided_key_sets = [direct]
-                        elif isinstance(ph_expr, ast.Name):
-                            if ph_expr.id not in cur_tainted:
-                                local_keys = cur_locals.get(ph_expr.id)
-                                if local_keys is not None:
-                                    provided_key_sets = [local_keys]
-                                elif cur_func_name is not None:
-                                    caller_sets = helper_param_dicts.get(
-                                        (cur_func_name, ph_expr.id)
-                                    )
-                                    if caller_sets:
-                                        provided_key_sets = caller_sets
-
-                    for key in candidate_keys:
-                        if key not in st_exceptions:
-                            findings.append(
-                                Finding(
-                                    rule="FRENCK-EXC-02",
-                                    path=rel_path,
-                                    line=node.lineno,
-                                    message=f"Exception translation_key '{key}' is not defined in strings.json['exceptions']",
-                                )
-                            )
-                            continue
-
-                        entry = st_exceptions[key]
-                        msg_tmpl = entry.get("message", "") if isinstance(entry, Mapping) else ""
-                        required_slots = _extract_placeholders_from_message(str(msg_tmpl))
-
-                        if provided_key_sets is None:
-                            continue
-
-                        for provided in provided_key_sets:
-                            missing = sorted(required_slots - provided)
-                            if missing:
-                                findings.append(
-                                    Finding(
-                                        rule="FRENCK-EXC-02",
-                                        path=rel_path,
-                                        line=node.lineno,
-                                        message=(
-                                            f"Exception '{key}' missing required translation_placeholders: "
-                                            f"{', '.join(missing)}"
-                                        ),
-                                        severity="error",
-                                    )
-                                )
-                            extra = sorted(provided - required_slots)
-                            if extra:
-                                findings.append(
-                                    Finding(
-                                        rule="FRENCK-EXC-02-EXTRA",
-                                        path=rel_path,
-                                        line=node.lineno,
-                                        message=(
-                                            f"Exception '{key}' passes unused translation_placeholders: "
-                                            f"{', '.join(extra)}"
-                                        ),
-                                        severity="warning",
-                                    )
-                                )
-
-    top_level_funcs: set[ast.AST] = {
-        stmt
-        for stmt in tree.body
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-
-    def _visit_calls(
-        node: ast.AST,
-        cur_func_name: str | None,
-        cur_locals: dict[str, set[str]],
-        cur_tainted: set[str],
-    ) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            fn_locals, fn_tainted = _collect_conservative_dict_bindings(
-                node.body, param_names=_func_param_names(node)
-            )
-            for dec in node.decorator_list:
-                _visit_calls(dec, cur_func_name, cur_locals, cur_tainted)
-            for d_expr in (*node.args.defaults, *(k for k in node.args.kw_defaults if k is not None)):
-                _visit_calls(d_expr, cur_func_name, cur_locals, cur_tainted)
-            callee_name = node.name if node in top_level_funcs else None
-            for child in node.body:
-                _visit_calls(child, callee_name, fn_locals, fn_tainted)
-            return
-        if isinstance(node, ast.ClassDef):
-            for dec in node.decorator_list:
-                _visit_calls(dec, cur_func_name, cur_locals, cur_tainted)
-            for child in node.body:
-                _visit_calls(child, None, {}, set())
-            return
-        if isinstance(node, ast.Call):
-            _check_call_node(node, cur_func_name, cur_locals, cur_tainted)
-        for child in ast.iter_child_nodes(node):
-            _visit_calls(child, cur_func_name, cur_locals, cur_tainted)
-
-    if has_var_placeholders:
-        top_locals, top_tainted = _collect_conservative_dict_bindings(tree.body)
-        for stmt in tree.body:
-            _visit_calls(stmt, None, top_locals, top_tainted)
-    else:
-        for node in all_nodes:
-            if type(node) is ast.Call:
-                _check_call_node(node, None, {}, set())
 
 
 def _audit_diagnostics_rule(
@@ -6149,7 +5758,7 @@ def audit_python_source(
         idx = code_index
         if idx is None:
             idx = RepoCodeIndex()
-            _index_module_into(tree, idx)
+            _index_module_into(tree, idx, rel_path)
         all_nodes = list(ast.walk(tree))
         _audit_entity_rules(rel_path, source, tree, all_nodes, idx, strings_data, icons_data, findings)
         _audit_config_and_lifecycle_rules(rel_path, source, tree, all_nodes, idx, strings_data, findings)
@@ -11713,6 +11322,12 @@ def audit_tree(repo_root: Path) -> list[Finding]:
                     f"{COMPONENT_REL}/strings.json", strings_data, raw_text=strings_raw
                 )
             )
+            st_exc = strings_data.get("exceptions")
+            if isinstance(st_exc, Mapping) and (repo_root / COMPONENT_REL / "translations").exists():
+                for v in _exc_check.audit_locale_exceptions(repo_root, st_exc):
+                    findings.append(
+                        Finding(rule=v.frenck_rule, path=v.path, line=v.line, message=v.message, severity=v.severity)
+                    )
 
         # 2. services.yaml parity & target.entity integration
         if services_data:
@@ -11752,7 +11367,7 @@ def audit_tree(repo_root: Path) -> list[Finding]:
                 except SyntaxError:
                     parsed_comp.append((rel, source, None))
                     continue
-                _index_module_into(tree, code_index)
+                _index_module_into(tree, code_index, rel)
                 parsed_comp.append((rel, source, tree))
 
             for rel, source, tree in parsed_comp:

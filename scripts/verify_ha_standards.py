@@ -29,6 +29,11 @@ import tomllib
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
+try:
+    from scripts import exception_translation_check as _exc_check
+except ImportError:
+    import exception_translation_check as _exc_check  # type: ignore[no-redef]
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CUSTOM_COMPONENTS_DIR = ROOT_DIR / "custom_components" / "myhome"
 TESTS_DIR = ROOT_DIR / "tests"
@@ -2960,6 +2965,7 @@ def check_service_and_icon_parity(
         "CalibrationError",
         "async_create_issue",
     }
+    exc_idx, _ = _exc_check.build_exc_index(base_root)
     st_entities = st_root.get("entity", {})
     ic_entities = ic_root.get("entity", {})
 
@@ -2968,6 +2974,11 @@ def check_service_and_icon_parity(
         if not plat_file.exists():
             continue
         p_tree = ast.parse(plat_file.read_text(encoding="utf-8"))
+        plat_rel = plat_file.relative_to(base_root).as_posix()
+        _exc_check.index_module(plat_rel, p_tree, exc_idx)
+        exc_call_ids = _exc_check.audit_module_exceptions(
+            plat_rel, p_tree, exc_index=exc_idx
+        ).exc_call_ids
         found_keys: set[str] = set()
         for node in ast.walk(p_tree):
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
@@ -2996,6 +3007,8 @@ def check_service_and_icon_parity(
                 if t_name in ("_attr_translation_key", "_translation_key"):
                     found_keys.add(node.value.value)
             elif isinstance(node, ast.Call):
+                if id(node) in exc_call_ids:
+                    continue
                 fn_name = (
                     node.func.id
                     if isinstance(node.func, ast.Name)
@@ -3183,6 +3196,21 @@ def check_packaging_metadata_rule(
         )
 
 
+def check_exception_translations(
+    checker: StandardsChecker, root_dir: Path | None = None
+) -> None:
+    """Enforce fail-closed translated HA exceptions across custom_components/myhome and 4 locales."""
+    base_root = root_dir if root_dir is not None else ROOT_DIR
+    before_errs = len(checker.errors)
+    violations, total_sites = _exc_check.check_repo_exceptions(base_root)
+    for v in violations:
+        checker.log_error("RULE_EXCEPTION_TRANSLATIONS", base_root / v.path, v.line, v.message)
+    if len(checker.errors) == before_errs:
+        checker.log_ok(
+            f"Exception translations verified ({total_sites} HA exception sites across {len(_exc_check.REQUIRED_LOCALES)} locales)."
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Automated Home Assistant Architectural Standards Validator."
@@ -3211,6 +3239,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     check_packaging_metadata_rule(checker)
     check_marketplace_manifest_rule(checker)
     check_service_and_icon_parity(checker)
+    check_exception_translations(checker)
     check_future_annotations_and_syntax(checker)
     check_quality_scale_rules(checker)
     check_ownd_library_standards(checker)
