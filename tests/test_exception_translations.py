@@ -441,3 +441,48 @@ def test_runtime_conftest_guard_catches_myhome_violations_and_allows_core(_guard
         with pytest.raises(AssertionError, match=match):
             fn()
         _guard_myhome_exception_translations.clear()
+
+
+def _audit_notification_localization(root_dir: Path = ROOT_DIR) -> list[str]:
+    """Audit common notification key parity, AccessExecutionAborted calls, and raw notify calls."""
+    comp_dir = root_dir / COMPONENT_REL
+    common: dict[str, str] = json.loads((comp_dir / "strings.json").read_text(encoding="utf-8")).get("common", {})
+    referenced, errors = set(), []
+    for path in sorted(comp_dir.rglob("*.py")):
+        rel = path.relative_to(root_dir).as_posix()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=rel)):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("access_notify_"):
+                referenced.add(node.value)
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if (isinstance(fn, ast.Name) and fn.id == "AccessExecutionAborted") or (isinstance(fn, ast.Attribute) and fn.attr == "AccessExecutionAborted"):
+                kws = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                rk, ph = kws.get("reason_key"), kws.get("placeholders")
+                if any(kw.arg is None for kw in node.keywords) or not (isinstance(rk, ast.Constant) and isinstance(rk.value, str) and rk.value in common):
+                    errors.append(f"{rel}:{node.lineno}: AccessExecutionAborted missing literal common reason_key")
+                    continue
+                if ph is None or (isinstance(ph, ast.Constant) and ph.value is None):
+                    ph_keys: set[str] | None = set()
+                elif isinstance(ph, ast.Dict) and all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in ph.keys):
+                    ph_keys = {k.value for k in ph.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+                else:
+                    ph_keys = None
+                if ph_keys != (expected_ph := extract_placeholders(common[rk.value])):
+                    errors.append(f"{rel}:{node.lineno}: AccessExecutionAborted({rk.value!r}) placeholders {ph_keys} != {expected_ph}")
+            elif isinstance(fn, ast.Attribute) and fn.attr == "async_call" and ((isinstance(fn.value, ast.Attribute) and fn.value.attr == "services") or (isinstance(fn.value, ast.Name) and fn.value.id == "services")):
+                dom = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "domain"), None)
+                if isinstance(dom, ast.Constant) and dom.value in {"notify", "persistent_notification"}:
+                    errors.append(f"{rel}:{node.lineno}: raw services.async_call({dom.value!r}, ...) outside localized _notify")
+            elif isinstance(fn, ast.Attribute) and fn.attr == "async_create" and isinstance(fn.value, ast.Name) and fn.value.id == "persistent_notification":
+                errors.append(f"{rel}:{node.lineno}: raw persistent_notification.async_create(...) call")
+    if missing := sorted(referenced - set(common)):
+        errors.append(f"access_notify_* literals missing from strings.json['common']: {missing}")
+    if orphaned := sorted(set(common) - referenced):
+        errors.append(f"orphaned strings.json['common'] keys: {orphaned}")
+    return errors
+
+
+def test_notification_localization_parity_and_surface() -> None:
+    """Common notification keys, AccessExecutionAborted calls, and notify surfaces stay localized."""
+    assert _audit_notification_localization(ROOT_DIR) == []

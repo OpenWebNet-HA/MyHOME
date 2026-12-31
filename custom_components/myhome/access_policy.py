@@ -33,7 +33,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, NewType
 
 from homeassistant.const import (
     STATE_HOME,
@@ -66,6 +66,9 @@ from .const import (
 EVENT_NOTIFICATION_ACTION = "mobile_app_notification_action"
 ACTION_PREFIX = "MYHOME_ACCESS_"
 NOTIFICATION_GROUP = "myhome_access"
+
+LocalizedText = NewType("LocalizedText", str)
+_CLEAR_NOTIFICATION = LocalizedText("clear_notification")
 
 DEFAULT_SAFETY_CHECK_DAYS = 31
 DEFAULT_PREWARN_SECONDS = 5.0
@@ -678,17 +681,17 @@ class AccessController:
         full_key: str,
         fallback: str,
         placeholders: Mapping[str, Any] | None = None,
-    ) -> str:
+    ) -> LocalizedText:
         """Render ``full_key`` from ``translations`` with ``placeholders``, falling back to ``fallback``."""
         template = translations.get(full_key)
         if not template:
-            return fallback
+            return LocalizedText(fallback)
         if not placeholders:
-            return template
+            return LocalizedText(template)
         try:
-            return template.format(**placeholders)
+            return LocalizedText(template.format(**placeholders))
         except (KeyError, ValueError):
-            return fallback
+            return LocalizedText(fallback)
 
     @classmethod
     def _common(
@@ -697,7 +700,7 @@ class AccessController:
         key: str,
         fallback: str,
         placeholders: Mapping[str, Any] | None = None,
-    ) -> str:
+    ) -> LocalizedText:
         """Render a ``common`` key from pre-loaded translations, falling back to ``fallback``."""
         return cls._format_translation(
             translations,
@@ -711,11 +714,11 @@ class AccessController:
         key: str,
         fallback: str,
         placeholders: Mapping[str, Any] | None = None,
-    ) -> str:
+    ) -> LocalizedText:
         """Render a ``common`` notification string in ``hass.config.language``."""
         return self._common(await self._async_translations("common"), key, fallback, placeholders)
 
-    async def _async_format_error(self, err: Exception) -> str:
+    async def _async_format_error(self, err: Exception) -> LocalizedText:
         """Render ``err`` in ``hass.config.language`` when translated, else ``str(err)``."""
         fallback = str(err)
         if isinstance(err, HomeAssistantError) and err.translation_domain == DOMAIN and err.translation_key:
@@ -728,7 +731,7 @@ class AccessController:
             )
         if isinstance(err, AccessExecutionAborted) and err.reason_key:
             return await self._async_render_common(err.reason_key, fallback, err.placeholders)
-        return fallback
+        return LocalizedText(fallback)
 
     def _describe_key(self, pending: PendingRequest) -> tuple[str, str]:
         if pending.effect is Effect.OPEN:
@@ -744,7 +747,7 @@ class AccessController:
 
     def _describe_localized(
         self, pending: PendingRequest, translations: Mapping[str, str]
-    ) -> str:
+    ) -> LocalizedText:
         key, fallback = self._describe_key(pending)
         return self._common(translations, key, fallback)
 
@@ -760,7 +763,7 @@ class AccessController:
         tr = await self._async_translations("common")
         what = self._describe_localized(pending, tr)
         closing = pending.effect is Effect.MAY_CLOSE
-        approve_title = (
+        approve_title: LocalizedText = (
             self._common(tr, "access_notify_approve_area_clear", f"Area clear - {what}", {"action": what})
             if closing
             else self._common(tr, "access_notify_approve_open", what.capitalize())
@@ -772,17 +775,18 @@ class AccessController:
             "destructive": closing,
         }
         if self.config.pin_code is not None:
+            pin_placeholder: LocalizedText = self._common(tr, "access_notify_pin_placeholder", "PIN")
             approve_action.update(
                 {
                     "behavior": "textInput",
-                    "textInputButtonTitle": approve_action["title"],
-                    "textInputPlaceholder": self._common(tr, "access_notify_pin_placeholder", "PIN"),
+                    "textInputButtonTitle": approve_title,
+                    "textInputPlaceholder": pin_placeholder,
                 }
             )
         user = await self._user_name(pending.user_id)
         timeout = str(int(self.config.approval_timeout))
         msg_placeholders = {"user": user, "action": what, "name": self._name, "timeout": timeout}
-        message = (
+        message: LocalizedText = (
             self._common(
                 tr,
                 "access_notify_approval_message_closing",
@@ -797,8 +801,8 @@ class AccessController:
                 msg_placeholders,
             )
         )
-        cancel_title = self._common(tr, "access_notify_cancel_button", "Cancel")
-        title = self._common(
+        cancel_title: LocalizedText = self._common(tr, "access_notify_cancel_button", "Cancel")
+        title: LocalizedText = self._common(
             tr, "access_notify_approval_title", f"{self._name}: approve {what}?", {"name": self._name, "action": what}
         )
         data: dict[str, Any] = {
@@ -811,19 +815,29 @@ class AccessController:
         }
         if self.config.camera is not None:
             data["image"] = f"/api/camera_proxy/{self.config.camera}"
-        await self._call_notify(
-            pending.notify_service, {"title": title, "message": message, "data": data}
-        )
+        await self._call_notify(pending.notify_service, message, title=title, data=data)
 
-    async def _call_notify(self, service: str, payload: dict[str, Any]) -> None:
+    async def _call_notify(
+        self,
+        service: str,
+        message: LocalizedText,
+        *,
+        title: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
         hass = self._require_hass()
         domain, _, name = service.partition(".")
+        payload: dict[str, Any] = {"message": message}
+        if title is not None:
+            payload["title"] = title
+        if data is not None:
+            payload["data"] = data
         await hass.services.async_call(domain, name, payload, blocking=True)
 
-    async def _notify(self, service: str, message: str) -> None:
+    async def _notify(self, service: str, message: LocalizedText) -> None:
         """Best-effort status message; a failing notifier never changes the outcome."""
         try:
-            await self._call_notify(service, {"title": self._name, "message": message})
+            await self._call_notify(service, message, title=self._name)
         except Exception as err:  # noqa: BLE001 - status messages are best effort
             LOGGER.warning("%s: could not send status notification: %s", self._name, err)
 
@@ -836,7 +850,7 @@ class AccessController:
     ) -> None:
         await self._notify(service, await self._async_render_common(key, fallback, placeholders))
 
-    async def _notify_all(self, message: str) -> None:
+    async def _notify_all(self, message: LocalizedText) -> None:
         for service in sorted(set(self.config.approvers.values())):
             await self._notify(service, message)
 
@@ -850,7 +864,7 @@ class AccessController:
 
     async def _clear_notification(self, service: str) -> None:
         try:
-            await self._call_notify(service, {"message": "clear_notification", "data": {"tag": self._tag()}})
+            await self._call_notify(service, _CLEAR_NOTIFICATION, data={"tag": self._tag()})
         except Exception as err:  # noqa: BLE001 - clearing is cosmetic
             LOGGER.debug("%s: could not clear notification: %s", self._name, err)
 
@@ -864,7 +878,7 @@ class AccessController:
         await self._clear_notification(service)
         tr = await self._async_translations("common")
         localized_reason = self._common(tr, reason_key, reason) if reason_key else reason
-        message = self._common(
+        message: LocalizedText = self._common(
             tr,
             "access_notify_request_cancelled",
             f"{self._name}: request cancelled ({localized_reason})",

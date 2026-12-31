@@ -21,6 +21,7 @@ from custom_components.myhome.access_policy import (
     AccessExecutionAborted,
     Effect,
     Intent,
+    LocalizedText,
     PendingRequest,
     Phase,
     PulseOutcome,
@@ -32,6 +33,32 @@ from custom_components.myhome.validate import cover_schema
 
 SENSOR = "binary_sensor.garage_contact"
 NOTIFY = "notify.mobile_app_parent"
+
+
+def _allow_translation_fallback(func):
+    func._allow_translation_fallback = True
+    return func
+
+
+@pytest.fixture(autouse=True)
+def _strict_common_translations(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail loudly when AccessController._common falls back despite loaded translations."""
+    if getattr(request.function, "_allow_translation_fallback", False) or request.node.get_closest_marker("allow_translation_fallback"):
+        return
+    orig = AccessController._common.__func__
+
+    def _guarded(cls, translations, key, fallback, placeholders=None):
+        if translations:
+            full_key = f"component.{DOMAIN}.common.{key}"
+            if not (template := translations.get(full_key)):
+                raise AssertionError(f"Missing translation key {full_key!r}")
+            try:
+                template.format(**(placeholders or {}))
+            except (KeyError, ValueError) as err:
+                raise AssertionError(f"Malformed translation {full_key!r}: {err}") from err
+        return orig(cls, translations, key, fallback, placeholders)
+
+    monkeypatch.setattr(AccessController, "_common", classmethod(_guarded))
 
 
 async def _user(hass: HomeAssistant, name: str, home: bool | None = True):
@@ -685,7 +712,7 @@ async def test_best_effort_notifications_never_raise(hass: HomeAssistant):
     hass.states.async_set(SENSOR, STATE_OFF)
     await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
     hass.services.async_remove("notify", "mobile_app_parent")
-    await h.ctrl._notify(NOTIFY, "hello")
+    await h.ctrl._notify(NOTIFY, LocalizedText("hello"))
     _fire(hass, 61)  # expiry tries to clear the notification
     await hass.async_block_till_done()
     assert h.ctrl.phase is Phase.IDLE
@@ -1591,6 +1618,7 @@ async def test_notifications_localized_in_non_english_locales(
     await h_ab.ctrl.async_shutdown()
 
 
+@_allow_translation_fallback
 async def test_notification_translation_fallbacks(hass: HomeAssistant) -> None:
     """Missing/broken translations and detached controllers fall back cleanly to English."""
     from unittest.mock import patch
@@ -1625,6 +1653,8 @@ async def test_notification_translation_fallbacks(hass: HomeAssistant) -> None:
         == "fallback text"
     )
     assert AccessController._format_translation({}, "k", "fallback text") == "fallback text"
+    assert AccessController._common({"other": "x"}, "missing", "fallback text") == "fallback text"
+    assert AccessController._common({f"component.{DOMAIN}.common.k": "Hello {missing}"}, "k", "fallback text", {"name": "Garage 1"}) == "fallback text"
 
     # Plain AccessExecutionAborted without reason_key preserves its message inside localized wrapper
     async def _plain_abort(_intent: Intent, _effect: Effect) -> PulseOutcome:
