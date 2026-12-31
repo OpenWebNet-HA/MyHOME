@@ -9561,7 +9561,9 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
                 if intent is Intent.STOP:
                     return PulseOutcome.NOT_SENT
                 raise AccessExecutionAborted(
-                    f"{self._display_name}: actuator is locked (WHO=14)"
+                    f"{self._display_name}: actuator is locked (WHO=14)",
+                    reason_key="access_notify_abort_actuator_locked",
+                    placeholders={"name": self._display_name},
                 ) from None
             finally:
                 if self._locked_pulse_echo is echo_ev:
@@ -9853,7 +9855,10 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         # never aborts anything. Only Home Assistant's own pending request or
         # pre-warning is dropped, so no second pulse follows and stops or reverses it.
         if self._access is not None:
-            if self._access.cancel("wall button pressed"):
+            if self._access.cancel(
+                "wall button pressed",
+                reason_key="access_notify_cancel_reason_wall_button",
+            ):
                 LOGGER.info(
                     "%s: wall button pressed - the gate/door has already been actuated; "
                     "pending request or pre-warning cancelled so no second pulse follows",

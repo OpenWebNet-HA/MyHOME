@@ -2955,8 +2955,10 @@ async def test_premerge_audit_cover_scope_unavailable_probe_autostop_venetian_di
                 Intent,
             )
 
-            with pytest.raises(AccessExecutionAborted, match="actuator is locked"):
+            with pytest.raises(AccessExecutionAborted, match="actuator is locked") as abort_err:
                 await gate_81._async_pulse(Intent.CLOSE, Effect.MAY_CLOSE)
+            assert abort_err.value.reason_key == "access_notify_abort_actuator_locked"
+            assert abort_err.value.placeholders == {"name": "Gate 81"}
 
             notified.clear()
             await gate_81.async_close_cover()
