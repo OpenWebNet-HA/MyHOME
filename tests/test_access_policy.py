@@ -43,7 +43,7 @@ def _allow_translation_fallback(func):
 @pytest.fixture(autouse=True)
 def _strict_common_translations(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail loudly when AccessController._common falls back despite loaded translations."""
-    if getattr(request.function, "_allow_translation_fallback", False) or request.node.get_closest_marker("allow_translation_fallback"):
+    if getattr(request.function, "_allow_translation_fallback", False):
         return
     orig = AccessController._common.__func__
 
@@ -54,7 +54,7 @@ def _strict_common_translations(request: pytest.FixtureRequest, monkeypatch: pyt
                 raise AssertionError(f"Missing translation key {full_key!r}")
             try:
                 template.format(**(placeholders or {}))
-            except (KeyError, ValueError) as err:
+            except (KeyError, ValueError, IndexError) as err:
                 raise AssertionError(f"Malformed translation {full_key!r}: {err}") from err
         return orig(cls, translations, key, fallback, placeholders)
 
@@ -1642,7 +1642,7 @@ async def test_notification_translation_fallbacks(hass: HomeAssistant) -> None:
         assert calls[-1].data["title"] == "Garage 1: approve open?"
         assert "Parent asks to open Garage 1. Expires in 60 s." == calls[-1].data["message"]
 
-    # Malformed placeholder / missing key fall back cleanly
+    # Malformed placeholder / stray braces / missing key fall back cleanly even with empty placeholders
     assert (
         AccessController._format_translation(
             {"k": "Hello {missing}"},
@@ -1652,9 +1652,26 @@ async def test_notification_translation_fallbacks(hass: HomeAssistant) -> None:
         )
         == "fallback text"
     )
+    assert AccessController._format_translation({"k": "Hello {missing}"}, "k", "fallback text") == "fallback text"
+    assert AccessController._format_translation({"k": "Broken {"}, "k", "fallback text", {}) == "fallback text"
+    assert AccessController._format_translation({"k": "Positional {}"}, "k", "fallback text") == "fallback text"
+    assert AccessController._format_translation({"k": "Escaped {{brace}}"}, "k", "fallback text") == "Escaped {brace}"
     assert AccessController._format_translation({}, "k", "fallback text") == "fallback text"
     assert AccessController._common({"other": "x"}, "missing", "fallback text") == "fallback text"
     assert AccessController._common({f"component.{DOMAIN}.common.k": "Hello {missing}"}, "k", "fallback text", {"name": "Garage 1"}) == "fallback text"
+
+    # _notify_approval reuses pre-loaded translations for nameless users (single lookup)
+    h_ghost = Harness(hass, _config("ghost"), state_sensor=None)
+    hass.states.async_set("person.ghost", STATE_HOME, {"user_id": "ghost"})
+    with patch.object(
+        h_ghost.ctrl,
+        "_async_translations",
+        wraps=h_ghost.ctrl._async_translations,
+    ) as spy_tr:
+        await h_ghost.ctrl.async_request(Intent.OPEN, Context(user_id="ghost"))
+    assert spy_tr.call_count == 1
+    assert "utilisateur inconnu" in calls[-1].data["message"]
+    await h_ghost.ctrl.async_shutdown()
 
     # Plain AccessExecutionAborted without reason_key preserves its message inside localized wrapper
     async def _plain_abort(_intent: Intent, _effect: Effect) -> PulseOutcome:

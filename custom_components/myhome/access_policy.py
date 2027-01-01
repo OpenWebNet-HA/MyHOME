@@ -686,11 +686,9 @@ class AccessController:
         template = translations.get(full_key)
         if not template:
             return LocalizedText(fallback)
-        if not placeholders:
-            return LocalizedText(template)
         try:
-            return LocalizedText(template.format(**placeholders))
-        except (KeyError, ValueError):
+            return LocalizedText(template.format(**(placeholders or {})))
+        except (KeyError, ValueError, IndexError):
             return LocalizedText(fallback)
 
     @classmethod
@@ -751,11 +749,17 @@ class AccessController:
         key, fallback = self._describe_key(pending)
         return self._common(translations, key, fallback)
 
-    async def _user_name(self, user_id: str) -> str:
+    async def _user_name(
+        self,
+        user_id: str,
+        translations: Mapping[str, str] | None = None,
+    ) -> str:
         hass = self._require_hass()
         user = await hass.auth.async_get_user(user_id)
         if user is not None and user.name:
             return user.name
+        if translations is not None:
+            return self._common(translations, "access_notify_unknown_user", "unknown user")
         return await self._async_render_common("access_notify_unknown_user", "unknown user")
 
     async def _notify_approval(self, pending: PendingRequest) -> None:
@@ -783,7 +787,7 @@ class AccessController:
                     "textInputPlaceholder": pin_placeholder,
                 }
             )
-        user = await self._user_name(pending.user_id)
+        user = await self._user_name(pending.user_id, tr)
         timeout = str(int(self.config.approval_timeout))
         msg_placeholders = {"user": user, "action": what, "name": self._name, "timeout": timeout}
         message: LocalizedText = (

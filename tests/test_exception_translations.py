@@ -444,10 +444,37 @@ def test_runtime_conftest_guard_catches_myhome_violations_and_allows_core(_guard
 
 
 def _audit_notification_localization(root_dir: Path = ROOT_DIR) -> list[str]:
-    """Audit common notification key parity, AccessExecutionAborted calls, and raw notify calls."""
+    """Audit common notification key/locale parity, AccessExecutionAborted/cancel calls, and raw notify calls."""
     comp_dir = root_dir / COMPONENT_REL
-    common: dict[str, str] = json.loads((comp_dir / "strings.json").read_text(encoding="utf-8")).get("common", {})
-    referenced, errors = set(), []
+    common_raw = json.loads((comp_dir / "strings.json").read_text(encoding="utf-8")).get("common", {})
+    common: dict[str, str] = common_raw if isinstance(common_raw, dict) else {}
+    access_common = {k: v for k, v in common.items() if k.startswith("access_notify_")}
+    referenced: set[str] = set()
+    errors: list[str] = []
+    if not isinstance(common_raw, dict):
+        errors.append("strings.json['common'] is not a mapping")
+    for key, tmpl in sorted(common.items()):
+        if not isinstance(tmpl, str) or not tmpl.strip():
+            errors.append(f"strings.json['common'][{key!r}] missing or empty")
+    for locale in REQUIRED_LOCALES:
+        loc_path = comp_dir / "translations" / f"{locale}.json"
+        if not loc_path.is_file():
+            errors.append(f"translations/{locale}.json is missing")
+            continue
+        loc_common = json.loads(loc_path.read_text(encoding="utf-8")).get("common")
+        if not isinstance(loc_common, dict):
+            errors.append(f"translations/{locale}.json missing top-level 'common' mapping")
+            continue
+        for key, tmpl in sorted(common.items()):
+            loc_val = loc_common.get(key)
+            if not isinstance(loc_val, str) or not loc_val.strip():
+                errors.append(f"translations/{locale}.json['common'][{key!r}] missing or empty")
+            elif isinstance(tmpl, str) and (got := extract_placeholders(loc_val)) != (expected := extract_placeholders(tmpl)):
+                errors.append(
+                    f"translations/{locale}.json['common'][{key!r}] placeholders {sorted(got)} != {sorted(expected)}"
+                )
+        if extra := sorted(set(loc_common) - set(common)):
+            errors.append(f"translations/{locale}.json['common'] has keys not in strings.json: {extra}")
     for path in sorted(comp_dir.rglob("*.py")):
         rel = path.relative_to(root_dir).as_posix()
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=rel)):
@@ -470,19 +497,94 @@ def _audit_notification_localization(root_dir: Path = ROOT_DIR) -> list[str]:
                     ph_keys = None
                 if ph_keys != (expected_ph := extract_placeholders(common[rk.value])):
                     errors.append(f"{rel}:{node.lineno}: AccessExecutionAborted({rk.value!r}) placeholders {ph_keys} != {expected_ph}")
+            elif isinstance(fn, ast.Attribute) and fn.attr == "cancel":
+                recv = fn.value
+                is_access_cancel = (
+                    (rel == f"{COMPONENT_REL}/access_policy.py" and isinstance(recv, ast.Name) and recv.id == "self")
+                    or (isinstance(recv, ast.Name) and "access" in recv.id.lower())
+                    or (isinstance(recv, ast.Attribute) and "access" in recv.attr.lower())
+                    or bool(node.args)
+                    or any(kw.arg in {"reason", "reason_key"} for kw in node.keywords)
+                )
+                if is_access_cancel:
+                    kws = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    rk = kws.get("reason_key")
+                    if any(kw.arg is None for kw in node.keywords) or not (isinstance(rk, ast.Constant) and isinstance(rk.value, str) and rk.value in common):
+                        errors.append(f"{rel}:{node.lineno}: AccessController.cancel missing literal common reason_key")
+                    elif expected_ph := extract_placeholders(common[rk.value]):
+                        errors.append(f"{rel}:{node.lineno}: AccessController.cancel({rk.value!r}) expects placeholders {sorted(expected_ph)}")
             elif isinstance(fn, ast.Attribute) and fn.attr == "async_call" and ((isinstance(fn.value, ast.Attribute) and fn.value.attr == "services") or (isinstance(fn.value, ast.Name) and fn.value.id == "services")):
                 dom = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "domain"), None)
                 if isinstance(dom, ast.Constant) and dom.value in {"notify", "persistent_notification"}:
                     errors.append(f"{rel}:{node.lineno}: raw services.async_call({dom.value!r}, ...) outside localized _notify")
             elif isinstance(fn, ast.Attribute) and fn.attr == "async_create" and isinstance(fn.value, ast.Name) and fn.value.id == "persistent_notification":
                 errors.append(f"{rel}:{node.lineno}: raw persistent_notification.async_create(...) call")
-    if missing := sorted(referenced - set(common)):
+    if missing := sorted(referenced - set(access_common)):
         errors.append(f"access_notify_* literals missing from strings.json['common']: {missing}")
-    if orphaned := sorted(set(common) - referenced):
-        errors.append(f"orphaned strings.json['common'] keys: {orphaned}")
+    if orphaned := sorted(set(access_common) - referenced):
+        errors.append(f"orphaned access_notify_* keys in strings.json['common']: {orphaned}")
     return errors
 
 
 def test_notification_localization_parity_and_surface() -> None:
-    """Common notification keys, AccessExecutionAborted calls, and notify surfaces stay localized."""
+    """Common notification keys, locale placeholders, cancel/abort calls, and notify surfaces stay localized."""
     assert _audit_notification_localization(ROOT_DIR) == []
+
+
+def test_notification_localization_audit_guards(tmp_path: Path) -> None:
+    """Notification audit enforces per-locale common placeholders, cancel() reason_key, and scoped orphan checks."""
+    comp = tmp_path / "custom_components" / "myhome"
+    trans = comp / "translations"
+    trans.mkdir(parents=True)
+    common = {
+        "access_notify_cancel_reason_stop": "stop requested",
+        "access_notify_executed": "{name}: {action}",
+        "other_feature_label": "Shared {value}",
+    }
+    (comp / "strings.json").write_text(json.dumps({"common": common}), encoding="utf-8")
+    for loc in REQUIRED_LOCALES:
+        (trans / f"{loc}.json").write_text(json.dumps({"common": dict(common)}), encoding="utf-8")
+    (comp / "access_policy.py").write_text(
+        textwrap.dedent("""
+            def ok(self, task):
+                task.cancel()
+                self.cancel("stop requested", reason_key="access_notify_cancel_reason_stop")
+                return "access_notify_executed"
+        """),
+        encoding="utf-8",
+    )
+    # Non-access_notify_ common keys are allowed without triggering orphan errors
+    assert _audit_notification_localization(tmp_path) == []
+
+    # Per-locale placeholder mismatch and extra key in translations/fr.json are caught
+    fr_common = dict(common)
+    fr_common["access_notify_executed"] = "{name}: {wrong}"
+    fr_common["stray_key"] = "extra"
+    (trans / "fr.json").write_text(json.dumps({"common": fr_common}), encoding="utf-8")
+    errs = _audit_notification_localization(tmp_path)
+    assert any("translations/fr.json['common']['access_notify_executed'] placeholders" in e for e in errs)
+    assert any("translations/fr.json['common'] has keys not in strings.json: ['stray_key']" in e for e in errs)
+    (trans / "fr.json").write_text(json.dumps({"common": dict(common)}), encoding="utf-8")
+
+    # Orphaned access_notify_* key is caught
+    common_with_orphan = {**common, "access_notify_unused": "unused"}
+    (comp / "strings.json").write_text(json.dumps({"common": common_with_orphan}), encoding="utf-8")
+    for loc in REQUIRED_LOCALES:
+        (trans / f"{loc}.json").write_text(json.dumps({"common": dict(common_with_orphan)}), encoding="utf-8")
+    assert any("orphaned access_notify_* keys" in e and "access_notify_unused" in e for e in _audit_notification_localization(tmp_path))
+    (comp / "strings.json").write_text(json.dumps({"common": common}), encoding="utf-8")
+    for loc in REQUIRED_LOCALES:
+        (trans / f"{loc}.json").write_text(json.dumps({"common": dict(common)}), encoding="utf-8")
+
+    # Missing, unknown, or placeholdered cancel() reason_key is caught
+    (comp / "cover.py").write_text(
+        textwrap.dedent("""
+            def bad(self):
+                self._access.cancel("wall button")
+                self._access.cancel("bad", reason_key="access_notify_executed")
+        """),
+        encoding="utf-8",
+    )
+    errs = _audit_notification_localization(tmp_path)
+    assert any("AccessController.cancel missing literal common reason_key" in e for e in errs)
+    assert any("AccessController.cancel('access_notify_executed') expects placeholders" in e for e in errs)
