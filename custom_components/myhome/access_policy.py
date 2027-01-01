@@ -33,7 +33,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from enum import StrEnum
-from typing import Any, NewType
+from typing import Any, Literal, NewType
 
 from homeassistant.const import (
     STATE_HOME,
@@ -69,6 +69,11 @@ NOTIFICATION_GROUP = "myhome_access"
 
 LocalizedText = NewType("LocalizedText", str)
 _CLEAR_NOTIFICATION = LocalizedText("clear_notification")
+CancelReasonKey = Literal[
+    "access_notify_cancel_reason_stop",
+    "access_notify_cancel_reason_user",
+    "access_notify_cancel_reason_wall_button",
+]
 
 DEFAULT_SAFETY_CHECK_DAYS = 31
 DEFAULT_PREWARN_SECONDS = 5.0
@@ -448,7 +453,7 @@ class AccessController:
         self._settle()
 
     @callback
-    def cancel(self, reason: str, *, reason_key: str | None = None) -> bool:
+    def cancel(self, reason: str, *, reason_key: CancelReasonKey) -> bool:
         """Cancel a pending request or a running pre-warning. Returns True if something was cancelled."""
         if self.phase is Phase.PENDING and self._pending is not None:
             pending = self._pending
@@ -877,11 +882,11 @@ class AccessController:
         service: str,
         reason: str,
         *,
-        reason_key: str | None = None,
+        reason_key: CancelReasonKey,
     ) -> None:
         await self._clear_notification(service)
         tr = await self._async_translations("common")
-        localized_reason = self._common(tr, reason_key, reason) if reason_key else reason
+        localized_reason = self._common(tr, reason_key, reason)
         message: LocalizedText = self._common(
             tr,
             "access_notify_request_cancelled",

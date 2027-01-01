@@ -704,7 +704,7 @@ async def test_access_controller_cancel_during_user_lookup_prevents_pulse(
     await asyncio.wait_for(in_lookup.wait(), timeout=2.0)
 
     # Cancel arrives in the pre-write gap before _pulse_outcome is armed
-    assert ctrl.cancel("wall button pressed") is True
+    assert ctrl.cancel("wall button pressed", reason_key="access_notify_cancel_reason_wall_button") is True
     resume_lookup.set()
     await _wait_phase(ctrl, Phase.IDLE)
     assert bus.frames == []

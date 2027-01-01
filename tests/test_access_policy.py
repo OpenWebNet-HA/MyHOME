@@ -664,7 +664,7 @@ async def test_cancel_pending_and_nothing_to_cancel(hass: HomeAssistant):
     assert err.value.translation_placeholders == {"name": "Garage 1"}
     hass.states.async_set(SENSOR, STATE_OFF)
     await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
-    assert h.ctrl.cancel("wall button pressed") is True
+    assert h.ctrl.cancel("wall button pressed", reason_key="access_notify_cancel_reason_wall_button") is True
     await hass.async_block_till_done()
     assert h.ctrl.phase is Phase.IDLE
     assert "request cancelled (wall button pressed)" in calls[-1].data["message"]
@@ -1085,7 +1085,7 @@ async def test_cancel_while_the_warning_light_is_restored_sends_no_pulse(hass: H
         await asyncio.wait_for(restoring.wait(), 2)
         assert h.ctrl.phase is Phase.PREWARNING and h.pulses == []
 
-        assert h.ctrl.cancel("wall button pressed") is True
+        assert h.ctrl.cancel("wall button pressed", reason_key="access_notify_cancel_reason_wall_button") is True
         await h.ctrl.async_request(Intent.STOP, Context(user_id=None))  # a stop there is a cancel too
         release.set()
         await _wait_phase(h.ctrl, Phase.IDLE)
