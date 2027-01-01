@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import ast
+import gc
 import json
+import os
 import textwrap
+import warnings
 from pathlib import Path
 
 import pytest
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, Unauthorized
 
+import tests.conftest as conftest_mod
 from custom_components.myhome.access_policy import AccessDenied
 from custom_components.myhome.const import DOMAIN
 from custom_components.myhome.cover_calibration import CalibrationCutoff, CalibrationInterrupted
@@ -18,6 +22,7 @@ from scripts.exception_translation_check import (
     ExcIndex,
     audit_module_exceptions,
     check_repo_exceptions,
+    extract_placeholders,
     index_module,
 )
 from scripts.verify_frenck_standards import audit_python_source, audit_tree
@@ -112,7 +117,18 @@ def test_cross_module_isolation_locales_and_icon_parity_exclusion(tmp_path: Path
     (comp / "const.py").write_text('DOMAIN = "myhome"\n', encoding="utf-8")
     (comp / "a_exc.py").write_text("from homeassistant.exceptions import ServiceValidationError\nclass Shared(ServiceValidationError):\n    pass\n", encoding="utf-8")
     (comp / "z_plain.py").write_text("class Shared(Exception):\n    pass\ndef ok() -> None:\n    raise Shared('internal')\n", encoding="utf-8")
-    (comp / "cover.py").write_text("from .a_exc import Shared as Denied\nfrom .const import DOMAIN\ndef run() -> None:\n    raise Denied('no', translation_domain=DOMAIN, translation_key='name_only', translation_placeholders={'name': 'Gate'})\n", encoding="utf-8")
+    (comp / "cover.py").write_text(
+        "from homeassistant.exceptions import HomeAssistantError\n"
+        "from .a_exc import Shared as Denied\n"
+        "from .const import DOMAIN\n"
+        "class PlatformSelfTr(HomeAssistantError):\n"
+        "    def __init__(self, name: str) -> None:\n"
+        "        super().__init__(name, translation_domain=DOMAIN, translation_key='name_only', translation_placeholders={'name': name})\n"
+        "def run() -> None:\n"
+        "    raise Denied('no', translation_domain=DOMAIN, translation_key='name_only', translation_placeholders={'name': 'Gate'})\n"
+        "    raise PlatformSelfTr('Gate')\n",
+        encoding="utf-8",
+    )
     assert check_repo_exceptions(tmp_path)[0] == []
     checker = StandardsChecker()
     check_service_and_icon_parity(checker, root_dir=tmp_path)
@@ -122,14 +138,218 @@ def test_cross_module_isolation_locales_and_icon_parity_exclusion(tmp_path: Path
     assert any(f.rule == "FRENCK-EXC-02" and "nl.json" in f.path for f in audit_tree(tmp_path))
 
 
+def _write_mini_repo(tmp_path: Path, files: dict[str, str], *, strings_exc: dict[str, object] | None = None, locale_overrides: dict[str, dict[str, object]] | None = None) -> None:
+    comp, trans = tmp_path / "custom_components" / "myhome", tmp_path / "custom_components" / "myhome" / "translations"
+    trans.mkdir(parents=True, exist_ok=True)
+    exc_map = STRINGS if strings_exc is None else strings_exc
+    (comp / "strings.json").write_text(json.dumps({"exceptions": exc_map}), encoding="utf-8")
+    for loc in REQUIRED_LOCALES:
+        loc_exc = (locale_overrides or {}).get(loc, exc_map)
+        (trans / f"{loc}.json").write_text(json.dumps({"exceptions": loc_exc}), encoding="utf-8")
+    (comp / "const.py").write_text('DOMAIN = "myhome"\n', encoding="utf-8")
+    for rel, content in files.items():
+        (comp / rel).write_text(textwrap.dedent(content), encoding="utf-8")
+
+
+def test_cross_module_reexports_and_cycle_guard(tmp_path: Path) -> None:
+    """Re-exported custom and built-in HA exceptions are traced across modules without cycle loops."""
+    _write_mini_repo(
+        tmp_path,
+        {
+            "a.py": """
+                from homeassistant.exceptions import ServiceValidationError
+                from .const import DOMAIN
+                class MyDenied(ServiceValidationError):
+                    pass
+                class SelfTr(ServiceValidationError):
+                    def __init__(self, name: str) -> None:
+                        super().__init__(name, translation_domain=DOMAIN, translation_key="name_only", translation_placeholders={"name": name})
+            """,
+            "b.py": """
+                from homeassistant.exceptions import HomeAssistantError
+                from .a import MyDenied, SelfTr
+            """,
+            "cyc1.py": "from .cyc2 import LoopErr\n",
+            "cyc2.py": "from .cyc1 import LoopErr\ndef g() -> None:\n    raise LoopErr('x')\n",
+            "mod.py": """
+                from .b import HomeAssistantError, MyDenied, SelfTr
+                def bad1() -> None:
+                    raise MyDenied("raw")
+                def bad2() -> None:
+                    raise HomeAssistantError("raw")
+                def good() -> None:
+                    raise SelfTr("Garage")
+            """,
+        },
+    )
+    violations = check_repo_exceptions(tmp_path)[0]
+    mod_msgs = [v.message for v in violations if v.path.endswith("/mod.py")]
+    assert len(mod_msgs) == 2
+    assert any("MyDenied" in m for m in mod_msgs)
+    assert any("HomeAssistantError" in m for m in mod_msgs)
+    assert not any("SelfTr" in m for m in mod_msgs)
+
+
+def test_package_level_imports_and_domain_alias_spoofing(tmp_path: Path) -> None:
+    """Package-root/unaliased imports resolve properly and spoofed DOMAIN aliases fail closed."""
+    _write_mini_repo(
+        tmp_path,
+        {
+            "a.py": "from homeassistant.exceptions import ServiceValidationError\nclass MyDenied(ServiceValidationError):\n    pass\n",
+            "other.py": 'WRONG = "other"\n',
+            "pkg_bad.py": """
+                from custom_components.myhome import a
+                import custom_components.myhome.a
+                def f1() -> None:
+                    raise a.MyDenied("raw")
+                def f2() -> None:
+                    raise custom_components.myhome.a.MyDenied("raw")
+            """,
+            "pkg_good.py": """
+                from custom_components.myhome import const
+                import custom_components.myhome.const
+                from homeassistant.exceptions import HomeAssistantError
+                def f1() -> None:
+                    raise HomeAssistantError("x", translation_domain=const.DOMAIN, translation_key="ok_plain")
+                def f2() -> None:
+                    raise HomeAssistantError("x", translation_domain=custom_components.myhome.const.DOMAIN, translation_key="ok_plain")
+                def f3() -> None:
+                    from .const import DOMAIN
+                    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="ok_plain")
+            """,
+            "spoof_import.py": """
+                import os as DOMAIN
+                from homeassistant.exceptions import HomeAssistantError
+                def f() -> None:
+                    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="ok_plain")
+            """,
+            "spoof_from.py": """
+                from .other import WRONG as DOMAIN
+                from homeassistant.exceptions import HomeAssistantError
+                def f() -> None:
+                    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="ok_plain")
+            """,
+            "spoof_rebind.py": """
+                from .const import DOMAIN
+                DOMAIN = "other"
+                from homeassistant.exceptions import HomeAssistantError
+                def f() -> None:
+                    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="ok_plain")
+            """,
+        },
+    )
+    violations = check_repo_exceptions(tmp_path)[0]
+    by_file = {Path(v.path).name: [x.message for x in violations if x.path == v.path] for v in violations}
+    assert len(by_file.get("pkg_bad.py", [])) == 2
+    assert "pkg_good.py" not in by_file
+    for spoof in ("spoof_import.py", "spoof_from.py", "spoof_rebind.py"):
+        assert any("translation_domain" in m for m in by_file.get(spoof, [])), f"{spoof} bypassed DOMAIN check"
+
+
+@pytest.mark.parametrize("snippet", [
+    'def f() -> None:\n    ph = {"host": "1.2.3.4", "reason": "ok"}\n    try:\n        pass\n    except Exception as ph:\n        pass\n    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="host_err", translation_placeholders=ph)\n',
+    'def f(x: object) -> None:\n    ph = {"host": "1.2.3.4", "reason": "ok"}\n    match x:\n        case ph:\n            pass\n    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="host_err", translation_placeholders=ph)\n',
+    'def f(x: object) -> None:\n    ph = {"host": "1.2.3.4", "reason": "ok"}\n    match x:\n        case [*ph]:\n            pass\n    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="host_err", translation_placeholders=ph)\n',
+    'def f(x: object) -> None:\n    ph = {"host": "1.2.3.4", "reason": "ok"}\n    match x:\n        case {**ph}:\n            pass\n    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="host_err", translation_placeholders=ph)\n',
+    'def f() -> None:\n    ph = {"host": "1.2.3.4", "reason": "ok"}\n    def inner() -> None:\n        del ph["host"]\n    inner()\n    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="host_err", translation_placeholders=ph)\n',
+    'def f() -> None:\n    ph = {"host": "1.2.3.4", "reason": "ok"}\n    def inner() -> None:\n        ph["extra"] = "bad"\n    inner()\n    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="host_err", translation_placeholders=ph)\n',
+])
+def test_dict_taint_except_match_and_nested_subscript(snippet: str) -> None:
+    """ExceptHandler, MatchAs/MatchStar/MatchMapping bindings and nested subscript mutations taint dicts."""
+    assert "FRENCK-EXC-02" in [r for r, _ in _audit_snippet(snippet)]
+
+
+def test_malformed_braces_and_empty_placeholders_fail_closed(tmp_path: Path) -> None:
+    """Malformed format strings and empty/positional placeholders fail closed with FRENCK-EXC-02."""
+    for bad_msg, pat in (
+        ("{name} {unclosed", r"expected '\}'|Single '\{'"),
+        ("{name} }", r"Single '\}'"),
+        ("{name} {}", r"Empty or positional placeholder"),
+        ("{name} {0}", r"Empty or positional placeholder"),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            extract_placeholders(bad_msg)
+
+    res = audit_python_source(
+        f"{COMPONENT_REL}/mod.py",
+        'from .const import DOMAIN\ndef f() -> None:\n    raise HomeAssistantError("x", translation_domain=DOMAIN, translation_key="bad_tpl", translation_placeholders={"name": "A"})\n',
+        strings_data={"exceptions": {"bad_tpl": {"message": "{name} {unclosed"}}},
+    )
+    assert any(f.rule == "FRENCK-EXC-02" and "malformed" in f.message for f in res)
+
+    _write_mini_repo(
+        tmp_path,
+        {"mod.py": "from .const import DOMAIN\n"},
+        strings_exc={"name_only": {"message": "{name}: refused"}},
+        locale_overrides={
+            "fr": {"name_only": {"message": "{name} {unclosed"}},
+            "it": {"name_only": {"message": "{name} }"}},
+            "nl": {"name_only": {"message": "{name} {}"}},
+        },
+    )
+    violations = check_repo_exceptions(tmp_path)[0]
+    for loc in ("fr.json", "it.json", "nl.json"):
+        assert any(v.frenck_rule == "FRENCK-EXC-02" and v.path.endswith(loc) for v in violations)
+
+    _write_mini_repo(
+        tmp_path,
+        {"mod.py": "from .const import DOMAIN\n"},
+        strings_exc={"name_only": {"message": "{name} {}"}},
+    )
+    st_violations = check_repo_exceptions(tmp_path)[0]
+    assert any(v.frenck_rule == "FRENCK-EXC-02" and v.path.endswith("strings.json") for v in st_violations)
+    assert not any("Orphaned" in v.message for v in st_violations)
+
+
+def test_class_legb_and_non_call_raise_precision() -> None:
+    """Subclass __init__ skips class scope per LEGB and non-Call raise ignores isinstance() tests."""
+    legb_ok = """
+        from .const import DOMAIN
+        class CustomErr(HomeAssistantError):
+            DOMAIN = "other"
+            def __init__(self, msg: str) -> None:
+                super().__init__(msg, translation_domain=DOMAIN, translation_key="ok_plain")
+    """
+    assert _audit_snippet(legb_ok) == []
+
+    isinstance_ok = """
+        from .const import DOMAIN
+        def f(err: Exception, flag: bool) -> None:
+            raise (err if isinstance(err, HomeAssistantError) else ValueError("bad"))
+        def g(x: object) -> None:
+            raise (ValueError if isinstance(x, HomeAssistantError) else TypeError)("bad")
+        def h(flag: bool) -> None:
+            raise (HomeAssistantError("x", translation_domain=DOMAIN, translation_key="ok_plain") if flag else ValueError("bad"))
+    """
+    assert _audit_snippet(isinstance_ok) == []
+
+    bare_ifexp = """
+        def f(flag: bool) -> None:
+            raise (HomeAssistantError if flag else ValueError("bad"))
+    """
+    assert "FRENCK-EXC-01" in [r for r, _ in _audit_snippet(bare_ifexp)]
+
+
 def test_runtime_conftest_guard_catches_myhome_violations_and_allows_core(_guard_myhome_exception_translations: list[str]) -> None:
     """Runtime hook catches untranslated/mis-placeholdered myhome exceptions while ignoring HA core/test errors."""
+    assert conftest_mod._MYHOME_CC_DIR == os.path.normcase(os.path.realpath(str(ROOT_DIR / "custom_components" / "myhome")) + os.sep)
+    ForeignPrefixErr = type("ForeignPrefixErr", (HomeAssistantError,), {"__module__": "custom_components.myhome_other"})
+    ExactPkgErr = type("ExactPkgErr", (HomeAssistantError,), {"__module__": "custom_components.myhome"})
+    assert isinstance(ForeignPrefixErr("foreign"), HomeAssistantError)
     assert isinstance(Unauthorized(), HomeAssistantError) and isinstance(HomeAssistantError("mock"), HomeAssistantError)
     assert AccessDenied("x", translation_domain=DOMAIN, translation_key="access_nothing_to_cancel", translation_placeholders={"name": "Garage"}).translation_domain == DOMAIN
     assert CalibrationInterrupted("S", "wall").translation_key == "calibration_interrupted"
     assert CalibrationCutoff("S", "close", 60.5, 60.0).translation_key == "calibration_actuator_cutoff_close"
     assert _guard_myhome_exception_translations == []
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        assert conftest_mod._load_exc_slots()
+        gc.collect()
+    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+
     for fn, match in (
+        (lambda: ExactPkgErr("untranslated"), "ExactPkgErr missing valid myhome translation_domain/key"),
         (lambda: AccessDenied("untranslated"), "missing valid myhome translation_domain/key"),
         (lambda: AccessDenied("bad", translation_domain=DOMAIN, translation_key="access_nothing_to_cancel", translation_placeholders={"name": 123}), "non-str placeholder values"),  # type: ignore[dict-item]
         (lambda: exec(compile("raise ServiceValidationError('raw')", str(ROOT_DIR / "custom_components" / "myhome" / "_probe.py"), "exec"), {"ServiceValidationError": ServiceValidationError}), "ServiceValidationError missing valid myhome"),

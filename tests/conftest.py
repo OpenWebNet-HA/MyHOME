@@ -12,6 +12,7 @@ import subprocess
 import sys
 import warnings
 from collections.abc import Mapping
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -742,8 +743,15 @@ def _cancel_open_light_holds(monkeypatch: pytest.MonkeyPatch):
         tracker.cancel_all()
 
 
-_MYHOME_CC_DIR = os.path.normcase(os.path.abspath(os.path.join(os.path.dirname(os.path.dirname(__file__)), "custom_components", "myhome")) + os.sep)
+_MYHOME_CC_DIR = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(__file__)), "custom_components", "myhome")) + os.sep)
 _EXC_SLOTS_CACHE: dict[str, set[str]] | None = None
+
+
+def _load_exc_slots() -> dict[str, set[str]]:
+    from scripts.exception_translation_check import extract_placeholders
+
+    raw = json.loads(Path(_MYHOME_CC_DIR, "strings.json").read_text(encoding="utf-8")).get("exceptions", {})
+    return {k: extract_placeholders(str(v.get("message", ""))) for k, v in raw.items() if isinstance(v, Mapping)}
 
 
 @pytest.fixture(autouse=True)
@@ -752,20 +760,18 @@ def _guard_myhome_exception_translations(monkeypatch: pytest.MonkeyPatch):
     global _EXC_SLOTS_CACHE
     from homeassistant.exceptions import HomeAssistantError
 
-    from scripts.exception_translation_check import extract_placeholders
-
     if _EXC_SLOTS_CACHE is None:
-        raw = json.loads(open(os.path.join(_MYHOME_CC_DIR, "strings.json"), encoding="utf-8").read()).get("exceptions", {})
-        _EXC_SLOTS_CACHE = {k: extract_placeholders(str(v.get("message", ""))) for k, v in raw.items() if isinstance(v, Mapping)}
+        _EXC_SLOTS_CACHE = _load_exc_slots()
     expected_map, orig_init, violations = _EXC_SLOTS_CACHE, HomeAssistantError.__init__, []
 
     def _guarded_init(self: HomeAssistantError, *args: object, **kwargs: object) -> None:
         orig_init(self, *args, **kwargs)
-        in_myhome, frame = type(self).__module__.startswith("custom_components.myhome"), sys._getframe(1)
+        mod = type(self).__module__
+        in_myhome, frame = mod == "custom_components.myhome" or mod.startswith("custom_components.myhome."), sys._getframe(1)
         while frame is not None and frame.f_code.co_name == "__init__" and frame.f_locals.get("self") is self:
-            in_myhome = in_myhome or os.path.normcase(os.path.abspath(frame.f_code.co_filename)).startswith(_MYHOME_CC_DIR)
+            in_myhome = in_myhome or os.path.normcase(os.path.realpath(frame.f_code.co_filename)).startswith(_MYHOME_CC_DIR)
             frame = frame.f_back
-        if not (in_myhome or (frame is not None and os.path.normcase(os.path.abspath(frame.f_code.co_filename)).startswith(_MYHOME_CC_DIR))):
+        if not (in_myhome or (frame is not None and os.path.normcase(os.path.realpath(frame.f_code.co_filename)).startswith(_MYHOME_CC_DIR))):
             return
         td, tk, ph = self.translation_domain, self.translation_key, self.translation_placeholders
         got = dict(ph) if ph is not None else {}
