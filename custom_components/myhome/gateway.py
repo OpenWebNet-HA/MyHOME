@@ -1334,6 +1334,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._zone_bootstrap_idle.set()
         self._zone_batch_done = asyncio.Event()
         self._zone_batch: set[tuple[str, int]] = set()
+        self._promoted_zone_pairs: set[tuple[str, asyncio.Event]] = set()
         self._zone_followups: set[str] = set()
         self._zone_guards: dict[str, ZoneReadGuard] = {}
         self._batch_guards: dict[str, ZoneReadGuard] = {}
@@ -1825,11 +1826,15 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._zone_requests.difference_update(keys)
         self._zone_requests_again.difference_update(keys)
         guards = {frame: self._zone_guards.pop(frame) for frame in frames}
+        entry = (where, asyncio.Event())
+        self._promoted_zone_pairs.add(entry)
         try:
             await self.send_paced(frames, hold_sweep=False, urgent_guards=guards)
         finally:
             for guard in guards.values():
                 guard.finish(False)
+            self._promoted_zone_pairs.discard(entry)
+            entry[1].set()
 
     async def _send_zone_requests(self) -> None:
         """Send the waiting zone requests through the paced sender, until none is left."""
@@ -2163,17 +2168,26 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         other zones' frames with it. Same form as ``_wait_for_write``.
         """
         await asyncio.sleep(0)
-        while (task := self._zone_request_task) is not None and not task.done():
-            if where is None:
-                await asyncio.wait({task})
-                continue
-            if not any(zone == where for zone, _ in self._zone_requests | self._zone_batch):
+        while True:
+            task = self._zone_request_task
+            if task is not None and not task.done():
+                if where is None:
+                    await asyncio.wait({task})
+                    continue
+                if any(zone == where for zone, _ in self._zone_requests | self._zone_batch):
+                    self._zone_followups.add(where)
+                    try:
+                        await self._zone_batch_done.wait()
+                    finally:
+                        self._zone_followups.discard(where)
+                    continue
+            promoted = next(
+                (done for zone, done in self._promoted_zone_pairs if where is None or zone == where),
+                None,
+            )
+            if promoted is None:
                 return
-            self._zone_followups.add(where)
-            try:
-                await self._zone_batch_done.wait()
-            finally:
-                self._zone_followups.discard(where)
+            await promoted.wait()
 
     def _has_status_consumer(self, message: OWNCommand) -> bool:
         """Whether ``send_status_request(message)`` has an active worker, target, or test double."""

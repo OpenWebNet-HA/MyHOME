@@ -5098,7 +5098,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and not self._local_target_reported
         ):
             self._local_target_temperature = round(
-                self._target_temperature + self._local_offset, 1
+                self._target_temperature + self._applied_local_offset, 1
             )
 
     def _begin_central_flag_cycle(self) -> None:
@@ -5943,15 +5943,21 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             try:
                 async with asyncio.timeout(_write_read_timeout(session, LOCAL_OFFSET_RECONCILE_TIMEOUT)):
                     promote = defined_callable(self._gateway_handler, "promote_offset_pair")
-                    if promote and self._offset_pair is not None:
-                        await promote(self._request_where)
                     # A cancelled pair wakes every writer. A retry may already have replaced it.
                     while (
-                        self._offset_pair is not None
-                        and self._offset_pair.session == session
+                        (pair := self._offset_pair) is not None
+                        and pair.session == session
                         and not self._local_offset_reconcile_event.is_set()
                         and self._write_blocked_by_local_offset_reconcile()
                     ):
+                        if promote:
+                            await promote(self._request_where)
+                            if (
+                                self._offset_pair is not pair
+                                or self._local_offset_reconcile_event.is_set()
+                                or not self._write_blocked_by_local_offset_reconcile()
+                            ):
+                                continue
                         await self._local_offset_reconcile_event.wait()
             except TimeoutError:
                 pass
@@ -7340,7 +7346,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 if not self._local_target_reported:
                     if self._target_temperature is not None:
                         self._local_target_temperature = round(
-                            self._target_temperature + self._local_offset, 1
+                            self._target_temperature + self._applied_local_offset, 1
                         )
                 elif is_numeric_offset and self._local_target_temperature is not None:
                     if prev_base is None or paired_with_dim12:
