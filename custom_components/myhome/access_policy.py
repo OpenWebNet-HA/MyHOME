@@ -128,6 +128,10 @@ class AccessDenied(ServiceValidationError):
     """An access request or approval was refused by the policy."""
 
 
+class AccessExecutionAborted(Exception):
+    """An approved access execution was aborted in the background after approval."""
+
+
 @dataclass(frozen=True)
 class AccessConfig:
     """Validated access policy of one impulse cover (see ``validate.access_schema``)."""
@@ -184,13 +188,26 @@ def classify(intent: Intent, state_sensor: str | None, sensor_state: str | None)
     if state_sensor is None:
         return Effect.MAY_CLOSE
     if sensor_state not in (STATE_ON, STATE_OFF):
-        raise AccessDenied(f"State sensor {state_sensor} is not reporting ({sensor_state}); refusing to pulse")
+        raise AccessDenied(
+            f"State sensor {state_sensor} is not reporting ({sensor_state}); refusing to pulse",
+            translation_domain=DOMAIN,
+            translation_key="access_sensor_not_reporting",
+            translation_placeholders={"sensor": state_sensor, "state": str(sensor_state)},
+        )
     if sensor_state == STATE_OFF:
         if intent is Intent.OPEN:
             return Effect.OPEN
-        raise AccessDenied("The door is closed; a pulse would open it")
+        raise AccessDenied(
+            "The door is closed; a pulse would open it",
+            translation_domain=DOMAIN,
+            translation_key="access_door_closed",
+        )
     if intent is Intent.OPEN:
-        raise AccessDenied("The door is not closed; a pulse could close it")
+        raise AccessDenied(
+            "The door is not closed; a pulse could close it",
+            translation_domain=DOMAIN,
+            translation_key="access_door_not_closed",
+        )
     return Effect.MAY_CLOSE
 
 
@@ -289,7 +306,18 @@ class AccessController:
             # door (no state sensor): the stop is the ordinary request it would have been
             # a moment later, never a silent success.
         if self.phase in (Phase.PENDING, Phase.PREWARNING, Phase.MONITORING):
-            raise AccessDenied(f"{self._name}: another operation is in progress ({self.phase})")
+            raise AccessDenied(
+                f"{self._name}: another operation is in progress ({self.phase})",
+                translation_domain=DOMAIN,
+                translation_key=(
+                    "access_operation_pending_approval"
+                    if self.phase is Phase.PENDING
+                    else "access_operation_prewarning"
+                    if self.phase is Phase.PREWARNING
+                    else "access_operation_monitoring"
+                ),
+                translation_placeholders={"name": self._name},
+            )
         self._check_user(user_id)
         assert user_id is not None  # _check_user refuses None
         self._check_lockout(user_id)
@@ -316,7 +344,12 @@ class AccessController:
         except Exception as err:
             self._clear_pending()
             self._settle()
-            raise HomeAssistantError(f"{self._name}: could not send the approval request: {err}") from err
+            raise HomeAssistantError(
+                f"{self._name}: could not send the approval request: {err}",
+                translation_domain=DOMAIN,
+                translation_key="access_approval_notify_failed",
+                translation_placeholders={"name": self._name, "error": str(err)},
+            ) from err
         LOGGER.info("%s: %s requested by user %s, waiting for approval", self._name, intent, user_id)
         self._publish()
 
@@ -433,7 +466,12 @@ class AccessController:
         if user_id is not None:
             self._check_user(user_id)
         if not self.cancel("cancelled by user"):
-            raise AccessDenied(f"{self._name}: nothing to cancel")
+            raise AccessDenied(
+                f"{self._name}: nothing to cancel",
+                translation_domain=DOMAIN,
+                translation_key="access_nothing_to_cancel",
+                translation_placeholders={"name": self._name},
+            )
 
     async def async_acknowledge_fault(self, context: Context | None) -> None:
         """Clear a latched fault; only an allowed user who is at home (on site) may do so."""
@@ -441,11 +479,26 @@ class AccessController:
         self._check_user(user_id)
         assert user_id is not None
         if self.fault_reason is None:
-            raise AccessDenied(f"{self._name}: there is no fault to acknowledge")
+            raise AccessDenied(
+                f"{self._name}: there is no fault to acknowledge",
+                translation_domain=DOMAIN,
+                translation_key="access_no_fault",
+                translation_placeholders={"name": self._name},
+            )
         if self.phase is not Phase.FAULT:
-            raise AccessDenied(f"{self._name}: wait until the current operation has finished")
+            raise AccessDenied(
+                f"{self._name}: wait until the current operation has finished",
+                translation_domain=DOMAIN,
+                translation_key="access_wait_operation_finish",
+                translation_placeholders={"name": self._name},
+            )
         if not self._is_home(user_id):
-            raise AccessDenied(f"{self._name}: a fault can only be acknowledged on site (person must be home)")
+            raise AccessDenied(
+                f"{self._name}: a fault can only be acknowledged on site (person must be home)",
+                translation_domain=DOMAIN,
+                translation_key="access_fault_acknowledge_on_site",
+                translation_placeholders={"name": self._name},
+            )
         LOGGER.warning("%s: fault '%s' acknowledged by user %s", self._name, self.fault_reason, user_id)
         self.fault_reason = None
         self._settle()
@@ -469,17 +522,30 @@ class AccessController:
 
     def _require_hass(self) -> HomeAssistant:
         if self.hass is None:
-            raise HomeAssistantError(f"{self._name}: not attached to Home Assistant")
+            raise HomeAssistantError(
+                f"{self._name}: not attached to Home Assistant",
+                translation_domain=DOMAIN,
+                translation_key="access_not_attached",
+                translation_placeholders={"name": self._name},
+            )
         return self.hass
 
     def _check_user(self, user_id: str | None) -> None:
         if user_id is None:
             raise AccessDenied(
                 f"{self._name}: automations, scripts and integrations may not operate this door; "
-                "a person must request it"
+                "a person must request it",
+                translation_domain=DOMAIN,
+                translation_key="access_person_required",
+                translation_placeholders={"name": self._name},
             )
         if user_id not in self.config.allowed_users or user_id not in self.config.approvers:
-            raise AccessDenied(f"{self._name}: this user is not allowed to operate this door")
+            raise AccessDenied(
+                f"{self._name}: this user is not allowed to operate this door",
+                translation_domain=DOMAIN,
+                translation_key="access_user_not_allowed",
+                translation_placeholders={"name": self._name},
+            )
 
     def _check_lockout(self, user_id: str) -> None:
         fails, until = self._failed_pins.get(user_id, (0, 0.0))
@@ -487,33 +553,74 @@ class AccessController:
             self._failed_pins.pop(user_id, None)
             return
         if fails >= self.config.max_failed_pins:
-            raise AccessDenied(f"{self._name}: too many wrong PINs; try again later")
+            raise AccessDenied(
+                f"{self._name}: too many wrong PINs; try again later",
+                translation_domain=DOMAIN,
+                translation_key="access_pin_lockout",
+                translation_placeholders={"name": self._name},
+            )
 
     def _check_close_allowed(self, at_home: bool) -> None:
         cfg = self.config
         if self.phase is Phase.FAULT:
             raise AccessDenied(
-                f"{self._name}: the last movement ended in a fault ({self.fault_reason}); acknowledge it on site first"
+                f"{self._name}: the last movement ended in a fault ({self.fault_reason}); acknowledge it on site first",
+                translation_domain=DOMAIN,
+                translation_key="access_fault_active",
+                translation_placeholders={"name": self._name},
             )
         if cfg.remote_close is RemoteClose.NEVER:
-            raise AccessDenied(f"{self._name}: a pulse here can close the door, and closing from Home Assistant is disabled")
+            raise AccessDenied(
+                f"{self._name}: a pulse here can close the door, and closing from Home Assistant is disabled",
+                translation_domain=DOMAIN,
+                translation_key="access_remote_close_disabled",
+                translation_placeholders={"name": self._name},
+            )
         due = cfg.safety_check_due()
         if due is None:
-            raise AccessDenied(f"{self._name}: the door's safety devices (photocells, force limit) are not confirmed")
+            raise AccessDenied(
+                f"{self._name}: the door's safety devices (photocells, force limit) are not confirmed",
+                translation_domain=DOMAIN,
+                translation_key="access_safety_devices_unconfirmed",
+                translation_placeholders={"name": self._name},
+            )
         if dt_util.now().date() > due:
-            raise AccessDenied(f"{self._name}: the periodic safety test was due on {due.isoformat()}")
+            due_str = due.isoformat()
+            raise AccessDenied(
+                f"{self._name}: the periodic safety test was due on {due_str}",
+                translation_domain=DOMAIN,
+                translation_key="access_safety_test_overdue",
+                translation_placeholders={"name": self._name, "due_date": due_str},
+            )
         if cfg.close_block_entity is not None:
             block = self.hass.states.get(cfg.close_block_entity) if self.hass is not None else None
             if block is None or block.state != STATE_OFF:
+                block_state = block.state if block is not None else "missing"
                 raise AccessDenied(
-                    f"{self._name}: closing is blocked by {cfg.close_block_entity} "
-                    f"({block.state if block is not None else 'missing'})"
+                    f"{self._name}: closing is blocked by {cfg.close_block_entity} ({block_state})",
+                    translation_domain=DOMAIN,
+                    translation_key="access_close_blocked",
+                    translation_placeholders={
+                        "name": self._name,
+                        "entity_id": cfg.close_block_entity,
+                        "state": block_state,
+                    },
                 )
         if not at_home:
             if cfg.remote_close is RemoteClose.AT_HOME:
-                raise AccessDenied(f"{self._name}: a pulse that can close the door needs you at home, in sight of the door")
+                raise AccessDenied(
+                    f"{self._name}: a pulse that can close the door needs you at home, in sight of the door",
+                    translation_domain=DOMAIN,
+                    translation_key="access_close_requires_home",
+                    translation_placeholders={"name": self._name},
+                )
             if cfg.camera is None:
-                raise AccessDenied(f"{self._name}: closing from away needs a camera image of the door")
+                raise AccessDenied(
+                    f"{self._name}: closing from away needs a camera image of the door",
+                    translation_domain=DOMAIN,
+                    translation_key="access_close_requires_camera",
+                    translation_placeholders={"name": self._name},
+                )
 
     def _sensor_state(self) -> str | None:
         if self._state_sensor is None or self.hass is None:
@@ -700,11 +807,11 @@ class AccessController:
         3-30 s in ``validate.access_schema``).
         """
         if not approved and time.monotonic() - pending.created > self.config.approval_timeout:
-            raise AccessDenied(f"{self._name}: the approval arrived too late")
+            raise AccessExecutionAborted(f"{self._name}: the approval arrived too late")
         self._check_user(pending.user_id)
         effect = classify(pending.intent, self._state_sensor, self._sensor_state())
         if effect is not pending.effect:
-            raise AccessDenied(f"{self._name}: the door state changed since the request")
+            raise AccessExecutionAborted(f"{self._name}: the door state changed since the request")
         if effect is Effect.MAY_CLOSE:
             self._check_close_allowed(self._is_home(pending.user_id))
 
@@ -719,14 +826,14 @@ class AccessController:
         try:
             user = await self._user_name(pending.user_id)
             if cancel_event.is_set():
-                raise AccessDenied(f"{self._name}: cancelled before execution")
+                raise AccessExecutionAborted(f"{self._name}: cancelled before execution")
             what = self._describe(pending)
             self._revalidate(pending)
             if pending.effect is Effect.MAY_CLOSE:
                 self.phase = Phase.PREWARNING
                 self._publish()
                 if await self._prewarn(cancel_event):
-                    raise AccessDenied(f"{self._name}: cancelled during the warning")
+                    raise AccessExecutionAborted(f"{self._name}: cancelled during the warning")
                 self._revalidate(pending, approved=True)
             self._cancel_event = None
             self._pulse_sent = PulseOutcome.NOT_SENT
@@ -740,7 +847,7 @@ class AccessController:
                 self._pulse_outcome = None
                 outcome.set()
             if self._pulse_sent is PulseOutcome.NOT_SENT:
-                raise AccessDenied(
+                raise AccessExecutionAborted(
                     f"{self._name}: the pulse was not sent "
                     "(too soon after the previous one, the relay could not be released, "
                     "or the command session was unavailable)"
@@ -771,7 +878,7 @@ class AccessController:
                 )
             if unverifiable is not None:
                 await self._notify_all(unverifiable)
-        except AccessDenied as err:
+        except (AccessDenied, AccessExecutionAborted) as err:
             self._settle()
             handed_over = True
             await self._notify(pending.notify_service, f"Not executed: {err}")

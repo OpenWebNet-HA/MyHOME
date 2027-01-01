@@ -1025,8 +1025,11 @@ async def test_s6_dim10_shutter_info_midrun_lock_and_calibration_guards(
 
     # 4. Calibration guards:
     # (a) Refused while actuator_locked is True
-    with pytest.raises(HomeAssistantError, match="cannot calibrate while actuator is locked"):
+    with pytest.raises(HomeAssistantError, match="cannot calibrate while actuator is locked") as locked_err:
         await tim_22.async_calibrate()
+    assert locked_err.value.translation_domain == DOMAIN
+    assert locked_err.value.translation_key == "calibration_actuator_locked"
+    assert locked_err.value.translation_placeholders == {"name": tim_22._display_name}
 
     # (b) Interrupted mid-calibration when WHO=14 lock arrives
     tim_22.handle_actuator_lock(False)
@@ -1038,8 +1041,11 @@ async def test_s6_dim10_shutter_info_midrun_lock_and_calibration_guards(
         try:
             # Unseen lock during _calibration_run -> *#2*22## NACK -> _MoveSuperseded -> HomeAssistantError
             session.sent_frames.clear()
-            with pytest.raises(HomeAssistantError, match="did not start moving"):
+            with pytest.raises(HomeAssistantError, match="did not start moving") as move_err:
                 await tim_22.async_calibrate()
+            assert move_err.value.translation_domain == DOMAIN
+            assert move_err.value.translation_key == "calibration_actuator_not_moving"
+            assert move_err.value.translation_placeholders == {"name": tim_22._display_name}
             await _wait_for_tx(handler, session, 2, hass)
             tim_22._actuation_unconfirmed = False
             monkeypatch.setattr(cover_module, "ECHO_WINDOW", 1.5)
@@ -2942,6 +2948,15 @@ async def test_premerge_audit_cover_scope_unavailable_probe_autostop_venetian_di
             assert any("actuator is locked" in d.get("message", "") for _, d in notified)
             assert gate_81.extra_restore_state_data is not None
             assert gate_81.extra_restore_state_data.as_dict() == {"actuator_locked": True}
+
+            from custom_components.myhome.access_policy import (
+                AccessExecutionAborted,
+                Effect,
+                Intent,
+            )
+
+            with pytest.raises(AccessExecutionAborted, match="actuator is locked"):
+                await gate_81._async_pulse(Intent.CLOSE, Effect.MAY_CLOSE)
 
             notified.clear()
             await gate_81.async_close_cover()

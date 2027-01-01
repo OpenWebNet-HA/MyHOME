@@ -288,8 +288,11 @@ async def test_lock_code_is_required_and_checked_in_constant_time(hass: HomeAssi
 
         assert lock.code_format == r"^\d+$"
         for bad in ({}, {"code": "9999"}):
-            with pytest.raises(ServiceValidationError, match="Invalid code"):
+            with pytest.raises(ServiceValidationError, match="Invalid code") as err:
                 await lock.async_unlock(**bad)
+            assert err.value.translation_domain == DOMAIN
+            assert err.value.translation_key == "lock_invalid_code"
+            assert err.value.translation_placeholders == {"name": "Front Door Lock"}
         mock_gateway.send.assert_not_called()
 
         await lock.async_unlock(code="1234")
