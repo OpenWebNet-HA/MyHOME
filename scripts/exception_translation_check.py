@@ -37,12 +37,19 @@ class ModuleAuditResult:
 
 @dataclass(slots=True)
 class ExcIndex:
-    classes: dict[ClassKey, ast.ClassDef] = field(default_factory=dict); class_envs: dict[ClassKey, tuple[_Env, ...]] = field(default_factory=dict)  # noqa: E702
+    classes: dict[ClassKey, list[ast.ClassDef]] = field(default_factory=dict); class_envs: dict[ClassKey, tuple[_Env, ...]] = field(default_factory=dict)  # noqa: E702
     file_envs: dict[str, _Env] = field(default_factory=dict); file_str_consts: dict[str, dict[str, str]] = field(default_factory=dict)  # noqa: E702
 
     def merge(self, other: ExcIndex) -> None:
-        for attr in ("classes", "class_envs", "file_envs", "file_str_consts"):
+        for k, defs in other.classes.items():
+            self.classes[k] = list(defs)
+        for attr in ("class_envs", "file_envs", "file_str_consts"):
             getattr(self, attr).update(getattr(other, attr))
+
+    def _file_env(self, mod: str) -> _Env | None:
+        if (env := self.file_envs.get(mod)) is not None:
+            return env
+        return self.file_envs.get(f"{mod[:-3]}/__init__.py") if mod.endswith(".py") else None
 
     def _canonical_key(self, key: ClassKey) -> ClassKey | None:
         seen: set[ClassKey] = set()
@@ -50,10 +57,12 @@ class ExcIndex:
         while cur is not None:
             if cur[0] == "builtin" or cur in self.classes:
                 return cur
+            if cur[0].endswith(".py") and (pkg_key := (f"{cur[0][:-3]}/__init__.py", cur[1])) in self.classes:
+                return pkg_key
             if cur in seen:
                 return None
             seen.add(cur)
-            env = self.file_envs.get(cur[0])
+            env = self._file_env(cur[0])
             cur = env.classes.get(cur[1]) if env is not None else None
         return None
 
@@ -68,11 +77,11 @@ class ExcIndex:
             return False
         seen.add(canon)
         envs = self.class_envs.get(canon, ())
-        return any((bk := _resolve_cls(b, envs, self)) is not None and self.is_ha_exception(bk, seen) for b in self.classes[canon].bases)
+        return any((bk := _resolve_cls(b, envs, self)) is not None and self.is_ha_exception(bk, seen) for cls_def in self.classes[canon] for b in cls_def.bases)
 
     def is_self_translating(self, key: ClassKey) -> bool:
         canon = self._canonical_key(key)
-        return canon is not None and canon[0] != "builtin" and self.is_ha_exception(canon) and _inspect_init(canon, self)[0]
+        return canon is not None and canon[0] != "builtin" and self.is_ha_exception(canon) and bool(self.classes.get(canon)) and all(_inspect_init(canon, self, cd)[0] for cd in self.classes[canon])
 
 def extract_placeholders(message: str) -> set[str]:
     slots: set[str] = set()
@@ -82,8 +91,8 @@ def extract_placeholders(message: str) -> set[str]:
         if conv not in (None, "s", "r", "a"):
             raise ValueError(f"Invalid format conversion '!{conv}' in placeholder '{{{fn}}}'")
         root = fn.split(".", 1)[0].split("[", 1)[0]
-        if not root or root.isdigit():
-            raise ValueError(f"Empty or positional placeholder '{{{fn}}}' is not allowed")
+        if not root or not root.isidentifier():
+            raise ValueError(f"Empty, positional, or invalid placeholder '{{{fn}}}' is not allowed")
         slots.add(root)
         if spec:
             slots.update(extract_placeholders(spec))
@@ -142,7 +151,7 @@ def _resolve_cls(expr: ast.expr, envs: Sequence[_Env], idx: ExcIndex) -> ClassKe
     if isinstance(expr, ast.Attribute) and (mod := _resolve_mod(expr.value, envs)) is not None:
         if mod == "homeassistant.exceptions":
             return ("builtin", expr.attr) if expr.attr in HA_BUILTIN_EXCEPTIONS else None
-        return idx.file_envs[mod].classes.get(expr.attr) if mod in idx.file_envs else (mod, expr.attr)
+        return env.classes.get(expr.attr) if (env := idx._file_env(mod)) is not None else (mod, expr.attr)
     return None
 
 def _scan_env(stmts: Sequence[ast.stmt], rel_path: str, pref: str, parents: tuple[_Env, ...], idx: ExcIndex, params: Sequence[str] = (), *, reg: bool = False, is_cls: bool = False) -> _Env:
@@ -151,6 +160,8 @@ def _scan_env(stmts: Sequence[ast.stmt], rel_path: str, pref: str, parents: tupl
     for n, nest in _scope_nodes(stmts):
         if not nest and isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             ev.bound.add(n.id); bind_c[n.id] += 1  # noqa: E702
+        elif not nest and isinstance(n, ast.NamedExpr):
+            aliases.append((n.target.id, n.value))
         elif not nest and isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
             ev.bound.add(n.name); bind_c[n.name] += 1  # noqa: E702
         elif not nest and isinstance(n, ast.MatchMapping) and n.rest:
@@ -163,7 +174,8 @@ def _scan_env(stmts: Sequence[ast.stmt], rel_path: str, pref: str, parents: tupl
         elif isinstance(st, ast.ClassDef):
             key = (rel_path, f"{pref}{st.name}"); ev.classes[st.name] = key; ev.bound.add(st.name); bind_c[st.name] += 1  # noqa: E702
             if reg:
-                idx.classes[key], idx.class_envs[key] = st, chain
+                idx.classes.setdefault(key, []).append(st)
+                idx.class_envs.setdefault(key, chain)
                 _scan_env(st.body, rel_path, f"{pref}{st.name}.", chain, idx, reg=True, is_cls=True)
         elif isinstance(st, ast.Import):
             for al in st.names:
@@ -197,6 +209,8 @@ def _scan_env(stmts: Sequence[ast.stmt], rel_path: str, pref: str, parents: tupl
                     ev.classes[loc] = ev.consts[loc] = (f"{tmod}/__init__.py", al.name)
                 elif tmod:
                     ev.classes[loc] = ev.consts[loc] = (tmod, al.name)
+                    if tmod.endswith(".py"):
+                        ev.mods[loc] = f"{tmod[:-3]}/{al.name}.py"
         elif isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
             tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
             for t in (x for x in tgts if isinstance(x, ast.Name)):
@@ -214,11 +228,12 @@ def _scan_env(stmts: Sequence[ast.stmt], rel_path: str, pref: str, parents: tupl
     for nm, val in aliases:
         if (rk := _resolve_cls(val, chain, idx)) is not None:
             ev.classes[nm] = rk
-        elif nm in ev.classes and not idx.is_ha_exception(ev.classes[nm]):
-            ev.classes.pop(nm, None)
     return ev
 
 def index_module(rel_path: str, tree: ast.Module, idx: ExcIndex) -> None:
+    for k in [k for k in idx.classes if k[0] == rel_path]:
+        idx.classes.pop(k, None)
+        idx.class_envs.pop(k, None)
     idx.file_envs[rel_path] = _scan_env(tree.body, rel_path, "", (), idx, reg=True)
 
 def _all_paths_super(stmts: Sequence[ast.stmt], super_ids: set[int]) -> bool:
@@ -273,7 +288,7 @@ def _is_const_domain(key: ClassKey, idx: ExcIndex) -> bool:
         if cur in seen:
             return False
         seen.add(cur)
-        env = idx.file_envs.get(cur[0])
+        env = idx._file_env(cur[0])
         cur = env.consts.get(cur[1]) if env is not None else None
     return False
 
@@ -313,21 +328,22 @@ def _resolve_keys(expr: ast.expr | None, rel_path: str, envs: Sequence[_Env], id
 def _resolve_ph(ph: ast.expr | None, safe_dicts: Mapping[str, set[str]], envs: Sequence[_Env]) -> set[str] | None:
     return set() if ph is None or (isinstance(ph, ast.Constant) and ph.value is None) else (d if (d := _dict_keys(ph, envs)) is not None else (safe_dicts.get(ph.id) if isinstance(ph, ast.Name) else None))
 
-def _inspect_init(key: ClassKey, idx: ExcIndex) -> tuple[bool, bool, list[ast.Call], list[ast.Call], ast.FunctionDef | None]:
-    cls_def = idx.classes.get(key)
-    init_fn = next((n for n in (cls_def.body if cls_def else ()) if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
+def _inspect_init(key: ClassKey, idx: ExcIndex, cls_def: ast.ClassDef | None = None) -> tuple[bool, bool, list[ast.Call], list[ast.Call], ast.FunctionDef | None]:
+    target = cls_def if cls_def is not None else (idx.classes[key][0] if idx.classes.get(key) else None)
+    init_fn = next((n for n in (target.body if target else ()) if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
     if init_fn is None:
         return False, True, [], [], None
-    pn, shad = _params(init_fn), "super" in _params(init_fn)
+    pn = _params(init_fn)
+    base_e = idx.class_envs.get(key, ())
+    init_ev = _scan_env(init_fn.body, key[0], f"{key[1]}.__init__.", base_e, idx, pn)
+    envs, shad = (*base_e, init_ev), "super" in init_ev.bound
     inits = [n for n, nest in _scope_nodes(init_fn.body) if not nest and isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "__init__"]
     supers = [c for c in inits if not shad and isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Call) and isinstance(c.func.value.func, ast.Name) and c.func.value.func.id == "super"]
     bad = [c for c in inits if c not in supers]
     all_sup = not bad and bool(supers) and _all_paths_super(init_fn.body, {id(c) for c in supers})
-    base_e = idx.class_envs.get(key, ())
-    envs = (*base_e, _scan_env(init_fn.body, key[0], f"{key[1]}.__init__.", base_e, idx, pn))
     safe_d, bad_v = _analyze_dicts(init_fn.body, pn, envs)
     exp, kw = (set(pn) - {"self"}) & _TRN_PARAMS, (init_fn.args.kwarg.arg if init_fn.args.kwarg else None)
-    is_pass = all_sup and not (exp & bad_v) and not (kw and kw in bad_v) and (kw is not None or {"translation_domain", "translation_key"} <= exp) and all((kw is None or any(k.arg is None and isinstance(k.value, ast.Name) and k.value.id == kw for k in sc.keywords)) and all(isinstance(v := _kw(sc, p), ast.Name) and v.id == p for p in exp) for sc in supers)
+    is_pass = all_sup and not (exp & bad_v) and not (kw and kw in bad_v) and (kw is not None or _TRN_PARAMS <= exp) and all({k.arg for k in sc.keywords if k.arg in _TRN_PARAMS} <= exp and (kw is None or any(k.arg is None and isinstance(k.value, ast.Name) and k.value.id == kw for k in sc.keywords)) and all(isinstance(v := _kw(sc, p), ast.Name) and v.id == p for p in exp) for sc in supers)
     is_self = all_sup and kw is None and not exp and all(all(k.arg is not None for k in sc.keywords) and (td := _kw(sc, "translation_domain")) is not None and _valid_domain(td, key[0], envs, idx) and (ks := _resolve_keys(_kw(sc, "translation_key"), key[0], envs, idx)) is not None and bool(ks) and all(ks) and _resolve_ph(_kw(sc, "translation_placeholders"), safe_d, envs) is not None for sc in supers)
     return is_self, is_pass, supers, bad, init_fn
 
@@ -395,7 +411,8 @@ def audit_module_exceptions(rel_path: str, tree: ast.Module, *, exc_index: ExcIn
                     _walk(s)
                 cls_key, cp = (rel_path, f"{pref}{node.name}"), f"{pref}{node.name}."
                 cc = (*envs, _scan_env(node.body, rel_path, cp, envs, exc_index, is_cls=True))
-                _, is_pass, supers, bad, init_fn = _inspect_init(cls_key, exc_index) if exc_index.is_ha_exception(cls_key) else (False, True, [], [], None)
+                is_node_ha = any((bk := _resolve_cls(b, envs, exc_index)) is not None and exc_index.is_ha_exception(bk) for b in node.bases)
+                _, is_pass, supers, bad, init_fn = _inspect_init(cls_key, exc_index, node) if is_node_ha else (False, True, [], [], None)
                 handled = {id(c) for c in (*supers, *bad)}
                 if init_fn is not None:
                     res.exc_call_ids.update(handled)

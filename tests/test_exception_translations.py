@@ -148,7 +148,9 @@ def _write_mini_repo(tmp_path: Path, files: dict[str, str], *, strings_exc: dict
         (trans / f"{loc}.json").write_text(json.dumps({"exceptions": loc_exc}), encoding="utf-8")
     (comp / "const.py").write_text('DOMAIN = "myhome"\n', encoding="utf-8")
     for rel, content in files.items():
-        (comp / rel).write_text(textwrap.dedent(content), encoding="utf-8")
+        p = comp / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(textwrap.dedent(content), encoding="utf-8")
 
 
 def test_cross_module_reexports_and_cycle_guard(tmp_path: Path) -> None:
@@ -264,8 +266,10 @@ def test_malformed_braces_and_empty_placeholders_fail_closed(tmp_path: Path) -> 
     for bad_msg, pat in (
         ("{name} {unclosed", r"expected '\}'|Single '\{'"),
         ("{name} }", r"Single '\}'"),
-        ("{name} {}", r"Empty or positional placeholder"),
-        ("{name} {0}", r"Empty or positional placeholder"),
+        ("{name} {}", r"Empty, positional, or invalid placeholder"),
+        ("{name} {0}", r"Empty, positional, or invalid placeholder"),
+        ("{name} {bad-ident}", r"Empty, positional, or invalid placeholder"),
+        ("{name} {a b}", r"Empty, positional, or invalid placeholder"),
     ):
         with pytest.raises(ValueError, match=pat):
             extract_placeholders(bad_msg)
@@ -328,6 +332,86 @@ def test_class_legb_and_non_call_raise_precision() -> None:
             raise (HomeAssistantError if flag else ValueError("bad"))
     """
     assert "FRENCK-EXC-01" in [r for r, _ in _audit_snippet(bare_ifexp)]
+
+
+def test_audit_hardening_alpha_rebind_passthrough_dup_class_walrus_super_and_subpkg(tmp_path: Path) -> None:
+    """Alphabetical rebinds, passthrough clobbers, duplicate ClassDefs, walrus/super rebinds, and subpackages fail closed."""
+    _write_mini_repo(
+        tmp_path,
+        {
+            "b.py": """
+                from .z import MyDenied
+                if False:
+                    MyDenied = ValueError
+                def f() -> None:
+                    raise MyDenied("raw")
+            """,
+            "z.py": """
+                from homeassistant.exceptions import ServiceValidationError
+                class MyDenied(ServiceValidationError):
+                    pass
+            """,
+            "core/__init__.py": """
+                from homeassistant.exceptions import ServiceValidationError
+                class CoreErr(ServiceValidationError):
+                    pass
+            """,
+            "core/sub.py": """
+                from homeassistant.exceptions import ServiceValidationError
+                class SubErr(ServiceValidationError):
+                    pass
+            """,
+            "subpkg_caller.py": """
+                from custom_components.myhome.core import CoreErr, sub
+                from .core import sub as rel_sub
+                def f1() -> None:
+                    raise CoreErr("raw")
+                def f2() -> None:
+                    raise sub.SubErr("raw")
+                def f3() -> None:
+                    raise rel_sub.SubErr("raw")
+            """,
+            "edge_cases.py": """
+                from homeassistant.exceptions import HomeAssistantError
+                from .const import DOMAIN
+                def walrus_case() -> None:
+                    (E := HomeAssistantError)
+                    raise E("raw")
+                class ReboundSuper(HomeAssistantError):
+                    def __init__(self, msg: str) -> None:
+                        super = lambda: object()
+                        super().__init__(msg, translation_domain=DOMAIN, translation_key="ok_plain")
+                class KwOverride(HomeAssistantError):
+                    def __init__(self, msg: str, **kw: object) -> None:
+                        super().__init__(msg, **kw, translation_domain="wrong")
+                class PartialExplicit(HomeAssistantError):
+                    def __init__(self, msg: str, *, translation_domain: str, translation_key: str) -> None:
+                        super().__init__(msg, translation_domain=translation_domain, translation_key=translation_key, translation_placeholders={"bogus": "1"})
+                if True:
+                    class DupErr(HomeAssistantError):
+                        def __init__(self, msg: str) -> None:
+                            HomeAssistantError.__init__(self, msg)
+                else:
+                    class DupErr(Exception):
+                        pass
+                def call_dup() -> None:
+                    raise DupErr("raw")
+            """,
+        },
+    )
+    violations = check_repo_exceptions(tmp_path)[0]
+    by_file: dict[str, list[str]] = {}
+    for v in violations:
+        by_file.setdefault(Path(v.path).name, []).append(v.message)
+    assert any("MyDenied" in m for m in by_file.get("b.py", []))
+    assert len(by_file.get("subpkg_caller.py", [])) == 3
+    edge_msgs = by_file.get("edge_cases.py", [])
+    assert any("E must specify" in m for m in edge_msgs)
+    assert any("ReboundSuper.__init__" in m for m in edge_msgs)
+    assert any("KwOverride.__init__" in m for m in edge_msgs)
+    assert any("PartialExplicit.__init__" in m for m in edge_msgs)
+    assert any("DupErr.__init__" in m for m in edge_msgs)
+    assert any("DupErr must specify" in m for m in edge_msgs)
 
 
 def test_runtime_conftest_guard_catches_myhome_violations_and_allows_core(_guard_myhome_exception_translations: list[str]) -> None:
