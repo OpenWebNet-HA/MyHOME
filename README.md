@@ -52,7 +52,7 @@ Local-push, async-native Home Assistant integration for **BTicino / Legrand MyHO
 
 - **TCP/IP gateways:** `F454`, `F455`, `F459`, `F461`, `F450`, `F452/F453/F453AV`, `MH200`, `MH200N`, `MH201`, `MH202`, `MyHomeServer1`, `3488`, `H4890/AM4890`, `H4684`.
 - **USB / serial OpenZigBee:** `BTicino 3578` / `Legrand 088328` (`WHO=1, 2, 13`).
-- **Unsupported over LAN:** **`F460`** blocks remote OpenWebNet subsystems (`BlockWho`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)) — use **`F461`** instead (mutually exclusive with `F460` per `ST-00002702`).
+- **Unsupported over LAN:** **`F460`** blocks remote OpenWebNet subsystems (`BlockWho`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)) — replace it with **`F461`** (mutually exclusive with `F460` per `ST-00002702`), or keep the `F460` for **Home + Control** and connect Home Assistant via a coexisting SCS gateway such as a **HOMETOUCH `3488` / `067259`** on port `20000` ([Keeping the F460 with Home Assistant](https://openwebnet-ha.github.io/MyHOME/latest/getting-started/hardware-compatibility/#keeping-the-f460-with-home-assistant)).
 - **Domains:** `light`, `switch`, `cover`, `lock`, `climate`, `alarm_control_panel`, `binary_sensor`, `sensor`, `button`, `number`, `media_player`, and `device_trigger`.
 
 <details>
@@ -65,9 +65,9 @@ Local-push, async-native Home Assistant integration for **BTicino / Legrand MyHO
 | **F459** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Web server gateway (F454 successor; WHO 4 humidity DIM 60, WHO 5/8/16/22) |
 | **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 80 | Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN) |
 | **F450** | OpenWebNet | 1 worker | 100 ms | ❌ Manual | BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient) |
-| **F460** *(Unsupported over LAN)* | HMAC / identification only | — | — | ❌ Manual | ❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Use **F461** instead (F460 & F461 are mutually exclusive). |
+| **F460** *(Unsupported over LAN)* | HMAC / identification only | — | — | ❌ Manual | ❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Replace with **F461** (mutually exclusive with F460) or keep F460 for Home + Control and connect HA via a coexisting gateway such as **HOMETOUCH 3488**. |
 | **F461** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Compact DIN Ethernet Web Server |
-| **3488 / 067259** | OpenWebNet / HMAC | 2 workers | 50 ms | ❌ Manual | 7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000) |
+| **3488 / 067259** | OpenWebNet / HMAC | 2 workers | 50 ms | ❌ Manual | 7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000; coexists on SCS with F460) |
 | **MH202** | OpenWebNet / HMAC | 2 workers | 100 ms | ✅ Port 49153 | Modern scenario programmer gateway |
 | **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 80 | Second-generation scenario programmer |
 | **MyHomeServer1** | OpenWebNet / HMAC | 4 workers | 20 ms | ✅ SSDP | Cloud/local hybrid gateway |

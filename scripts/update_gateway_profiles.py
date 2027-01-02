@@ -101,7 +101,7 @@ GATEWAY_METADATA: list[dict[str, object]] = [
         "max_workers": "—",
         "delay": "—",
         "upnp": "❌ Manual",
-        "notes": "❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Use **F461** instead (F460 & F461 are mutually exclusive).",
+        "notes": "❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Replace with **F461** (mutually exclusive with F460) or keep F460 for Home + Control and connect HA via a coexisting gateway such as **HOMETOUCH 3488**.",
     },
     {
         "model": "**F461**",
@@ -123,7 +123,7 @@ GATEWAY_METADATA: list[dict[str, object]] = [
         "max_workers": "2 workers",
         "delay": "50 ms",
         "upnp": "❌ Manual",
-        "notes": '7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000)',
+        "notes": '7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000; coexists on SCS with F460)',
     },
     {
         "model": "**MH202**",
@@ -311,7 +311,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "F460",
         "pinned_whos": [],
         "sweep_omits": [],
-        "notes": "❌ **Not supported over LAN**: BTicino restricts F460 exclusively to Home + Control — stock `cfg/openserver` sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN. Replace with **F461** (mutually exclusive with F460 per `ST-00002702`) or another supported OpenWebNet gateway.",
+        "notes": "❌ **Not supported over LAN**: BTicino restricts F460 exclusively to Home + Control — stock `cfg/openserver` sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN. Replace with **F461** (mutually exclusive with F460 per `ST-00002702`), or keep F460 for Home + Control and connect Home Assistant via a coexisting OpenWebNet gateway on the SCS bus such as a **HOMETOUCH 3488** (Legrand `067259`).",
     },
     {
         "model": "**F461**",
