@@ -36,7 +36,7 @@ The MyHOME integration supports official BTicino and Legrand OpenWebNet SCS bus 
 > If your installation already includes a **HOMETOUCH 3488** (Legrand `067259`, or equivalent supported OpenWebNet gateway other than `F461`), you can use the touchscreen as the OpenWebNet gateway for Home Assistant while leaving the **F460** in place for the official **Home + Control** app. Configure the MyHOME integration with the `3488`'s IP address and OpenWebNet password.
 
 - **SCS bus coexistence**: Unlike the `F461` (which cannot be installed alongside an `F460` per `ST-00002702`), the **F460** and **HOMETOUCH 3488** coexist on the same SCS bus — the official **Home + Control** app continues to work through the `F460`, while the MyHOME integration communicates locally with the `3488` on TCP port `20000`.
-- **Controlling Home Assistant entities from the touchscreen**: Connecting Home Assistant to the bus through the `3488` also makes it possible to control non-MyHOME Home Assistant entities directly from the touchscreen via [Expose to Bus](../configuration/expose.md).
+- **Controlling Home Assistant entities from the touchscreen**: Connecting Home Assistant to the bus through the `3488` also makes it possible to control Home Assistant entities directly from the touchscreen via [Expose to Bus](../configuration/expose.md).
 
 > [!NOTE]
 > Gateways with only **1 concurrent command session** (such as the MH200N, MH200, or MH201) are automatically tuned with command pacing (100–150 ms) to avoid queue flooding. Modern multi-session gateways (F454, F455, MyHomeServer1) use 20–50 ms pacing with worker pools (up to 4 workers).
