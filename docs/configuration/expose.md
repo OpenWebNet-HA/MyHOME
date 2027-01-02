@@ -2,14 +2,14 @@
 
 The **Expose to Bus** engine allows Home Assistant to project external smart home devices, sensors, energy meters, and the system clock directly onto the Legrand / BTicino OpenWebNet SCS bus on unused addresses.
 
-By emulating virtual OpenWebNet devices, physical wall controls, touchscreens (such as the Legrand `067292`, BTicino `H4890`, `LN4890`, `AM4890`, or `10"` touchscreens), and bus supervisors can interact with non-MyHOME devices (e.g. Philips Hue, Zigbee/Matter lamps, Sonos players, Somfy blinds, Shelly relays, and ESPHome sensors) as if they were native SCS hardware.
+By emulating virtual OpenWebNet devices, physical wall controls, touchscreens (such as the BTicino **HOMETOUCH `3488`** / Legrand `067259`, Legrand `067292`, BTicino `H4890`, `LN4890`, `AM4890`, or `10"` touchscreens), and bus supervisors can interact with non-MyHOME devices (e.g. Philips Hue, Zigbee/Matter lamps, Sonos players, Somfy blinds, Shelly relays, and ESPHome sensors) as if they were native SCS hardware.
 
 ---
 
 ## 🌟 Common Use Cases
 
 1. **Touchscreen Control of Non-SCS Devices (`WHO = 1` & `WHO = 2`)**:
-   Tap an icon or slider on a Legrand `067292` or BTicino `H4890` wall screen to control a Zigbee, Matter, or Wi-Fi device in Home Assistant. Changes made in Home Assistant or voice assistants instantly update the status icon and LED on the wall screen.
+   Tap an icon or slider on a BTicino **HOMETOUCH `3488`**, Legrand `067292`, or BTicino `H4890` wall screen to control a Zigbee, Matter, or Wi-Fi device in Home Assistant. Changes made in Home Assistant or voice assistants instantly update the status icon and LED on the wall screen.
 2. **Unpopulated Physical Wall Switches (`WHO = 1`)**:
    Use an unused rocker on an `H4652/2`, `H4652/3`, `L4652/2`, or `K4652M2` physical wall control configured as a point-to-point light (`WHO = 1`) to toggle or dim a TV, media player, smart bulb, or relay in Home Assistant. *(Note: On an unpopulated 2-wire address without a physical SCS actuator, basic 2-wire pushbuttons cannot latch steady load-status LEDs and flash briefly on press due to the missing hardware link-layer ACK — see [Wall-Switch LEDs & TCP Client Limitations](#2-hardware-limitations-on-unpopulated-who-1-addresses-wall-switch-leds-tcp-clients) below.)*
 3. **Virtual Temperature Probes (`WHO = 4`, gateway-dependent)**:

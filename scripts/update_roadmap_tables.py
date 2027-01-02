@@ -191,8 +191,9 @@ GATEWAY_ROADMAP_ROWS: tuple[GatewayRoadmapRowSpec, ...] = (
         models=("F460",),
         covered_note="*Not applicable — unsupported over LAN.*",
         missing_target=(
-            "*Not applicable — use BTicino **F461** (mutually exclusive with F460 per "
-            "`ST-00002702`) or another supported OpenWebNet gateway.*"
+            "*Not applicable — replace with BTicino **F461** (mutually exclusive with F460 per "
+            "`ST-00002702`), or keep F460 for Home + Control and connect via a coexisting "
+            "gateway such as **HOMETOUCH 3488**.*"
         ),
         unsupported_note=(
             "Home + Control only — stock `cfg/openserver` sets `BlockWho` on all non-localhost "
