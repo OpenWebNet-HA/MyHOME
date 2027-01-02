@@ -62,7 +62,7 @@ from OWNd.message import (
 from .access_policy import (
     AccessConfig,
     AccessController,
-    AccessDenied,
+    AccessExecutionAborted,
     Effect,
     Intent,
     PulseOutcome,
@@ -4109,7 +4109,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 anchor = await self._await_motion_anchor(written)
             except _MoveSuperseded as err:
                 raise HomeAssistantError(
-                    f"{self._display_name}: actuator did not start moving (possibly locked via WHO=14)"
+                    f"{self._display_name}: actuator did not start moving (possibly locked via WHO=14)",
+                    translation_domain=DOMAIN,
+                    translation_key="calibration_actuator_not_moving",
+                    translation_placeholders={"name": self._display_name},
                 ) from err
             except HomeAssistantError:
                 if self._calibration_interrupted:
@@ -4227,7 +4230,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             raise self._cover_not_calibratable_error()
         if self.actuator_locked is True:
             raise HomeAssistantError(
-                f"{self._display_name}: cannot calibrate while actuator is locked (WHO=14)"
+                f"{self._display_name}: cannot calibrate while actuator is locked (WHO=14)",
+                translation_domain=DOMAIN,
+                translation_key="calibration_actuator_locked",
+                translation_placeholders={"name": self._display_name},
             )
         hub = self.calibration_hub
         if self.is_calibrating or hub.has_manual_timing():
@@ -6731,7 +6737,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     if not done:
                         failure = TimeoutError(f"tilt command was not delivered within {WRITE_TIMEOUT:.0f} s")
                     elif written.cancelled():
-                        failure = HomeAssistantError("tilt command was cancelled before reaching the bus")
+                        failure = RuntimeError("tilt command was cancelled before reaching the bus")
                     else:
                         try:
                             write_ts = written.result()
@@ -8908,11 +8914,21 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     async def async_cancel_request(self) -> None:
         """Raise when cancel_cover_request is called on a WHO=2 shutter."""
-        raise ServiceValidationError(f"{self._display_name}: cancel_cover_request is only supported on impulse covers")
+        raise ServiceValidationError(
+            f"{self._display_name}: cancel_cover_request is only supported on impulse covers",
+            translation_domain=DOMAIN,
+            translation_key="cover_cancel_request_impulse_only",
+            translation_placeholders={"name": self._display_name},
+        )
 
     async def async_acknowledge_fault(self) -> None:
         """Raise when acknowledge_cover_fault is called on a WHO=2 shutter."""
-        raise ServiceValidationError(f"{self._display_name}: acknowledge_cover_fault is only supported on impulse covers")
+        raise ServiceValidationError(
+            f"{self._display_name}: acknowledge_cover_fault is only supported on impulse covers",
+            translation_domain=DOMAIN,
+            translation_key="cover_acknowledge_fault_impulse_only",
+            translation_placeholders={"name": self._display_name},
+        )
 
 
 def _consume_write_exception(fut: asyncio.Future[Any]) -> None:
@@ -8921,7 +8937,15 @@ def _consume_write_exception(fut: asyncio.Future[Any]) -> None:
         fut.exception()
 
 
-class _PulseNotWrittenError(HomeAssistantError):
+class _PulseDeliveryError(Exception):
+    """Internal delivery failure for an impulse cover write (mapped to a translated error in ``_pulse_failed``)."""
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class _PulseNotWrittenError(_PulseDeliveryError):
     """Delivery future was cancelled or withdrawn before any byte reached the command session."""
 
 
@@ -9023,6 +9047,7 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         # Why the last pulse failed; None when it was refused by the deadband or because
         # another pulse was being written.
         self._last_pulse_error: str | None = None
+        self._last_pulse_reason: str | None = None
         self._relay_release_failed = False
         self._pulse_off_cancel: CALLBACK_TYPE | None = None
         # The task sending the OFF of a software pulse: one at a time, awaited by the
@@ -9243,21 +9268,25 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
                 write_fut.cancel()
                 if unwritten:
                     raise _PulseNotWrittenError(
-                        f"withdrawn after {IMPULSE_WRITE_TIMEOUT:.0f} s before it could be written to the gateway"
+                        f"withdrawn after {IMPULSE_WRITE_TIMEOUT:.0f} s before it could be written to the gateway",
+                        reason="withdrawn_timeout",
                     )
             else:
                 write_fut.add_done_callback(_consume_write_exception)
-            raise HomeAssistantError(
+            raise _PulseDeliveryError(
                 f"not confirmed by the gateway within {IMPULSE_WRITE_TIMEOUT:.0f} s"
-                + ("; withdrawn if it had not been written yet" if withdraw else "")
+                + ("; withdrawn if it had not been written yet" if withdraw else ""),
+                reason="unconfirmed_timeout",
             )
         if write_fut.cancelled():
             if getattr(write_fut, "_not_written", False) is True:
                 raise _PulseNotWrittenError(
-                    "command session unavailable or queue closed before frame was written"
+                    "command session unavailable or queue closed before frame was written",
+                    reason="session_unavailable",
                 )
-            raise HomeAssistantError(
-                "rejected or dropped by the gateway (NACK, acknowledgement timeout or command session lost)"
+            raise _PulseDeliveryError(
+                "rejected or dropped by the gateway (NACK, acknowledgement timeout or command session lost)",
+                reason="unconfirmed_rejected",
             )
         written_at = write_fut.result()  # re-raises a delivery error
         return written_at if isinstance(written_at, float) else None
@@ -9323,6 +9352,7 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         if self._pulse_in_flight:
             if not is_stop:
                 self._last_pulse_error = None
+                self._last_pulse_reason = None
                 self._relay_release_failed = False
                 LOGGER.warning("%s: Command dropped (another pulse is being written)", self._display_name)
                 return PulseOutcome.NOT_SENT
@@ -9330,6 +9360,7 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
             if shared is not None:
                 return shared
         self._last_pulse_error = None
+        self._last_pulse_reason = None
         self._relay_release_failed = False
         if time.monotonic() - self._last_pulse_time < self._min_cycle_time:
             if not is_stop:
@@ -9420,6 +9451,7 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
             outcome = PulseOutcome.NOT_SENT
             self._off_pending = False
             self._last_pulse_error = str(err)
+            self._last_pulse_reason = err.reason
             LOGGER.error(
                 "%s: Impulse command was not written to gateway: %s",
                 self._display_name,
@@ -9441,6 +9473,7 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
             raise
         except Exception as err:
             self._last_pulse_error = str(err)
+            self._last_pulse_reason = err.reason if isinstance(err, _PulseDeliveryError) else None
             LOGGER.error(
                 "%s: Failed to write impulse command to gateway: %s",
                 self._display_name,
@@ -9527,7 +9560,11 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
                 self._last_pulse_intent = None
                 if intent is Intent.STOP:
                     return PulseOutcome.NOT_SENT
-                raise AccessDenied(f"{self._display_name}: actuator is locked (WHO=14)") from None
+                raise AccessExecutionAborted(
+                    f"{self._display_name}: actuator is locked (WHO=14)",
+                    reason_key="access_notify_abort_actuator_locked",
+                    placeholders={"name": self._display_name},
+                ) from None
             finally:
                 if self._locked_pulse_echo is echo_ev:
                     self._locked_pulse_echo = None
@@ -9540,6 +9577,25 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         """The error of a pulse that ended ``NOT_SENT`` or ``UNCONFIRMED``."""
         name = self._display_name
         if outcome is PulseOutcome.UNCONFIRMED:
+            if self._last_pulse_reason == "unconfirmed_timeout":
+                timeout = f"{IMPULSE_WRITE_TIMEOUT:.0f}"
+                return HomeAssistantError(
+                    f"{name}: the pulse was not confirmed by the gateway within {timeout} s "
+                    "(withdrawn if it had not been written yet); "
+                    "the relay may or may not have been switched: check the door before trying again",
+                    translation_domain=DOMAIN,
+                    translation_key="impulse_pulse_unconfirmed_timeout",
+                    translation_placeholders={"name": name, "timeout": timeout},
+                )
+            if self._last_pulse_reason == "unconfirmed_rejected":
+                return HomeAssistantError(
+                    f"{name}: the pulse was not confirmed by the gateway "
+                    "(rejected or dropped: NACK, acknowledgement timeout or command session lost); "
+                    "the relay may or may not have been switched: check the door before trying again",
+                    translation_domain=DOMAIN,
+                    translation_key="impulse_pulse_unconfirmed_rejected",
+                    translation_placeholders={"name": name},
+                )
             error = self._last_pulse_error or "no confirmation"
             return HomeAssistantError(
                 f"{name}: the pulse was not confirmed by the gateway ({error}); "
@@ -9553,6 +9609,23 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
                 f"{name}: the pulse was not sent: the relay of the previous pulse could not be released",
                 translation_domain=DOMAIN,
                 translation_key="impulse_relay_not_released",
+                translation_placeholders={"name": name},
+            )
+        if self._last_pulse_reason == "withdrawn_timeout":
+            timeout = f"{IMPULSE_WRITE_TIMEOUT:.0f}"
+            return HomeAssistantError(
+                f"{name}: the pulse was not sent "
+                f"(withdrawn after {timeout} s before it could be written to the gateway)",
+                translation_domain=DOMAIN,
+                translation_key="impulse_pulse_withdrawn_timeout",
+                translation_placeholders={"name": name, "timeout": timeout},
+            )
+        if self._last_pulse_reason == "session_unavailable":
+            return HomeAssistantError(
+                f"{name}: the pulse was not sent "
+                "(command session unavailable or queue closed before frame was written)",
+                translation_domain=DOMAIN,
+                translation_key="impulse_pulse_session_unavailable",
                 translation_placeholders={"name": name},
             )
         if self._last_pulse_error is not None:
@@ -9649,30 +9722,60 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
     async def async_cancel_request(self) -> None:
         """Cancel the pending approval request or the running pre-warning."""
         if self._access is None:
-            raise HomeAssistantError(f"{self._display_name}: no `access:` policy is configured, nothing to cancel")
+            raise HomeAssistantError(
+                f"{self._display_name}: no `access:` policy is configured, nothing to cancel",
+                translation_domain=DOMAIN,
+                translation_key="impulse_no_access_policy_cancel",
+                translation_placeholders={"name": self._display_name},
+            )
         await self._access.async_cancel(self._context)
 
     async def async_acknowledge_fault(self) -> None:
         """Clear a latched watchdog fault (allowed user, on site)."""
         if self._access is None:
-            raise HomeAssistantError(f"{self._display_name}: no `access:` policy is configured, no fault to clear")
+            raise HomeAssistantError(
+                f"{self._display_name}: no `access:` policy is configured, no fault to clear",
+                translation_domain=DOMAIN,
+                translation_key="impulse_no_access_policy_fault",
+                translation_placeholders={"name": self._display_name},
+            )
         await self._access.async_acknowledge_fault(self._context)
 
     async def async_calibrate(self) -> None:
         """Raise when calibrate_cover is called on a WHO=1 impulse cover."""
-        raise ServiceValidationError(f"{self._display_name}: calibration is only supported on WHO=2 covers")
+        raise ServiceValidationError(
+            f"{self._display_name}: calibration is only supported on WHO=2 covers",
+            translation_domain=DOMAIN,
+            translation_key="impulse_calibration_unsupported",
+            translation_placeholders={"name": self._display_name},
+        )
 
     async def async_stop_calibration(self) -> None:
         """Raise when stop_cover_calibration is called on a WHO=1 impulse cover."""
-        raise ServiceValidationError(f"{self._display_name}: calibration is only supported on WHO=2 covers")
+        raise ServiceValidationError(
+            f"{self._display_name}: calibration is only supported on WHO=2 covers",
+            translation_domain=DOMAIN,
+            translation_key="impulse_calibration_unsupported",
+            translation_placeholders={"name": self._display_name},
+        )
 
     async def async_set_travel_time(self, **kwargs: Any) -> None:
         """Raise when set_cover_travel_time is called on a WHO=1 impulse cover."""
-        raise ServiceValidationError(f"{self._display_name}: set_cover_travel_time is only supported on WHO=2 covers")
+        raise ServiceValidationError(
+            f"{self._display_name}: set_cover_travel_time is only supported on WHO=2 covers",
+            translation_domain=DOMAIN,
+            translation_key="impulse_set_travel_time_unsupported",
+            translation_placeholders={"name": self._display_name},
+        )
 
     async def async_reset_travel_time(self) -> None:
         """Raise when reset_cover_travel_time is called on a WHO=1 impulse cover."""
-        raise ServiceValidationError(f"{self._display_name}: reset_cover_travel_time is only supported on WHO=2 covers")
+        raise ServiceValidationError(
+            f"{self._display_name}: reset_cover_travel_time is only supported on WHO=2 covers",
+            translation_domain=DOMAIN,
+            translation_key="impulse_reset_travel_time_unsupported",
+            translation_placeholders={"name": self._display_name},
+        )
 
     @callback
     def handle_actuator_lock(self, locked: bool) -> None:
@@ -9752,7 +9855,10 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         # never aborts anything. Only Home Assistant's own pending request or
         # pre-warning is dropped, so no second pulse follows and stops or reverses it.
         if self._access is not None:
-            if self._access.cancel("wall button pressed"):
+            if self._access.cancel(
+                "wall button pressed",
+                reason_key="access_notify_cancel_reason_wall_button",
+            ):
                 LOGGER.info(
                     "%s: wall button pressed - the gate/door has already been actuated; "
                     "pending request or pre-warning cancelled so no second pulse follows",

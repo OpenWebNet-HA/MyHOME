@@ -795,10 +795,16 @@ async def test_direct_cover_reports_a_dropped_pulse(hass: HomeAssistant, direct_
 async def test_direct_cover_has_no_policy_services(hass: HomeAssistant, direct_gate):
     """Cancelling a request or acknowledging a fault only makes sense with `access:`."""
     cover = direct_gate()
-    with pytest.raises(HomeAssistantError, match="no `access:` policy"):
+    with pytest.raises(HomeAssistantError, match="no `access:` policy") as cancel_err:
         await cover.async_cancel_request()
-    with pytest.raises(HomeAssistantError, match="no `access:` policy"):
+    assert cancel_err.value.translation_domain == DOMAIN
+    assert cancel_err.value.translation_key == "impulse_no_access_policy_cancel"
+    assert cancel_err.value.translation_placeholders == {"name": cover._display_name}
+    with pytest.raises(HomeAssistantError, match="no `access:` policy") as fault_err:
         await cover.async_acknowledge_fault()
+    assert fault_err.value.translation_domain == DOMAIN
+    assert fault_err.value.translation_key == "impulse_no_access_policy_fault"
+    assert fault_err.value.translation_placeholders == {"name": cover._display_name}
     cover.handle_event(OWNEvent.parse("*1*1*24##"))  # a wall button works without a policy
     await cover.async_will_remove_from_hass()
 
@@ -969,14 +975,26 @@ async def test_cross_class_cover_service_guards(hass: HomeAssistant, impulse_gat
 
     from custom_components.myhome.cover import MyHOMECover
 
-    with pytest.raises(ServiceValidationError, match="only supported on WHO=2 covers"):
+    with pytest.raises(ServiceValidationError, match="only supported on WHO=2 covers") as err:
         await impulse_gate.async_calibrate()
-    with pytest.raises(ServiceValidationError, match="only supported on WHO=2 covers"):
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "impulse_calibration_unsupported"
+    assert err.value.translation_placeholders == {"name": impulse_gate._display_name}
+    with pytest.raises(ServiceValidationError, match="only supported on WHO=2 covers") as err:
         await impulse_gate.async_stop_calibration()
-    with pytest.raises(ServiceValidationError, match="only supported on WHO=2 covers"):
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "impulse_calibration_unsupported"
+    assert err.value.translation_placeholders == {"name": impulse_gate._display_name}
+    with pytest.raises(ServiceValidationError, match="only supported on WHO=2 covers") as err:
         await impulse_gate.async_set_travel_time(travel_time=20.0)
-    with pytest.raises(ServiceValidationError, match="only supported on WHO=2 covers"):
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "impulse_set_travel_time_unsupported"
+    assert err.value.translation_placeholders == {"name": impulse_gate._display_name}
+    with pytest.raises(ServiceValidationError, match="only supported on WHO=2 covers") as err:
         await impulse_gate.async_reset_travel_time()
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "impulse_reset_travel_time_unsupported"
+    assert err.value.translation_placeholders == {"name": impulse_gate._display_name}
 
     with patch("custom_components.myhome.myhome_device.Entity.__init__", return_value=None):
         shutter = MyHOMECover(
@@ -993,10 +1011,16 @@ async def test_cross_class_cover_service_guards(hass: HomeAssistant, impulse_gat
             gateway=mock_gateway,
         )
     shutter.entity_id = "cover.shutter_12"
-    with pytest.raises(ServiceValidationError, match="only supported on impulse covers"):
+    with pytest.raises(ServiceValidationError, match="only supported on impulse covers") as err:
         await shutter.async_cancel_request()
-    with pytest.raises(ServiceValidationError, match="only supported on impulse covers"):
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "cover_cancel_request_impulse_only"
+    assert err.value.translation_placeholders == {"name": shutter._display_name}
+    with pytest.raises(ServiceValidationError, match="only supported on impulse covers") as err:
         await shutter.async_acknowledge_fault()
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "cover_acknowledge_fault_impulse_only"
+    assert err.value.translation_placeholders == {"name": shutter._display_name}
 
 
 async def test_direct_cover_opposite_direction_stops_and_wall_button_stops_closing(

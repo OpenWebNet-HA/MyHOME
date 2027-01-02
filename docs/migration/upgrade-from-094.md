@@ -48,7 +48,7 @@ If you have the **Terminal & SSH** add-on installed (or connect via SSH), paste 
 ```bash
 # Replace with any release tag from https://github.com/OpenWebNet-HA/MyHOME/releases
 # (no leading "v", e.g. 2.1.1, 2.0.4, or 2.1.0b1)
-TAG="2.1.2"
+TAG="2.1.3"
 
 # Download, verify archive, extract cleanly, verify version, and restart Home Assistant
 mkdir -p /config/custom_components && cd /config/custom_components && \
@@ -73,7 +73,7 @@ ha core restart
 > 7. `grep '"version"' myhome/manifest.json`: Prints the installed version to the terminal for immediate confirmation.
 > 8. `ha core restart`: Issues a core restart command via the Home Assistant supervisor CLI *(on Home Assistant Container / Core, omit `&& ha core restart` and restart via **Settings → System → Restart**)*.
 >
-> Replace `TAG="2.1.2"` with any published release tag (**without** a leading `v`) if you need another version.
+> Replace `TAG="2.1.3"` with any published release tag (**without** a leading `v`) if you need another version.
 
 #### 📁 Manual Download via Samba / Studio Code Server
 If you prefer not using the command line:

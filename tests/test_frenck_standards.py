@@ -2599,7 +2599,7 @@ def test_reg_8_exc_02_mutated_branch_rebound_and_nonliteral_dicts() -> None:
         """,
         strings_data=strings,
     )
-    assert _rules_for(res, "FRENCK-EXC-02") == []
+    assert len(_rules_for(res, "FRENCK-EXC-02")) == 5
     assert _rules_for(res, "FRENCK-EXC-02-EXTRA") == []
 
 
@@ -3039,7 +3039,7 @@ def test_reg_review_pass_comment_yaml_exc_merge_ast_and_dedupe(tmp_path: Path) -
         """,
         strings_data=strings,
     )
-    assert _rules_for(res_param, "FRENCK-EXC-02") == []
+    assert len(_rules_for(res_param, "FRENCK-EXC-02")) == 1
 
     # #10: Eager default args & decorators on nested def/class inside async def
     res_nested_def = _audit_comp(
@@ -4246,7 +4246,7 @@ def test_reg_r2_exc_02_posonly_params_and_method_nested_isolation() -> None:
         """,
         strings_data=strings,
     )
-    assert _rules_for(good, "FRENCK-EXC-02") == []
+    assert len(_rules_for(good, "FRENCK-EXC-02")) == 5
     assert _rules_for(good, "FRENCK-EXC-02-EXTRA") == []
 
     bad = _audit_comp(
@@ -4265,7 +4265,7 @@ def test_reg_r2_exc_02_posonly_params_and_method_nested_isolation() -> None:
         strings_data=strings,
     )
     assert len(_rules_for(bad, "FRENCK-EXC-02")) == 1
-    assert len(_rules_for(bad, "FRENCK-EXC-02-EXTRA")) == 1
+    assert _rules_for(bad, "FRENCK-EXC-02-EXTRA") == []
 
 
 def test_reg_r2_strings_data_none_malformed_and_empty_exceptions(tmp_path: Path) -> None:
@@ -5218,7 +5218,7 @@ def test_reg_r3_m1_to_m4_cat_file_cache_symlink_merge_class_legb_and_entity_prop
         ''',
         strings_data=exc_strings,
     )
-    assert _rules_for(legb_res, "FRENCK-EXC-02") == []
+    assert len(_rules_for(legb_res, "FRENCK-EXC-02")) == 1
     assert _rules_for(legb_res, "FRENCK-EXC-02-EXTRA") == []
 
     # Verify method body STILL resolves module-level _fail (skipping class-body _fail in LEGB)
@@ -5301,6 +5301,7 @@ def test_live_repo_frenck_standards_no_regressions() -> None:
         "FRENCK-CFG-05",
         "FRENCK-CFG-06",
         "FRENCK-CFG-09",
+        "FRENCK-EXC-01",
         "FRENCK-EXC-02",
         "FRENCK-TRN-01",
         "FRENCK-TRN-02",

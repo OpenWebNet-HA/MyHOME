@@ -1594,6 +1594,60 @@ async def test_cover_tilt_pulse_write_timeout_aborts_and_logs_error(
     assert any("Tilt pulse for 21 was not delivered" in m and "not delivered within" in m for m in error_msgs)
 
 
+async def test_cover_tilt_pulse_write_cancelled_aborts_and_logs_error(
+    hass: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When a queued tilt future is cancelled before reaching the bus, _auto_stop_tilt aborts tilt and logs ERROR."""
+    gw = MagicMock()
+    gw.hass = hass
+    gw.mac = "00:03:50:aa:bb:d2"
+    gw.log_id = "[test-gw]"
+    gw.availability_signal = "myhome_avail"
+    gw.available = True
+    gw.device_registry_id = None
+    gw.config_entry = None
+
+    cover = MyHOMECover(
+        hass=hass,
+        name="Venetian 22",
+        entity_name=None,
+        device_id="22",
+        who="2",
+        where="22",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter",
+        gateway=gw,
+        travel_time=10,
+        slat_tilt=True,
+        slat_time=2.0,
+    )
+    cover.hass = hass
+    cover.async_write_ha_state = MagicMock()  # type: ignore[method-assign]
+    cover.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+    cover._is_tilting = True
+    cover._attr_is_opening = True
+
+    pending: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+
+    with caplog.at_level(logging.ERROR, logger="custom_components.myhome"):
+        cover._start_pulse_auto_stop(pending, cover._run_generation, asyncio.Event())
+        assert cover._stop_task is not None
+        await asyncio.sleep(0)
+        pending.cancel()
+        await asyncio.wait_for(cover._stop_task, timeout=1.0)
+
+    assert pending.cancelled()
+    assert cover._is_tilting is False
+    assert cover.is_opening is False
+    error_msgs = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(
+        "Tilt pulse for 22 was not delivered" in m and "cancelled before reaching the bus" in m
+        for m in error_msgs
+    )
+
+
 async def test_pool_stop_supersedes_held_scope_and_wakes_blocked_workers() -> None:
     """Implicit WHO=2 stop via CommandWorkerPool.send() drops a held scope move and wakes workers."""
     mock_handler = MagicMock()

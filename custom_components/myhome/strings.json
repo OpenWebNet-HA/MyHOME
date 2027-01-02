@@ -1487,6 +1487,114 @@
     },
     "gateway_connection_test_failed": {
       "message": "Gateway connection test failed at {endpoint}: {reason}"
+    },
+    "access_approval_notify_failed": {
+      "message": "{name}: could not send the approval request: {error}"
+    },
+    "access_close_blocked": {
+      "message": "{name}: closing is blocked by {entity_id} ({state})"
+    },
+    "access_close_requires_camera": {
+      "message": "{name}: closing from away needs a camera image of the door"
+    },
+    "access_close_requires_home": {
+      "message": "{name}: a pulse that can close the door needs you at home, in sight of the door"
+    },
+    "access_door_closed": {
+      "message": "The door is closed; a pulse would open it"
+    },
+    "access_door_not_closed": {
+      "message": "The door is not closed; a pulse could close it"
+    },
+    "access_fault_acknowledge_on_site": {
+      "message": "{name}: a fault can only be acknowledged on site (person must be home)"
+    },
+    "access_fault_active": {
+      "message": "{name}: the last movement ended in a fault (did not close: possible obstacle or reversal); acknowledge it on site first"
+    },
+    "access_no_fault": {
+      "message": "{name}: there is no fault to acknowledge"
+    },
+    "access_not_attached": {
+      "message": "{name}: not attached to Home Assistant"
+    },
+    "access_nothing_to_cancel": {
+      "message": "{name}: nothing to cancel"
+    },
+    "access_operation_monitoring": {
+      "message": "{name}: another operation is in progress (monitoring movement)"
+    },
+    "access_operation_pending_approval": {
+      "message": "{name}: another operation is in progress (awaiting approval)"
+    },
+    "access_operation_prewarning": {
+      "message": "{name}: another operation is in progress (pre-warning active)"
+    },
+    "access_person_required": {
+      "message": "{name}: automations, scripts and integrations may not operate this door; a person must request it"
+    },
+    "access_pin_lockout": {
+      "message": "{name}: too many wrong PINs; try again later"
+    },
+    "access_remote_close_disabled": {
+      "message": "{name}: a pulse here can close the door, and closing from Home Assistant is disabled"
+    },
+    "access_safety_devices_unconfirmed": {
+      "message": "{name}: the door's safety devices (photocells, force limit) are not confirmed"
+    },
+    "access_safety_test_overdue": {
+      "message": "{name}: the periodic safety test was due on {due_date}"
+    },
+    "access_sensor_not_reporting": {
+      "message": "State sensor {sensor} is not reporting ({state}); refusing to pulse"
+    },
+    "access_user_not_allowed": {
+      "message": "{name}: this user is not allowed to operate this door"
+    },
+    "access_wait_operation_finish": {
+      "message": "{name}: wait until the current operation has finished"
+    },
+    "calibration_actuator_locked": {
+      "message": "{name}: cannot calibrate while actuator is locked (WHO=14)"
+    },
+    "calibration_actuator_not_moving": {
+      "message": "{name}: actuator did not start moving (possibly locked via WHO=14)"
+    },
+    "cover_acknowledge_fault_impulse_only": {
+      "message": "{name}: acknowledge_cover_fault is only supported on impulse covers"
+    },
+    "cover_cancel_request_impulse_only": {
+      "message": "{name}: cancel_cover_request is only supported on impulse covers"
+    },
+    "impulse_calibration_unsupported": {
+      "message": "{name}: calibration is only supported on WHO=2 covers"
+    },
+    "impulse_no_access_policy_cancel": {
+      "message": "{name}: no access policy is configured, nothing to cancel"
+    },
+    "impulse_no_access_policy_fault": {
+      "message": "{name}: no access policy is configured, no fault to clear"
+    },
+    "impulse_pulse_session_unavailable": {
+      "message": "{name}: the pulse was not sent (command session unavailable or queue closed before frame was written)"
+    },
+    "impulse_pulse_unconfirmed_rejected": {
+      "message": "{name}: the pulse was not confirmed by the gateway (rejected or dropped: NACK, acknowledgement timeout or command session lost); the relay may or may not have been switched: check the door before trying again"
+    },
+    "impulse_pulse_unconfirmed_timeout": {
+      "message": "{name}: the pulse was not confirmed by the gateway within {timeout} s (withdrawn if it had not been written yet); the relay may or may not have been switched: check the door before trying again"
+    },
+    "impulse_pulse_withdrawn_timeout": {
+      "message": "{name}: the pulse was not sent (withdrawn after {timeout} s before it could be written to the gateway)"
+    },
+    "impulse_reset_travel_time_unsupported": {
+      "message": "{name}: reset_cover_travel_time is only supported on WHO=2 covers"
+    },
+    "impulse_set_travel_time_unsupported": {
+      "message": "{name}: set_cover_travel_time is only supported on WHO=2 covers"
+    },
+    "lock_invalid_code": {
+      "message": "Invalid code for {name}"
     }
   },
   "entity": {
@@ -1701,5 +1809,40 @@
       "button_30": "Button 30",
       "button_31": "Button 31"
     }
+  },
+  "common": {
+    "access_notify_action_open": "open",
+    "access_notify_action_close": "close",
+    "access_notify_action_stop": "stop",
+    "access_notify_action_pulse_unknown": "pulse (direction unknown: it can close)",
+    "access_notify_approve_open": "Open",
+    "access_notify_approve_area_clear": "Area clear - {action}",
+    "access_notify_cancel_button": "Cancel",
+    "access_notify_pin_placeholder": "PIN",
+    "access_notify_unknown_user": "unknown user",
+    "access_notify_approval_title": "{name}: approve {action}?",
+    "access_notify_approval_message": "{user} asks to {action} {name}. Expires in {timeout} s.",
+    "access_notify_approval_message_closing": "{user} asks to {action} {name}. Approve only if the door area is clear. Expires in {timeout} s.",
+    "access_notify_no_pin": "{name}: no PIN received, nothing moved",
+    "access_notify_wrong_pin": "{name}: wrong PIN, nothing moved",
+    "access_notify_stopped": "{name}: stopped",
+    "access_notify_request_cancelled": "{name}: request cancelled ({reason})",
+    "access_notify_cancel_reason_stop": "stop requested",
+    "access_notify_cancel_reason_user": "cancelled by user",
+    "access_notify_cancel_reason_wall_button": "wall button pressed",
+    "access_notify_executed": "{name}: {action} by {user}",
+    "access_notify_unconfirmed": "{name}: {action} by {user}: the gateway did not confirm the pulse. The door may or may not have moved: check it.",
+    "access_notify_unverifiable": "{name}: the result cannot be verified (no state sensor)",
+    "access_notify_did_not_open": "{name}: did not start opening",
+    "access_notify_did_not_close_unconfirmed": "{name}: did not close; the gateway had not confirmed the pulse",
+    "access_notify_watchdog_alarm": "ALARM {name}: did not close: possible obstacle or reversal. Closing from Home Assistant is blocked until the fault is acknowledged on site.",
+    "access_notify_not_executed": "Not executed: {reason}",
+    "access_notify_execution_failed": "Execution failed: {error}",
+    "access_notify_abort_approval_expired": "{name}: the approval arrived too late",
+    "access_notify_abort_door_state_changed": "{name}: the door state changed since the request",
+    "access_notify_abort_cancelled_before_execution": "{name}: cancelled before execution",
+    "access_notify_abort_cancelled_during_warning": "{name}: cancelled during the warning",
+    "access_notify_abort_pulse_not_sent": "{name}: the pulse was not sent (too soon after the previous one, the relay could not be released, or the command session was unavailable)",
+    "access_notify_abort_actuator_locked": "{name}: actuator is locked (WHO=14)"
   }
 }

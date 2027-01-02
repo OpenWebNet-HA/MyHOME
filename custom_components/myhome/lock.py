@@ -338,7 +338,12 @@ class MyHOMELock(MyHOMEEntity, LockEntity):
         if self._code:
             code = kwargs.get("code")
             if code is None or not hmac.compare_digest(str(code), str(self._code)):
-                raise ServiceValidationError(f"Invalid code for {self._display_name}")
+                raise ServiceValidationError(
+                    f"Invalid code for {self._display_name}",
+                    translation_domain=DOMAIN,
+                    translation_key="lock_invalid_code",
+                    translation_placeholders={"name": self._display_name},
+                )
 
         cmd = OWNDoorEntryCommand.open_lock(self._full_where)
         frame = str(cmd)

@@ -14,7 +14,7 @@ This guide covers installing and updating the **MyHOME** integration in Home Ass
 > **BTicino F460 is NOT supported over LAN**: The **F460** is exclusively for the Legrand/BTicino **Home + Control** app and blocks remote LAN OpenWebNet subsystems (`BlockWho`, confirmed live on firmware `2.0.18`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). Use a **BTicino F461** (third-party OpenWebNet server — note that F460 and F461 cannot coexist on the same installation per BTicino `ST-00002702`) or another supported gateway listed in [Hardware Compatibility](hardware-compatibility.md).
 
 > [!TIP]
-> **Keeping the F460 with Home Assistant**: If your installation already includes a **HOMETOUCH 3488** (Legrand `067259`, or equivalent supported OpenWebNet gateway other than `F461`), you can use the touchscreen as the OpenWebNet gateway for Home Assistant on port `20000` while leaving the **F460** in place for the official **Home + Control** app. Configure MyHOME with the `3488`'s IP address and OpenWebNet password — see [Keeping the F460 with Home Assistant](hardware-compatibility.md#keeping-the-f460-with-home-assistant).
+> **Keeping the F460 with Home Assistant**: If your installation already includes a coexisting SCS OpenWebNet gateway — such as a **HOMETOUCH `3488`** (Legrand `067259`), `F454`, `F455`, `F459`, or `MH202` — you can use that gateway for Home Assistant on port `20000` while leaving the **F460** in place for the official **Home + Control** app. Configure MyHOME with that gateway's IP address and its own OpenWebNet password — see [Keeping the F460 with Home Assistant](hardware-compatibility.md#keeping-the-f460-with-home-assistant).
 
 ---
 
@@ -92,7 +92,7 @@ If you have the **Terminal & SSH** add-on installed (or connect via SSH), paste 
 ```bash
 # Replace with any release tag from https://github.com/OpenWebNet-HA/MyHOME/releases
 # (no leading "v", e.g. 2.1.1, 2.0.4, or 2.1.0b1)
-TAG="2.1.2"
+TAG="2.1.3"
 
 # Download, verify archive, extract cleanly, verify version, and restart Home Assistant
 mkdir -p /config/custom_components && cd /config/custom_components && \
@@ -106,7 +106,7 @@ ha core restart
 ```
 
 > [!NOTE]
-> - Replace `TAG="2.1.2"` with any other published release tag from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) **without** a leading `v` (for example `2.1.1`, `2.0.4`, or `2.1.0b1`) to install, pin, or roll back to a specific version.
+> - Replace `TAG="2.1.3"` with any other published release tag from [GitHub Releases](https://github.com/OpenWebNet-HA/MyHOME/releases) **without** a leading `v` (for example `2.1.1`, `2.0.4`, or `2.1.0b1`) to install, pin, or roll back to a specific version.
 > - On **Home Assistant Container / Core** installations without the `ha` CLI, omit the final `&& ha core restart` and restart via **Settings → System → Restart**.
 > - If you want automatic updates via Marketplace after installing manually, follow [Migrating Safely to Marketplace (Without Losing Configuration)](#migrating-safely-to-marketplace-without-losing-configuration) above.
 

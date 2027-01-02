@@ -1,6 +1,6 @@
 {
   "_comment": "Monotonically decreasing @frenck violation ceiling per (rule, file). Lower via `python scripts/verify_frenck_standards.py --update-baseline`; never raise.",
-  "total": 1142,
+  "total": 1123,
   "rules": {
     "FRENCK-CFG-01": {
       "custom_components/myhome/__init__.py": 5,
@@ -36,12 +36,6 @@
     "FRENCK-ENT-09": {
       "custom_components/myhome/alarm_control_panel.py": 1,
       "custom_components/myhome/cover.py": 3
-    },
-    "FRENCK-EXC-01": {
-      "custom_components/myhome/__init__.py": 3,
-      "custom_components/myhome/access_policy.py": 2,
-      "custom_components/myhome/cover.py": 13,
-      "custom_components/myhome/lock.py": 1
     },
     "FRENCK-LOG-02": {
       "custom_components/myhome/__init__.py": 4,

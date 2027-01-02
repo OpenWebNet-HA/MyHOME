@@ -152,7 +152,7 @@ rules:
     comment: Translation keys for the lock / unlock buttons, ZigBee multi-unit endpoints (`zigbee_unit`), the binary-sensor invert switch, the cover minimum position step and tuner frequency numbers, the energy counters, proportional actuator output level, and gateway diagnostic sensors (`connected_since`, `event_connections`) under `entity` in strings.json and translations/*.json; device-class-named sensors and binary sensors use Home Assistant's own translations.
   exception-translations:
     status: done
-    comment: HomeAssistantError/ServiceValidationError raised from cover calibration, travel-time services and the media player decoder proxy carry translation keys defined under `exceptions` in strings.json / translations/en.json (guarded by test_every_raised_translation_key_is_defined).
+    comment: Every HomeAssistantError, ServiceValidationError, ConfigEntryNotReady, ConfigEntryAuthFailed, and custom exception subclass (including AccessDenied, CalibrationInterrupted, and CalibrationCutoff) across all platforms, services, and access policies carries a translation_domain and translation_key defined under `exceptions` in strings.json and translations/{en,fr,it,nl}.json (enforced statically by scripts/exception_translation_check.py via verify_ha_standards.py and verify_frenck_standards.py, and at runtime by the tests/conftest.py guard).
   icon-translations:
     status: done
     comment: icons.json established for service actions and platform icons.

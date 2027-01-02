@@ -1115,8 +1115,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     @property
     def _applied_local_offset(self) -> float:
-        """Local knob offset applied to setpoint math (0 on central units, whose setpoints are plant-wide)."""
-        return 0 if self._central else self._local_offset
+        """Exclude plant-wide targets and unconfirmed dial offsets during overrides."""
+        if self._central or (
+            self._local_offset_reconcile_needed and self._local_offset_reconcile_blocked_by_state()
+        ):
+            return 0
+        return self._local_offset
 
     @property
     def _local_offset_read_pending(self) -> bool:
@@ -3723,6 +3727,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._offset_exhausted = None
         self._local_offset_reconcile_sent = False
         if pair is not None:
+            self._local_offset_reconcile_event.set()
             if pair.timer is not None:
                 pair.timer.cancel()
             if (cleanup := getattr(pair.session[0], "_who4_session_cleanup", None)) is not None:
@@ -3793,6 +3798,27 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and pair.dim14_seen_at is not None
         )
 
+    def _local_offset_reconcile_blocked_by_state(self) -> bool:
+        """Whether Dim 12 cannot be used to derive the dial offset from Dim 14."""
+        return (
+            self._zone_operation in (*_ZONE_PROTECTION_OPERATIONS, "comfort", "eco")
+            or self._attr_hvac_mode in (None, HVACMode.OFF)
+            or self._central_operation is not None
+        )
+
+    def _write_blocked_by_local_offset_reconcile(self) -> bool:
+        """Whether a write must wait for a confirmed dial offset (#1189).
+
+        Leave reconciliation armed during protection and presets. Dim 12 becomes
+        usable again when the zone resumes its normal setpoint.
+        """
+        return (
+            not self._central
+            and self._local_offset_reconcile_needed
+            and not self._local_offset_numeric_known
+            and not self._local_offset_reconcile_blocked_by_state()
+        )
+
     def _schedule_local_offset_reconcile(self, *, retry: bool = False, release: bool = False) -> None:
         """Request a fresh Dim 12 + Dim 14 pair after a non-numeric Dim 13."""
         self._current_offset_pair()
@@ -3803,20 +3829,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             or self._local_offset_numeric_known
             or self._local_offset_reconcile_sent
             or self._offset_exhausted is not None
-            or (
-                not release
-                and (
-                    self._zone_operation in (*_ZONE_PROTECTION_OPERATIONS, "comfort", "eco")
-                    or self._attr_hvac_mode in (None, HVACMode.OFF)
-                    or self._central_operation is not None
-                )
-            )
+            or (not release and self._local_offset_reconcile_blocked_by_state())
         ):
             return
         session = who4_session(self._gateway_handler)
         if who4_stopped(session):
             return
         self._offset_attempt_id += 1
+        self._local_offset_reconcile_event.clear()
         pair = self._offset_pair = _OffsetPair(session, self._offset_attempt_id, self._offset_mode())
         if (cleanup := getattr(session[0], "_who4_session_cleanup", None)) is not None:
             cleanup.add(self._cancel_offset_pair)
@@ -4978,8 +4998,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """Derive the knob offset from a paired Dimension 12 and Dimension 14 when no numeric Dimension 13 is known (#466)."""
         if (
             self._local_offset_dim13_numeric
-            or self._attr_hvac_mode in (None, HVACMode.OFF)
-            or self._zone_operation in (*_ZONE_PROTECTION_OPERATIONS, "comfort", "eco")
+            or self._local_offset_reconcile_blocked_by_state()
             or local_target is None
             or nominal_target is None
         ):
@@ -5079,7 +5098,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and not self._local_target_reported
         ):
             self._local_target_temperature = round(
-                self._target_temperature + self._local_offset, 1
+                self._target_temperature + self._applied_local_offset, 1
             )
 
     def _begin_central_flag_cycle(self) -> None:
@@ -5572,7 +5591,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return self._intent_current(intent) and (
                 not (confirm_temperature or uses_offset) or (
                     session == who4_session(self._gateway_handler) and not who4_stopped(session)
-                    and offset == self._applied_local_offset and not self._local_offset_reconcile_needed
+                    and offset == self._applied_local_offset
+                    and not self._write_blocked_by_local_offset_reconcile()
                 )
             )
 
@@ -5917,26 +5937,33 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if not self._intent_current(intent):
                 return
             self._validate_zone_write()
-        if (
-            not self._central
-            and self._local_offset_reconcile_needed
-            and not self._local_offset_numeric_known
-        ):
+        if self._write_blocked_by_local_offset_reconcile():
             self._offset_exhausted = None
             self._schedule_local_offset_reconcile()
             try:
                 async with asyncio.timeout(_write_read_timeout(session, LOCAL_OFFSET_RECONCILE_TIMEOUT)):
                     promote = defined_callable(self._gateway_handler, "promote_offset_pair")
-                    if promote and self._offset_pair is not None:
-                        await promote(self._request_where)
-                    await self._local_offset_reconcile_event.wait()
+                    # A cancelled pair wakes every writer. A retry may already have replaced it.
+                    while (
+                        (pair := self._offset_pair) is not None
+                        and pair.session == session
+                        and not self._local_offset_reconcile_event.is_set()
+                        and self._write_blocked_by_local_offset_reconcile()
+                    ):
+                        if promote:
+                            await promote(self._request_where)
+                            if (
+                                self._offset_pair is not pair
+                                or self._local_offset_reconcile_event.is_set()
+                                or not self._write_blocked_by_local_offset_reconcile()
+                            ):
+                                continue
+                        await self._local_offset_reconcile_event.wait()
             except TimeoutError:
                 pass
             if not self._intent_current(intent):
                 return
-            if session != who4_session(self._gateway_handler) or (
-                self._local_offset_reconcile_needed and not self._local_offset_numeric_known
-            ):
+            if session != who4_session(self._gateway_handler) or self._write_blocked_by_local_offset_reconcile():
                 raise self._offset_uncertain()
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
@@ -7106,12 +7133,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._nominal_before_dim12 = None
             now = time.monotonic()
             is_protection_or_off = self._dimension_3_is_protection(message)
-            in_preset_or_protection = (
-                is_protection_or_off
-                or self._attr_hvac_mode in (None, HVACMode.OFF)
-                or self._central_operation is not None
-                or self._zone_operation in (*_ZONE_PROTECTION_OPERATIONS, "comfort", "eco")
-            )
+            in_preset_or_protection = is_protection_or_off or self._local_offset_reconcile_blocked_by_state()
             dim14_differs_from_shown = (
                 new_dim14 is not None
                 and (
@@ -7324,7 +7346,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 if not self._local_target_reported:
                     if self._target_temperature is not None:
                         self._local_target_temperature = round(
-                            self._target_temperature + self._local_offset, 1
+                            self._target_temperature + self._applied_local_offset, 1
                         )
                 elif is_numeric_offset and self._local_target_temperature is not None:
                     if prev_base is None or paired_with_dim12:

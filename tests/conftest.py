@@ -12,6 +12,7 @@ import subprocess
 import sys
 import warnings
 from collections.abc import Mapping
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -740,6 +741,54 @@ def _cancel_open_light_holds(monkeypatch: pytest.MonkeyPatch):
     yield
     for tracker in created:
         tracker.cancel_all()
+
+
+_MYHOME_CC_DIR = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(__file__)), "custom_components", "myhome")) + os.sep)
+_EXC_SLOTS_CACHE: dict[str, set[str]] | None = None
+
+
+def _load_exc_slots() -> dict[str, set[str]]:
+    from scripts.exception_translation_check import extract_placeholders
+
+    raw = json.loads(Path(_MYHOME_CC_DIR, "strings.json").read_text(encoding="utf-8")).get("exceptions", {})
+    return {k: extract_placeholders(str(v.get("message", ""))) for k, v in raw.items() if isinstance(v, Mapping)}
+
+
+@pytest.fixture(autouse=True)
+def _guard_myhome_exception_translations(monkeypatch: pytest.MonkeyPatch):
+    """Verify every HomeAssistantError instantiated by custom_components/myhome is translated."""
+    global _EXC_SLOTS_CACHE
+    from homeassistant.exceptions import HomeAssistantError
+
+    if _EXC_SLOTS_CACHE is None:
+        _EXC_SLOTS_CACHE = _load_exc_slots()
+    expected_map, orig_init, violations = _EXC_SLOTS_CACHE, HomeAssistantError.__init__, []
+
+    def _guarded_init(self: HomeAssistantError, *args: object, **kwargs: object) -> None:
+        orig_init(self, *args, **kwargs)
+        mod = type(self).__module__
+        in_myhome, frame = mod == "custom_components.myhome" or mod.startswith("custom_components.myhome."), sys._getframe(1)
+        while frame is not None and frame.f_code.co_name == "__init__" and frame.f_locals.get("self") is self:
+            in_myhome = in_myhome or os.path.normcase(os.path.realpath(frame.f_code.co_filename)).startswith(_MYHOME_CC_DIR)
+            frame = frame.f_back
+        if not (in_myhome or (frame is not None and os.path.normcase(os.path.realpath(frame.f_code.co_filename)).startswith(_MYHOME_CC_DIR))):
+            return
+        td, tk, ph = self.translation_domain, self.translation_key, self.translation_placeholders
+        got = dict(ph) if ph is not None else {}
+        if td != "myhome" or not isinstance(tk, str) or tk not in expected_map:
+            err = f"{type(self).__name__} missing valid myhome translation_domain/key (domain={td!r}, key={tk!r})"
+        elif set(got) != expected_map[tk]:
+            err = f"{type(self).__name__}({tk!r}) placeholder keys {sorted(got)} != expected {sorted(expected_map[tk])}"
+        elif bad := [k for k, v in got.items() if not isinstance(v, str)]:
+            err = f"{type(self).__name__}({tk!r}) non-str placeholder values for {bad}"
+        else:
+            return
+        violations.append(err)
+        raise AssertionError(err)
+
+    monkeypatch.setattr(HomeAssistantError, "__init__", _guarded_init)
+    yield violations
+    assert not violations, "\n".join(violations)
 
 
 if importlib.util.find_spec("pytest_freezer") is None:

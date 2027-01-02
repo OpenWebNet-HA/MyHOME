@@ -1487,6 +1487,114 @@
     },
     "gateway_connection_test_failed": {
       "message": "Verbindingstest van gateway mislukt op {endpoint}: {reason}"
+    },
+    "access_approval_notify_failed": {
+      "message": "{name}: kon het goedkeuringsverzoek niet verzenden: {error}"
+    },
+    "access_close_blocked": {
+      "message": "{name}: sluiten wordt geblokkeerd door {entity_id} ({state})"
+    },
+    "access_close_requires_camera": {
+      "message": "{name}: sluiten op afstand vereist een camerabeeld van de deur"
+    },
+    "access_close_requires_home": {
+      "message": "{name}: een puls die de deur kan sluiten vereist dat u thuis bent, met zicht op de deur"
+    },
+    "access_door_closed": {
+      "message": "De deur is gesloten; een puls zou deze openen"
+    },
+    "access_door_not_closed": {
+      "message": "De deur is niet gesloten; een puls zou deze kunnen sluiten"
+    },
+    "access_fault_acknowledge_on_site": {
+      "message": "{name}: een storing kan alleen ter plaatse worden bevestigd (persoon moet thuis zijn)"
+    },
+    "access_fault_active": {
+      "message": "{name}: de laatste beweging eindigde met een storing (niet gesloten: mogelijk obstakel of omkering); bevestig deze eerst ter plaatse"
+    },
+    "access_no_fault": {
+      "message": "{name}: er is geen storing om te bevestigen"
+    },
+    "access_not_attached": {
+      "message": "{name}: niet gekoppeld aan Home Assistant"
+    },
+    "access_nothing_to_cancel": {
+      "message": "{name}: niets om te annuleren"
+    },
+    "access_operation_monitoring": {
+      "message": "{name}: er is al een andere bewerking bezig (beweging wordt bewaakt)"
+    },
+    "access_operation_pending_approval": {
+      "message": "{name}: er is al een andere bewerking bezig (wacht op goedkeuring)"
+    },
+    "access_operation_prewarning": {
+      "message": "{name}: er is al een andere bewerking bezig (voorwaarschuwing actief)"
+    },
+    "access_person_required": {
+      "message": "{name}: automatiseringen, scripts en integraties mogen deze deur niet bedienen; een persoon moet dit aanvragen"
+    },
+    "access_pin_lockout": {
+      "message": "{name}: te veel onjuiste pincodes; probeer het later opnieuw"
+    },
+    "access_remote_close_disabled": {
+      "message": "{name}: een puls kan de deur hier sluiten en sluiten vanuit Home Assistant is uitgeschakeld"
+    },
+    "access_safety_devices_unconfirmed": {
+      "message": "{name}: de veiligheidsvoorzieningen van de deur (fotocellen, krachtbegrenzing) zijn niet bevestigd"
+    },
+    "access_safety_test_overdue": {
+      "message": "{name}: de periodieke veiligheidstest had uiterlijk op {due_date} uitgevoerd moeten zijn"
+    },
+    "access_sensor_not_reporting": {
+      "message": "Statussensor {sensor} rapporteert niet ({state}); puls wordt geweigerd"
+    },
+    "access_user_not_allowed": {
+      "message": "{name}: deze gebruiker mag deze deur niet bedienen"
+    },
+    "access_wait_operation_finish": {
+      "message": "{name}: wacht tot de huidige bewerking is voltooid"
+    },
+    "calibration_actuator_locked": {
+      "message": "{name}: kan niet kalibreren terwijl de actuator vergrendeld is (WHO=14)"
+    },
+    "calibration_actuator_not_moving": {
+      "message": "{name}: de actuator is niet begonnen met bewegen (mogelijk vergrendeld via WHO=14)"
+    },
+    "cover_acknowledge_fault_impulse_only": {
+      "message": "{name}: acknowledge_cover_fault wordt alleen ondersteund op impulspoorten of -garagedeuren"
+    },
+    "cover_cancel_request_impulse_only": {
+      "message": "{name}: cancel_cover_request wordt alleen ondersteund op impulspoorten of -garagedeuren"
+    },
+    "impulse_calibration_unsupported": {
+      "message": "{name}: kalibratie wordt alleen ondersteund op WHO=2-raambedekkingen"
+    },
+    "impulse_no_access_policy_cancel": {
+      "message": "{name}: er is geen toegangsbeleid geconfigureerd, niets om te annuleren"
+    },
+    "impulse_no_access_policy_fault": {
+      "message": "{name}: er is geen toegangsbeleid geconfigureerd, geen storing om te wissen"
+    },
+    "impulse_pulse_session_unavailable": {
+      "message": "{name}: de puls is niet verzonden (commandosessie niet beschikbaar of wachtrij gesloten voordat het frame werd geschreven)"
+    },
+    "impulse_pulse_unconfirmed_rejected": {
+      "message": "{name}: de puls is niet bevestigd door de gateway (geweigerd of weggevallen: NACK, bevestigingstime-out of commandosessie verloren); het relais kan wel of niet geschakeld hebben: controleer de deur voordat u het opnieuw probeert"
+    },
+    "impulse_pulse_unconfirmed_timeout": {
+      "message": "{name}: de puls is niet binnen {timeout} s bevestigd door de gateway (ingetrokken als deze nog niet was geschreven); het relais kan wel of niet geschakeld hebben: controleer de deur voordat u het opnieuw probeert"
+    },
+    "impulse_pulse_withdrawn_timeout": {
+      "message": "{name}: de puls is niet verzonden (ingetrokken na {timeout} s voordat deze naar de gateway kon worden geschreven)"
+    },
+    "impulse_reset_travel_time_unsupported": {
+      "message": "{name}: reset_cover_travel_time wordt alleen ondersteund op WHO=2-raambedekkingen"
+    },
+    "impulse_set_travel_time_unsupported": {
+      "message": "{name}: set_cover_travel_time wordt alleen ondersteund op WHO=2-raambedekkingen"
+    },
+    "lock_invalid_code": {
+      "message": "Ongeldige code voor {name}"
     }
   },
   "entity": {
@@ -1701,5 +1809,40 @@
       "button_30": "Knop 30",
       "button_31": "Knop 31"
     }
+  },
+  "common": {
+    "access_notify_action_open": "openen",
+    "access_notify_action_close": "sluiten",
+    "access_notify_action_stop": "stoppen",
+    "access_notify_action_pulse_unknown": "puls (richting onbekend: kan sluiten)",
+    "access_notify_approve_open": "Openen",
+    "access_notify_approve_area_clear": "Zone vrij - {action}",
+    "access_notify_cancel_button": "Annuleren",
+    "access_notify_pin_placeholder": "Pincode",
+    "access_notify_unknown_user": "onbekende gebruiker",
+    "access_notify_approval_title": "{name}: {action} goedkeuren?",
+    "access_notify_approval_message": "{user} vraagt goedkeuring voor {name}: {action}. Verloopt over {timeout} s.",
+    "access_notify_approval_message_closing": "{user} vraagt goedkeuring voor {name}: {action}. Keur alleen goed als de deurzone vrij is. Verloopt over {timeout} s.",
+    "access_notify_no_pin": "{name}: geen pincode ontvangen, niets bewogen",
+    "access_notify_wrong_pin": "{name}: onjuiste pincode, niets bewogen",
+    "access_notify_stopped": "{name}: gestopt",
+    "access_notify_request_cancelled": "{name}: verzoek geannuleerd ({reason})",
+    "access_notify_cancel_reason_stop": "stop aangevraagd",
+    "access_notify_cancel_reason_user": "geannuleerd door gebruiker",
+    "access_notify_cancel_reason_wall_button": "wandknop ingedrukt",
+    "access_notify_executed": "{name}: {action} door {user}",
+    "access_notify_unconfirmed": "{name}: {action} door {user}: de gateway heeft de puls niet bevestigd. De deur heeft mogelijk wel of niet bewogen: controleer de deur.",
+    "access_notify_unverifiable": "{name}: het resultaat kan niet worden geverifieerd (geen statussensor)",
+    "access_notify_did_not_open": "{name}: is niet begonnen met openen",
+    "access_notify_did_not_close_unconfirmed": "{name}: is niet gesloten; de gateway had de puls niet bevestigd",
+    "access_notify_watchdog_alarm": "ALARM {name}: niet gesloten: mogelijk obstakel of omkering. Sluiten vanuit Home Assistant is geblokkeerd totdat de storing ter plaatse is bevestigd.",
+    "access_notify_not_executed": "Niet uitgevoerd: {reason}",
+    "access_notify_execution_failed": "Uitvoering mislukt: {error}",
+    "access_notify_abort_approval_expired": "{name}: de goedkeuring kwam te laat binnen",
+    "access_notify_abort_door_state_changed": "{name}: de status van de deur is veranderd sinds het verzoek",
+    "access_notify_abort_cancelled_before_execution": "{name}: geannuleerd vóór uitvoering",
+    "access_notify_abort_cancelled_during_warning": "{name}: geannuleerd tijdens de voorwaarschuwing",
+    "access_notify_abort_pulse_not_sent": "{name}: de puls is niet verzonden (te kort na de vorige, het relais kon niet worden vrijgegeven of de commandosessie was niet beschikbaar)",
+    "access_notify_abort_actuator_locked": "{name}: de actuator is vergrendeld (WHO=14)"
   }
 }

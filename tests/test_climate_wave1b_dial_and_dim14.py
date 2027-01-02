@@ -549,9 +549,11 @@ async def test_f01_reverse_pre_mode_pair_and_master_handover(hass: HomeAssistant
 async def test_f01_unload_during_first_write_aborts_send(hass: HomeAssistant) -> None:
     gw = _make_gateway()
     zone = _make_zone(hass, standalone=True, gateway=gw)
-    _feed(zone, "*4*303*1##", "*#4*1*13*4##")
+    # Only an active zone waits for the pair. OFF writes can complete inline (#1189).
+    _feed(zone, "*4*1*1##", "*#4*1*13*4##")
     write = asyncio.create_task(zone.async_set_temperature(temperature=21))
     await asyncio.sleep(0)
+    assert not write.done()
     zone._on_zone_remove()
     await write
     gw.send.assert_not_called()
