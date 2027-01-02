@@ -2706,6 +2706,10 @@
 <p class="admonition-title">Warning</p>
 <p><strong>BTicino F460 is NOT supported over LAN</strong>: The <strong>F460</strong> is exclusively for the Legrand/BTicino <strong>Home + Control</strong> app and blocks remote LAN OpenWebNet subsystems (<code>BlockWho</code>, confirmed live on firmware <code>2.0.18</code>, <a href="https://github.com/OpenWebNet-HA/MyHOME/issues/1080">#1080</a>). Use a <strong>BTicino F461</strong> (third-party OpenWebNet server — note that F460 and F461 cannot coexist on the same installation per BTicino <code>ST-00002702</code>) or another supported gateway listed in <a href="../hardware-compatibility/">Hardware Compatibility</a>.</p>
 </div>
+<div class="admonition tip">
+<p class="admonition-title">Tip</p>
+<p><strong>Keeping the F460 with Home Assistant</strong>: If your installation already includes a coexisting SCS OpenWebNet gateway — such as a <strong>HOMETOUCH <code>3488</code></strong> (Legrand <code>067259</code>), <code>F454</code>, <code>F455</code>, <code>F459</code>, or <code>MH202</code> — you can use that gateway for Home Assistant on port <code>20000</code> while leaving the <strong>F460</strong> in place for the official <strong>Home + Control</strong> app. Configure MyHOME with that gateway's IP address and its own OpenWebNet password — see <a href="../hardware-compatibility/#keeping-the-f460-with-home-assistant">Keeping the F460 with Home Assistant</a>.</p>
+</div>
 <hr />
 <h2 id="option-1-home-assistant-marketplace-hacs-recommended-for-stable-releases">Option 1: Home Assistant Marketplace / HACS (Recommended for Stable Releases)<a class="headerlink" href="#option-1-home-assistant-marketplace-hacs-recommended-for-stable-releases" title="Permanent link">&para;</a></h2>
 <p><a href="https://my.home-assistant.io/redirect/marketplace_repository/?owner=OpenWebNet-HA&amp;repository=MyHOME&amp;category=integration"><img alt="Open your Home Assistant instance and open a repository in the Marketplace." src="https://my.home-assistant.io/badges/marketplace_repository.svg" /></a></p>

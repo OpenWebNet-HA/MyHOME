@@ -646,6 +646,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Supported Gateways">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#keeping-the-f460-with-home-assistant" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Keeping the F460 with Home Assistant
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2459,6 +2476,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Supported Gateways">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#keeping-the-f460-with-home-assistant" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Keeping the F460 with Home Assistant
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2558,7 +2592,7 @@
 <td>—</td>
 <td>—</td>
 <td>❌ Manual</td>
-<td>❌ <strong>Not supported over LAN</strong> — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (<code>BlockWho</code>, confirmed live on fw 2.0.18, #1080). Use <strong>F461</strong> instead (F460 &amp; F461 are mutually exclusive).</td>
+<td>❌ <strong>Not supported over LAN</strong> — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (<code>BlockWho</code>, confirmed live on fw 2.0.18, #1080). Replace with <strong>F461</strong> (mutually exclusive with F460) or keep F460 for Home + Control and connect HA via a coexisting gateway such as <strong>HOMETOUCH 3488</strong>.</td>
 </tr>
 <tr>
 <td><strong>F461</strong></td>
@@ -2574,7 +2608,7 @@
 <td>2 workers</td>
 <td>50 ms</td>
 <td>❌ Manual</td>
-<td>7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000)</td>
+<td>7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000; coexists on SCS with F460)</td>
 </tr>
 <tr>
 <td><strong>MH202</strong></td>
@@ -2654,8 +2688,18 @@
 
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
-<p><strong>BTicino F460 (<code>MyHOME Server</code>) is NOT supported over LAN</strong>: Per BTicino official documentation and developer support, the <strong>F460</strong> is exclusively for the <strong>Home + Control</strong> app and is incompatible with third-party OpenWebNet over LAN. Stock F460 firmware configures <code>cfg/openserver</code> with <code>BlockWho=0,1,2,9,4,14,15,18,22,29</code> for all non-localhost TCP clients (verified on emulated firmware <code>2.0.12</code> and confirmed live on physical firmware <code>2.0.18</code> in <a href="https://github.com/OpenWebNet-HA/MyHOME/issues/1080">#1080</a>). Even though TCP port <code>20000</code>, HMAC-SHA256 authentication, and gateway identification (<code>WHO=1013</code> <code>OBJECT_MODEL = 132</code>) succeed, all lighting, shutter, climate, energy, and audio requests are rejected with <code>*#*0##</code> (<code>NACK</code>) and omitted from the event stream. When MyHOME recognizes an F460 over LAN, it shows a setup warning and raises the <code>unsupported_gateway_remote_blocked</code> repair issue. For Home Assistant, replace it with a <strong>BTicino F461</strong> (third-party OpenWebNet server — per BTicino <code>ST-00002702</code>, <strong>F460 and F461 are mutually exclusive and cannot be used together on the same installation</strong>) or another supported OpenWebNet gateway.</p>
+<p><strong>BTicino F460 (<code>MyHOME Server</code>) is NOT supported over LAN</strong>: Per BTicino official documentation and developer support, the <strong>F460</strong> is exclusively for the <strong>Home + Control</strong> app and is incompatible with third-party OpenWebNet over LAN. Stock F460 firmware configures <code>cfg/openserver</code> with <code>BlockWho=0,1,2,9,4,14,15,18,22,29</code> for all non-localhost TCP clients (verified on emulated firmware <code>2.0.12</code> and confirmed live on physical firmware <code>2.0.18</code> in <a href="https://github.com/OpenWebNet-HA/MyHOME/issues/1080">#1080</a>). Even though TCP port <code>20000</code>, HMAC-SHA256 authentication, and gateway identification (<code>WHO=1013</code> <code>OBJECT_MODEL = 132</code>) succeed, all lighting, shutter, climate, energy, and audio requests are rejected with <code>*#*0##</code> (<code>NACK</code>) and omitted from the event stream. When MyHOME recognizes an F460 over LAN, it shows a setup warning and raises the <code>unsupported_gateway_remote_blocked</code> repair issue. For Home Assistant, replace it with a <strong>BTicino F461</strong> (third-party OpenWebNet server — per BTicino <code>ST-00002702</code>, <strong>F460 and F461 are mutually exclusive and cannot be used together on the same installation</strong>) or connect through another supported OpenWebNet gateway on the SCS bus (see below).</p>
 </div>
+<h3 id="keeping-the-f460-with-home-assistant">Keeping the F460 with Home Assistant<a class="headerlink" href="#keeping-the-f460-with-home-assistant" title="Permanent link">&para;</a></h3>
+<div class="admonition tip">
+<p class="admonition-title">Tip</p>
+<p>If your installation already includes a coexisting SCS OpenWebNet gateway — such as a <strong>HOMETOUCH <code>3488</code></strong> (Legrand <code>067259</code>), <code>F454</code>, <code>F455</code>, <code>F459</code>, or <code>MH202</code> — you can use that gateway for Home Assistant on port <code>20000</code> while leaving the <strong>F460</strong> in place for the official <strong>Home + Control</strong> app. Configure the MyHOME integration with that gateway's IP address and its own OpenWebNet password.</p>
+</div>
+<ul>
+<li><strong>SCS bus coexistence</strong>: Unlike the <code>F461</code> (which cannot be installed alongside an <code>F460</code> per <code>ST-00002702</code>), a coexisting SCS gateway such as the <strong>HOMETOUCH <code>3488</code> / <code>067259</code></strong>, <code>F454</code>, <code>F455</code>, <code>F459</code>, or <code>MH202</code> shares the same SCS bus with the <strong>F460</strong> — the official <strong>Home + Control</strong> app continues to work through the <code>F460</code>, while the MyHOME integration communicates locally with the coexisting gateway on TCP port <code>20000</code>.</li>
+<li><strong>Separate credentials &amp; Home + Control climate schedules</strong>: Configure MyHOME with the coexisting gateway's <strong>own</strong> OpenWebNet password (distinct from the <code>F460</code>'s password). Because the <code>F460</code> remains active on the plant, <strong>Home + Control</strong> continues to own weekly thermostat schedules and <em>"Manual until changed"</em> mode; local OpenWebNet setpoint writes act as overrides until the next scheduled transition (see <a href="../../configuration/climate/#home-control-weekly-schedules">Home + Control Weekly Schedules</a>).</li>
+<li><strong>Exposing Home Assistant entities on the bus</strong>: Connecting Home Assistant through a coexisting SCS gateway enables <a href="../../configuration/expose/">Expose to Bus</a> for bus clock sync (<code>WHO = 13</code>), unused physical wall switches, and <code>MyHOME_Suite</code>-programmed touchscreens (<code>067292</code>, <code>H4890</code>, <code>LN4890</code>). <em>(Because the <strong>HOMETOUCH <code>3488</code></strong> imports its home-automation objects from the paired <code>F460</code> rather than manually assigned <code>MyHOME_Suite</code> virtual addresses, unpopulated <code>WHO = 1</code> / <code>WHO = 2</code> tile control directly from a <code>3488</code> is currently unverified on physical hardware.)</em></li>
+</ul>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>Gateways with only <strong>1 concurrent command session</strong> (such as the MH200N, MH200, or MH201) are automatically tuned with command pacing (100–150 ms) to avoid queue flooding. Modern multi-session gateways (F454, F455, MyHomeServer1) use 20–50 ms pacing with worker pools (up to 4 workers).</p>
@@ -2832,7 +2876,7 @@
 <td style="text-align: left;"><strong>F460</strong> <em>(Unsupported over LAN)</em></td>
 <td style="text-align: left;">none</td>
 <td style="text-align: left;">none</td>
-<td style="text-align: left;">❌ <strong>Not supported over LAN</strong>: BTicino restricts F460 exclusively to Home + Control — stock <code>cfg/openserver</code> sets <code>BlockWho=0,1,2,9,4,14,15,18,22,29</code> on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN. Replace with <strong>F461</strong> (mutually exclusive with F460 per <code>ST-00002702</code>) or another supported OpenWebNet gateway.</td>
+<td style="text-align: left;">❌ <strong>Not supported over LAN</strong>: BTicino restricts F460 exclusively to Home + Control — stock <code>cfg/openserver</code> sets <code>BlockWho=0,1,2,9,4,14,15,18,22,29</code> on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN. Replace with <strong>F461</strong> (mutually exclusive with F460 per <code>ST-00002702</code>), or keep F460 for Home + Control and connect Home Assistant via a coexisting OpenWebNet gateway on the SCS bus such as a <strong>HOMETOUCH 3488</strong> (Legrand <code>067259</code>).</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>F461</strong></td>
