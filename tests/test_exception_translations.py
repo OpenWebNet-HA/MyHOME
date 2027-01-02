@@ -3,17 +3,26 @@ from __future__ import annotations
 
 import ast
 import gc
+import inspect
 import json
 import os
+import string
 import textwrap
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal, get_args, get_origin, get_type_hints
 
 import pytest
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, Unauthorized
 
 import tests.conftest as conftest_mod
-from custom_components.myhome.access_policy import AccessDenied
+from custom_components.myhome.access_policy import (
+    AccessController,
+    AccessDenied,
+    CancelReasonKey,
+    LocalizedText,
+)
 from custom_components.myhome.const import DOMAIN
 from custom_components.myhome.cover_calibration import CalibrationCutoff, CalibrationInterrupted
 from scripts.exception_translation_check import (
@@ -441,3 +450,266 @@ def test_runtime_conftest_guard_catches_myhome_violations_and_allows_core(_guard
         with pytest.raises(AssertionError, match=match):
             fn()
         _guard_myhome_exception_translations.clear()
+
+
+def _parse_common_placeholders(template: str) -> set[str]:
+    """Parse and strictly validate named str.format placeholders in a common template."""
+    placeholders: set[str] = set()
+    for _, field_name, format_spec, conversion in string.Formatter().parse(template):
+        if field_name is None:
+            continue
+        if not field_name.isidentifier():
+            raise ValueError(f"unsupported placeholder {{{field_name}}}")
+        if conversion not in (None, "s", "r", "a"):
+            raise ValueError(f"unsupported conversion !{conversion}")
+        if format_spec:
+            for _, nested_field, _, _ in string.Formatter().parse(format_spec):
+                if nested_field is not None:
+                    raise ValueError(f"dynamic format spec in placeholder {{{field_name}:{format_spec}}}")
+        placeholders.add(field_name)
+    try:
+        template.format(**dict.fromkeys(placeholders, "sample"))
+    except (KeyError, IndexError) as err:
+        raise ValueError(str(err)) from err
+    return placeholders
+
+
+def _audit_notification_localization(
+    root_dir: Path = ROOT_DIR,
+    *,
+    cancel_reason_keys: Sequence[object] = get_args(CancelReasonKey),
+) -> list[str]:
+    """Audit common notification key/locale parity, CancelReasonKey, AccessExecutionAborted, and raw notify calls."""
+    comp_dir = root_dir / COMPONENT_REL
+    strings_data = json.loads((comp_dir / "strings.json").read_text(encoding="utf-8"))
+    common_raw = strings_data.get("common") if isinstance(strings_data, dict) else None
+    common: dict[str, str] = common_raw if isinstance(common_raw, dict) else {}
+    access_common = {k: v for k, v in common.items() if k.startswith("access_notify_")}
+    referenced: set[str] = set()
+    errors: list[str] = []
+    expected_placeholders: dict[str, set[str]] = {}
+    if not isinstance(common_raw, dict):
+        errors.append("strings.json['common'] is not a mapping")
+    for key, tmpl in sorted(common.items()):
+        if not isinstance(tmpl, str) or not tmpl.strip():
+            errors.append(f"strings.json['common'][{key!r}] missing or empty")
+            continue
+        try:
+            expected_placeholders[key] = _parse_common_placeholders(tmpl)
+        except ValueError as err:
+            errors.append(f"strings.json['common'][{key!r}] malformed format template: {err}")
+    for locale in REQUIRED_LOCALES:
+        loc_path = comp_dir / "translations" / f"{locale}.json"
+        if not loc_path.is_file():
+            errors.append(f"translations/{locale}.json is missing")
+            continue
+        loc_data = json.loads(loc_path.read_text(encoding="utf-8"))
+        loc_common = loc_data.get("common") if isinstance(loc_data, dict) else None
+        if not isinstance(loc_common, dict):
+            errors.append(f"translations/{locale}.json missing top-level 'common' mapping")
+            continue
+        for key in sorted(common):
+            loc_val = loc_common.get(key)
+            if not isinstance(loc_val, str) or not loc_val.strip():
+                errors.append(f"translations/{locale}.json['common'][{key!r}] missing or empty")
+                continue
+            try:
+                got = _parse_common_placeholders(loc_val)
+            except ValueError as err:
+                errors.append(f"translations/{locale}.json['common'][{key!r}] malformed format template: {err}")
+                continue
+            if key in expected_placeholders and got != expected_placeholders[key]:
+                errors.append(
+                    f"translations/{locale}.json['common'][{key!r}] placeholders {sorted(got)} != {sorted(expected_placeholders[key])}"
+                )
+        if extra := sorted(set(loc_common) - set(common)):
+            errors.append(f"translations/{locale}.json['common'] has keys not in strings.json: {extra}")
+    if not cancel_reason_keys:
+        errors.append("CancelReasonKey has no Literal members")
+    for cancel_key in cancel_reason_keys:
+        if not isinstance(cancel_key, str) or not cancel_key.strip() or cancel_key not in common:
+            errors.append(f"CancelReasonKey member {cancel_key!r} missing from strings.json['common']")
+        elif cancel_key in expected_placeholders and (expected_ph := expected_placeholders[cancel_key]):
+            errors.append(f"CancelReasonKey member {cancel_key!r} expects placeholders {sorted(expected_ph)}")
+    for path in sorted(comp_dir.rglob("*.py")):
+        rel = path.relative_to(root_dir).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        cancel_alias_consts: set[int] = set()
+        if rel == f"{COMPONENT_REL}/access_policy.py":
+            for stmt in ast.walk(tree):
+                if (
+                    (isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "CancelReasonKey" for t in stmt.targets))
+                    or (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "CancelReasonKey")
+                    or (isinstance(stmt, ast.TypeAlias) and stmt.name.id == "CancelReasonKey")
+                ):
+                    cancel_alias_consts.update(id(n) for n in ast.walk(stmt) if isinstance(n, ast.Constant))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and id(node) not in cancel_alias_consts
+                and isinstance(node.value, str)
+                and node.value.startswith("access_notify_")
+            ):
+                referenced.add(node.value)
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if (isinstance(fn, ast.Name) and fn.id == "AccessExecutionAborted") or (isinstance(fn, ast.Attribute) and fn.attr == "AccessExecutionAborted"):
+                kws = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                rk, ph = kws.get("reason_key"), kws.get("placeholders")
+                if any(kw.arg is None for kw in node.keywords) or not (isinstance(rk, ast.Constant) and isinstance(rk.value, str) and rk.value in common):
+                    errors.append(f"{rel}:{node.lineno}: AccessExecutionAborted missing literal common reason_key")
+                    continue
+                if ph is None or (isinstance(ph, ast.Constant) and ph.value is None):
+                    ph_keys: set[str] | None = set()
+                elif isinstance(ph, ast.Dict) and all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in ph.keys):
+                    ph_keys = {k.value for k in ph.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+                else:
+                    ph_keys = None
+                if rk.value in expected_placeholders and ph_keys != (expected_ph := expected_placeholders[rk.value]):
+                    errors.append(f"{rel}:{node.lineno}: AccessExecutionAborted({rk.value!r}) placeholders {ph_keys} != {expected_ph}")
+            elif isinstance(fn, ast.Attribute) and fn.attr == "async_call" and ((isinstance(fn.value, ast.Attribute) and fn.value.attr == "services") or (isinstance(fn.value, ast.Name) and fn.value.id == "services")):
+                dom = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "domain"), None)
+                if isinstance(dom, ast.Constant) and dom.value in {"notify", "persistent_notification"}:
+                    errors.append(f"{rel}:{node.lineno}: raw services.async_call({dom.value!r}, ...) outside localized _notify")
+            elif isinstance(fn, ast.Attribute) and fn.attr == "async_create" and isinstance(fn.value, ast.Name) and fn.value.id == "persistent_notification":
+                errors.append(f"{rel}:{node.lineno}: raw persistent_notification.async_create(...) call")
+    if missing := sorted(referenced - set(access_common)):
+        errors.append(f"access_notify_* literals missing from strings.json['common']: {missing}")
+    if orphaned := sorted(set(access_common) - referenced):
+        errors.append(f"orphaned access_notify_* keys in strings.json['common']: {orphaned}")
+    return errors
+
+
+def test_notification_localization_parity_and_surface() -> None:
+    """Common notification keys, locale placeholders, CancelReasonKey typing, abort calls, and notify surfaces stay localized."""
+    assert _audit_notification_localization(ROOT_DIR) == []
+    assert get_origin(CancelReasonKey) is Literal
+    for method in (AccessController.cancel, AccessController._cancel_and_notify):
+        param = inspect.signature(method).parameters["reason_key"]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY
+        assert param.default is inspect.Parameter.empty
+        assert get_type_hints(method)["reason_key"] == CancelReasonKey
+    for notify_method in (AccessController._call_notify, AccessController._notify, AccessController._notify_all):
+        assert get_type_hints(notify_method)["message"] is LocalizedText
+
+
+def test_notification_localization_audit_guards(tmp_path: Path) -> None:
+    """Notification audit enforces format syntax, locale placeholders, scoped orphans, and CancelReasonKey parity."""
+    assert _parse_common_placeholders("Plain text") == set()
+    assert _parse_common_placeholders("Shared {value} ({{ok}}) {name!s:>5}") == {"value", "name"}
+
+    comp = tmp_path / "custom_components" / "myhome"
+    trans = comp / "translations"
+    trans.mkdir(parents=True)
+    common = {
+        "access_notify_cancel_reason_stop": "stop requested",
+        "access_notify_executed": "{name}: {action}",
+        "other_feature_label": "Shared {value} ({{ok}})",
+    }
+
+    def _write_catalogs(base: dict[str, str], overrides: dict[str, dict[str, str]] | None = None) -> None:
+        (comp / "strings.json").write_text(json.dumps({"common": base}), encoding="utf-8")
+        for loc in REQUIRED_LOCALES:
+            data = overrides[loc] if overrides and loc in overrides else dict(base)
+            (trans / f"{loc}.json").write_text(json.dumps({"common": data}), encoding="utf-8")
+
+    _write_catalogs(common)
+    access_policy_src = textwrap.dedent("""
+        from typing import Literal
+        CancelReasonKey = Literal["access_notify_cancel_reason_stop"]
+        def ok(self, task):
+            task.cancel()
+            task.cancel("shutting down")
+            self.cancel("stop requested", reason_key="access_notify_cancel_reason_stop")
+            return "access_notify_executed"
+    """)
+    (comp / "access_policy.py").write_text(access_policy_src, encoding="utf-8")
+    valid_cancel_keys = ("access_notify_cancel_reason_stop",)
+    # Non-access_notify_ keys, escaped braces, and asyncio.Task.cancel("msg") pass cleanly
+    assert _audit_notification_localization(tmp_path, cancel_reason_keys=valid_cancel_keys) == []
+
+    # Per-locale placeholder mismatch and extra key in translations/fr.json are caught
+    _write_catalogs(
+        common,
+        {"fr": {**common, "access_notify_executed": "{name}: {wrong}", "stray_key": "extra"}},
+    )
+    errs = _audit_notification_localization(tmp_path, cancel_reason_keys=valid_cancel_keys)
+    assert any("translations/fr.json['common']['access_notify_executed'] placeholders" in e for e in errs)
+    assert any("translations/fr.json['common'] has keys not in strings.json: ['stray_key']" in e for e in errs)
+
+    # Malformed format syntax (unmatched braces, positional {}/{0}, non-identifier/dotted/indexed/spaced,
+    # invalid conversion/spec, dynamic nested format spec) is caught in both locale files and strings.json
+    for bad_tmpl, match in (
+        ("{name}: {action} {", r"Single '\{'|expected '\}'"),
+        ("{name}: {action} }", r"Single '\}'"),
+        ("{name}: {action} {}", r"unsupported placeholder \{\}"),
+        ("{name}: {action} {0}", r"unsupported placeholder \{0\}"),
+        ("{name.upper}: {action}", r"unsupported placeholder \{name\.upper\}"),
+        ("{name[0]}: {action}", r"unsupported placeholder \{name\[0\]\}"),
+        ("{ name }: {action}", r"unsupported placeholder \{ name \}"),
+        ("{name!z}: {action}", r"unsupported conversion !z"),
+        ("{name: bad_spec}: {action}", r"Invalid format specifier"),
+        ("{name:d}: {action}", r"Unknown format code 'd'"),
+        ("{name:{name}}: {action}", r"dynamic format spec"),
+        ("{name:{fill}>5}: {action}", r"dynamic format spec"),
+        ("{name:{{}: {action}", r"Single '\{'|expected '\}'|unmatched"),
+        ("{name:{{}}}: {action}", r"Invalid format specifier"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _parse_common_placeholders(bad_tmpl)
+        _write_catalogs(common, {"fr": {**common, "access_notify_executed": bad_tmpl}})
+        errs = _audit_notification_localization(tmp_path, cancel_reason_keys=valid_cancel_keys)
+        assert any(
+            "translations/fr.json['common']['access_notify_executed'] malformed format template" in e for e in errs
+        ), f"Expected malformed format error for {bad_tmpl!r}, got {errs}"
+
+    _write_catalogs({**common, "access_notify_executed": "{name}: {}"}, {"fr": dict(common)})
+    assert any(
+        "strings.json['common']['access_notify_executed'] malformed format template" in e
+        for e in _audit_notification_localization(tmp_path, cancel_reason_keys=valid_cancel_keys)
+    )
+
+    # Orphaned access_notify_* key is caught while non-access_notify_ common keys remain allowed,
+    # including a dead member left in CancelReasonKey = Literal[...] with no runtime caller
+    _write_catalogs({**common, "access_notify_unused": "unused"})
+    assert any(
+        "orphaned access_notify_* keys" in e and "access_notify_unused" in e
+        for e in _audit_notification_localization(tmp_path, cancel_reason_keys=valid_cancel_keys)
+    )
+    (comp / "access_policy.py").write_text(
+        access_policy_src.replace(
+            'Literal["access_notify_cancel_reason_stop"]',
+            'Literal["access_notify_cancel_reason_stop", "access_notify_unused"]',
+        ),
+        encoding="utf-8",
+    )
+    assert any(
+        "orphaned access_notify_* keys" in e and "access_notify_unused" in e
+        for e in _audit_notification_localization(
+            tmp_path,
+            cancel_reason_keys=("access_notify_cancel_reason_stop", "access_notify_unused"),
+        )
+    )
+    (comp / "access_policy.py").write_text(access_policy_src, encoding="utf-8")
+    (comp / "strings.json").write_text(json.dumps({}), encoding="utf-8")
+    assert any(
+        "strings.json['common'] is not a mapping" in e
+        for e in _audit_notification_localization(tmp_path, cancel_reason_keys=valid_cancel_keys)
+    )
+    _write_catalogs(common)
+
+    # CancelReasonKey parity: empty, missing/non-str/blank, and placeholdered members are caught
+    assert any(
+        "CancelReasonKey has no Literal members" in e
+        for e in _audit_notification_localization(tmp_path, cancel_reason_keys=())
+    )
+    for bad_key in ("access_notify_missing", "", "   ", 123, True, None):
+        assert any(
+            f"CancelReasonKey member {bad_key!r} missing from strings.json['common']" in e
+            for e in _audit_notification_localization(tmp_path, cancel_reason_keys=(bad_key,))
+        )
+    assert any(
+        "CancelReasonKey member 'access_notify_executed' expects placeholders ['action', 'name']" in e
+        for e in _audit_notification_localization(tmp_path, cancel_reason_keys=("access_notify_executed",))
+    )

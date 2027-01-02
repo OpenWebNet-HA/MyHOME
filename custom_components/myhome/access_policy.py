@@ -33,7 +33,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal, NewType
 
 from homeassistant.const import (
     STATE_HOME,
@@ -43,6 +43,7 @@ from homeassistant.const import (
 from homeassistant.core import CALLBACK_TYPE, Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -65,6 +66,14 @@ from .const import (
 EVENT_NOTIFICATION_ACTION = "mobile_app_notification_action"
 ACTION_PREFIX = "MYHOME_ACCESS_"
 NOTIFICATION_GROUP = "myhome_access"
+
+LocalizedText = NewType("LocalizedText", str)
+_CLEAR_NOTIFICATION = LocalizedText("clear_notification")
+CancelReasonKey = Literal[
+    "access_notify_cancel_reason_stop",
+    "access_notify_cancel_reason_user",
+    "access_notify_cancel_reason_wall_button",
+]
 
 DEFAULT_SAFETY_CHECK_DAYS = 31
 DEFAULT_PREWARN_SECONDS = 5.0
@@ -130,6 +139,17 @@ class AccessDenied(ServiceValidationError):
 
 class AccessExecutionAborted(Exception):
     """An approved access execution was aborted in the background after approval."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_key: str | None = None,
+        placeholders: Mapping[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason_key = reason_key
+        self.placeholders = placeholders
 
 
 @dataclass(frozen=True)
@@ -363,7 +383,7 @@ class AccessController:
         True when the gateway confirmed it, an error when it did not, and no second pulse
         or approval either way.
         """
-        if self.cancel("stop requested"):
+        if self.cancel("stop requested", reason_key="access_notify_cancel_reason_stop"):
             return True
         if (outcome := self._pulse_outcome) is not None:
             # The approved pulse is with the gateway and can neither be cancelled nor,
@@ -404,7 +424,13 @@ class AccessController:
         self._cancel_watchdog()
         LOGGER.info("%s: stopped while moving", self._name)
         self._settle()
-        self._spawn(self._notify_all(f"{self._name}: stopped"))
+        self._spawn(
+            self._notify_all_key(
+                "access_notify_stopped",
+                f"{self._name}: stopped",
+                {"name": self._name},
+            )
+        )
         return True
 
     def _supervising(self) -> bool:
@@ -427,13 +453,13 @@ class AccessController:
         self._settle()
 
     @callback
-    def cancel(self, reason: str) -> bool:
+    def cancel(self, reason: str, *, reason_key: CancelReasonKey) -> bool:
         """Cancel a pending request or a running pre-warning. Returns True if something was cancelled."""
         if self.phase is Phase.PENDING and self._pending is not None:
             pending = self._pending
             self._clear_pending()
             self._settle()
-            self._spawn(self._cancel_and_notify(pending.notify_service, f"{self._name}: request cancelled ({reason})"))
+            self._spawn(self._cancel_and_notify(pending.notify_service, reason, reason_key=reason_key))
             return True
         if self.phase in (Phase.PENDING, Phase.PREWARNING) and self._cancel_event is not None:
             self._cancel_event.set()
@@ -465,7 +491,7 @@ class AccessController:
         user_id = context.user_id if context is not None else None
         if user_id is not None:
             self._check_user(user_id)
-        if not self.cancel("cancelled by user"):
+        if not self.cancel("cancelled by user", reason_key="access_notify_cancel_reason_user"):
             raise AccessDenied(
                 f"{self._name}: nothing to cancel",
                 translation_domain=DOMAIN,
@@ -644,38 +670,152 @@ class AccessController:
     def _tag(self) -> str:
         return f"{NOTIFICATION_GROUP}_{self._entity_id() or self._name}"
 
-    def _describe(self, pending: PendingRequest) -> str:
-        if pending.effect is Effect.OPEN:
-            return "open"
-        if self._state_sensor is None:
-            return "pulse (direction unknown: it can close)"
-        return "stop" if pending.intent is Intent.STOP else "close"
+    async def _async_translations(self, category: str) -> Mapping[str, str]:
+        """Return localized ``category`` strings for ``hass.config.language``, or empty mapping."""
+        if self.hass is None:
+            return {}
+        language = self.hass.config.language or "en"
+        try:
+            return await async_get_translations(self.hass, language, category, (DOMAIN,))
+        except Exception:  # noqa: BLE001 - notification rendering must never fail on i18n lookup
+            return {}
 
-    async def _user_name(self, user_id: str) -> str:
+    @staticmethod
+    def _format_translation(
+        translations: Mapping[str, str],
+        full_key: str,
+        fallback: str,
+        placeholders: Mapping[str, Any] | None = None,
+    ) -> LocalizedText:
+        """Render ``full_key`` from ``translations`` with ``placeholders``, falling back to ``fallback``."""
+        template = translations.get(full_key)
+        if not template:
+            return LocalizedText(fallback)
+        try:
+            return LocalizedText(template.format(**(placeholders or {})))
+        except (KeyError, ValueError, IndexError):
+            return LocalizedText(fallback)
+
+    @classmethod
+    def _common(
+        cls,
+        translations: Mapping[str, str],
+        key: str,
+        fallback: str,
+        placeholders: Mapping[str, Any] | None = None,
+    ) -> LocalizedText:
+        """Render a ``common`` key from pre-loaded translations, falling back to ``fallback``."""
+        return cls._format_translation(
+            translations,
+            f"component.{DOMAIN}.common.{key}",
+            fallback,
+            placeholders,
+        )
+
+    async def _async_render_common(
+        self,
+        key: str,
+        fallback: str,
+        placeholders: Mapping[str, Any] | None = None,
+    ) -> LocalizedText:
+        """Render a ``common`` notification string in ``hass.config.language``."""
+        return self._common(await self._async_translations("common"), key, fallback, placeholders)
+
+    async def _async_format_error(self, err: Exception) -> LocalizedText:
+        """Render ``err`` in ``hass.config.language`` when translated, else ``str(err)``."""
+        fallback = str(err)
+        if isinstance(err, HomeAssistantError) and err.translation_domain == DOMAIN and err.translation_key:
+            translations = await self._async_translations("exceptions")
+            return self._format_translation(
+                translations,
+                f"component.{DOMAIN}.exceptions.{err.translation_key}.message",
+                fallback,
+                err.translation_placeholders,
+            )
+        if isinstance(err, AccessExecutionAborted) and err.reason_key:
+            return await self._async_render_common(err.reason_key, fallback, err.placeholders)
+        return LocalizedText(fallback)
+
+    def _describe_key(self, pending: PendingRequest) -> tuple[str, str]:
+        if pending.effect is Effect.OPEN:
+            return "access_notify_action_open", "open"
+        if self._state_sensor is None:
+            return "access_notify_action_pulse_unknown", "pulse (direction unknown: it can close)"
+        if pending.intent is Intent.STOP:
+            return "access_notify_action_stop", "stop"
+        return "access_notify_action_close", "close"
+
+    def _describe(self, pending: PendingRequest) -> str:
+        return self._describe_key(pending)[1]
+
+    def _describe_localized(
+        self, pending: PendingRequest, translations: Mapping[str, str]
+    ) -> LocalizedText:
+        key, fallback = self._describe_key(pending)
+        return self._common(translations, key, fallback)
+
+    async def _user_name(
+        self,
+        user_id: str,
+        translations: Mapping[str, str] | None = None,
+    ) -> str:
         hass = self._require_hass()
         user = await hass.auth.async_get_user(user_id)
-        return user.name if user is not None and user.name else "unknown user"
+        if user is not None and user.name:
+            return user.name
+        if translations is not None:
+            return self._common(translations, "access_notify_unknown_user", "unknown user")
+        return await self._async_render_common("access_notify_unknown_user", "unknown user")
 
     async def _notify_approval(self, pending: PendingRequest) -> None:
         approve, deny = self._action_ids(pending)
-        what = self._describe(pending)
+        tr = await self._async_translations("common")
+        what = self._describe_localized(pending, tr)
         closing = pending.effect is Effect.MAY_CLOSE
+        approve_title: LocalizedText = (
+            self._common(tr, "access_notify_approve_area_clear", f"Area clear - {what}", {"action": what})
+            if closing
+            else self._common(tr, "access_notify_approve_open", what.capitalize())
+        )
         approve_action: dict[str, Any] = {
             "action": approve,
-            "title": "Area clear - " + what if closing else what.capitalize(),
+            "title": approve_title,
             "authenticationRequired": True,
             "destructive": closing,
         }
         if self.config.pin_code is not None:
+            pin_placeholder: LocalizedText = self._common(tr, "access_notify_pin_placeholder", "PIN")
             approve_action.update(
-                {"behavior": "textInput", "textInputButtonTitle": approve_action["title"], "textInputPlaceholder": "PIN"}
+                {
+                    "behavior": "textInput",
+                    "textInputButtonTitle": approve_title,
+                    "textInputPlaceholder": pin_placeholder,
+                }
             )
-        message = f"{await self._user_name(pending.user_id)} asks to {what} {self._name}."
-        if closing:
-            message += " Approve only if the door area is clear."
-        message += f" Expires in {int(self.config.approval_timeout)} s."
+        user = await self._user_name(pending.user_id, tr)
+        timeout = str(int(self.config.approval_timeout))
+        msg_placeholders = {"user": user, "action": what, "name": self._name, "timeout": timeout}
+        message: LocalizedText = (
+            self._common(
+                tr,
+                "access_notify_approval_message_closing",
+                f"{user} asks to {what} {self._name}. Approve only if the door area is clear. Expires in {timeout} s.",
+                msg_placeholders,
+            )
+            if closing
+            else self._common(
+                tr,
+                "access_notify_approval_message",
+                f"{user} asks to {what} {self._name}. Expires in {timeout} s.",
+                msg_placeholders,
+            )
+        )
+        cancel_title: LocalizedText = self._common(tr, "access_notify_cancel_button", "Cancel")
+        title: LocalizedText = self._common(
+            tr, "access_notify_approval_title", f"{self._name}: approve {what}?", {"name": self._name, "action": what}
+        )
         data: dict[str, Any] = {
-            "actions": [approve_action, {"action": deny, "title": "Cancel"}],
+            "actions": [approve_action, {"action": deny, "title": cancel_title}],
             "tag": self._tag(),
             "group": NOTIFICATION_GROUP,
             "ttl": 0,
@@ -684,34 +824,75 @@ class AccessController:
         }
         if self.config.camera is not None:
             data["image"] = f"/api/camera_proxy/{self.config.camera}"
-        await self._call_notify(
-            pending.notify_service, {"title": f"{self._name}: approve {what}?", "message": message, "data": data}
-        )
+        await self._call_notify(pending.notify_service, message, title=title, data=data)
 
-    async def _call_notify(self, service: str, payload: dict[str, Any]) -> None:
+    async def _call_notify(
+        self,
+        service: str,
+        message: LocalizedText,
+        *,
+        title: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
         hass = self._require_hass()
         domain, _, name = service.partition(".")
+        payload: dict[str, Any] = {"message": message}
+        if title is not None:
+            payload["title"] = title
+        if data is not None:
+            payload["data"] = data
         await hass.services.async_call(domain, name, payload, blocking=True)
 
-    async def _notify(self, service: str, message: str) -> None:
+    async def _notify(self, service: str, message: LocalizedText) -> None:
         """Best-effort status message; a failing notifier never changes the outcome."""
         try:
-            await self._call_notify(service, {"title": self._name, "message": message})
+            await self._call_notify(service, message, title=self._name)
         except Exception as err:  # noqa: BLE001 - status messages are best effort
             LOGGER.warning("%s: could not send status notification: %s", self._name, err)
 
-    async def _notify_all(self, message: str) -> None:
+    async def _notify_key(
+        self,
+        service: str,
+        key: str,
+        fallback: str,
+        placeholders: Mapping[str, Any] | None = None,
+    ) -> None:
+        await self._notify(service, await self._async_render_common(key, fallback, placeholders))
+
+    async def _notify_all(self, message: LocalizedText) -> None:
         for service in sorted(set(self.config.approvers.values())):
             await self._notify(service, message)
 
+    async def _notify_all_key(
+        self,
+        key: str,
+        fallback: str,
+        placeholders: Mapping[str, Any] | None = None,
+    ) -> None:
+        await self._notify_all(await self._async_render_common(key, fallback, placeholders))
+
     async def _clear_notification(self, service: str) -> None:
         try:
-            await self._call_notify(service, {"message": "clear_notification", "data": {"tag": self._tag()}})
+            await self._call_notify(service, _CLEAR_NOTIFICATION, data={"tag": self._tag()})
         except Exception as err:  # noqa: BLE001 - clearing is cosmetic
             LOGGER.debug("%s: could not clear notification: %s", self._name, err)
 
-    async def _cancel_and_notify(self, service: str, message: str) -> None:
+    async def _cancel_and_notify(
+        self,
+        service: str,
+        reason: str,
+        *,
+        reason_key: CancelReasonKey,
+    ) -> None:
         await self._clear_notification(service)
+        tr = await self._async_translations("common")
+        localized_reason = self._common(tr, reason_key, reason)
+        message: LocalizedText = self._common(
+            tr,
+            "access_notify_request_cancelled",
+            f"{self._name}: request cancelled ({localized_reason})",
+            {"name": self._name, "reason": localized_reason},
+        )
         await self._notify(service, message)
 
     @callback
@@ -756,13 +937,27 @@ class AccessController:
                 # ignores `behavior: textInput`): nothing was guessed, so it is no failed
                 # attempt and cannot lock the approver out. Nothing moves either way.
                 self._settle()
-                self._spawn(self._notify(pending.notify_service, f"{self._name}: no PIN received, nothing moved"))
+                self._spawn(
+                    self._notify_key(
+                        pending.notify_service,
+                        "access_notify_no_pin",
+                        f"{self._name}: no PIN received, nothing moved",
+                        {"name": self._name},
+                    )
+                )
                 LOGGER.warning("%s: approval carried no PIN text; the notification app did not offer text input", self._name)
                 return
             if not _same(str(reply), self.config.pin_code):
                 self._register_failed_pin(pending.user_id)
                 self._settle()
-                self._spawn(self._notify(pending.notify_service, f"{self._name}: wrong PIN, nothing moved"))
+                self._spawn(
+                    self._notify_key(
+                        pending.notify_service,
+                        "access_notify_wrong_pin",
+                        f"{self._name}: wrong PIN, nothing moved",
+                        {"name": self._name},
+                    )
+                )
                 return
             self._failed_pins.pop(pending.user_id, None)
         cancel_event = asyncio.Event()
@@ -807,11 +1002,19 @@ class AccessController:
         3-30 s in ``validate.access_schema``).
         """
         if not approved and time.monotonic() - pending.created > self.config.approval_timeout:
-            raise AccessExecutionAborted(f"{self._name}: the approval arrived too late")
+            raise AccessExecutionAborted(
+                f"{self._name}: the approval arrived too late",
+                reason_key="access_notify_abort_approval_expired",
+                placeholders={"name": self._name},
+            )
         self._check_user(pending.user_id)
         effect = classify(pending.intent, self._state_sensor, self._sensor_state())
         if effect is not pending.effect:
-            raise AccessExecutionAborted(f"{self._name}: the door state changed since the request")
+            raise AccessExecutionAborted(
+                f"{self._name}: the door state changed since the request",
+                reason_key="access_notify_abort_door_state_changed",
+                placeholders={"name": self._name},
+            )
         if effect is Effect.MAY_CLOSE:
             self._check_close_allowed(self._is_home(pending.user_id))
 
@@ -826,14 +1029,22 @@ class AccessController:
         try:
             user = await self._user_name(pending.user_id)
             if cancel_event.is_set():
-                raise AccessExecutionAborted(f"{self._name}: cancelled before execution")
+                raise AccessExecutionAborted(
+                    f"{self._name}: cancelled before execution",
+                    reason_key="access_notify_abort_cancelled_before_execution",
+                    placeholders={"name": self._name},
+                )
             what = self._describe(pending)
             self._revalidate(pending)
             if pending.effect is Effect.MAY_CLOSE:
                 self.phase = Phase.PREWARNING
                 self._publish()
                 if await self._prewarn(cancel_event):
-                    raise AccessExecutionAborted(f"{self._name}: cancelled during the warning")
+                    raise AccessExecutionAborted(
+                        f"{self._name}: cancelled during the warning",
+                        reason_key="access_notify_abort_cancelled_during_warning",
+                        placeholders={"name": self._name},
+                    )
                 self._revalidate(pending, approved=True)
             self._cancel_event = None
             self._pulse_sent = PulseOutcome.NOT_SENT
@@ -850,7 +1061,9 @@ class AccessController:
                 raise AccessExecutionAborted(
                     f"{self._name}: the pulse was not sent "
                     "(too soon after the previous one, the relay could not be released, "
-                    "or the command session was unavailable)"
+                    "or the command session was unavailable)",
+                    reason_key="access_notify_abort_pulse_not_sent",
+                    placeholders={"name": self._name},
                 )
             confirmed = self._pulse_sent is PulseOutcome.CONFIRMED
             if confirmed:
@@ -869,26 +1082,54 @@ class AccessController:
             # notifier must not delay that.
             unverifiable = self._start_watchdog(pending, confirmed=confirmed)
             handed_over = True
+            tr = await self._async_translations("common")
+            localized_what = self._describe_localized(pending, tr)
+            exec_placeholders = {"name": self._name, "action": localized_what, "user": user}
             if confirmed:
-                await self._notify_all(f"{self._name}: {what} by {user}")
-            else:
-                await self._notify_all(
-                    f"{self._name}: {what} by {user}: the gateway did not confirm the pulse. "
-                    "The door may or may not have moved: check it."
+                message = self._common(
+                    tr, "access_notify_executed", f"{self._name}: {localized_what} by {user}", exec_placeholders
                 )
-            if unverifiable is not None:
-                await self._notify_all(unverifiable)
+            else:
+                message = self._common(
+                    tr,
+                    "access_notify_unconfirmed",
+                    f"{self._name}: {localized_what} by {user}: the gateway did not confirm the pulse. "
+                    "The door may or may not have moved: check it.",
+                    exec_placeholders,
+                )
+            await self._notify_all(message)
+            if unverifiable:
+                await self._notify_all(
+                    self._common(
+                        tr,
+                        "access_notify_unverifiable",
+                        f"{self._name}: the result cannot be verified (no state sensor)",
+                        {"name": self._name},
+                    )
+                )
         except (AccessDenied, AccessExecutionAborted) as err:
             self._settle()
             handed_over = True
-            await self._notify(pending.notify_service, f"Not executed: {err}")
+            reason = await self._async_format_error(err)
+            await self._notify_key(
+                pending.notify_service,
+                "access_notify_not_executed",
+                f"Not executed: {reason}",
+                {"reason": reason},
+            )
             return
         except Exception as err:
             LOGGER.exception("%s: unexpected error during execution: %s", self._name, err)
             self._cancel_watchdog()
             self._settle()
             handed_over = True
-            await self._notify(pending.notify_service, f"Execution failed: {err}")
+            error = await self._async_format_error(err)
+            await self._notify_key(
+                pending.notify_service,
+                "access_notify_execution_failed",
+                f"Execution failed: {error}",
+                {"error": error},
+            )
             return
         finally:
             if self._cancel_event is cancel_event:
@@ -940,8 +1181,8 @@ class AccessController:
         except Exception as err:  # noqa: BLE001 - the warning light is a courtesy, not a safety function
             LOGGER.warning("%s: warning light %s failed: %s", self._name, entity_id, err)
 
-    def _start_watchdog(self, pending: PendingRequest, *, confirmed: bool = True) -> str | None:
-        """Supervise the movement just started; return a message when it cannot be verified.
+    def _start_watchdog(self, pending: PendingRequest, *, confirmed: bool = True) -> bool:
+        """Supervise the movement just started; return True when it cannot be verified.
 
         ``confirmed`` False: the gateway did not confirm the pulse. The door is watched
         all the same, but a door that then stays where it was is reported, not latched as
@@ -950,10 +1191,10 @@ class AccessController:
         hass = self._require_hass()
         if self._state_sensor is None:
             self._settle()
-            return f"{self._name}: the result cannot be verified (no state sensor)"
+            return True
         if pending.intent is Intent.STOP:
             self._settle()
-            return None
+            return False
         expected = STATE_ON if pending.effect is Effect.OPEN else STATE_OFF
         self._expected_sensor_state = expected
         timeout = self.config.watchdog_margin
@@ -971,26 +1212,38 @@ class AccessController:
                 return
             if pending.effect is Effect.OPEN:
                 self._settle()
-                self._spawn(self._notify_all(f"{self._name}: did not start opening"))
+                self._spawn(
+                    self._notify_all_key(
+                        "access_notify_did_not_open",
+                        f"{self._name}: did not start opening",
+                        {"name": self._name},
+                    )
+                )
                 return
             if not confirmed:
                 self._settle()
                 self._spawn(
-                    self._notify_all(f"{self._name}: did not close; the gateway had not confirmed the pulse")
+                    self._notify_all_key(
+                        "access_notify_did_not_close_unconfirmed",
+                        f"{self._name}: did not close; the gateway had not confirmed the pulse",
+                        {"name": self._name},
+                    )
                 )
                 return
             self.fault_reason = "did not close: possible obstacle or reversal"
             self._settle()
             LOGGER.error("%s: %s", self._name, self.fault_reason)
             self._spawn(
-                self._notify_all(
+                self._notify_all_key(
+                    "access_notify_watchdog_alarm",
                     f"ALARM {self._name}: {self.fault_reason}. Closing from Home Assistant is blocked "
-                    "until the fault is acknowledged on site."
+                    "until the fault is acknowledged on site.",
+                    {"name": self._name},
                 )
             )
 
         self._unsub_watchdog = async_call_later(hass, timeout, _expired)
-        return None
+        return False
 
     def _cancel_watchdog(self) -> None:
         self._expected_sensor_state = None

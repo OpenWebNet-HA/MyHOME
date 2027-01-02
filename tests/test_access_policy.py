@@ -21,6 +21,7 @@ from custom_components.myhome.access_policy import (
     AccessExecutionAborted,
     Effect,
     Intent,
+    LocalizedText,
     PendingRequest,
     Phase,
     PulseOutcome,
@@ -32,6 +33,32 @@ from custom_components.myhome.validate import cover_schema
 
 SENSOR = "binary_sensor.garage_contact"
 NOTIFY = "notify.mobile_app_parent"
+
+
+def _allow_translation_fallback(func):
+    func._allow_translation_fallback = True
+    return func
+
+
+@pytest.fixture(autouse=True)
+def _strict_common_translations(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail loudly when AccessController._common falls back despite loaded translations."""
+    if getattr(request.function, "_allow_translation_fallback", False):
+        return
+    orig = AccessController._common.__func__
+
+    def _guarded(cls, translations, key, fallback, placeholders=None):
+        if translations:
+            full_key = f"component.{DOMAIN}.common.{key}"
+            if not (template := translations.get(full_key)):
+                raise AssertionError(f"Missing translation key {full_key!r}")
+            try:
+                template.format(**(placeholders or {}))
+            except (KeyError, ValueError, IndexError) as err:
+                raise AssertionError(f"Malformed translation {full_key!r}: {err}") from err
+        return orig(cls, translations, key, fallback, placeholders)
+
+    monkeypatch.setattr(AccessController, "_common", classmethod(_guarded))
 
 
 async def _user(hass: HomeAssistant, name: str, home: bool | None = True):
@@ -637,7 +664,7 @@ async def test_cancel_pending_and_nothing_to_cancel(hass: HomeAssistant):
     assert err.value.translation_placeholders == {"name": "Garage 1"}
     hass.states.async_set(SENSOR, STATE_OFF)
     await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
-    assert h.ctrl.cancel("wall button pressed") is True
+    assert h.ctrl.cancel("wall button pressed", reason_key="access_notify_cancel_reason_wall_button") is True
     await hass.async_block_till_done()
     assert h.ctrl.phase is Phase.IDLE
     assert "request cancelled (wall button pressed)" in calls[-1].data["message"]
@@ -685,7 +712,7 @@ async def test_best_effort_notifications_never_raise(hass: HomeAssistant):
     hass.states.async_set(SENSOR, STATE_OFF)
     await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
     hass.services.async_remove("notify", "mobile_app_parent")
-    await h.ctrl._notify(NOTIFY, "hello")
+    await h.ctrl._notify(NOTIFY, LocalizedText("hello"))
     _fire(hass, 61)  # expiry tries to clear the notification
     await hass.async_block_till_done()
     assert h.ctrl.phase is Phase.IDLE
@@ -1058,7 +1085,7 @@ async def test_cancel_while_the_warning_light_is_restored_sends_no_pulse(hass: H
         await asyncio.wait_for(restoring.wait(), 2)
         assert h.ctrl.phase is Phase.PREWARNING and h.pulses == []
 
-        assert h.ctrl.cancel("wall button pressed") is True
+        assert h.ctrl.cancel("wall button pressed", reason_key="access_notify_cancel_reason_wall_button") is True
         await h.ctrl.async_request(Intent.STOP, Context(user_id=None))  # a stop there is a cancel too
         release.set()
         await _wait_phase(h.ctrl, Phase.IDLE)
@@ -1212,12 +1239,12 @@ async def test_execute_internal_aborts_notify_requester(hass: HomeAssistant):
     calls = async_mock_service(hass, "notify", "mobile_app_parent")
     hass.states.async_set(SENSOR, STATE_OFF)
 
-    raised: list[str] = []
+    raised: list[tuple[str, str | None]] = []
 
     class _CapturingAbort(AccessExecutionAborted):
-        def __init__(self, msg: str):
-            super().__init__(msg)
-            raised.append(msg)
+        def __init__(self, msg: str, **kwargs):
+            super().__init__(msg, **kwargs)
+            raised.append((msg, self.reason_key))
 
     with patch("custom_components.myhome.access_policy.AccessExecutionAborted", _CapturingAbort):
         # 1. Cancelled before execution
@@ -1268,10 +1295,390 @@ async def test_execute_internal_aborts_notify_requester(hass: HomeAssistant):
         await h3.ctrl._async_execute(p3, asyncio.Event())
 
     assert len(raised) == 3
-    assert "cancelled before execution" in raised[0]
-    assert "cancelled during the warning" in raised[1]
-    assert "the pulse was not sent" in raised[2]
+    assert "cancelled before execution" in raised[0][0]
+    assert raised[0][1] == "access_notify_abort_cancelled_before_execution"
+    assert "cancelled during the warning" in raised[1][0]
+    assert raised[1][1] == "access_notify_abort_cancelled_during_warning"
+    assert "the pulse was not sent" in raised[2][0]
+    assert raised[2][1] == "access_notify_abort_pulse_not_sent"
     assert sum("Not executed:" in c.data.get("message", "") for c in calls) == 3
     await h1.ctrl.async_shutdown()
     await h2.ctrl.async_shutdown()
     await h3.ctrl.async_shutdown()
+
+
+# ── Notification localization (en / fr / it / nl) & fallbacks ───────────
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        (
+            "fr",
+            {
+                "open_title": "Garage 1 : approuver « ouverture » ?",
+                "open_btn": "Ouvrir",
+                "cancel_btn": "Annuler",
+                "pin_ph": "PIN",
+                "open_msg_part": "Parent demande l'action suivante pour Garage 1 : ouverture. Expire dans 60 s.",
+                "no_pin": "Garage 1 : aucun code PIN reçu, rien n'a bougé",
+                "wrong_pin": "Garage 1 : code PIN erroné, rien n'a bougé",
+                "close_title": "Garage 1 : approuver « fermeture » ?",
+                "close_btn": "Zone dégagée - fermeture",
+                "close_msg_part": "Approuvez uniquement si la zone de la porte est dégagée.",
+                "stop_title": "Garage 1 : approuver « arrêt » ?",
+                "pulse_title": "Garage 1 : approuver « impulsion (direction inconnue : elle peut fermer) » ?",
+                "cancel_user": "Garage 1 : demande annulée (annulée par l'utilisateur)",
+                "cancel_stop": "Garage 1 : demande annulée (arrêt demandé)",
+                "cancel_wall": "Garage 1 : demande annulée (bouton mural pressé)",
+                "stopped": "Garage 1 : arrêté",
+                "executed_open": "Garage 1 : ouverture par Parent",
+                "unconfirmed_open": "Garage 1 : ouverture par Parent : la passerelle n'a pas confirmé l'impulsion.",
+                "unverifiable": "Garage 1 : impossible de vérifier le résultat (aucun capteur d'état)",
+                "did_not_open": "Garage 1 : n'a pas commencé à s'ouvrir",
+                "did_not_close_unconfirmed": "Garage 1 : la porte ne s'est pas fermée ; la passerelle n'avait pas confirmé l'impulsion",
+                "alarm": "ALARME Garage 1 : fermeture non confirmée : obstacle ou inversion possible.",
+                "denied_revalidate": "Non exécuté : La porte n'est pas fermée ; une impulsion pourrait la fermer",
+                "denied_blocked": "Non exécuté : Garage 1 : la fermeture est bloquée par input_boolean.kids (on)",
+                "abort_expired": "Non exécuté : Garage 1 : l'approbation est arrivée trop tard",
+                "abort_state_changed": "Non exécuté : Garage 1 : l'état de la porte a changé depuis la demande",
+                "abort_before": "Non exécuté : Garage 1 : annulé avant l'exécution",
+                "abort_warning": "Non exécuté : Garage 1 : annulé pendant le préavis",
+                "abort_not_sent": "Non exécuté : Garage 1 : l'impulsion n'a pas été envoyée",
+                "abort_locked": "Non exécuté : Garage 1 : l'actionneur est verrouillé (WHO=14)",
+                "exec_failed": "Échec de l'exécution : boom",
+                "unknown_user": "utilisateur inconnu",
+            },
+        ),
+        (
+            "it",
+            {
+                "open_title": "Garage 1: apertura da approvare",
+                "open_btn": "Apri",
+                "cancel_btn": "Annulla",
+                "pin_ph": "PIN",
+                "open_msg_part": "Parent richiede un comando per Garage 1: apertura. Hai 60 s per rispondere.",
+                "no_pin": "Garage 1: PIN non ricevuto. Nessun movimento.",
+                "wrong_pin": "Garage 1: PIN errato. Nessun movimento.",
+                "close_title": "Garage 1: chiusura da approvare",
+                "close_btn": "Area libera: chiusura",
+                "close_msg_part": "Approva solo se non ci sono persone o ostacoli vicino alla porta.",
+                "stop_title": "Garage 1: arresto da approvare",
+                "pulse_title": "Garage 1: impulso (possibile chiusura) da approvare",
+                "cancel_user": "Garage 1: richiesta annullata (annullamento manuale)",
+                "cancel_stop": "Garage 1: richiesta annullata (arresto richiesto)",
+                "cancel_wall": "Garage 1: richiesta annullata (pressione del pulsante a parete)",
+                "stopped": "Garage 1: movimento interrotto.",
+                "executed_open": "Garage 1: comando di apertura inviato su richiesta di Parent.",
+                "unconfirmed_open": "Garage 1: comando di apertura richiesto da Parent. Il gateway non ha confermato l'impulso.",
+                "unverifiable": "Garage 1: impossibile verificare l'esito. Manca un sensore di stato.",
+                "did_not_open": "Garage 1: l'apertura non è iniziata.",
+                "did_not_close_unconfirmed": "Garage 1: la chiusura non è avvenuta. Il gateway non aveva confermato l'impulso.",
+                "alarm": "ALLARME Garage 1: chiusura non riuscita. Possibile ostacolo o inversione del movimento.",
+                "denied_revalidate": "Comando non eseguito. La porta non è chiusa; un impulso potrebbe chiuderla",
+                "denied_blocked": "Comando non eseguito. Garage 1: la chiusura è bloccata da input_boolean.kids (on)",
+                "abort_expired": "Comando non eseguito. Garage 1: approvazione arrivata troppo tardi.",
+                "abort_state_changed": "Comando non eseguito. Garage 1: lo stato della porta è cambiato dopo la richiesta.",
+                "abort_before": "Comando non eseguito. Garage 1: comando annullato prima dell'esecuzione.",
+                "abort_warning": "Comando non eseguito. Garage 1: comando annullato durante il preavviso.",
+                "abort_not_sent": "Comando non eseguito. Garage 1: impulso non inviato.",
+                "abort_locked": "Comando non eseguito. Garage 1: attuatore bloccato (WHO=14).",
+                "exec_failed": "Errore durante l'esecuzione: boom",
+                "unknown_user": "Utente sconosciuto",
+            },
+        ),
+        (
+            "nl",
+            {
+                "open_title": "Garage 1: openen goedkeuren?",
+                "open_btn": "Openen",
+                "cancel_btn": "Annuleren",
+                "pin_ph": "Pincode",
+                "open_msg_part": "Parent vraagt goedkeuring voor Garage 1: openen. Verloopt over 60 s.",
+                "no_pin": "Garage 1: geen pincode ontvangen, niets bewogen",
+                "wrong_pin": "Garage 1: onjuiste pincode, niets bewogen",
+                "close_title": "Garage 1: sluiten goedkeuren?",
+                "close_btn": "Zone vrij - sluiten",
+                "close_msg_part": "Keur alleen goed als de deurzone vrij is.",
+                "stop_title": "Garage 1: stoppen goedkeuren?",
+                "pulse_title": "Garage 1: puls (richting onbekend: kan sluiten) goedkeuren?",
+                "cancel_user": "Garage 1: verzoek geannuleerd (geannuleerd door gebruiker)",
+                "cancel_stop": "Garage 1: verzoek geannuleerd (stop aangevraagd)",
+                "cancel_wall": "Garage 1: verzoek geannuleerd (wandknop ingedrukt)",
+                "stopped": "Garage 1: gestopt",
+                "executed_open": "Garage 1: openen door Parent",
+                "unconfirmed_open": "Garage 1: openen door Parent: de gateway heeft de puls niet bevestigd.",
+                "unverifiable": "Garage 1: het resultaat kan niet worden geverifieerd (geen statussensor)",
+                "did_not_open": "Garage 1: is niet begonnen met openen",
+                "did_not_close_unconfirmed": "Garage 1: is niet gesloten; de gateway had de puls niet bevestigd",
+                "alarm": "ALARM Garage 1: niet gesloten: mogelijk obstakel of omkering.",
+                "denied_revalidate": "Niet uitgevoerd: De deur is niet gesloten; een puls zou deze kunnen sluiten",
+                "denied_blocked": "Niet uitgevoerd: Garage 1: sluiten wordt geblokkeerd door input_boolean.kids (on)",
+                "abort_expired": "Niet uitgevoerd: Garage 1: de goedkeuring kwam te laat binnen",
+                "abort_state_changed": "Niet uitgevoerd: Garage 1: de status van de deur is veranderd sinds het verzoek",
+                "abort_before": "Niet uitgevoerd: Garage 1: geannuleerd vóór uitvoering",
+                "abort_warning": "Niet uitgevoerd: Garage 1: geannuleerd tijdens de voorwaarschuwing",
+                "abort_not_sent": "Niet uitgevoerd: Garage 1: de puls is niet verzonden",
+                "abort_locked": "Niet uitgevoerd: Garage 1: de actuator is vergrendeld (WHO=14)",
+                "exec_failed": "Uitvoering mislukt: boom",
+                "unknown_user": "onbekende gebruiker",
+            },
+        ),
+    ],
+)
+async def test_notifications_localized_in_non_english_locales(
+    hass: HomeAssistant,
+    language: str,
+    expected: dict[str, str],
+) -> None:
+    """Every AccessController mobile push notification renders in hass.config.language."""
+    from unittest.mock import patch
+
+    hass.config.language = language
+    parent = await _user(hass, "Parent")
+    calls = async_mock_service(hass, "notify", "mobile_app_parent")
+    hass.states.async_set(SENSOR, STATE_OFF)
+
+    # 1. Open approval prompt with PIN + no PIN + wrong PIN
+    h = Harness(hass, _config(parent.id, pin_code="2468"))
+    await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
+    assert calls[-1].data["title"] == expected["open_title"]
+    assert expected["open_msg_part"] in calls[-1].data["message"]
+    actions = calls[-1].data["data"]["actions"]
+    assert actions[0]["title"] == expected["open_btn"]
+    assert actions[0]["textInputPlaceholder"] == expected["pin_ph"]
+    assert actions[1]["title"] == expected["cancel_btn"]
+
+    await _press(hass, actions[0]["action"], parent.id)
+    assert calls[-1].data["message"] == expected["no_pin"]
+
+    await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
+    await _press(hass, _approve_action(calls)["action"], parent.id, reply_text="0000")
+    assert calls[-1].data["message"] == expected["wrong_pin"]
+    await h.ctrl.async_shutdown()
+
+    # 2. Close approval prompt, cancel reasons (user, stop, wall button), stop approval, sensorless pulse
+    h = Harness(hass, _config(parent.id))
+    hass.states.async_set(SENSOR, STATE_ON)
+    await h.ctrl.async_request(Intent.CLOSE, Context(user_id=parent.id))
+    assert calls[-1].data["title"] == expected["close_title"]
+    assert _approve_action(calls)["title"] == expected["close_btn"]
+    assert expected["close_msg_part"] in calls[-1].data["message"]
+    await h.ctrl.async_cancel(Context(user_id=parent.id))
+    await hass.async_block_till_done()
+    assert calls[-1].data["message"] == expected["cancel_user"]
+
+    await h.ctrl.async_request(Intent.CLOSE, Context(user_id=parent.id))
+    await h.ctrl.async_request(Intent.STOP, Context(user_id=None))
+    await hass.async_block_till_done()
+    assert calls[-1].data["message"] == expected["cancel_stop"]
+
+    await h.ctrl.async_request(Intent.CLOSE, Context(user_id=parent.id))
+    assert h.ctrl.cancel("wall button pressed", reason_key="access_notify_cancel_reason_wall_button") is True
+    await hass.async_block_till_done()
+    assert calls[-1].data["message"] == expected["cancel_wall"]
+
+    await h.ctrl.async_request(Intent.STOP, Context(user_id=parent.id))
+    assert calls[-1].data["title"] == expected["stop_title"]
+    await h.ctrl.async_cancel(Context(user_id=parent.id))
+    await hass.async_block_till_done()
+    await h.ctrl.async_shutdown()
+
+    # 3. Sensorless pulse approval + executed + unverifiable + unknown user fallback
+    h_nolimit = Harness(hass, _config("ghost"), state_sensor=None)
+    hass.states.async_set("person.ghost", STATE_HOME, {"user_id": "ghost"})
+    await h_nolimit.ctrl.async_request(Intent.OPEN, Context(user_id="ghost"))
+    assert calls[-1].data["title"] == expected["pulse_title"]
+    assert expected["unknown_user"] in calls[-1].data["message"]
+    await _press(hass, _approve_action(calls)["action"], "ghost")
+    await _wait_phase(h_nolimit.ctrl, Phase.IDLE)
+    await hass.async_block_till_done()
+    assert calls[-1].data["message"] == expected["unverifiable"]
+    await h_nolimit.ctrl.async_shutdown()
+
+    # 4. Confirmed open -> executed + open watchdog expired; moving close -> stopped + close watchdog ALARM
+    h = Harness(hass, _config(parent.id))
+    hass.states.async_set(SENSOR, STATE_OFF)
+    await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
+    await _press(hass, _approve_action(calls)["action"], parent.id)
+    assert any(c.data.get("message") == expected["executed_open"] for c in calls)
+    _fire(hass, 6)
+    await hass.async_block_till_done()
+    assert calls[-1].data["message"] == expected["did_not_open"]
+
+    hass.states.async_set(SENSOR, STATE_ON)
+    await h.ctrl.async_request(Intent.CLOSE, Context(user_id=parent.id))
+    await _press(hass, _approve_action(calls)["action"], parent.id)
+    await _wait_phase(h.ctrl, Phase.MONITORING)
+    await h.ctrl.async_request(Intent.STOP, Context(user_id=None))
+    await hass.async_block_till_done()
+    assert calls[-1].data["message"] == expected["stopped"]
+
+    await h.ctrl.async_request(Intent.CLOSE, Context(user_id=parent.id))
+    await _press(hass, _approve_action(calls)["action"], parent.id)
+    await _wait_phase(h.ctrl, Phase.MONITORING)
+    _fire(hass, 21)
+    await hass.async_block_till_done()
+    assert h.ctrl.fault_reason == "did not close: possible obstacle or reversal"
+    assert calls[-1].data["message"].startswith(expected["alarm"])
+    await h.ctrl.async_shutdown()
+
+    # 5. Unconfirmed open + unconfirmed close watchdog
+    async def _unconfirmed_pulse(_intent: Intent, _effect: Effect) -> PulseOutcome:
+        return PulseOutcome.UNCONFIRMED
+
+    h_unc = Harness(hass, _config(parent.id))
+    h_unc.ctrl._send_pulse = _unconfirmed_pulse
+    hass.states.async_set(SENSOR, STATE_OFF)
+    await h_unc.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
+    await _press(hass, _approve_action(calls)["action"], parent.id)
+    assert any(str(c.data.get("message", "")).startswith(expected["unconfirmed_open"]) for c in calls)
+    await h_unc.ctrl.async_shutdown()
+
+    h_unc_close = Harness(hass, _config(parent.id))
+    h_unc_close.ctrl._send_pulse = _unconfirmed_pulse
+    hass.states.async_set(SENSOR, STATE_ON)
+    await h_unc_close.ctrl.async_request(Intent.CLOSE, Context(user_id=parent.id))
+    await _press(hass, _approve_action(calls)["action"], parent.id)
+    await _wait_phase(h_unc_close.ctrl, Phase.MONITORING)
+    _fire(hass, 21)
+    await hass.async_block_till_done()
+    assert calls[-1].data["message"] == expected["did_not_close_unconfirmed"]
+    await h_unc_close.ctrl.async_shutdown()
+
+    # 6. Post-approval _revalidate catching translated AccessDenied (without & with placeholders)
+    h_den = Harness(hass, _config(parent.id))
+    hass.states.async_set(SENSOR, STATE_OFF)
+    await h_den.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
+    hass.states.async_set(SENSOR, STATE_ON)
+    await _press(hass, _approve_action(calls)["action"], parent.id)
+    assert calls[-1].data["message"] == expected["denied_revalidate"]
+    await h_den.ctrl.async_shutdown()
+
+    h_blk = Harness(hass, _config(parent.id, close_block_entity="input_boolean.kids"))
+    hass.states.async_set(SENSOR, STATE_ON)
+    hass.states.async_set("input_boolean.kids", STATE_OFF)
+    await h_blk.ctrl.async_request(Intent.CLOSE, Context(user_id=parent.id))
+    hass.states.async_set("input_boolean.kids", STATE_ON)
+    await _press(hass, _approve_action(calls)["action"], parent.id)
+    assert calls[-1].data["message"] == expected["denied_blocked"]
+    await h_blk.ctrl.async_shutdown()
+
+    # 7. All AccessExecutionAborted variants & unexpected Exception
+    h_ab = Harness(hass, _config(parent.id))
+    hass.states.async_set(SENSOR, STATE_OFF)
+    p_expired = PendingRequest("n0", parent.id, Intent.OPEN, Effect.OPEN, time.monotonic() - 120, NOTIFY, True)
+    await h_ab.ctrl._async_execute(p_expired, asyncio.Event())
+    assert calls[-1].data["message"] == expected["abort_expired"]
+
+    p_fresh = PendingRequest("n1", parent.id, Intent.OPEN, Effect.OPEN, time.monotonic(), NOTIFY, True)
+    with patch("custom_components.myhome.access_policy.classify", return_value=Effect.MAY_CLOSE):
+        await h_ab.ctrl._async_execute(p_fresh, asyncio.Event())
+    assert calls[-1].data["message"] == expected["abort_state_changed"]
+
+    ev_cancel = asyncio.Event()
+    ev_cancel.set()
+    await h_ab.ctrl._async_execute(p_fresh, ev_cancel)
+    assert calls[-1].data["message"] == expected["abort_before"]
+
+    hass.states.async_set(SENSOR, STATE_ON)
+    h_warn = Harness(hass, _config(parent.id, prewarn_seconds=0.5))
+    p_close = PendingRequest("n2", parent.id, Intent.CLOSE, Effect.MAY_CLOSE, time.monotonic(), NOTIFY, True)
+    ev_warn = asyncio.Event()
+    task = asyncio.create_task(h_warn.ctrl._async_execute(p_close, ev_warn))
+    await _wait_phase(h_warn.ctrl, Phase.PREWARNING)
+    ev_warn.set()
+    await task
+    assert calls[-1].data["message"] == expected["abort_warning"]
+    await h_warn.ctrl.async_shutdown()
+
+    hass.states.async_set(SENSOR, STATE_OFF)
+    h_ns = Harness(hass, _config(parent.id), pulse_ok=False)
+    await h_ns.ctrl._async_execute(p_fresh, asyncio.Event())
+    assert calls[-1].data["message"].startswith(expected["abort_not_sent"])
+    await h_ns.ctrl.async_shutdown()
+
+    async def _raise_locked(_intent: Intent, _effect: Effect) -> PulseOutcome:
+        raise AccessExecutionAborted(
+            "Garage 1: actuator is locked (WHO=14)",
+            reason_key="access_notify_abort_actuator_locked",
+            placeholders={"name": "Garage 1"},
+        )
+
+    h_ab.ctrl._send_pulse = _raise_locked
+    await h_ab.ctrl._async_execute(p_fresh, asyncio.Event())
+    assert calls[-1].data["message"] == expected["abort_locked"]
+
+    async def _raise_boom(_intent: Intent, _effect: Effect) -> PulseOutcome:
+        raise RuntimeError("boom")
+
+    h_ab.ctrl._send_pulse = _raise_boom
+    await h_ab.ctrl._async_execute(p_fresh, asyncio.Event())
+    assert calls[-1].data["message"] == expected["exec_failed"]
+    await h_ab.ctrl.async_shutdown()
+
+
+@_allow_translation_fallback
+async def test_notification_translation_fallbacks(hass: HomeAssistant) -> None:
+    """Missing/broken translations and detached controllers fall back cleanly to English."""
+    from unittest.mock import patch
+
+    parent = await _user(hass, "Parent")
+    calls = async_mock_service(hass, "notify", "mobile_app_parent")
+    hass.states.async_set(SENSOR, STATE_OFF)
+    hass.config.language = "fr"
+
+    # Detached controller (hass=None): _async_translations returns empty mapping
+    h_detached = Harness(None, _config(parent.id))  # type: ignore[arg-type]
+    assert await h_detached.ctrl._async_translations("common") == {}
+
+    # Broken translation loader falls back to English without raising
+    h = Harness(hass, _config(parent.id))
+    with patch(
+        "custom_components.myhome.access_policy.async_get_translations",
+        side_effect=RuntimeError("loader unavailable"),
+    ):
+        await h.ctrl.async_request(Intent.OPEN, Context(user_id=parent.id))
+        assert calls[-1].data["title"] == "Garage 1: approve open?"
+        assert "Parent asks to open Garage 1. Expires in 60 s." == calls[-1].data["message"]
+
+    # Malformed placeholder / stray braces / missing key fall back cleanly even with empty placeholders
+    assert (
+        AccessController._format_translation(
+            {"k": "Hello {missing}"},
+            "k",
+            "fallback text",
+            {"name": "Garage 1"},
+        )
+        == "fallback text"
+    )
+    assert AccessController._format_translation({"k": "Hello {missing}"}, "k", "fallback text") == "fallback text"
+    assert AccessController._format_translation({"k": "Broken {"}, "k", "fallback text", {}) == "fallback text"
+    assert AccessController._format_translation({"k": "Positional {}"}, "k", "fallback text") == "fallback text"
+    assert AccessController._format_translation({"k": "Escaped {{brace}}"}, "k", "fallback text") == "Escaped {brace}"
+    assert AccessController._format_translation({}, "k", "fallback text") == "fallback text"
+    assert AccessController._common({"other": "x"}, "missing", "fallback text") == "fallback text"
+    assert AccessController._common({f"component.{DOMAIN}.common.k": "Hello {missing}"}, "k", "fallback text", {"name": "Garage 1"}) == "fallback text"
+
+    # _notify_approval reuses pre-loaded translations for nameless users (single lookup)
+    h_ghost = Harness(hass, _config("ghost"), state_sensor=None)
+    hass.states.async_set("person.ghost", STATE_HOME, {"user_id": "ghost"})
+    with patch.object(
+        h_ghost.ctrl,
+        "_async_translations",
+        wraps=h_ghost.ctrl._async_translations,
+    ) as spy_tr:
+        await h_ghost.ctrl.async_request(Intent.OPEN, Context(user_id="ghost"))
+    assert spy_tr.call_count == 1
+    assert "utilisateur inconnu" in calls[-1].data["message"]
+    await h_ghost.ctrl.async_shutdown()
+
+    # Plain AccessExecutionAborted without reason_key preserves its message inside localized wrapper
+    async def _plain_abort(_intent: Intent, _effect: Effect) -> PulseOutcome:
+        raise AccessExecutionAborted("custom abort detail")
+
+    h.ctrl._send_pulse = _plain_abort
+    p = PendingRequest("n_plain", parent.id, Intent.OPEN, Effect.OPEN, time.monotonic(), NOTIFY, True)
+    await h.ctrl._async_execute(p, asyncio.Event())
+    assert calls[-1].data["message"] == "Non exécuté : custom abort detail"
+    await h.ctrl.async_shutdown()
