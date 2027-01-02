@@ -15,9 +15,9 @@ The MyHOME integration communicates with SCS bus gateways over TCP/IP and OpenZi
 | **F459** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Web server gateway (F454 successor; WHO 4 humidity DIM 60, WHO 5/8/16/22) |
 | **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 80 | Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN) |
 | **F450** | OpenWebNet | 1 worker | 100 ms | ❌ Manual | BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient) |
-| **F460** *(Unsupported over LAN)* | HMAC / identification only | — | — | ❌ Manual | ❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Use **F461** instead (F460 & F461 are mutually exclusive). |
+| **F460** *(Unsupported over LAN)* | HMAC / identification only | — | — | ❌ Manual | ❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Replace with **F461** (mutually exclusive with F460) or keep F460 for Home + Control and connect HA via a coexisting gateway such as **HOMETOUCH 3488**. |
 | **F461** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Compact DIN Ethernet Web Server |
-| **3488 / 067259** | OpenWebNet / HMAC | 2 workers | 50 ms | ❌ Manual | 7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000) |
+| **3488 / 067259** | OpenWebNet / HMAC | 2 workers | 50 ms | ❌ Manual | 7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000; coexists on SCS with F460) |
 | **MH202** | OpenWebNet / HMAC | 2 workers | 100 ms | ✅ Port 49153 | Modern scenario programmer gateway |
 | **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 80 | Second-generation scenario programmer |
 | **MyHomeServer1** | OpenWebNet / HMAC | 4 workers | 20 ms | ✅ SSDP | Cloud/local hybrid gateway |
@@ -31,6 +31,9 @@ The MyHOME integration communicates with SCS bus gateways over TCP/IP and OpenZi
 
 > [!WARNING]
 > **BTicino F460 is NOT supported over LAN**: Although TCP port `20000`, HMAC-SHA256 authentication, and `WHO=13` / `WHO=1013` model identification (`OBJECT_MODEL = 132`) succeed, BTicino restricts the **F460** exclusively to the **Home + Control** app and blocks remote LAN OpenWebNet subsystems (`BlockWho=0,1,2,9,4,14,15,18,22,29`, confirmed live on firmware `2.0.18`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). When MyHOME recognizes an F460 on a LAN IP, the Config Flow displays an explicit warning step before creating the entry, and runtime startup/identification raises an `unsupported_gateway_remote_blocked` Repair issue. Use a **BTicino F461** (incompatible alongside F460 on the same installation per BTicino `ST-00002702`) or another supported OpenWebNet gateway instead.
+
+> [!TIP]
+> **Keeping the F460 with Home Assistant**: If your installation already includes a coexisting SCS OpenWebNet gateway — such as a **HOMETOUCH `3488`** (Legrand `067259`), `F454`, `F455`, `F459`, or `MH202` — you can use that gateway for Home Assistant on port `20000` while leaving the **F460** in place on the SCS bus for the official **Home + Control** app. Configure the MyHOME integration with that gateway's IP address and its own OpenWebNet password — see [Keeping the F460 with Home Assistant](../getting-started/hardware-compatibility.md#keeping-the-f460-with-home-assistant) and [Expose to Bus](expose.md) for SCS exposure support and `3488` caveats.
 
 > [!NOTE]
 > **Home + Control Weekly Climate Schedules (`MyHomeServer1` / `F460`)**: When **Home + Control** is used (`MyHomeServer1`, or `F460` alongside another OpenWebNet gateway — note `F460` blocks LAN OpenWebNet per [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)), weekly thermostat schedules and the per-zone *"Manual until changed"* mode are managed by the **Legrand / Netatmo Home + Control cloud** outside OpenWebNet `WHO = 4`. Local OpenWebNet setpoint writes (`climate.set_temperature`) act as overrides until the next scheduled transition; see [Home + Control Weekly Schedules](climate.md#home-control-weekly-schedules).

@@ -1,15 +1,15 @@
 # Exposing Home Assistant Entities & Clock to SCS Bus
 
-The **Expose to Bus** engine allows Home Assistant to project external smart home devices, sensors, energy meters, and the system clock directly onto the Legrand / BTicino OpenWebNet SCS bus on unused addresses.
+The **Expose to Bus** engine projects selected Home Assistant entities and the Home Assistant system clock onto the Legrand / BTicino OpenWebNet SCS bus on unused addresses.
 
-By emulating virtual OpenWebNet devices, physical wall controls, touchscreens (such as the Legrand `067292`, BTicino `H4890`, `LN4890`, `AM4890`, or `10"` touchscreens), and bus supervisors can interact with non-MyHOME devices (e.g. Philips Hue, Zigbee/Matter lamps, Sonos players, Somfy blinds, Shelly relays, and ESPHome sensors) as if they were native SCS hardware.
+Physical wall controls and `MyHOME_Suite`-programmed touchscreens (such as the Legrand `067292`, BTicino `H4890`, `LN4890`, `AM4890`, or `10"` touchscreens) can then control and display the state of Home Assistant entities directly over the SCS bus. *(Touchscreens such as the **HOMETOUCH `3488`** / Legrand `067259` import their home-automation objects from the paired server — `MyHomeServer1` / `F460` — rather than manually assigned `MyHOME_Suite` virtual addresses, so unpopulated `WHO = 1` / `WHO = 2` tile control from a `3488` is currently unverified on physical hardware.)*
 
 ---
 
 ## 🌟 Common Use Cases
 
-1. **Touchscreen Control of Non-SCS Devices (`WHO = 1` & `WHO = 2`)**:
-   Tap an icon or slider on a Legrand `067292` or BTicino `H4890` wall screen to control a Zigbee, Matter, or Wi-Fi device in Home Assistant. Changes made in Home Assistant or voice assistants instantly update the status icon and LED on the wall screen.
+1. **Touchscreen Control of Home Assistant Entities (`WHO = 1` & `WHO = 2`)**:
+   Tap an icon or slider on a `MyHOME_Suite`-programmed Legrand `067292` or BTicino `H4890` wall screen to control a Home Assistant entity. State changes made in Home Assistant immediately update the status icon and LED on the wall screen. *(Server-synced screens such as the **HOMETOUCH `3488`** / Legrand `067259` import their tiles from `MyHomeServer1` / `F460` and are not yet hardware-verified for unpopulated `WHO = 1` / `WHO = 2` virtual tiles.)*
 2. **Unpopulated Physical Wall Switches (`WHO = 1`)**:
    Use an unused rocker on an `H4652/2`, `H4652/3`, `L4652/2`, or `K4652M2` physical wall control configured as a point-to-point light (`WHO = 1`) to toggle or dim a TV, media player, smart bulb, or relay in Home Assistant. *(Note: On an unpopulated 2-wire address without a physical SCS actuator, basic 2-wire pushbuttons cannot latch steady load-status LEDs and flash briefly on press due to the missing hardware link-layer ACK — see [Wall-Switch LEDs & TCP Client Limitations](#2-hardware-limitations-on-unpopulated-who-1-addresses-wall-switch-leds-tcp-clients) below.)*
 3. **Virtual Temperature Probes (`WHO = 4`, gateway-dependent)**:
@@ -311,7 +311,7 @@ Different gateway models handle bus frame injection differently:
 | **`WHO = 18` (Virtual Energy Meter)** | Verified on **`F461`** (TCP session only) | `*#18*WHERE*113*WATT##` | Rejected (`NACK`) by wall touchscreens (`067292`, `H4890`, `H4684`). `bt_supervisione` / `bt_energy` gateways (`F454`, `F459`, `MH200N`, `MH202`, `MHS1`, `F461`) `ACK` on TCP but emit an SCS active-power **read** request (`D1 A1 02 33 00 1D 00 00`), discarding the value — so synthetic `WHO = 18` readings cannot reach physical 2-wire SCS wall screens. |
 
 > [!NOTE]
-> For physical wall touchscreens (Legrand `067292`, Arteor `573958`, BTicino `H4890`, `LN4890`), configure virtual light/switch (`WHO = 1`), shutter (`WHO = 2`), or scenario tiles with unused point-to-point addresses in **MyHOME_Suite**, and add clock sync (`WHO = 13`). On a shared SCS bus with a primary gateway (e.g. `F454` + `067292`), create the expose subentries on the **primary** gateway and keep `WHO = 4` / `WHO = 18` undelegated on the primary gateway.
+> For physical wall touchscreens programmed with **MyHOME_Suite** (Legrand `067292`, Arteor `573958`, BTicino `H4890`, `LN4890`), configure virtual light/switch (`WHO = 1`), shutter (`WHO = 2`), or scenario tiles with unused point-to-point addresses in **MyHOME_Suite**, and add clock sync (`WHO = 13`). The **HOMETOUCH `3488`** / Legrand `067259` imports its home-automation objects from the paired `MyHomeServer1` / `F460` server rather than custom `MyHOME_Suite` virtual addresses, so unpopulated `WHO = 1` / `WHO = 2` tile control from a `3488` is unverified pending physical-hardware confirmation. On a shared SCS bus with a primary gateway (e.g. `F454` + `067292`), create the expose subentries on the **primary** gateway and keep `WHO = 4` / `WHO = 18` undelegated on the primary gateway.
 
 ---
 

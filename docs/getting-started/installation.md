@@ -13,6 +13,9 @@ This guide covers installing and updating the **MyHOME** integration in Home Ass
 > [!WARNING]
 > **BTicino F460 is NOT supported over LAN**: The **F460** is exclusively for the Legrand/BTicino **Home + Control** app and blocks remote LAN OpenWebNet subsystems (`BlockWho`, confirmed live on firmware `2.0.18`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). Use a **BTicino F461** (third-party OpenWebNet server — note that F460 and F461 cannot coexist on the same installation per BTicino `ST-00002702`) or another supported gateway listed in [Hardware Compatibility](hardware-compatibility.md).
 
+> [!TIP]
+> **Keeping the F460 with Home Assistant**: If your installation already includes a coexisting SCS OpenWebNet gateway — such as a **HOMETOUCH `3488`** (Legrand `067259`), `F454`, `F455`, `F459`, or `MH202` — you can use that gateway for Home Assistant on port `20000` while leaving the **F460** in place for the official **Home + Control** app. Configure MyHOME with that gateway's IP address and its own OpenWebNet password — see [Keeping the F460 with Home Assistant](hardware-compatibility.md#keeping-the-f460-with-home-assistant).
+
 ---
 
 ## Option 1: Home Assistant Marketplace / HACS (Recommended for Stable Releases)
