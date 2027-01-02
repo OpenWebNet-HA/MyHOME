@@ -3315,7 +3315,7 @@
 <td>—</td>
 <td>—</td>
 <td>❌ Manual</td>
-<td>❌ <strong>Not supported over LAN</strong> — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (<code>BlockWho</code>, confirmed live on fw 2.0.18, #1080). Use <strong>F461</strong> instead (F460 &amp; F461 are mutually exclusive).</td>
+<td>❌ <strong>Not supported over LAN</strong> — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (<code>BlockWho</code>, confirmed live on fw 2.0.18, #1080). Replace with <strong>F461</strong> (mutually exclusive with F460) or keep F460 for Home + Control and connect HA via a coexisting gateway such as <strong>HOMETOUCH 3488</strong>.</td>
 </tr>
 <tr>
 <td><strong>F461</strong></td>
@@ -3331,7 +3331,7 @@
 <td>2 workers</td>
 <td>50 ms</td>
 <td>❌ Manual</td>
-<td>7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000)</td>
+<td>7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000; coexists on SCS with F460)</td>
 </tr>
 <tr>
 <td><strong>MH202</strong></td>
@@ -3412,6 +3412,10 @@
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
 <p><strong>BTicino F460 is NOT supported over LAN</strong>: Although TCP port <code>20000</code>, HMAC-SHA256 authentication, and <code>WHO=13</code> / <code>WHO=1013</code> model identification (<code>OBJECT_MODEL = 132</code>) succeed, BTicino restricts the <strong>F460</strong> exclusively to the <strong>Home + Control</strong> app and blocks remote LAN OpenWebNet subsystems (<code>BlockWho=0,1,2,9,4,14,15,18,22,29</code>, confirmed live on firmware <code>2.0.18</code>, <a href="https://github.com/OpenWebNet-HA/MyHOME/issues/1080">#1080</a>). When MyHOME recognizes an F460 on a LAN IP, the Config Flow displays an explicit warning step before creating the entry, and runtime startup/identification raises an <code>unsupported_gateway_remote_blocked</code> Repair issue. Use a <strong>BTicino F461</strong> (incompatible alongside F460 on the same installation per BTicino <code>ST-00002702</code>) or another supported OpenWebNet gateway instead.</p>
+</div>
+<div class="admonition tip">
+<p class="admonition-title">Tip</p>
+<p><strong>Keeping the F460 with Home Assistant</strong>: If your installation already includes a <strong>HOMETOUCH 3488</strong> (Legrand <code>067259</code>, or equivalent supported OpenWebNet gateway other than <code>F461</code>), you can use the touchscreen as the OpenWebNet gateway for Home Assistant on port <code>20000</code> while leaving the <strong>F460</strong> in place on the SCS bus for the official <strong>Home + Control</strong> app. Configure the MyHOME integration with the <code>3488</code>'s IP address and OpenWebNet password — this also opens the door to controlling Home Assistant entities from the touchscreen via <a href="../expose/">Expose to Bus</a> (see <a href="../../getting-started/hardware-compatibility/#keeping-the-f460-with-home-assistant">Keeping the F460 with Home Assistant</a>).</p>
 </div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
