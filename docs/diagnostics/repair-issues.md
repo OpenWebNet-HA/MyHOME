@@ -104,9 +104,10 @@ Although TCP port `20000`, HMAC-SHA256 authentication (`*98*2##`), and gateway i
 Per BTicino official documentation and developer support, the **F460** is exclusively for the **Home + Control** app and does not support third-party OpenWebNet integration over LAN.
 
 ### How to resolve
-1. Replace the **F460** with a **BTicino F461** (the dedicated DIN-rail MyHOME server for local third-party OpenWebNet integration) or use another supported OpenWebNet IP gateway (`F454`, `F455`, `F459`, `MyHomeServer1`, `MH202`, `MH201`, `MH200N`, etc.).
+1. **Option A — Keep the F460 with a coexisting gateway (e.g. HOMETOUCH 3488)**: If your installation already includes a **HOMETOUCH 3488** (Legrand `067259`, or another supported OpenWebNet gateway other than `F461`), leave the **F460** in place on the SCS bus for the official **Home + Control** app and configure MyHOME with the `3488`'s IP address (port `20000`) and OpenWebNet password. The two devices coexist on the SCS bus, and you can also control Home Assistant entities from the touchscreen via [Expose to Bus](../configuration/expose.md) (see [Keeping the F460 with Home Assistant](../getting-started/hardware-compatibility.md#keeping-the-f460-with-home-assistant)).
+2. **Option B — Replace the F460**: Replace the **F460** with a **BTicino F461** (the dedicated DIN-rail MyHOME server for local third-party OpenWebNet integration) or use another supported OpenWebNet IP gateway (`F454`, `F455`, `F459`, `MyHomeServer1`, `MH202`, `MH201`, `MH200N`, etc.).
    - **Important hardware constraint**: Per BTicino's F461 technical sheet (`ST-00002702`), **F460 and F461 are mutually exclusive and cannot be installed together on the same installation**.
-2. Remove the F460 gateway entry from **Settings → Devices & Services → MyHOME** (or update its host/model if you replaced the unit at the same IP).
+3. Remove the F460 gateway entry from **Settings → Devices & Services → MyHOME** (or update its host/model if you switched to a `3488` or replaced the unit at the same IP).
 
 ### How it clears
 Automatically, once the F460 entry is removed, or when its configured gateway model is updated to a supported OpenWebNet gateway.
